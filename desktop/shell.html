@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Poker AI Lab · 本地研究工作台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d332c'/%3E%3Ctext x='4' y='26' fill='%23cbef87' font-size='28'%3E%E2%99%A0%3C/text%3E%3C/svg%3E">
+<style>__STYLES__</style></head>
+<body>
+<aside>
+<div class="brand"><span class="mark">♠</span>Poker AI Lab</div>
+<small class="navlabel">研究空间</small>
+<nav><button data-tab="0" class="sel"><i data-i="grid"></i>工作台</button><button data-tab="1"><i data-i="check"></i>本地验证</button><button data-tab="2"><i data-i="book"></i>研究文档</button><button data-tab="3"><i data-i="chat"></i>Claude 协作</button></nav>
+<div class="bottom"><button id="project"><i data-i="folder"></i>导出项目源码</button>
+<div class="version">POKER AI LAB　/　V0.4</div></div>
+</aside>
+<main>
+<header><h1 id="title">项目工作台</h1><div class="tools"><span class="local"><b></b><span id="mode">单文件离线版</span></span><button class="icon" id="help" aria-label="使用帮助"><i data-i="help"></i></button><button class="icon" id="exit" hidden title="退出工作台" aria-label="退出工作台"><i data-i="exit"></i></button></div></header>
+<noscript>请下载后用启用 JavaScript 的 Edge 或 Chrome 打开。</noscript>
+<section>
+<div class="hero">
+__ART__
+<div class="heroText"><div class="eyebrow"><span>R02</span> 当前研究阶段</div><h2>竞赛规则审查</h2>
+<p>核查现金局与多桌锦标赛中，AI 如何学习、竞争和晋级。</p>
+<div class="row"><button class="lime" id="start"><i data-i="play"></i>运行本地验证</button><button data-tab="2" class="ghost">查看规则 <i data-i="right"></i></button></div></div>
+</div>
+<div class="columns">
+<article class="wide"><div class="head"><h3>项目进度</h3><span class="muted">共 7 个阶段</span></div>
+<div id="path"></div>
+</article>
+<div class="stack">
+<article><div class="head"><h3>验证概览</h3><button class="link" data-tab="1">查看详情 <i data-i="right"></i></button></div>
+<div id="stats"></div></article>
+<article><div class="head"><h3><span class="sun">✳</span>Claude 协作</h3><span class="tag" id="status">待审查</span></div>
+<p id="summary"></p><button class="light fill" data-tab="3">打开协作区 <i data-i="arrow"></i></button></article>
+</div>
+</div>
+</section>
+<section hidden>
+<article><div class="head wrap"><div><h3>本机校验</h3><p>浏览器本地计算，无需安装 Python 或 Node.js。</p></div><div class="row"><button type="button" id="report" class="light" disabled>导出结果</button><button class="green" id="run"><i data-i="play"></i>开始验证</button></div></div>
+<progress id="bar" value="0" max="100"></progress><p role="status" id="runmsg">准备就绪</p>
+<div class="results"><div><strong>摊牌赢家</strong><b id="showResult">—</b><p>对照内置的 PokerKit 参考结果</p></div><div><strong>先手期望</strong><b id="evResult">—</b><p>Kuhn 理论值 −1/18</p></div><div><strong>可剥削度</strong><b id="gapResult">—</b><p>枚举双方最佳响应，目标低于 0.0001</p></div></div>
+<details><summary>计算方法和适用范围</summary><p>摊牌验证使用 2 至 9 人的 1,002 个固定牌局，比较本机 JavaScript 引擎与预先生成的 Python 赢家集合。Kuhn 实验执行 10,000 轮交替 CFR+，对 6 种发牌精确求值。通过条件为全部摊牌一致，先手期望误差低于 0.00001，可剥削度低于 0.0001。</p><p>以上检查不验证现金局或锦标赛盈利能力。开发环境的 9 项 Node.js 和 20 项 Python 测试可通过导出源码另行复现。</p></details></article>
+<article><div class="head wrap"><h3>摊牌样本</h3><div class="row"><button class="light" id="prev" aria-label="上一局">‹</button><label for="idx">第</label><input id="idx" type="number" min="1" max="1002" value="501" aria-label="样本编号"><span>/ 1,002 局</span><button class="light" id="next" aria-label="下一局">›</button></div></div>
+<div id="board"></div><div id="hands"></div></article>
+</section>
+<section hidden>
+<div class="docnav"><select id="doc" aria-label="选择文档"><option>竞赛规则 v0.4</option><option>项目规则草案</option><option>开发路线</option><option>协作记录与推演</option><option>R02 审查任务</option></select><button id="saveDoc" class="light"><i data-i="save"></i>导出文档</button></div>
+<article class="paper" id="paper"></article>
+</section>
+<section hidden>
+<article>
+<div class="head wrap"><h3><span class="sun">✳</span>R02　独立审查</h3><span class="tag" id="availability"></span></div>
+<p id="intro"></p>
+<details><summary>预览发给 Claude 的全部文字</summary><pre id="task"></pre></details>
+<div class="row wrap"><button id="ask" hidden class="green">请 Claude Code 审查</button><button id="copy" class="green">复制完整任务</button><button id="sendFile" class="light">保存任务书</button></div>
+<p id="replyState" role="status"></p>
+</article>
+<article>
+<div class="head wrap"><h3>审查意见</h3><button class="link" id="import">导入 TXT / MD</button><input type="file" accept=".txt,.md" hidden id="upload"></div>
+<p>可以粘贴回复或记录自己的意见。保存后可导出为 Markdown，交给 Codex 复核。</p>
+<textarea id="feedback" maxlength="150000" rows="10" placeholder="在这里粘贴 Claude 的回复，或记录待讨论的问题…"></textarea>
+<div class="row wrap"><button id="keep" class="green">保存到本机</button><button id="export" class="light">导出协作记录</button><span class="muted" id="saved"></span></div></article>
+</section>
+<footer>仅限离线模拟与虚拟筹码研究　·　不连接真实牌桌</footer>
+</main>
+<dialog id="info"><h3 id="infoTitle"></h3><p id="infoText"></p><div class="row"><button id="ok" class="green">知道了</button><button class="light" id="cancel" hidden>取消</button></div></dialog>
+<div id="toast" role="status" hidden></div>
+<script>
+'use strict';
+const DATA=__DATA__;
+__ENGINE__
+__APP__
+</script></body></html>

@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.db
+*.log
+.pytest_cache/
+.ruff_cache/
+.env
+.env.*
+*.sqlite*
+*.pem
+*.key
+.claude/settings.local.json
+checkpoints/

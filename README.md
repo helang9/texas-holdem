@@ -2,6 +2,12 @@
 
 德州扑克（Texas Hold'em）项目。目前包含一个零依赖的核心引擎：发牌、洗牌、牌型评估和比牌。
 
+## Poker AI Lab
+
+[协作记录与审核进度](lab/README.md) · [竞赛规则](lab/docs/ARENA.md) · [本轮独立审查任务](lab/CLAUDE.md)
+
+离线研究与测试使用独立的 Python 环境，见 [安装及复现步骤](lab/README.md#本地复现)。原有 JavaScript 引擎可单独使用。
+
 ## 环境
 
 - Node.js 20 或更高版本，无需安装任何依赖

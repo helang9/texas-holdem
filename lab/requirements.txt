@@ -1,0 +1,14 @@
+absl-py==2.5.1
+attrs==26.1.0
+iniconfig==2.3.1
+ml_collections==1.1.0
+numpy==2.5.5
+open-spiel==2.0.2
+packaging==26.4
+pluggy==1.7.0
+pokerkit==0.7.8
+Pygments==2.21.0
+pytest==9.2.0
+PyYAML==6.0.5
+ruff==0.17.8
+scipy==1.18.1
