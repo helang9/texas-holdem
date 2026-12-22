@@ -942,6 +942,11 @@ class CashLedger:
             if stack == 0:
                 return Result(REJECTED, "no_chips")
 
+        # a hand needs two players with chips, tracked or not; STOP placeholders
+        # and empty seats do not count, so nobody can play out a schedule alone
+        if sum(1 for s in h.seats if s.stack_before_cents > 0) < 2:
+            return Result(REJECTED, "not_enough_players")
+
         # 5c. the table: refunds and rake recomputed from the contributions
         ordered = sorted(h.seats, key=lambda s: s.seat)
         refunds, layers = effective_pots([s.contributed_cents for s in ordered])

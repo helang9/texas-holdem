@@ -1376,3 +1376,94 @@ def test_p2_suspended_or_closed_is_not_stopped(led):
     fault(led, abc_hand2(c_won=0), "hand_conflict", A, B, C)
     assert flags(led, B) == ("open", True, True)
     rejected(led, third, "suspended", A, B, C)
+
+
+# ------------------------------------------- third review (7964954143)
+
+
+def lone_table(ledger, seat7=False):
+    """A and B, 2 planned hands; A loses its 200 to B in hand 1 and STOPs."""
+    seats = ((2, A), (4, B)) + (((7, None),) if seat7 else ())
+    extra = [SeatResult(7, 0, 0, 0, 0, 0)] if seat7 else []
+    feed(ledger, [
+        TableSpec("ab", seats),
+        open_event(A, 39900, 2, BB, BUYIN), buyin_event(A, 1, 1, 20000, 19900, 20000),
+        open_event(B, 40000, 2, BB, BUYIN), buyin_event(B, 1, 1, 20000, 20000, 20000),
+    ])
+    rows = [abc_row(2, A, 2, 20000, 20000, 0), abc_row(4, B, 2, 20000, 20000, 40000)] + extra
+    feed(ledger, [TableHand("ab", 1, tuple(rows), True, 0,
+                            tuple((r.seat, r.stack_after_cents) for r in rows)),
+                  stop_event(A, 3, 2, 19900, 0)])
+
+
+def b_after_one_hand(ledger):
+    s = ledger.summary(B)
+    assert (s.status, s.event_count, s.hands_played, s.table_cents) == ("open", 3, 1, 40000)
+    assert (s.completion, s.bb_per_100_played, s.bb_per_100_planned) == (
+        Fraction(1, 2), Fraction(10000), Fraction(5000))
+    counts = [ledger._db.execute(sql, args).fetchone()[0] for sql, args in (
+        ("SELECT COUNT(*) FROM equity_samples WHERE trajectory_id = ?", (B,)),
+        ("SELECT COUNT(*) FROM hands WHERE table_id = ?", ("ab",)),
+        ("SELECT COUNT(*) FROM postings WHERE trajectory_id = ?", (B,)),
+    )]
+    assert counts == [2, 1, 3]  # OPEN + hand 1 samples; one hand; seed, buy-in, winnings
+
+
+def lone_hand(b_row, seventh=None, flop=False):
+    rows = [PLACEHOLDER, b_row] + ([seventh] if seventh else [])
+    return TableHand("ab", 2, tuple(rows), flop, 0, tuple((r.seat, r.stack_after_cents) for r in rows))
+
+
+def test_p2_nobody_plays_out_the_schedule_alone(path):
+    led = CashLedger(path)
+    lone_table(led)
+    led.close()
+    led = CashLedger(path)
+    b_after_one_hand(led)
+    idle = lone_hand(SeatResult(4, 40000, 0, 0, 0, 40000, B, 3))
+    assert idle.expected_after_cents == ((2, 0), (4, 40000))
+    rejected(led, idle, "not_enough_players", A, B)
+    bet_and_refund = lone_hand(SeatResult(4, 40000, 200, 200, 0, 40000, B, 3))
+    rejected(led, bet_and_refund, "not_enough_players", A, B)
+    rejected(led, lone_hand(SeatResult(4, 40000, 0, 0, 0, 40000, B, 3), flop=True),
+             "not_enough_players", A, B)
+    led.close()
+
+    led = CashLedger(path)
+    b_after_one_hand(led)
+    # B is not finished and is not stopped for it: the next free number is still 3
+    rejected(led, close_event(B, 3, 3, 40000, 60000, 40000), "premature_close", B)
+    rejected(led, stop_event(B, 3, 2, 20000, 40000), "premature_stop", B)
+    assert flags(led, B) == ("open", False, False)
+    assert led.summary(A).hands_played == 1
+    led.close()
+
+
+def test_p2_an_empty_untracked_seat_is_not_an_opponent(path):
+    led = CashLedger(path)
+    lone_table(led, seat7=True)
+    led.close()
+    led = CashLedger(path)
+    empty = lone_hand(SeatResult(4, 40000, 0, 0, 0, 40000, B, 3), SeatResult(7, 0, 0, 0, 0, 0))
+    rejected(led, empty, "not_enough_players", A, B)
+    b_after_one_hand(led)
+    # with chips in seat 7 the hand is a hand: both put in 1,000, seat 7 takes 2,000
+    played = lone_hand(SeatResult(4, 40000, 1000, 0, 0, 39000, B, 3),
+                       SeatResult(7, 20000, 1000, 0, 2000, 21000), flop=True)
+    assert played.expected_after_cents == ((2, 0), (4, 39000), (7, 21000))
+    feed(led, [played, close_event(B, 4, 3, 39000, 59000, 39000)])
+    s = led.summary(B)
+    assert (s.status, s.hands_played, s.completion, s.net_cents) == ("completed", 2, Fraction(1), 19000)
+    led.close()
+
+
+def test_p2_booked_hand_checks_still_come_first(led):
+    lone_table(led, seat7=True)
+    played = lone_hand(SeatResult(4, 40000, 1000, 0, 0, 39000, B, 3),
+                       SeatResult(7, 20000, 1000, 0, 2000, 21000), flop=True)
+    feed(led, [played])
+    duplicate(led, played, A, B)
+    # the same hand number resent as a one-player hand is a conflict, not a plain refusal
+    alone = lone_hand(SeatResult(4, 40000, 0, 0, 0, 40000, B, 3), SeatResult(7, 0, 0, 0, 0, 0))
+    fault(led, alone, "hand_conflict", A, B)
+    assert flags(led, B) == ("open", True, True)
