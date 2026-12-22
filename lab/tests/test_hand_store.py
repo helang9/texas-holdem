@@ -1,0 +1,378 @@
+"""D02-02B: audit records in SQLite, resend and reopen checks.
+
+Fixed hands from Issue #1, comment 7970334129: session S at table T, blinds
+100/200, no ante, rake 500 basis points capped at 600. Hand 1 is the second
+case of D02-02A; hand 2 starts from (800, 1180) with the button on seat 1,
+seed 43, and seat 1 folds at once. Amounts are virtual cents.
+"""
+
+import copy
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from database import hand_record as hr
+from database.hand_record import dumps, record_hand
+from database.hand_store import Audit, HandStore, IncompatibleStore, Result
+from engine.game_engine import Hand
+
+from .test_hand_record import (
+    BASELINE_ENGINE,
+    RULES,
+    RULES_JSON,
+    expected,
+    rows,
+    shuffled,
+    step,
+)
+
+ACCEPTED = Result("accepted", "accepted")
+DUPLICATE = Result("duplicate_ignored", "duplicate_ignored")
+
+
+def hand1():
+    r = expected("flop_bet_and_fold")
+    r.update(table="T", hand_no=1)
+    return r
+
+
+def hand2(seed=43):
+    return {
+        "format": 1, "engine": BASELINE_ENGINE, "evaluator": hr.EVALUATOR,
+        "table": "T", "hand_no": 2, "stacks": [800, 1180], "button": 1, "rules": dict(RULES_JSON),
+        "seed": seed, "deck": shuffled(seed),
+        "forced": [step(0, 1, "sb", None, 100, 100, 100), step(0, 0, "bb", None, 200, 200, 300)],
+        "actions": [step(0, 1, "fold", None, 0, 100, 300)],
+        "board": [], "seats": rows((200, 100, 200, 900), (100, 0, 0, 1080)), "rake": 0,
+    }
+
+
+@pytest.fixture
+def path(tmp_path):
+    return str(tmp_path / "hands.db")
+
+
+def counts(path):
+    db = sqlite3.connect(path)
+    out = tuple(db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                for t in ("sessions", "hands", "hand_steps", "hand_seats", "hand_cards"))
+    db.close()
+    return out
+
+
+def dump(path):
+    db = sqlite3.connect(path)
+    out = "\n".join(db.iterdump())
+    db.close()
+    return out
+
+
+def the_two_hands(path):
+    """Reopen and check that exactly the two fixed hands are stored."""
+    store = HandStore(path)
+    assert store.audit("S") == Audit(True, 2)
+    assert store.records("S") == [hand1(), hand2()] and store.table_of("S") == "T"
+    store.close()
+    assert counts(path) == (1, 2, 9, 4, 52 + 3 + 52)
+    db = sqlite3.connect(path)
+    after = db.execute("SELECT stack_after FROM hand_seats WHERE hand_no = 2 ORDER BY seat").fetchall()
+    rake = db.execute("SELECT SUM(rake) FROM hands").fetchone()[0]
+    db.close()
+    assert after == [(900,), (1080,)] and rake == 20 and 900 + 1080 + rake == 2000
+
+
+def test_hand_two_expectation_is_what_the_engine_plays():
+    hand = Hand([800, 1180], 1, 43, RULES)
+    hand.act(1, "fold")
+    assert record_hand(hand, "T", 2) == hand2()
+    assert hr.verify(hand2()).ok and hr.verify(hand1()).ok
+
+
+def test_two_hands_survive_reopening(path):
+    store = HandStore(path)
+    assert store.submit("S", hand1()) == ACCEPTED
+    assert store.submit("S", dumps(hand2())) == ACCEPTED  # text entry
+    assert store.count("S") == 2
+    store.close()
+    the_two_hands(path)
+
+
+def test_second_hand_first_is_refused(path):
+    store = HandStore(path)
+    assert store.submit("S", hand2()) == Result("rejected", "hand_number_gap", "hand_no")
+    assert store.count("S") == 0 and store.table_of("S") is None
+    store.close()
+    assert counts(path) == (0, 0, 0, 0, 0)
+    store = HandStore(path)
+    assert store.submit("S", hand1()) == ACCEPTED and store.submit("S", hand2()) == ACCEPTED
+    third = hand2()
+    third["hand_no"] = 4  # a gap after two hands
+    assert store.submit("S", third).code == "hand_number_gap"
+    store.close()
+    the_two_hands(path)
+
+
+def test_mispaid_hand_is_refused_and_takes_no_number(path):
+    store = HandStore(path)
+    wrong = hand1()
+    wrong["seats"][0]["stack_after"], wrong["seats"][1]["stack_after"] = 801, 1179
+    for _ in range(2):
+        assert store.submit("S", wrong) == Result("rejected", "result_mismatch", "seats[0].stack_after")
+    assert store.submit("S", dumps(wrong)).code == "result_mismatch"
+    store.close()
+    assert counts(path) == (0, 0, 0, 0, 0)
+    store = HandStore(path)
+    assert store.submit("S", hand1()) == ACCEPTED  # corrected, still number 1
+    assert store.submit("S", hand2()) == ACCEPTED
+    store.close()
+    the_two_hands(path)
+
+
+def test_resend_is_ignored_whatever_the_key_order_or_spacing(path):
+    store = HandStore(path)
+    store.submit("S", hand1())
+    store.submit("S", hand2())
+    store.close()
+    before = dump(path)
+    store = HandStore(path)
+    reordered = json.dumps(dict(reversed(list(hand1().items()))), indent=3)
+    assert reordered != dumps(hand1())
+    for again in (hand1(), dumps(hand1()), reordered, hand2(), dumps(hand2())):
+        assert store.submit("S", again) == DUPLICATE
+    store.close()
+    assert dump(path) == before
+    the_two_hands(path)
+
+
+def test_same_key_other_content_is_a_conflict(path):
+    store = HandStore(path)
+    store.submit("S", hand1())
+    store.submit("S", hand2())
+    store.close()
+    before = dump(path)
+
+    store = HandStore(path)
+    other_deal = hand2(seed=44)  # same play, same settlement, another deal
+    assert hr.verify(other_deal).ok and other_deal["seats"] == hand2()["seats"]
+    assert store.submit("S", other_deal) == Result("conflict", "hand_conflict", "seed")
+
+    negative = hand2()
+    negative["seed"] = -43  # deals the same deck in this Python
+    assert shuffled(-43) == shuffled(43) and hr.verify(negative).ok
+    assert {k for k in negative if negative[k] != hand2()[k]} == {"seed"}
+    assert store.submit("S", negative) == Result("conflict", "hand_conflict", "seed")
+    assert store.submit("S", dumps(negative)) == Result("conflict", "hand_conflict", "seed")
+
+    # a conflict is reported before the content is judged on its own merits
+    mispaid = hand1()
+    mispaid["seats"][0]["stack_after"] = 801
+    assert store.submit("S", mispaid) == Result("conflict", "hand_conflict", "seats[0]")
+    retabled = hand1()
+    retabled["table"] = "U"
+    assert store.submit("S", retabled) == Result("conflict", "hand_conflict", "table")
+    assert store.submit("S", {"hand_no": 1}).status == "conflict"
+    store.close()
+    assert dump(path) == before  # nothing overwritten
+    the_two_hands(path)
+
+
+def test_sessions_are_independent_and_bound_to_one_table(path):
+    store = HandStore(path)
+    assert store.submit("S", hand1()) == ACCEPTED
+    elsewhere = hand1()
+    elsewhere["table"] = "U"
+    assert store.submit("S2", elsewhere) == ACCEPTED  # same number, other session
+    assert store.submit("S2", hand2()) == Result("rejected", "table_mismatch", "table")
+    assert store.count("S2") == 1  # changing table takes no number
+    moved = hand2()
+    moved["table"] = "U"
+    assert store.submit("S", moved) == Result("rejected", "table_mismatch", "table")
+    assert store.submit("S", hand2()) == ACCEPTED and store.submit("S2", moved) == ACCEPTED
+    store.close()
+    store = HandStore(path)
+    assert (store.table_of("S"), store.table_of("S2")) == ("T", "U")
+    assert store.audit("S") == store.audit("S2") == Audit(True, 2)
+    assert store.audit("nobody") == Audit(True, 0)
+    store.close()
+
+
+def test_empty_names_and_malformed_input(path):
+    store = HandStore(path)
+    assert store.submit("", hand1()) == Result("rejected", "bad_session")
+    assert store.submit(None, hand1()) == Result("rejected", "bad_session")
+    nameless = hand1()
+    nameless["table"] = ""
+    assert store.submit("S", nameless) == Result("rejected", "bad_table", "table")
+    assert store.submit("S", "{not json") == Result("rejected", "bad_text")
+    assert store.submit("S", ["x"]) == Result("rejected", "bad_type")
+    for bad in (0, -1, True, "1", None):
+        r = hand1()
+        r["hand_no"] = bad
+        assert store.submit("S", r).status == "rejected"
+    zero = hand1()
+    zero["hand_no"] = 0
+    assert store.submit("S", zero) == Result("rejected", "hand_number_gap", "hand_no")
+    store.close()
+    assert counts(path) == (0, 0, 0, 0, 0)
+
+
+class Crash(Exception):
+    pass
+
+
+def crash():
+    raise Crash
+
+
+@pytest.mark.parametrize(("where", "stored"), [("partial", 1), ("before_commit", 1), ("after_commit", 2)])
+def test_interrupted_second_hand(path, where, stored):
+    store = HandStore(path)
+    assert store.submit("S", hand1()) == ACCEPTED
+    store.hooks[where] = crash
+    with pytest.raises(Crash):
+        store.submit("S", hand2())  # no receipt reaches the sender
+    store.close()
+
+    store = HandStore(path)
+    assert store.audit("S") == Audit(True, stored) and store.count("S") == stored
+    assert store.records("S") == [hand1(), hand2()][:stored]
+    resent = store.submit("S", hand2())
+    assert resent == (DUPLICATE if stored == 2 else ACCEPTED)
+    assert store.submit("S", hand1()) == DUPLICATE
+    store.close()
+    the_two_hands(path)
+
+
+def stored_two(path):
+    store = HandStore(path)
+    store.submit("S", hand1())
+    store.submit("S", hand2())
+    store.submit("OK", hand1())
+    store.close()
+
+
+def damaged(path, sql, code, place, good=0):
+    """Apply `sql` behind the store's back; reopening must find it and block the session."""
+    db = sqlite3.connect(path)
+    assert db.execute(sql).rowcount >= 1
+    db.commit()
+    db.close()
+    before = dump(path)
+    for _ in range(2):
+        store = HandStore(path)
+        assert store.audit("S") == Audit(False, good, code, place)
+        with pytest.raises(ValueError, match=r"^session does not check out at hand\[\d\]$"):
+            store.records("S")
+        # resending cannot repair it, and nothing more can be appended
+        for record in (hand1(), hand2()):
+            assert store.submit("S", record) == Result("rejected", "session_blocked", place)
+        third = hand2()
+        third["hand_no"] = 3
+        assert store.submit("S", third) == Result("rejected", "session_blocked", place)
+        # other sessions in the same file are untouched
+        assert store.audit("OK") == Audit(True, 1) and store.submit("OK", hand1()) == DUPLICATE
+        store.close()
+    assert dump(path) == before  # nothing repaired, nothing filled in
+
+
+def test_deleted_action_row_fails_the_check(path):
+    stored_two(path)
+    damaged(path, "DELETE FROM hand_steps WHERE session_id='S' AND hand_no=1 AND kind='actions' AND idx=3",
+            "rows_differ_from_text", "hand[1].actions[3]")
+
+
+def test_changed_final_stack_fails_the_check(path):
+    stored_two(path)
+    damaged(path, "UPDATE hand_seats SET stack_after=801 WHERE session_id='S' AND hand_no=1 AND seat=0",
+            "rows_differ_from_text", "hand[1].seats[0]")
+
+
+def test_rows_and_text_changed_together_fail_the_replay(path):
+    stored_two(path)
+    forged = hand1()
+    forged["seats"][0]["stack_after"], forged["seats"][1]["stack_after"] = 801, 1179
+    db = sqlite3.connect(path)
+    db.execute("UPDATE hand_seats SET stack_after=801 WHERE session_id='S' AND hand_no=1 AND seat=0")
+    db.execute("UPDATE hand_seats SET stack_after=1179 WHERE session_id='S' AND hand_no=1 AND seat=1")
+    db.execute("UPDATE hands SET record=? WHERE session_id='S' AND hand_no=1", (dumps(forged),))
+    db.commit()
+    db.close()
+    damaged(path, "UPDATE hands SET rake=rake WHERE session_id='S' AND hand_no=1",
+            "result_mismatch", "hand[1].seats[0].stack_after")
+
+
+def test_other_damage_is_located_at_the_first_bad_hand(path):
+    cases = [
+        ("UPDATE hands SET seed='44' WHERE session_id='S' AND hand_no=2",
+         "rows_differ_from_text", "hand[2].seed", 1),
+        ("UPDATE hand_cards SET card='2c' WHERE session_id='S' AND hand_no=2 AND pile='deck' AND idx=51",
+         "rows_differ_from_text", "hand[2].deck[51]", 1),
+        ("UPDATE hands SET record=record||' ' WHERE session_id='S' AND hand_no=2",
+         "text_not_canonical", "hand[2]", 1),
+        ("UPDATE hands SET record='{' WHERE session_id='S' AND hand_no=1",
+         "text_unreadable", "hand[1]", 0),
+        ("UPDATE sessions SET table_id='U' WHERE session_id='S'",
+         "rows_differ_from_text", "hand[1].table", 0),
+        ("UPDATE hand_steps SET idx=9 WHERE session_id='S' AND hand_no=1 AND kind='forced' AND idx=0",
+         "rows_differ_from_text", "hand[1].forced[0]", 0),
+    ]
+    for i, (sql, code, place, good) in enumerate(cases):
+        p = f"{path}.{i}"
+        stored_two(p)
+        damaged(p, sql, code, place, good)
+
+
+def test_missing_first_hand_blocks_the_session(path):
+    stored_two(path)
+    db = sqlite3.connect(path)
+    for table in ("hand_cards", "hand_steps", "hand_seats"):
+        db.execute(f"DELETE FROM {table} WHERE session_id='S' AND hand_no=1")
+    db.commit()
+    db.close()
+    damaged(path, "DELETE FROM hands WHERE session_id='S' AND hand_no=1", "missing_hand", "hand[1]")
+
+
+def test_results_and_errors_quote_no_hidden_value(path):
+    seed = 918273645
+    hand = Hand([1000, 1000], 0, seed, RULES)
+    hand.act(0, "fold")
+    good = record_hand(hand, "T", 1)
+    secrets = [str(seed), *good["deck"]]
+    store = HandStore(path)
+    assert store.submit("S", good) == ACCEPTED
+    seen = []
+    for edit in (lambda r: r.update(seed=seed + 1), lambda r: r["deck"].reverse(),
+                 lambda r: r.update({good["deck"][0]: 1}), lambda r: r.pop("deck")):
+        for number in (1, 2):
+            r = copy.deepcopy(good)
+            r["hand_no"] = number
+            edit(r)
+            seen.append(store.submit("S", r))
+    store.close()
+    db = sqlite3.connect(path)
+    db.execute("UPDATE hands SET seed='1'")
+    db.commit()
+    db.close()
+    store = HandStore(path)
+    seen += [store.audit("S"), store.submit("S", good)]
+    with pytest.raises(ValueError) as caught:
+        store.records("S")
+    store.close()
+    for item in [*seen, caught.value]:
+        text = repr(item)
+        assert not any(s in text for s in secrets), text
+    assert all(not r.ok if isinstance(r, Audit) else r.status != "accepted" for r in seen)
+
+
+def test_foreign_file_is_refused_unchanged(tmp_path):
+    p = str(tmp_path / "other.db")
+    db = sqlite3.connect(p)
+    db.execute("CREATE TABLE t (x)")
+    db.commit()
+    db.close()
+    before = Path(p).read_bytes()
+    with pytest.raises(IncompatibleStore):
+        HandStore(p)
+    assert Path(p).read_bytes() == before
