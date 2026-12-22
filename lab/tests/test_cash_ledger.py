@@ -1151,3 +1151,228 @@ def test_per_hand_rake_terms_listed_in_advance(led):
     ), True, 100, ((2, 21900), (4, 18000)), 500, 600)
     feed(led, [raked])
     assert nets(led) == (1900, -2000)
+
+
+# ------------------------------------------ second review (7963051850)
+
+
+def scores(ledger, *ts):
+    return tuple(ledger.summary(t).bb_per_100_planned for t in ts)
+
+
+def one_hand_ab(ledger):
+    """A and B put in 1,000 each, A takes 2,000; both then leave the table."""
+    feed(ledger, [
+        buyin_event(A, 1, 1, 20000, 20000, 20000),
+        buyin_event(B, 1, 1, 20000, 20000, 20000),
+        ab_hand(1, 2, 2),
+        close_event(A, 3, 2, 21000, 41000, 21000),
+        close_event(B, 3, 2, 19000, 39000, 19000),
+    ])
+
+
+AB = TableSpec("ab", ((2, A), (4, B)))
+
+
+def test_p1_table_first_then_a_seat_opened_on_another_big_blind(path):
+    led = CashLedger(path)
+    feed(led, [AB, open_event(A, 40000, 1, 200, BUYIN)])
+    r = led.submit(open_event(B, 40000, 1, 100, BUYIN))  # big blind 100 instead of 200
+    assert (r.status, r.code) == ("rejected", "table_config_mismatch")
+    r = led.submit(open_event(B, 40000, 2, 200, BUYIN))  # 2 planned hands instead of 1
+    assert (r.status, r.code) == ("rejected", "table_config_mismatch")
+    led.close()
+    led = CashLedger(path)
+    with pytest.raises(KeyError):  # no half-opened account
+        led.summary(B)
+    assert led.balances(B) == {}
+    feed(led, [open_event(B, 55000, 1, 200, BUYIN)])  # corrected; another bankroll is fine
+    feed(led, [buyin_event(A, 1, 1, 20000, 20000, 20000), buyin_event(B, 1, 1, 20000, 35000, 20000),
+               ab_hand(1, 2, 2),
+               close_event(A, 3, 2, 21000, 41000, 21000), close_event(B, 3, 2, 19000, 54000, 19000)])
+    assert scores(led, A, B) == (Fraction(500), Fraction(-500))
+    led.close()
+
+
+def test_p1_registration_after_open_checks_both_orders(path):
+    led = CashLedger(path)
+    for t, planned, bb in ((A, 1, 200), (B, 2, 200), (C, 1, 100)):
+        assert led.submit(open_event(t, 40000, planned, bb, BUYIN)).code == "accepted"
+    for spec in (TableSpec("ab", ((2, A), (4, B))),  # 1 hand against 2
+                 TableSpec("ac", ((2, A), (4, C))),  # big blind 200 against 100
+                 TableSpec("abc", ((2, A), (4, B), (5, C)))):
+        r = led.register_table(spec)
+        assert (r.status, r.code) == ("rejected", "table_config_mismatch")
+    led.close()
+    led = CashLedger(path)
+    raw = sqlite3.connect(path)
+    assert raw.execute("SELECT COUNT(*) FROM tables").fetchone() == (0,)
+    assert raw.execute("SELECT COUNT(*) FROM table_seats").fetchone() == (0,)  # no half registration
+    raw.close()
+    # hands cannot start without a table, so nothing was scored on mixed terms
+    assert led.submit_hand(ab_hand(1, 2, 2)).code == "unknown_table"
+    # tables that do not mix terms register fine, and do not affect each other
+    for spec in (TableSpec("a", ((2, A), (9, None))), TableSpec("b", ((2, B), (9, None))),
+                 TableSpec("c", ((2, C), (9, None)))):
+        assert led.register_table(spec).code == "accepted"
+    led.close()
+
+
+def test_p1_uniform_terms_score_as_expected(led):
+    feed(led, [AB])
+    assert led.submit(open_event(A, 40000, 1, 200, BUYIN)).code == "accepted"
+    assert led.submit(open_event(B, 40000, 1, 200, BUYIN)).code == "accepted"
+    one_hand_ab(led)
+    assert scores(led, A, B) == (Fraction(500), Fraction(-500))
+
+
+# A, B, C on seats 2, 4, 5; 2 planned hands; bankrolls 399, 400, 400.
+ABC = TableSpec("abc", ((2, A), (4, B), (5, C)))
+
+
+def abc_row(seat, t, seq, before, put_in, won):
+    return SeatResult(seat, before, put_in, 0, won, before - put_in + won, t, seq)
+
+
+def abc_hand(k, rows):
+    return TableHand("abc", k, tuple(rows), True, 0, tuple((r.seat, r.stack_after_cents) for r in rows))
+
+
+def abc_start(ledger, a_stops=True):
+    """Hand 1: A and B all in for 200, B wins 400, C looks on. A is left with 199 off the table."""
+    feed(ledger, [ABC] + [
+        e for t, start in ((A, 39900), (B, 40000), (C, 40000))
+        for e in (open_event(t, start, 2, BB, BUYIN), buyin_event(t, 1, 1, 20000, start - 20000, 20000))
+    ])
+    feed(ledger, [abc_hand(1, [abc_row(2, A, 2, 20000, 20000, 0), abc_row(4, B, 2, 20000, 20000, 40000),
+                               abc_row(5, C, 2, 20000, 0, 0)])])
+    if a_stops:
+        feed(ledger, [stop_event(A, 3, 2, 19900, 0)])
+
+
+PLACEHOLDER = SeatResult(2, 0, 0, 0, 0, 0, A, None)
+
+
+def abc_hand2(a_row=PLACEHOLDER, c_won=2000):
+    """Hand 2: only B and C play, 1,000 each; C wins."""
+    return abc_hand(2, [a_row, abc_row(4, B, 3, 40000, 1000, 2000 - c_won),
+                        abc_row(5, C, 3, 20000, 1000, c_won)])
+
+
+def a_frozen(ledger):
+    s = ledger.summary(A)
+    assert (s.status, s.event_count, s.hands_played) == ("stopped", 4, 1)
+    assert (s.bank_cents, s.table_cents, s.max_drawdown) == (19900, 0, Fraction(200, 399))
+    samples = ledger._db.execute(
+        "SELECT COUNT(*) FROM equity_samples WHERE trajectory_id = ?", (A,)).fetchone()
+    assert samples == (2,)  # OPEN and hand 1 only
+
+
+def test_p2_a_stopped_seat_does_not_block_the_table(path):
+    led = CashLedger(path)
+    abc_start(led)
+    a_frozen(led)
+    a_journal = led.journal(A)
+    led.close()
+
+    led = CashLedger(path)
+    feed(led, [abc_hand2()])
+    a_frozen(led)
+    assert led.journal(A) == a_journal and led.audit(A) == []
+    assert (led.summary(B).table_cents, led.summary(C).table_cents) == (39000, 21000)
+    feed(led, [close_event(B, 4, 3, 39000, 59000, 39000), close_event(C, 4, 3, 21000, 41000, 21000)])
+    assert scores(led, A, B, C) == (Fraction(-5000), Fraction(4750), Fraction(250))
+    assert [flags(led, t) for t in (A, B, C)] == [
+        ("stopped", False, False), ("completed", False, False), ("completed", False, False)]
+    led.close()
+
+    # after a restart: the same hand again is a duplicate, a changed one a conflict
+    led = CashLedger(path)
+    duplicate(led, abc_hand2(), A, B, C)
+    reordered = abc_hand2()
+    reordered = TableHand("abc", 2, reordered.seats[::-1], True, 0, reordered.expected_after_cents)
+    duplicate(led, reordered, A, B, C)
+    paid = abc_hand(2, [SeatResult(2, 1000, 1000, 0, 0, 0, A, None), abc_row(4, B, 3, 40000, 1000, 0),
+                        abc_row(5, C, 3, 20000, 1000, 3000)])
+    fault(led, paid, "hand_conflict", A, B, C)  # the stopped seat's row is part of the hand
+    led.close()
+    led = CashLedger(path)
+    assert [flags(led, t) for t in (A, B, C)] == [
+        ("stopped", False, True), ("completed", False, True), ("completed", False, True)]
+    assert [led.summary(t).audit_count for t in (A, B, C)] == [1, 1, 1]
+    assert scores(led, A, B, C) == (Fraction(-5000), Fraction(4750), Fraction(250))
+    a_frozen(led)
+    led.close()
+
+
+def test_p2_placeholder_needs_a_recorded_stop(led):
+    abc_start(led, a_stops=False)  # A is out of chips but has not STOPped
+    rejected(led, abc_hand2(), "placeholder_not_stopped", A, B, C)
+    # nor can a seat that still plays hide behind a zero row
+    hiding = abc_hand(2, [abc_row(2, A, 3, 0, 0, 0), SeatResult(4, 0, 0, 0, 0, 0, B, None),
+                          abc_row(5, C, 3, 20000, 0, 0)])
+    rejected(led, hiding, "placeholder_not_stopped", A, B, C)
+    feed(led, [stop_event(A, 3, 2, 19900, 0)])
+    feed(led, [abc_hand2()])
+
+
+def test_p2_stopped_seat_cannot_pay_or_collect(led):
+    abc_start(led)
+    with_seq = abc_hand(2, [abc_row(2, A, 4, 0, 0, 0), abc_row(4, B, 3, 40000, 1000, 0),
+                            abc_row(5, C, 3, 20000, 1000, 2000)])
+    rejected(led, with_seq, "after_stop", A, B, C)
+    collecting = abc_hand(2, [SeatResult(2, 0, 0, 0, 2000, 2000, A, None),
+                              abc_row(4, B, 3, 40000, 1000, 0), abc_row(5, C, 3, 20000, 1000, 0)])
+    rejected(led, collecting, "stopped_seat_not_zero", A, B, C)
+    paying = abc_hand(2, [SeatResult(2, 1000, 1000, 0, 0, 0, A, None),
+                          abc_row(4, B, 3, 40000, 1000, 0), abc_row(5, C, 3, 20000, 1000, 3000)])
+    rejected(led, paying, "stopped_seat_not_zero", A, B, C)
+    zero_row_other_expectation = abc_hand2()
+    zero_row_other_expectation = TableHand(
+        "abc", 2, zero_row_other_expectation.seats, True, 0, ((2, 500), (4, 39000), (5, 21000)))
+    rejected(led, zero_row_other_expectation, "stopped_seat_not_zero", A, B, C)
+    no_id = abc_hand(2, [SeatResult(2, 0, 0, 0, 0, 0), abc_row(4, B, 3, 40000, 1000, 0),
+                         abc_row(5, C, 3, 20000, 1000, 2000)])
+    fault(led, no_id, "seat_mapping_mismatch", A, B, C)  # the id must stay
+    assert [flags(led, t) for t in (A, B, C)] == [
+        ("stopped", False, True), ("open", True, True), ("open", True, True)]
+    a_frozen(led)
+
+
+def test_p2_missing_row_for_the_stopped_seat(led):
+    abc_start(led)
+    two_rows = abc_hand(2, [abc_row(4, B, 3, 40000, 1000, 0), abc_row(5, C, 3, 20000, 1000, 2000)])
+    rejected(led, two_rows, "roster_mismatch", A, B, C)
+    feed(led, [abc_hand2()])
+
+
+def test_p2_everyone_stopped(path):
+    led = CashLedger(path)
+    feed(led, [TableSpec("xy", ((2, A), (4, B), (5, None)))] + [
+        e for t in (A, B)
+        for e in (open_event(t, 39900, 3, BB, BUYIN), buyin_event(t, 1, 1, 20000, 19900, 20000))
+    ])
+    bust = TableHand("xy", 1, (abc_row(2, A, 2, 20000, 20000, 0), abc_row(4, B, 2, 20000, 20000, 0),
+                               SeatResult(5, 50000, 20000, 0, 60000, 90000)),
+                     True, 0, ((2, 0), (4, 0), (5, 90000)))
+    feed(led, [bust, stop_event(A, 3, 2, 19900, 0), stop_event(B, 3, 2, 19900, 0)])
+    led.close()
+    led = CashLedger(path)
+    empty = TableHand("xy", 2, (SeatResult(2, 0, 0, 0, 0, 0, A, None), SeatResult(4, 0, 0, 0, 0, 0, B, None),
+                                SeatResult(5, 90000, 0, 0, 0, 90000)),
+                      True, 0, ((2, 0), (4, 0), (5, 90000)))
+    rejected(led, empty, "no_active_seat", A, B)
+    assert (led.summary(A).hands_played, led.summary(B).hands_played) == (1, 1)
+    led.close()
+
+
+def test_p2_suspended_or_closed_is_not_stopped(led):
+    abc_start(led)
+    feed(led, [abc_hand2(), close_event(C, 4, 3, 21000, 41000, 21000)])
+    # C has CLOSEd, B still has to: a "hand 3" with C as a placeholder is not a stop
+    third = abc_hand(3, [PLACEHOLDER, abc_row(4, B, 4, 39000, 0, 0), SeatResult(5, 0, 0, 0, 0, 0, C, None)])
+    rejected(led, third, "placeholder_not_stopped", A, B, C)
+    # a suspended seat is not a stopped seat either
+    fault(led, abc_hand2(c_won=0), "hand_conflict", A, B, C)
+    assert flags(led, B) == ("open", True, True)
+    rejected(led, third, "suspended", A, B, C)

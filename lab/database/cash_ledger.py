@@ -23,7 +23,10 @@ gets paid" and "what is charged"; nothing of it is taken from a hand record.
 
 A hand goes through ``submit_hand`` as one table-wide record identified by
 (table, hand number): a row for every seat of the table, the rake, and an
-independently produced expected stack per seat. All tracked seats play the
+independently produced expected stack per seat. Everyone seated at a table
+must be opened with the same big blind and planned hand count, in whichever
+order registration and OPEN arrive. A seat whose trajectory has STOPped stays
+in later hands as an all-zero row with no sequence number and is not booked. All tracked seats play the
 same hand numbers, and a hand is booked for all of them in one transaction or
 not at all. The normalised content of the whole hand is stored with it, so a
 later delivery that differs anywhere (another expectation, another untracked
@@ -461,6 +464,14 @@ class CashLedger:
             (trajectory_id,),
         ).fetchone()
 
+    def _table_basis(self, table_id: str) -> set[tuple[int, int]]:
+        """(planned hands, big blind) of every opened trajectory seated at the table."""
+        return set(self._db.execute(
+            "SELECT t.planned_hands, t.big_blind_cents FROM table_seats s"
+            " JOIN trajectories t ON t.trajectory_id = s.trajectory_id WHERE s.table_id = ?",
+            (table_id,),
+        ).fetchall())
+
     def _booked(self, trajectory_id: str, unit_index: int, typ: str):
         return self._db.execute(
             "SELECT content_hash FROM events WHERE trajectory_id = ? AND unit_index = ? AND type = ?",
@@ -699,6 +710,12 @@ class CashLedger:
         if (e.bank_after_cents, e.table_after_cents) != (start, 0):
             return Result(REJECTED, "balance_mismatch")
         db = self._db
+        # everyone at a table is scored on the same blind and the same schedule
+        seat = db.execute(
+            "SELECT table_id FROM table_seats WHERE trajectory_id = ?", (e.trajectory_id,)
+        ).fetchone()
+        if seat and self._table_basis(seat[0]) - {(e.planned_hands, e.big_blind_cents)}:
+            return Result(REJECTED, "table_config_mismatch")
         db.execute(
             "INSERT INTO trajectories (trajectory_id, planned_hands, big_blind_cents, buyin_cents,"
             " allow_topup, start_cents, status, next_seq) VALUES (?, ?, ?, ?, ?, ?, 'open', 0)",
@@ -753,6 +770,11 @@ class CashLedger:
                 tracked,
             ).fetchone():
                 outcome.append(Result(REJECTED, "trajectory_at_another_table"))
+            elif len(set(db.execute(
+                "SELECT planned_hands, big_blind_cents FROM trajectories WHERE trajectory_id IN"
+                f" ({','.join('?' * len(tracked))})", tracked,
+            ).fetchall())) > 1:
+                outcome.append(Result(REJECTED, "table_config_mismatch"))
             else:
                 db.execute("INSERT INTO tables VALUES (?, ?, ?, ?)",
                            (spec.table_id, spec.rake_bps, spec.rake_cap_cents, digest))
@@ -854,9 +876,27 @@ class CashLedger:
             return Result(REJECTED, "roster_mismatch")
         if any(s.trajectory_id != roster[s.seat] for s in h.seats):
             return fault_table("seat_mapping_mismatch")
-        tracked = sorted((s for s in h.seats if s.trajectory_id is not None), key=lambda s: s.seat)
-        if any(s.seq is None for s in tracked):
-            return Result(REJECTED, "bad_event")
+        # A seat whose trajectory the ledger has STOPped stays in the record as
+        # an all-zero row without a sequence number. It is part of the hand's
+        # content but gets no event, posting, hand count or equity sample.
+        # Suspended and CLOSEd seats are not stopped seats.
+        expected = dict(h.expected_after_cents)
+        seated = sorted((s for s in h.seats if s.trajectory_id is not None), key=lambda s: s.seat)
+        tracked = []
+        for s in seated:
+            if trajs[s.seat][4] == "stopped":
+                if s.seq is not None:
+                    return Result(REJECTED, "after_stop")
+                if expected[s.seat] or any((s.stack_before_cents, s.contributed_cents,
+                                            s.refunded_uncalled_cents, s.won_net_of_rake_cents,
+                                            s.stack_after_cents)):
+                    return Result(REJECTED, "stopped_seat_not_zero")
+            elif s.seq is None:
+                return Result(REJECTED, "placeholder_not_stopped")
+            else:
+                tracked.append(s)
+        if not tracked:
+            return Result(REJECTED, "no_active_seat")
         digests = {s.seat: seat_hash(h, s) for s in tracked}
 
         # 3-4. terminal state and sequence, per tracked seat
@@ -914,7 +954,6 @@ class CashLedger:
             return fault_table("table_imbalance")  # chips left the table or appeared on it
 
         # 5d. seat by seat against the independent expectation
-        expected = dict(h.expected_after_cents)
         if any(s.stack_after_cents != expected[s.seat] for s in ordered):
             return fault_table("seat_mismatch")
 
