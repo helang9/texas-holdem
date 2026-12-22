@@ -15,10 +15,20 @@ Posting order and line numbers carry no meaning; accounts, each amount, the
 number of postings and the declared balances do.
 
 Account events (OPEN, BUYIN, TOPUP, STOP, CLOSE) go through ``submit``.
-A hand goes through ``submit_hand`` as one table-wide record: every seat's
-chips before and after, the rake, and an independently produced expected
-stack per seat. All tracked seats of a hand are booked in one transaction or
-not at all.
+
+A table is registered once, before any hand, with ``register_table``: which
+seat belongs to which trajectory (or to nobody the ledger tracks) and the rake
+terms, optionally per hand. That registration is the only source for "who
+gets paid" and "what is charged"; nothing of it is taken from a hand record.
+
+A hand goes through ``submit_hand`` as one table-wide record identified by
+(table, hand number): a row for every seat of the table, the rake, and an
+independently produced expected stack per seat. All tracked seats play the
+same hand numbers, and a hand is booked for all of them in one transaction or
+not at all. The normalised content of the whole hand is stored with it, so a
+later delivery that differs anywhere (another expectation, another untracked
+seat, another flop flag, fewer seats) is a ``hand_conflict`` fault and is
+never booked as "the other half".
 
 Decision order:
 
@@ -30,6 +40,11 @@ Decision order:
    (fault); a gap -> ``out_of_order``;
 5. value rules; for hands also the table arithmetic and, last, the per-seat
    comparison with the independent expectation (``seat_mismatch``, fault).
+
+For a hand, step 1 is taken on the whole hand, and a new hand must carry
+exactly the registered seats (``roster_mismatch``) with exactly the registered
+trajectories (``seat_mapping_mismatch``, fault) and rake terms
+(``rake_config_mismatch``).
 
 A fault writes one audit row per independent fault and trajectory and sets a
 persistent flag. An open trajectory is suspended; a finished one keeps its
@@ -48,7 +63,7 @@ from fractions import Fraction
 
 CENTS_PER_UNIT = 100
 BPS = 10_000
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 APPLICATION_ID = 0x44303142  # "D01B"
 
 SEED, BANK, TABLE, OTHERS = "SEED", "BANK", "TABLE", "OTHERS"
@@ -110,6 +125,31 @@ CREATE TABLE equity_samples (
     equity_cents  INTEGER NOT NULL,
     PRIMARY KEY (trajectory_id, seq)
 );
+CREATE TABLE tables (
+    table_id       TEXT PRIMARY KEY,
+    rake_bps       INTEGER NOT NULL,
+    rake_cap_cents INTEGER NOT NULL,
+    spec_hash      TEXT NOT NULL
+);
+CREATE TABLE table_seats (
+    table_id      TEXT NOT NULL REFERENCES tables(table_id),
+    seat          INTEGER NOT NULL,
+    trajectory_id TEXT UNIQUE,  -- NULL: a seat whose account is not kept here
+    PRIMARY KEY (table_id, seat)
+);
+CREATE TABLE table_rake (
+    table_id       TEXT NOT NULL REFERENCES tables(table_id),
+    hand_no        INTEGER NOT NULL,
+    rake_bps       INTEGER NOT NULL,
+    rake_cap_cents INTEGER NOT NULL,
+    PRIMARY KEY (table_id, hand_no)
+);
+CREATE TABLE hands (
+    table_id  TEXT NOT NULL REFERENCES tables(table_id),
+    hand_no   INTEGER NOT NULL,
+    hand_hash TEXT NOT NULL,  -- every seat, the flop flag, rake and expectation
+    PRIMARY KEY (table_id, hand_no)
+);
 CREATE TABLE fault_audit (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     trajectory_id  TEXT NOT NULL,
@@ -159,9 +199,20 @@ class Event:
 
 
 @dataclass(frozen=True)
+class TableSpec:
+    """Fixed before play: who sits where and what the table charges."""
+
+    table_id: str  # one run, one table, one seat rotation
+    seats: tuple[tuple[int, str | None], ...]  # (seat, trajectory or None)
+    rake_bps: int = 0
+    rake_cap_cents: int = 0
+    rake_by_hand: tuple[tuple[int, int, int], ...] = ()  # (hand_no, bps, cap) overrides
+
+
+@dataclass(frozen=True)
 class SeatResult:
-    """One seat's part of a hand. ``trajectory_id`` is None for seats whose
-    account is not kept in this ledger; they still take part in every check."""
+    """One seat's part of a hand. ``trajectory_id`` and ``seq`` are given for
+    tracked seats and must agree with the table registration."""
 
     seat: int
     stack_before_cents: int
@@ -171,18 +222,19 @@ class SeatResult:
     stack_after_cents: int
     trajectory_id: str | None = None
     seq: int | None = None
-    unit_index: int | None = None
 
 
 @dataclass(frozen=True)
 class TableHand:
-    hand_id: str
+    table_id: str
+    hand_no: int  # also the planned unit index of every tracked seat
     seats: tuple[SeatResult, ...]
     saw_flop: bool
     rake_cents: int
     # stack after the hand per seat, from an evaluator that does not share
     # the settlement code that produced ``seats``
     expected_after_cents: tuple[tuple[int, int], ...]
+    # reported only to be checked against the table registration
     rake_bps: int = 0
     rake_cap_cents: int = 0
 
@@ -285,7 +337,8 @@ def event_hash(e: Event) -> str:
 
 def _seat_detail(hand: TableHand, s: SeatResult) -> dict:
     return {
-        "hand_id": hand.hand_id,
+        "table_id": hand.table_id,
+        "hand_no": hand.hand_no,
         "seat": s.seat,
         "stack_before_cents": s.stack_before_cents,
         "contributed_cents": s.contributed_cents,
@@ -297,21 +350,38 @@ def _seat_detail(hand: TableHand, s: SeatResult) -> dict:
 
 
 def seat_hash(hand: TableHand, s: SeatResult) -> str:
-    return _digest({"trajectory_id": s.trajectory_id, "unit_index": s.unit_index,
+    return _digest({"trajectory_id": s.trajectory_id, "unit_index": hand.hand_no,
                     "type": HAND_RESULT, **_seat_detail(hand, s)})
 
 
 def hand_hash(hand: TableHand) -> str:
+    """The whole hand without delivery details (row order, sequence numbers)."""
     return _digest({
-        "hand_id": hand.hand_id,
+        "table_id": hand.table_id,
+        "hand_no": hand.hand_no,
         "saw_flop": hand.saw_flop,
         "rake": [hand.rake_cents, hand.rake_bps, hand.rake_cap_cents],
         "seats": sorted(
-            [s.seat, s.trajectory_id, s.unit_index, s.stack_before_cents, s.contributed_cents,
+            [s.seat, s.trajectory_id, s.stack_before_cents, s.contributed_cents,
              s.refunded_uncalled_cents, s.won_net_of_rake_cents, s.stack_after_cents]
             for s in hand.seats
         ),
         "expected": sorted(list(x) for x in hand.expected_after_cents),
+    })
+
+
+def _rake_terms_error(bps, cap) -> bool:
+    """Same limits as engine.game_engine.Rules: 0..10000 bps, a rate needs a cap."""
+    return (not _is_int(bps) or not _is_int(cap) or bps < 0 or cap < 0 or bps > BPS
+            or (bps > 0 and cap == 0))
+
+
+def spec_hash(spec: TableSpec) -> str:
+    return _digest({
+        "table_id": spec.table_id,
+        "seats": sorted([seat, t] for seat, t in spec.seats),
+        "rake": [spec.rake_bps, spec.rake_cap_cents],
+        "rake_by_hand": sorted(list(x) for x in spec.rake_by_hand),
     })
 
 
@@ -641,6 +711,58 @@ class CashLedger:
                    sample=True)
         return Result(ACCEPTED, ACCEPTED)
 
+    # --------------------------------------------------------------- tables
+
+    def register_table(self, spec: TableSpec) -> Result:
+        """Fix a table's seats and rake terms. Registering the same content
+        again changes nothing; any other content for the id is refused."""
+        try:
+            seats = [tuple(x) for x in spec.seats]
+            overrides = [tuple(x) for x in spec.rake_by_hand]
+            ok = (
+                isinstance(spec.table_id, str) and bool(spec.table_id)
+                and len(seats) >= 2
+                and all(len(x) == 2 and _is_int(x[0]) for x in seats)
+                and all(t is None or (isinstance(t, str) and t) for _, t in seats)
+                and len({seat for seat, _ in seats}) == len(seats)
+                and all(len(x) == 3 and _is_int(x[0]) and x[0] >= 1 for x in overrides)
+                and len({x[0] for x in overrides}) == len(overrides)
+            )
+        except TypeError:
+            ok = False
+        if not ok:
+            return Result(REJECTED, "bad_table")
+        tracked = [t for _, t in seats if t is not None]
+        if not tracked or len(set(tracked)) != len(tracked):
+            return Result(REJECTED, "bad_table")
+        if _rake_terms_error(spec.rake_bps, spec.rake_cap_cents) or any(
+            _rake_terms_error(bps, cap) for _, bps, cap in overrides
+        ):
+            return Result(REJECTED, "bad_rake_config")
+        digest = spec_hash(spec)
+        with self._write(spec) as outcome:
+            db = self._db
+            known = db.execute(
+                "SELECT spec_hash FROM tables WHERE table_id = ?", (spec.table_id,)
+            ).fetchone()
+            if known:
+                outcome.append(Result(DUPLICATE, DUPLICATE) if known[0] == digest
+                               else Result(REJECTED, "table_conflict"))
+            elif db.execute(
+                f"SELECT 1 FROM table_seats WHERE trajectory_id IN ({','.join('?' * len(tracked))})",
+                tracked,
+            ).fetchone():
+                outcome.append(Result(REJECTED, "trajectory_at_another_table"))
+            else:
+                db.execute("INSERT INTO tables VALUES (?, ?, ?, ?)",
+                           (spec.table_id, spec.rake_bps, spec.rake_cap_cents, digest))
+                db.executemany("INSERT INTO table_seats VALUES (?, ?, ?)",
+                               [(spec.table_id, seat, t) for seat, t in seats])
+                db.executemany("INSERT INTO table_rake VALUES (?, ?, ?, ?)",
+                               [(spec.table_id, *x) for x in overrides])
+                outcome.append(Result(ACCEPTED, ACCEPTED))
+        return outcome[0]
+
     # ---------------------------------------------------------------- hands
 
     def submit_hand(self, hand: TableHand) -> Result:
@@ -653,15 +775,13 @@ class CashLedger:
 
     @staticmethod
     def _hand_shape_error(h: TableHand) -> str | None:
-        if not isinstance(h.hand_id, str) or not h.hand_id or not isinstance(h.saw_flop, bool):
+        """Only what cannot be hashed or keyed safely; value rules come later."""
+        if not isinstance(h.table_id, str) or not h.table_id or not _is_int(h.hand_no):
             return "bad_event"
-        if not h.seats or len({s.seat for s in h.seats}) != len(h.seats):
+        if not isinstance(h.saw_flop, bool) or not h.seats:
             return "bad_event"
         if not all(_is_int(x) for x in (h.rake_cents, h.rake_bps, h.rake_cap_cents)):
             return "bad_amount"
-        tracked = [s for s in h.seats if s.trajectory_id is not None]
-        if not tracked or len({s.trajectory_id for s in tracked}) != len(tracked):
-            return "bad_event"
         for s in h.seats:
             if not _is_int(s.seat):
                 return "bad_event"
@@ -669,56 +789,97 @@ class CashLedger:
                        s.won_net_of_rake_cents, s.stack_after_cents)
             if not all(_is_int(x) for x in amounts):
                 return "bad_amount"
-            if s.trajectory_id is not None:
-                if not isinstance(s.trajectory_id, str) or not s.trajectory_id:
-                    return "bad_event"
-                if not _is_int(s.seq) or not _is_int(s.unit_index):
-                    return "bad_event"
+            if s.trajectory_id is not None and (not isinstance(s.trajectory_id, str)
+                                                or not s.trajectory_id):
+                return "bad_event"
+            if s.seq is not None and not _is_int(s.seq):
+                return "bad_event"
+        if len({s.seat for s in h.seats}) != len(h.seats):
+            return "bad_event"
         try:
             expected = dict(h.expected_after_cents)
         except (TypeError, ValueError):
             return "bad_event"
-        if len(expected) != len(h.expected_after_cents) or set(expected) != {s.seat for s in h.seats}:
+        if len(expected) != len(h.expected_after_cents):
             return "bad_event"
-        if not all(_is_int(v) for v in expected.values()):
+        if not all(_is_int(k) and _is_int(v) for k, v in expected.items()):
             return "bad_amount"
         return None
 
     def _decide_hand(self, h: TableHand) -> Result:
-        tracked = sorted((s for s in h.seats if s.trajectory_id is not None), key=lambda s: s.seat)
+        db = self._db
+        table = db.execute(
+            "SELECT rake_bps, rake_cap_cents FROM tables WHERE table_id = ?", (h.table_id,)
+        ).fetchone()
+        if table is None:
+            return Result(REJECTED, "unknown_table")
+        roster = dict(db.execute(
+            "SELECT seat, trajectory_id FROM table_seats WHERE table_id = ?", (h.table_id,)
+        ).fetchall())
+        members = sorted((seat, t) for seat, t in roster.items() if t is not None)
         whole = hand_hash(h)
-        digests = {s.seat: seat_hash(h, s) for s in tracked}
+        seq_of = {s.seat: s.seq for s in h.seats if _is_int(s.seq)}
 
-        # 1. booked keys first
-        booked = {s.seat: self._booked(s.trajectory_id, s.unit_index, HAND_RESULT) for s in tracked}
-        conflicts = [s for s in tracked if booked[s.seat] and booked[s.seat][0] != digests[s.seat]]
-        if conflicts:
-            for s in conflicts:
-                self._fault(s.trajectory_id, "key_conflict", s.unit_index, HAND_RESULT, s.seq,
-                            digests[s.seat], booked[s.seat][0])
-            return Result(FAULT, "key_conflict")
-        if all(booked.values()):
-            return Result(DUPLICATE, DUPLICATE)
-        if any(booked.values()):
-            return Result(REJECTED, "partial_hand")  # booked for some seats only
+        def fault_table(kind: str, booked_hash: str = "") -> Result:
+            """One fault for the hand: every registered trajectory that has an
+            account is flagged, whatever the record itself claims."""
+            for seat, t in members:
+                if self._traj(t) is not None:
+                    self._fault(t, kind, h.hand_no, HAND_RESULT, seq_of.get(seat, -1),
+                                whole, booked_hash)
+            return Result(FAULT, kind)
 
-        # 2-4. every tracked seat must be able to take a new event
+        # 1. a booked hand is compared as a whole, before anything else
+        booked = db.execute(
+            "SELECT hand_hash FROM hands WHERE table_id = ? AND hand_no = ?",
+            (h.table_id, h.hand_no),
+        ).fetchone()
+        if booked:
+            if booked[0] == whole:
+                return Result(DUPLICATE, DUPLICATE)
+            return fault_table("hand_conflict", booked[0])
+
+        # 2. new hand: nothing is taken while a registered trajectory is suspended
         trajs = {}
-        for s in tracked:
-            traj = self._traj(s.trajectory_id)
+        for seat, t in members:
+            traj = self._traj(t)
             if traj is None:
                 return Result(REJECTED, "unknown_trajectory")
-            trajs[s.seat] = traj
+            trajs[seat] = traj
+        if any(traj[5] for traj in trajs.values()):
+            return Result(REJECTED, "suspended")
+
+        # the record must cover the registered table, seat for seat
+        if {s.seat for s in h.seats} != set(roster) or set(dict(h.expected_after_cents)) != set(roster):
+            return Result(REJECTED, "roster_mismatch")
+        if any(s.trajectory_id != roster[s.seat] for s in h.seats):
+            return fault_table("seat_mapping_mismatch")
+        tracked = sorted((s for s in h.seats if s.trajectory_id is not None), key=lambda s: s.seat)
+        if any(s.seq is None for s in tracked):
+            return Result(REJECTED, "bad_event")
+        digests = {s.seat: seat_hash(h, s) for s in tracked}
+
+        # 3-4. terminal state and sequence, per tracked seat
         for s in tracked:
+            if self._booked(s.trajectory_id, h.hand_no, HAND_RESULT):
+                raise AssertionError(f"seat event without its hand: {h.table_id} #{h.hand_no}")
             admit = self._admit_new(s.trajectory_id, s.seq, trajs[s.seat])
             if admit:
                 if admit[0] == FAULT:
-                    return self._fault(s.trajectory_id, "seq_conflict", s.unit_index, HAND_RESULT,
+                    return self._fault(s.trajectory_id, "seq_conflict", h.hand_no, HAND_RESULT,
                                        s.seq, digests[s.seat], admit[1])
                 return Result(*admit)
 
-        # 5a. each seat on its own
-        if h.rake_cents < 0 or h.rake_bps < 0 or h.rake_cap_cents < 0:
+        # 5a. rake terms come from the registration; the record only repeats them
+        terms = db.execute(
+            "SELECT rake_bps, rake_cap_cents FROM table_rake WHERE table_id = ? AND hand_no = ?",
+            (h.table_id, h.hand_no),
+        ).fetchone() or table
+        if (h.rake_bps, h.rake_cap_cents) != tuple(terms):
+            return Result(REJECTED, "rake_config_mismatch")
+
+        # 5b. each seat on its own
+        if h.rake_cents < 0:
             return Result(REJECTED, "bad_amount")
         for s in h.seats:
             if min(s.stack_before_cents, s.contributed_cents, s.refunded_uncalled_cents,
@@ -730,47 +891,41 @@ class CashLedger:
                                        + s.refunded_uncalled_cents + s.won_net_of_rake_cents):
                 return Result(REJECTED, "stack_arithmetic")
         for s in tracked:
-            played = trajs[s.seat][7]
-            if s.unit_index != played + 1:
-                return Result(REJECTED, "bad_unit_index")
-            if played + 1 > trajs[s.seat][0]:
+            planned, played = trajs[s.seat][0], trajs[s.seat][7]
+            if played + 1 > planned:
                 return Result(REJECTED, "nothing_left_to_play")
-            table = self._balances(s.trajectory_id)[TABLE]
-            if s.stack_before_cents != table:
+            if h.hand_no != played + 1:
+                return Result(REJECTED, "bad_unit_index")
+            stack = self._balances(s.trajectory_id)[TABLE]
+            if s.stack_before_cents != stack:
                 return Result(REJECTED, "stack_mismatch")
-            if table == 0:
+            if stack == 0:
                 return Result(REJECTED, "no_chips")
 
-        # 5b. the table: refunds and rake recomputed from the contributions
+        # 5c. the table: refunds and rake recomputed from the contributions
         ordered = sorted(h.seats, key=lambda s: s.seat)
         refunds, layers = effective_pots([s.contributed_cents for s in ordered])
         if refunds != [s.refunded_uncalled_cents for s in ordered]:
             return Result(REJECTED, "refund_mismatch")
-        if h.rake_cents != sum(rake_by_layer(layers, h.saw_flop, h.rake_bps, h.rake_cap_cents)):
+        if h.rake_cents != sum(rake_by_layer(layers, h.saw_flop, *terms)):
             return Result(REJECTED, "rake_mismatch")
         net_sum = sum(s.stack_after_cents - s.stack_before_cents for s in ordered)
         if net_sum + h.rake_cents != 0:
-            # chips left the table or appeared on it: every seat is suspect
-            for s in tracked:
-                self._fault(s.trajectory_id, "table_imbalance", s.unit_index, HAND_RESULT, s.seq,
-                            whole, "")
-            return Result(FAULT, "table_imbalance")
+            return fault_table("table_imbalance")  # chips left the table or appeared on it
 
-        # 5c. seat by seat against the independent expectation
+        # 5d. seat by seat against the independent expectation
         expected = dict(h.expected_after_cents)
         if any(s.stack_after_cents != expected[s.seat] for s in ordered):
-            for s in tracked:
-                self._fault(s.trajectory_id, "seat_mismatch", s.unit_index, HAND_RESULT, s.seq,
-                            whole, "")
-            return Result(FAULT, "seat_mismatch")
+            return fault_table("seat_mismatch")
 
+        db.execute("INSERT INTO hands VALUES (?, ?, ?)", (h.table_id, h.hand_no, whole))
         for s in tracked:
             net = s.stack_after_cents - s.stack_before_cents
             moves = [(OTHERS, TABLE, net)] if net > 0 else [(TABLE, OTHERS, -net)] if net < 0 else []
             bank = self._balances(s.trajectory_id)[BANK]
-            self._book(s.trajectory_id, s.seq, s.unit_index, HAND_RESULT, bank, s.stack_after_cents,
+            self._book(s.trajectory_id, s.seq, h.hand_no, HAND_RESULT, bank, s.stack_after_cents,
                        _seat_detail(h, s), digests[s.seat], moves, sample=True)
-            self._db.execute(
+            db.execute(
                 "UPDATE trajectories SET hands_played = hands_played + 1 WHERE trajectory_id = ?",
                 (s.trajectory_id,),
             )
