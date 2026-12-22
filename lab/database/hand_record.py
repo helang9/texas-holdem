@@ -59,6 +59,15 @@ class Verdict:
     path: str = ""
 
 
+class RecordError(ValueError):
+    """A finished hand that cannot be recorded. Carries a code and a place, no values."""
+
+    def __init__(self, code: str, path: str):
+        super().__init__(f"{code} at {path}")
+        self.code = code
+        self.path = path
+
+
 class _Reject(Exception):
     def __init__(self, code: str, path: str = ""):
         super().__init__(code)
@@ -77,6 +86,19 @@ def record_hand(hand: Hand, table: str, hand_no: int) -> dict:
     """Record a finished hand played on the current engine."""
     if hand.actor is not None:
         raise ValueError("hand not finished")
+    # The history must open with exactly the forced bets the engine posts for
+    # these inputs, in the engine's order, and hold only voluntary actions
+    # after them. Checked on the original indices, before the two lists are
+    # split, so a misplaced entry cannot be sorted back into place.
+    posted = Hand(list(hand.start), hand.button, hand.seed, hand.rules).history
+    for i, entry in enumerate(hand.history):
+        if i < len(posted):
+            if tuple(entry) != posted[i]:
+                raise RecordError("forced_prefix_mismatch", f"history[{i}]")
+        elif len(entry) != 6 or entry[2] not in _VOLUNTARY:
+            raise RecordError("forced_after_prefix", f"history[{i}]")
+    if len(hand.history) < len(posted):
+        raise RecordError("forced_prefix_mismatch", f"history[{len(hand.history)}]")
     steps = [
         _step(e, e[4] if e[2] == "raise_to" else None) for e in hand.history
     ]
@@ -167,8 +189,20 @@ def _cards(value, path):
             raise _Reject("bad_value", f"{path}[{i}]")
 
 
+def _step_shape(step, names, path):
+    _keys(step, _STEP_FIELDS, path)
+    for name in ("street", "seat", "amount", "street_total", "pot"):
+        _int(step[name], f"{path}.{name}")
+    if type(step["action"]) is not str:
+        raise _Reject("bad_type", path + ".action")
+    if step["action"] not in names:
+        raise _Reject("bad_value", path + ".action")
+    if step["target"] is not None:
+        _int(step["target"], path + ".target")
+
+
 def _shape(r: dict):
-    """Every field present, nothing extra, every type as written by `record_hand`."""
+    """Top level and opening inputs. Steps and results are checked as they are reached."""
     _keys(r, _TOP_FIELDS, "")
     _int(r["format"], "format")
     for name in ("engine", "evaluator", "table"):
@@ -178,7 +212,6 @@ def _shape(r: dict):
     _list(r["stacks"], "stacks")
     for i, x in enumerate(r["stacks"]):
         _int(x, f"stacks[{i}]")
-    n = len(r["stacks"])
     _int(r["button"], "button")
     _keys(r["rules"], _RULE_FIELDS, "rules")
     for name in _RULE_FIELDS:
@@ -188,22 +221,13 @@ def _shape(r: dict):
     _cards(r["deck"], "deck")
     if len(r["deck"]) != len(DECK) or len(set(r["deck"])) != len(DECK):
         raise _Reject("bad_value", "deck")
-    for group, names in (("forced", _FORCED), ("actions", _VOLUNTARY)):
-        _list(r[group], group)
-        for i, step in enumerate(r[group]):
-            path = f"{group}[{i}]"
-            _keys(step, _STEP_FIELDS, path)
-            for name in ("street", "seat", "amount", "street_total", "pot"):
-                _int(step[name], f"{path}.{name}")
-            if type(step["action"]) is not str:
-                raise _Reject("bad_type", path + ".action")
-            if step["action"] not in names:
-                raise _Reject("bad_value", path + ".action")
-            if step["target"] is not None:
-                _int(step["target"], path + ".target")
+    for name in ("forced", "actions", "board", "seats"):
+        _list(r[name], name)
+
+
+def _result_shape(r: dict):
     _cards(r["board"], "board")
-    _list(r["seats"], "seats")
-    if len(r["seats"]) != n:
+    if len(r["seats"]) != len(r["stacks"]):
         raise _Reject("bad_value", "seats")
     for i, row in enumerate(r["seats"]):
         _keys(row, _SEAT_FIELDS, f"seats[{i}]")
@@ -233,10 +257,17 @@ def _replay(r: dict):
         rules = Rules(**r["rules"])
     except ValueError:
         raise _Reject("invalid_rules", "rules") from None
+    if not 2 <= len(r["stacks"]) <= 9:
+        raise _Reject("invalid_table", "stacks")
+    for i, x in enumerate(r["stacks"]):
+        if x <= 0:
+            raise _Reject("invalid_table", f"stacks[{i}]")
+    if r["button"] >= len(r["stacks"]):
+        raise _Reject("invalid_table", "button")
     try:
         hand = Hand(list(r["stacks"]), r["button"], r["seed"], rules)
     except ValueError:
-        raise _Reject("invalid_table", "stacks") from None
+        raise _Reject("invalid_table", "") from None
 
     for i, card in enumerate(hand.deck):
         if r["deck"][i] != card:
@@ -247,6 +278,7 @@ def _replay(r: dict):
     for i, entry in enumerate(posted):
         if i >= len(r["forced"]):
             raise _Reject("forced_mismatch", f"forced[{i}]")
+        _step_shape(r["forced"][i], _FORCED, f"forced[{i}]")
         _same(r["forced"][i], entry, None, "forced_mismatch", f"forced[{i}]")
     if len(r["forced"]) > len(posted):
         raise _Reject("forced_mismatch", f"forced[{len(posted)}]")
@@ -255,6 +287,7 @@ def _replay(r: dict):
         path = f"actions[{i}]"
         if hand.actor is None:
             raise _Reject("action_after_end", path)
+        _step_shape(step, _VOLUNTARY, path)
         if step["seat"] != hand.actor:
             raise _Reject("wrong_actor", path + ".seat")
         if step["street"] != hand.street:
@@ -267,6 +300,7 @@ def _replay(r: dict):
     if hand.actor is not None:
         raise _Reject("not_finished", f"actions[{len(r['actions'])}]")
 
+    _result_shape(r)
     board = list(hand.board)
     for i in range(max(len(board), len(r["board"]))):
         if i >= len(board) or i >= len(r["board"]) or board[i] != r["board"][i]:

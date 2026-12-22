@@ -12,7 +12,15 @@ from random import Random
 import pytest
 
 from database import hand_record as hr
-from database.hand_record import Verdict, dumps, loads, record_hand, verify, verify_text
+from database.hand_record import (
+    RecordError,
+    Verdict,
+    dumps,
+    loads,
+    record_hand,
+    verify,
+    verify_text,
+)
 from engine.game_engine import Hand, Rules
 from engine.hand_evaluator import DECK
 
@@ -289,13 +297,25 @@ def test_opening_inputs_changed():
     refused(r, "invalid_rules", "rules")
     r = expected("flop_bet_and_fold")
     r["stacks"] = [1000]
-    refused(r, "bad_value", "seats")
-    r = expected("flop_bet_and_fold")
-    r["stacks"][0] = 0
     refused(r, "invalid_table", "stacks")
     r = expected("flop_bet_and_fold")
-    r["button"] = 1
-    assert verify(r).ok is False
+    r["stacks"][0] = 0
+    refused(r, "invalid_table", "stacks[0]")
+    r = expected("flop_bet_and_fold")
+    r["button"] = 1  # a legal seat, but then the blinds are the other way round
+    refused(r, "forced_mismatch", "forced[0].seat")
+    r = expected("flop_bet_and_fold")
+    r["button"] = 2  # there is no seat 2
+    refused(r, "invalid_table", "button")
+    r = expected("raise_and_folds")
+    r["button"] = 3
+    refused(r, "invalid_table", "button")
+    # the last seat is a legal button
+    hand = Hand([1000, 1000, 1000], 2, 1, RULES)
+    assert hand.history[0][1] == 0  # small blind left of the button
+    hand.act(2, "fold")
+    hand.act(0, "fold")
+    assert verify(record_hand(hand, "t1", 7)) == Verdict(True)
     r = expected("flop_bet_and_fold")
     r["stacks"][0] = 900
     refused(r, "result_mismatch", "seats[0].stack_after")
@@ -378,3 +398,133 @@ def test_randomly_played_hands_replay():
         text = dumps(record_hand(hand, "fuzz", seed))
         assert verify_text(text) == Verdict(True), seed
     assert showdowns > 50
+
+
+# ------------------------------------------ first review (7968643547)
+
+
+def cannot_record(hand, code, path):
+    before = list(hand.history)
+    for _ in range(2):
+        with pytest.raises(RecordError) as caught:
+            record_hand(hand, "t1", 7)
+        assert (caught.value.code, caught.value.path) == (code, path)
+        assert str(caught.value) == f"{code} at {path}"
+    assert hand.history == before  # the history is not rewritten
+
+
+def test_p1_forced_bet_after_a_voluntary_action_is_not_sorted_back():
+    hand = Hand([1000, 1000], 0, 42, RULES)
+    hand.act(0, "fold")
+    assert [e[2] for e in hand.history] == ["sb", "bb", "fold"] and hand.stacks == [900, 1100]
+    good = dumps(record_hand(hand, "t1", 7))
+    hand.history[1], hand.history[2] = hand.history[2], hand.history[1]  # sb, fold, bb
+    cannot_record(hand, "forced_prefix_mismatch", "history[1]")
+    hand.history[1], hand.history[2] = hand.history[2], hand.history[1]
+    assert dumps(record_hand(hand, "t1", 7)) == good
+
+
+def test_p1_first_call_moved_before_the_big_blind():
+    hand = play(**{k: CASES["flop_bet_and_fold"][k] for k in ("stacks", "seed", "moves")})
+    h = hand.history
+    assert [e[5] for e in h[:3]] == [100, 300, 400]
+    h[1], h[2] = h[2], h[1]  # pot now reads 100, 400, 300
+    cannot_record(hand, "forced_prefix_mismatch", "history[1]")
+
+
+def test_p1_every_table_size_and_button():
+    checked = 0
+    for n in range(2, 10):
+        for button in range(n):
+            for ante in (0, 25):
+                hand = Hand([1000] * n, button, 5, Rules(100, 200, ante, 500, 600))
+                k = len(hand.history)
+                assert k == (n if ante else 0) + 2
+                while hand.actor is not None:
+                    hand.act(hand.actor, "fold")
+                assert verify(record_hand(hand, "t1", 7)).ok
+                hand.history[k - 1], hand.history[k] = hand.history[k], hand.history[k - 1]
+                cannot_record(hand, "forced_prefix_mismatch", f"history[{k - 1}]")
+                checked += 1
+    assert checked == 88
+
+
+def test_p1_voluntary_action_before_an_ante_and_forced_bet_after_the_prefix():
+    rules = Rules(100, 200, 25, 500, 600)
+    hand = Hand([1000, 1000, 1000], 0, 3, rules)
+    for seat in (0, 1):
+        hand.act(seat, "fold")
+    names = [e[2] for e in hand.history]
+    assert names == ["ante", "ante", "ante", "sb", "bb", "fold", "fold"]
+    fold = hand.history.pop(5)
+    hand.history.insert(0, fold)  # a fold ahead of the first ante
+    cannot_record(hand, "forced_prefix_mismatch", "history[0]")
+    hand.history.insert(5, hand.history.pop(0))
+    assert verify(record_hand(hand, "t1", 7)).ok
+    hand.history.append(hand.history[4])  # a second big blind at the end
+    cannot_record(hand, "forced_after_prefix", "history[7]")
+    hand.history.pop()
+    hand.history.pop(4)  # the big blind is missing
+    cannot_record(hand, "forced_prefix_mismatch", "history[4]")
+    del hand.history[2:]  # shorter than the prefix
+    cannot_record(hand, "forced_prefix_mismatch", "history[2]")
+
+
+def test_p1_blind_of_zero_after_the_ante_took_the_stack():
+    # seat 1 has exactly the ante, so its small blind is 0; the hand still goes on
+    hand = Hand([1000, 25, 1000], 0, 11, Rules(100, 200, 25, 500, 600))
+    assert [(e[1], e[2], e[3]) for e in hand.history] == [
+        (0, "ante", 25), (1, "ante", 25), (2, "ante", 25), (1, "sb", 0), (2, "bb", 200)]
+    hand.act(0, "call")
+    hand.act(2, "check")
+    while hand.actor is not None:
+        hand.act(hand.actor, "check")
+    record = record_hand(hand, "t1", 7)
+    assert record["forced"][3] == step(0, 1, "sb", None, 0, 0, 75)
+    assert [a["action"] for a in record["actions"]][:2] == ["call", "check"]
+    text = dumps(record)
+    assert verify(loads(text)) == Verdict(True) and verify_text(text) == Verdict(True)
+
+
+def test_p1_hand_that_ends_on_the_forced_bets():
+    hand = Hand([500, 50], 0, 9, RULES)
+    assert hand.actor is None and len(hand.history) == 2
+    record = record_hand(hand, "t1", 7)
+    assert record == expected("blinds_only_all_in") and verify(record) == Verdict(True)
+    # both seats all in on antes and blinds, with an ante
+    hand = Hand([125, 225], 1, 4, Rules(100, 200, 25, 500, 600))
+    assert hand.actor is None and [e[2] for e in hand.history] == ["ante", "ante", "sb", "bb"]
+    record = record_hand(hand, "t1", 7)
+    assert record["actions"] == [] and len(record["board"]) == 5
+    assert verify_text(dumps(record)) == Verdict(True)
+
+
+def test_p2_steps_are_checked_in_the_order_they_happened():
+    r = expected("flop_bet_and_fold")
+    r["actions"][0]["seat"] = 1
+    r["actions"][1]["pot"] = None
+    refused(r, "wrong_actor", "actions[0].seat")
+    r["actions"][0]["seat"] = 0  # first step restored: now the second one shows
+    refused(r, "bad_type", "actions[1].pot")
+    r["actions"][1]["pot"] = 400
+    assert verify(r) == Verdict(True)
+
+    r = expected("flop_bet_and_fold")
+    r["forced"][1]["amount"] = 199
+    r["actions"][0]["action"] = 7
+    r["seats"][0]["won"] = "0"
+    refused(r, "forced_mismatch", "forced[1].amount")
+    r["forced"][1]["amount"] = 200
+    refused(r, "bad_type", "actions[0].action")
+    r["actions"][0]["action"] = "call"
+    refused(r, "bad_type", "seats[0].won")
+
+    # opening inputs still come before any step
+    r = expected("flop_bet_and_fold")
+    r["actions"][0]["seat"] = 1
+    r["button"] = "0"
+    refused(r, "bad_type", "button")
+    # and a broken step after the end of the hand is still "after the end"
+    r = expected("flop_bet_and_fold")
+    r["actions"].append({"street": None})
+    refused(r, "action_after_end", "actions[4]")
