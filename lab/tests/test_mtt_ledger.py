@@ -6,6 +6,8 @@ T0 to T12, X1 to X4, amounts as revised in comment 7927358466); none is
 derived from the code under test. Amounts are integer cents, 100 per unit.
 """
 
+import dataclasses
+import threading
 from fractions import Fraction
 
 import pytest
@@ -519,3 +521,169 @@ def test_full_schedule_fee_split_matches_the_agreed_quota(led):
     s = led.summary(T)
     assert (s.event_count, s.entered_events, s.total_spent_cents) == (1002, 500, 925_000)
     assert s.mean_net_units_per_planned_event == Fraction(-37, 2)  # -18.5 units per event
+
+
+# ------------------------------------- first-review regressions (7957066433)
+
+
+@pytest.mark.parametrize("bad", [None, False, 0.0, "", -1, 11000.0])
+def test_missing_prize_is_not_booked_as_a_zero_prize(path, bad):
+    e = mb()
+    led = MttLedger(path)
+    feed(led, e[:6])
+    rejected(led, prize_event(T, 6, 3, 1, bad, 0), "bad_amount")
+    led.close()
+
+    led = MttLedger(path)
+    assert state(led) == (6, 0, 0, 2, Fraction(3, 4))
+    s = led.summary(T)
+    assert (s.unsettled_event, s.wins, s.status) == (3, 0, "open")
+    rejected(led, stop_event(T, 6, 4, 0), "event_unsettled")
+    feed(led, [e[6]])  # the real 110 prize still books
+    assert state(led) == (7, 0, 11000, 3, Fraction(3, 4))
+    assert led.summary(T).wins == 1
+    led.close()
+
+
+@pytest.mark.parametrize("bad", [None, False, 0.0, "", -250])
+def test_missing_fee_is_not_dropped_from_an_entry(led, bad):
+    e = mb()
+    feed(led, e[:5])
+    rejected(led, entry_event(T, 5, 3, 2250, bad, 0), "bad_amount")
+    rejected(led, entry_event(T, 5, 3, bad, 250, 0), "bad_amount")
+    assert state(led) == (5, 0, 2500, 2, Fraction(3, 4))
+    feed(led, [e[5]])
+    assert led.journal(T)[5] == MB_JOURNAL[5]
+
+
+def test_integer_zero_prize_is_still_legal(led):
+    feed(led, mb()[:6])
+    feed(led, [prize_event(T, 6, 3, 6, 0, 0)])
+    assert state(led) == (7, 0, 0, 3, Fraction(1))
+
+
+def read_summary_while_writer_commits(path, write):
+    """Start `write` on a second connection after summary() has read the
+    trajectory row and before it reads anything else. Returns the summary and
+    whether the writer finished while that summary was still being read."""
+    reader = MttLedger(path)
+    go, done = threading.Event(), threading.Event()
+    seen = {"trajectory_row": False, "fired": False, "writer_done_inside": None}
+
+    def writer():
+        go.wait()
+        w = MttLedger(path)
+        try:
+            write(w)
+        finally:
+            w.close()
+            done.set()
+
+    def trace(sql):
+        if seen["fired"]:
+            return
+        if "FROM trajectories" in sql:
+            seen["trajectory_row"] = True
+        elif seen["trajectory_row"]:
+            seen["fired"] = True
+            go.set()
+            # A consistent reader holds its snapshot, so the writer cannot
+            # finish here and this wait runs out; a reader without a snapshot
+            # lets the commit through and mixes two states.
+            seen["writer_done_inside"] = done.wait(0.5)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    reader._db.set_trace_callback(trace)
+    try:
+        s = reader.summary(T)
+    finally:
+        reader._db.set_trace_callback(None)
+        go.set()
+        thread.join(30)
+    assert seen["fired"] and not thread.is_alive()
+    after = reader.summary(T)
+    reader.close()
+    return s, seen["writer_done_inside"], after
+
+
+def test_summary_is_one_snapshot_while_a_prize_is_committed(path):
+    e = mb()
+    led = MttLedger(path)
+    feed(led, e[:6])
+    led.close()
+
+    def write(w):
+        assert w.submit(e[6]).code == "accepted"
+
+    s, writer_done_inside, after = read_summary_while_writer_commits(path, write)
+    got = (s.event_count, s.settled_events, s.unsettled_event, s.bank_cents, s.wins)
+    assert got in [(6, 2, 3, 0, 0), (7, 3, None, 11000, 1)]
+    assert got == (6, 2, 3, 0, 0) and writer_done_inside is False
+    # the writer completes once the read transaction is over
+    assert (after.event_count, after.settled_events, after.unsettled_event, after.bank_cents, after.wins) == (
+        7, 3, None, 11000, 1,
+    )
+
+
+def test_summary_is_one_snapshot_while_a_fault_is_recorded(path):
+    led = MttLedger(path)
+    feed(led, mb())
+    led.close()
+
+    def write(w):
+        assert w.submit(prize_event(T, 6, 3, 1, 12500, 12500)).code == "key_conflict"
+
+    s, writer_done_inside, after = read_summary_while_writer_commits(path, write)
+    assert (s.fault, s.audit_count) in [(False, 0), (True, 1)]
+    assert (s.fault, s.audit_count) == (False, 0) and writer_done_inside is False
+    assert (after.fault, after.audit_count, after.event_count, after.bank_cents) == (True, 1, 10, 10500)
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_same_conflict_under_other_sequence_numbers_is_one_fault(path, closed):
+    e = mb()
+    led = MttLedger(path)
+    feed(led, e if closed else e[:6])  # event 3 booked as 2250 + 250
+    for seq in (5, 99, 100):
+        fault(led, entry_event(T, seq, 3, 2400, 100, 0), "key_conflict")
+        led.close()
+        led = MttLedger(path)
+        assert led.summary(T).audit_count == 1
+    assert led.audit(T) == [("key_conflict", 3, "ENTRY", 5)]  # first delivery kept
+    # a different conflicting content is a second, independent fault
+    fault(led, entry_event(T, 5, 3, 2300, 200, 0), "key_conflict")
+    fault(led, entry_event(T, 77, 3, 2300, 200, 0), "key_conflict")
+    led.close()
+    led = MttLedger(path)
+    assert led.audit(T) == [("key_conflict", 3, "ENTRY", 5), ("key_conflict", 3, "ENTRY", 5)]
+    s = led.summary(T)
+    assert (s.audit_count, s.event_count, s.bank_cents) == ((2, 10, 10500) if closed else (2, 6, 0))
+    led.close()
+
+
+def test_seq_conflict_still_names_the_occupied_number(led):
+    e = mb()
+    feed(led, e[:7])
+    fault(led, entry_event(T, 3, 4, 450, 50, 10500), "seq_conflict")  # seq 3 is ENTRY 2
+    assert led.audit(T) == [("seq_conflict", 4, "ENTRY", 3)]
+    assert state(led) == (7, 1, 11000, 3, Fraction(3, 4))
+
+
+@pytest.mark.parametrize("extra", [{"fee_bps": 0}, {"schedule_cents": (10,)}])
+def test_config_fields_are_refused_outside_open(path, extra):
+    e = mb()
+    led = MttLedger(path)
+    feed(led, e[:5])
+    rejected(led, dataclasses.replace(e[5], **extra), "config_on_non_open")
+    led.close()
+
+    led = MttLedger(path)
+    s = led.summary(T)
+    assert (s.event_count, s.audit_count, s.bank_cents, s.fault, s.suspended) == (5, 0, 2500, False, False)
+    feed(led, [e[5]])  # the plain ENTRY books once
+    duplicate(led, e[5])
+    # carried on a resend of a booked key it is a changed content
+    fault(led, dataclasses.replace(e[5], **extra), "key_conflict")
+    assert state(led) == (6, 1, 0, 2, Fraction(3, 4))
+    led.close()

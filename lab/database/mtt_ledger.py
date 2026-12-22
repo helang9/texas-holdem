@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -101,10 +102,11 @@ CREATE TABLE IF NOT EXISTS fault_audit (
     kind           TEXT NOT NULL,
     unit_index     INTEGER NOT NULL,
     type           TEXT NOT NULL,
-    seq            INTEGER NOT NULL,
+    seq            INTEGER NOT NULL,  -- sequence number of the first delivery
+    bound_seq      INTEGER NOT NULL,  -- seq_conflict: the occupied number; else -1
     offending_hash TEXT NOT NULL,
     booked_hash    TEXT NOT NULL,
-    UNIQUE (trajectory_id, kind, unit_index, type, seq, offending_hash)
+    UNIQUE (trajectory_id, kind, unit_index, type, bound_seq, offending_hash)
 );
 """
 
@@ -166,6 +168,11 @@ class Summary:
 
 def _is_int(x) -> bool:
     return isinstance(x, int) and not isinstance(x, bool)
+
+
+def _is_zero(x) -> bool:
+    """Only the integer 0 means "no posting"; None, False, 0.0 and "" do not."""
+    return _is_int(x) and x == 0
 
 
 def cents_to_units(cents) -> Fraction:
@@ -306,6 +313,8 @@ class MttLedger:
             return Result(REJECTED, "bad_event")  # a second OPEN under another unit index
 
         # 5. type rules
+        if e.schedule_cents is not None or e.fee_bps is not None:
+            return Result(REJECTED, "config_on_non_open")
         bank = self._balance(e.trajectory_id, BANK)
         if any(p.amount_cents <= 0 for p in e.postings):
             return Result(REJECTED, "bad_amount")
@@ -442,9 +451,12 @@ class MttLedger:
         db = self._db
         db.execute(
             "INSERT OR IGNORE INTO fault_audit"
-            " (trajectory_id, kind, unit_index, type, seq, offending_hash, booked_hash)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (e.trajectory_id, kind, e.unit_index, e.type, e.seq, digest, booked_hash),
+            " (trajectory_id, kind, unit_index, type, seq, bound_seq, offending_hash, booked_hash)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                e.trajectory_id, kind, e.unit_index, e.type, e.seq,
+                e.seq if kind == "seq_conflict" else -1, digest, booked_hash,
+            ),
         )
         db.execute(
             "UPDATE trajectories SET fault = 1, suspended = ? WHERE trajectory_id = ?",
@@ -453,6 +465,15 @@ class MttLedger:
         return Result(FAULT, kind)
 
     # ------------------------------------------------------------------- read
+
+    @contextmanager
+    def _snapshot(self):
+        """One read transaction, so a report never mixes two commits."""
+        self._db.execute("BEGIN")
+        try:
+            yield
+        finally:
+            self._db.execute("COMMIT")
 
     def _balance(self, trajectory_id: str, account: str) -> int:
         return self._db.execute(
@@ -464,11 +485,15 @@ class MttLedger:
         return dict(
             self._db.execute(
                 "SELECT account, cents FROM balances WHERE trajectory_id = ?", (trajectory_id,)
-            )
+            ).fetchall()
         )
 
     def journal(self, trajectory_id: str) -> list[tuple]:
         """(seq, unit_index, type, place, bank_after_cents, postings) in sequence order."""
+        with self._snapshot():
+            return self._journal(trajectory_id)
+
+    def _journal(self, trajectory_id: str) -> list[tuple]:
         db = self._db
         out = []
         for seq, unit, typ, place, bank_after in db.execute(
@@ -493,6 +518,10 @@ class MttLedger:
         ).fetchall()
 
     def summary(self, trajectory_id: str) -> Summary:
+        with self._snapshot():
+            return self._summary(trajectory_id)
+
+    def _summary(self, trajectory_id: str) -> Summary:
         db = self._db
         row = db.execute(
             "SELECT schedule_json, start_cents, status, suspended, fault, settled, unsettled_event"
@@ -526,7 +555,7 @@ class MttLedger:
         for (equity,) in db.execute(
             "SELECT equity_cents FROM equity_samples WHERE trajectory_id = ? ORDER BY seq",
             (trajectory_id,),
-        ):
+        ).fetchall():
             peak = max(peak, equity)
             drawdown = max(drawdown, Fraction(peak - equity, peak))
 
@@ -571,13 +600,13 @@ def open_event(trajectory_id: str, start_cents: int, schedule_cents, fee_bps: in
 
 def entry_event(trajectory_id, seq, unit_index, pool_cents, fee_cents, bank_after_cents) -> Event:
     lines = [Posting(BANK, MTT_POOL, pool_cents, 0)]
-    if fee_cents:
+    if not _is_zero(fee_cents):
         lines.append(Posting(BANK, MTT_FEE, fee_cents, 1))
     return Event(trajectory_id, seq, unit_index, ENTRY, bank_after_cents, tuple(lines))
 
 
 def prize_event(trajectory_id, seq, unit_index, place, prize_cents, bank_after_cents) -> Event:
-    lines = (Posting(MTT_POOL, BANK, prize_cents),) if prize_cents else ()
+    lines = () if _is_zero(prize_cents) else (Posting(MTT_POOL, BANK, prize_cents),)
     return Event(trajectory_id, seq, unit_index, PRIZE, bank_after_cents, lines, place=place)
 
 
