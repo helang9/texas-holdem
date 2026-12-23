@@ -15,7 +15,13 @@ import pytest
 
 from database import hand_record as hr
 from database.hand_record import dumps, record_hand
-from database.hand_store import Audit, HandStore, IncompatibleStore, Result
+from database.hand_store import (
+    APPLICATION_ID,
+    Audit,
+    HandStore,
+    IncompatibleStore,
+    Result,
+)
 from engine.game_engine import Hand
 
 from .test_hand_record import (
@@ -271,6 +277,10 @@ def damaged(path, sql, code, place, good=0):
         third = hand2()
         third["hand_no"] = 3
         assert store.submit("S", third) == Result("rejected", "session_blocked", place)
+        for number in (1, 2, 3):  # nor can a freshly dealt hand take any of the numbers
+            redealt = hand2(seed=44)
+            redealt["hand_no"] = number
+            assert store.submit("S", dumps(redealt)) == Result("rejected", "session_blocked", place)
         # other sessions in the same file are untouched
         assert store.audit("OK") == Audit(True, 1) and store.submit("OK", hand1()) == DUPLICATE
         store.close()
@@ -316,7 +326,7 @@ def test_other_damage_is_located_at_the_first_bad_hand(path):
         ("UPDATE sessions SET table_id='U' WHERE session_id='S'",
          "rows_differ_from_text", "hand[1].table", 0),
         ("UPDATE hand_steps SET idx=9 WHERE session_id='S' AND hand_no=1 AND kind='forced' AND idx=0",
-         "rows_differ_from_text", "hand[1].forced[0]", 0),
+         "row_index_gap", "hand[1].forced[0]", 0),
     ]
     for i, (sql, code, place, good) in enumerate(cases):
         p = f"{path}.{i}"
@@ -370,6 +380,189 @@ def test_foreign_file_is_refused_unchanged(tmp_path):
     p = str(tmp_path / "other.db")
     db = sqlite3.connect(p)
     db.execute("CREATE TABLE t (x)")
+    db.commit()
+    db.close()
+    before = Path(p).read_bytes()
+    with pytest.raises(IncompatibleStore):
+        HandStore(p)
+    assert Path(p).read_bytes() == before
+
+
+# ------------------------------------------ first review (7972015267)
+
+HAND_TABLES = ("hand_cards", "hand_steps", "hand_seats", "hands")
+
+
+def inject(path, *statements):
+    db = sqlite3.connect(path)
+    for sql in statements:
+        assert db.execute(sql).rowcount >= 1, sql
+    db.commit()
+    db.close()
+
+
+def test_p1_committed_last_hand_goes_missing(path):
+    stored_two(path)
+    inject(path, *(f"DELETE FROM {t} WHERE session_id='S' AND hand_no=2" for t in HAND_TABLES[:3]))
+    damaged(path, "DELETE FROM hands WHERE session_id='S' AND hand_no=2", "missing_hand", "hand[2]", 1)
+
+
+def test_p1_session_row_goes_missing(path):
+    stored_two(path)
+    damaged(path, "DELETE FROM sessions WHERE session_id='S'", "session_missing", "hand[1]")
+
+
+def test_p1_last_number_and_hand_rows_must_agree(path):
+    cases = [
+        ("UPDATE sessions SET last_hand_no=3 WHERE session_id='S'", "missing_hand", "hand[3]", 2),
+        ("UPDATE sessions SET last_hand_no=1 WHERE session_id='S'", "uncommitted_rows", "hand[2]", 1),
+        ("UPDATE sessions SET last_hand_no=0 WHERE session_id='S'", "session_row_invalid", "hand[1]", 0),
+        ("UPDATE sessions SET last_hand_no='x' WHERE session_id='S'", "session_row_invalid", "hand[1]", 0),
+        ("UPDATE sessions SET table_id='' WHERE session_id='S'", "session_row_invalid", "hand[1]", 0),
+        ("INSERT INTO hand_steps VALUES ('S', 7, 'actions', 0, 0, 0, 'fold', NULL, 0, 0, 0)",
+         "uncommitted_rows", "hand[3]", 2),
+        ("INSERT INTO hand_cards VALUES ('S', 3, 'board', 0, '2c')", "uncommitted_rows", "hand[3]", 2),
+    ]
+    for i, (sql, code, place, good) in enumerate(cases):
+        p = f"{path}.{i}"
+        stored_two(p)
+        damaged(p, sql, code, place, good)
+
+
+def test_p1_text_and_rows_compared_with_strict_types(path):
+    cases = [
+        ("""UPDATE hands SET record=replace(record,'"button":0','"button":false')""", "hand[1].button"),
+        ("""UPDATE hands SET record=replace(record,'"seed":42,','"seed":42.0,')""", "hand[1].seed"),
+        ("""UPDATE hands SET record=replace(record,'"hand_no":1,','"hand_no":true,')""", "hand[1].hand_no"),
+        ("""UPDATE hands SET record=replace(record,'"rake":20,','"rake":20.0,')""", "hand[1].rake"),
+    ]
+    for i, (sql, place) in enumerate(cases):
+        p = f"{path}.{i}"
+        stored_two(p)
+        damaged(p, sql + " WHERE session_id='S' AND hand_no=1", "rows_differ_from_text", place)
+
+
+def test_p1_row_indices_must_run_from_zero_without_gaps(path):
+    where = "WHERE session_id='S' AND hand_no="
+    cases = [
+        (f"UPDATE hand_steps SET idx=1 {where}2 AND kind='actions' AND idx=0", "hand[2].actions[0]", 1),
+        (f"UPDATE hand_steps SET idx=2 {where}1 AND kind='forced' AND idx=1", "hand[1].forced[1]", 0),
+        (f"UPDATE hand_cards SET idx=52 {where}1 AND pile='deck' AND idx=51", "hand[1].deck[51]", 0),
+        (f"UPDATE hand_cards SET idx=3 {where}1 AND pile='board' AND idx=2", "hand[1].board[2]", 0),
+        (f"UPDATE hand_seats SET seat=2 {where}1 AND seat=1", "hand[1].seats[1]", 0),
+        (f"UPDATE hand_steps SET idx=0.5 {where}1 AND kind='actions' AND idx=0", "hand[1].actions[0]", 0),
+    ]
+    for i, (sql, place, good) in enumerate(cases):
+        p = f"{path}.{i}"
+        stored_two(p)
+        damaged(p, sql, "row_index_gap", place, good)
+
+
+def test_p1_failed_audit_blocks_an_open_store(path):
+    stored_two(path)
+    store = HandStore(path)
+    assert store.audit("S") == Audit(True, 2)
+    inject(path, "DELETE FROM hand_steps WHERE session_id='S' AND hand_no=1 AND kind='actions' AND idx=3")
+    before = dump(path)
+    place = "hand[1].actions[3]"
+    assert store.audit("S") == Audit(False, 0, "rows_differ_from_text", place)
+    third = hand2()
+    third["hand_no"] = 3
+    for record in (hand1(), hand2(), third, hand2(seed=44)):
+        assert store.submit("S", record) == Result("rejected", "session_blocked", place)
+    with pytest.raises(ValueError, match=r"^session does not check out at hand\[1\]$"):
+        store.records("S")
+    assert store.audit("S") == Audit(False, 0, "rows_differ_from_text", place)
+    assert store.audit("OK") == Audit(True, 1) and store.submit("OK", hand1()) == DUPLICATE
+    ok2 = hand2()
+    assert store.submit("OK", ok2) == ACCEPTED  # the healthy session goes on
+    store.close()
+    inject(path, "DELETE FROM hands WHERE session_id='OK' AND hand_no=2",
+           *(f"DELETE FROM {t} WHERE session_id='OK' AND hand_no=2" for t in HAND_TABLES[:3]),
+           "UPDATE sessions SET last_hand_no=1 WHERE session_id='OK'")
+    assert dump(path) == before
+
+
+def test_p1_missing_hand_is_caught_on_the_next_write_without_an_audit(path):
+    stored_two(path)
+    store = HandStore(path)
+    inject(path, *(f"DELETE FROM {t} WHERE session_id='S' AND hand_no=2" for t in HAND_TABLES))
+    before = dump(path)
+    redealt = hand2(seed=44)
+    assert store.submit("S", redealt) == Result("rejected", "session_blocked", "hand[2]")
+    assert store.submit("S", hand2()) == Result("rejected", "session_blocked", "hand[2]")
+    assert store.submit("S", hand1()) == Result("rejected", "session_blocked", "hand[2]")
+    store.close()
+    assert dump(path) == before
+
+
+def test_p1_damaged_hand_number_does_not_take_the_store_down(path):
+    stored_two(path)
+    broken = "UPDATE hand_steps SET hand_no=2.5 WHERE session_id='S' AND hand_no=2 AND kind='actions'"
+    damaged(path, broken, "rows_differ_from_text", "hand[2].actions[0]", 1)
+    # with hand 1 damaged as well, hand 1 is the one reported
+    p = path + ".both"
+    stored_two(p)
+    inject(p, broken)
+    damaged(p, "DELETE FROM hand_steps WHERE session_id='S' AND hand_no=1 AND kind='actions' AND idx=3",
+            "rows_differ_from_text", "hand[1].actions[3]")
+    # a hand row with a text or negative number is never walked to
+    for i, bad in enumerate(("'two'", "-2", "9223372036854775807")):
+        p = f"{path}.n{i}"
+        stored_two(p)
+        damaged(p, f"UPDATE hands SET hand_no={bad} WHERE session_id='S' AND hand_no=2",
+                "missing_hand", "hand[2]", 1)
+
+
+def test_p2_integers_beyond_sqlite_are_refused_with_their_place(path):
+    store = HandStore(path)
+    huge = hand1()
+    huge["hand_no"] = 2**63
+    assert store.submit("S", huge) == Result("rejected", "out_of_range", "hand_no")
+    assert store.submit("S", dumps(huge)) == Result("rejected", "out_of_range", "hand_no")
+    capped = hand1()
+    capped["rules"]["cap"] = 2**63
+    assert hr.verify(capped).ok
+    assert store.submit("S", capped) == Result("rejected", "out_of_range", "rules.cap")
+    assert store.count("S") == 0 and store.table_of("S") is None
+    assert store.submit("S", hand1()) == ACCEPTED  # corrected: still number 1
+    late = hand2()
+    late["hand_no"] = -(2**63) - 5
+    assert store.submit("S", late) == Result("rejected", "out_of_range", "hand_no")
+    edge = hand2()
+    edge["rules"]["cap"] = 2**63 - 1  # the largest value that fits
+    assert store.submit("S", edge) == ACCEPTED
+    store.close()
+    store = HandStore(path)
+    assert store.audit("S") == Audit(True, 2) and store.records("S") == [hand1(), edge]
+    store.close()
+
+
+def test_seed_of_any_size_is_kept_as_text(path):
+    for i, seed in enumerate((2**80, -(2**70), 0)):
+        hand = Hand([1000, 1000], 0, seed, RULES)
+        hand.act(0, "fold")
+        record = record_hand(hand, "T", 1)
+        p = f"{path}.{i}"
+        store = HandStore(p)
+        assert store.submit("S", record) == ACCEPTED
+        store.close()
+        store = HandStore(p)
+        assert store.records("S") == [record] and store.records("S")[0]["seed"] == seed
+        store.close()
+        damaged_seed = f"UPDATE hands SET seed='0{seed}' WHERE session_id='S'"
+        inject(p, damaged_seed)
+        store = HandStore(p)
+        assert store.audit("S") == Audit(False, 0, "rows_differ_from_text", "hand[1].seed")
+        store.close()
+
+
+def test_version_one_file_is_refused_unchanged(tmp_path):
+    p = str(tmp_path / "v1.db")
+    db = sqlite3.connect(p)
+    db.execute("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, table_id TEXT NOT NULL)")
+    db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+    db.execute("PRAGMA user_version = 1")
     db.commit()
     db.close()
     before = Path(p).read_bytes()

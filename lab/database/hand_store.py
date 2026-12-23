@@ -4,14 +4,19 @@ One session is bound to one table. Hands are keyed by (session, hand number)
 and numbered from 1 without gaps. A new hand must first pass the replay check
 of `hand_record.verify`; it is then stored in one transaction, both as rows
 (opening inputs, deck, forced bets and actions in order, per-seat results) and
-as the canonical record text. A key that is already stored is compared with
+as the canonical record text. The session row keeps the number of the last
+committed hand, written in the same transaction and independent of the hand
+rows, so a hand that disappears later is noticed. A key that is already stored is compared with
 what is stored: the same content is ignored, different content is a conflict
 and never overwrites.
 
-On opening, every session is read back in order. Each hand is rebuilt from its
-rows, compared with the stored text and replayed. The first hand that is
-missing or does not check out blocks further writes to that session; nothing
-is repaired, re-dealt or filled in.
+On opening, every session that has any row is read back in order, from hand 1
+to the committed last number. Each hand is rebuilt from its rows (whose
+indices must run from 0 without gaps), compared with the stored text on the
+canonical text of both, so that types count, and replayed. The first hand that
+is missing or does not check out blocks every further write to that session,
+as does a failed `audit` call later on; nothing is repaired, re-dealt or
+filled in. Schema version 2; files of version 1 are refused.
 
 The store holds seeds and hidden cards and is for the offline referee only.
 Results and errors carry a code and a place, never a value.
@@ -25,20 +30,23 @@ from dataclasses import dataclass
 from .hand_record import _STEP_FIELDS, _TOP_FIELDS, dumps, loads, verify
 
 APPLICATION_ID = 0x44303242
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+_INT64 = 2**63 - 1
 
 ACCEPTED = "accepted"
 DUPLICATE = "duplicate_ignored"
 REJECTED = "rejected"
 CONFLICT = "conflict"
 
+_TABLES = ("sessions", "hands", "hand_cards", "hand_steps", "hand_seats")
 _RULES = ("sb", "bb", "ante", "rake_bps", "cap")
 _SEAT = ("contributed", "refunded", "won", "stack_after")
 
 SCHEMA = """
 CREATE TABLE sessions (
-    session_id TEXT PRIMARY KEY,
-    table_id   TEXT NOT NULL
+    session_id   TEXT PRIMARY KEY,
+    table_id     TEXT NOT NULL,
+    last_hand_no INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE TABLE hands (
     session_id TEXT NOT NULL REFERENCES sessions,
@@ -101,18 +109,54 @@ class Audit:
     path: str = ""
 
 
+def _text(value) -> str | None:
+    try:
+        return dumps(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _first_difference(a: dict, b: dict) -> str:
-    """Place of the first field that differs, in the order a record is written."""
+    """Place of the first field that differs, in the order a record is written.
+
+    Values are compared on their canonical text, so 0, false and 0.0 differ.
+    """
     for name in _TOP_FIELDS:
         x, y = a.get(name), b.get(name)
-        if x == y:
+        if name in a and name in b and _text(x) == _text(y) is not None:
             continue
         if type(x) is list and type(y) is list:
             for i in range(max(len(x), len(y))):
-                if i >= len(x) or i >= len(y) or x[i] != y[i]:
+                if i >= len(x) or i >= len(y) or _text(x[i]) != _text(y[i]):
                     return f"{name}[{i}]"
         return name
     return ""
+
+
+def _out_of_range(record: dict) -> str:
+    """Place of the first integer SQLite cannot hold. The seed is stored as text."""
+
+    def walk(value, path):
+        if type(value) is int:
+            return path if abs(value) > _INT64 else ""
+        if type(value) is dict:
+            value = [(f"{path}.{k}", v) for k, v in value.items()]
+        elif type(value) is list:
+            value = [(f"{path}[{i}]", v) for i, v in enumerate(value)]
+        else:
+            return ""
+        return next((found for found in (walk(v, p) for p, v in value) if found), "")
+
+    for name in _TOP_FIELDS:
+        if name != "seed" and (found := walk(record.get(name), name)):
+            return found
+    return ""
+
+
+class _Bad(Exception):
+    def __init__(self, code, path=""):
+        super().__init__(code)
+        self.code, self.path = code, path
 
 
 class HandStore:
@@ -122,10 +166,13 @@ class HandStore:
         try:
             self._prepare()
             self._blocked = {}
-            for (session_id,) in self._db.execute("SELECT session_id FROM sessions").fetchall():
-                found = self.audit(session_id)
-                if not found.ok:
-                    self._blocked[session_id] = found
+            # every session that has a row anywhere, with or without a session row
+            names = set()
+            for table in _TABLES:
+                names.update(n for (n,) in self._db.execute(
+                    f"SELECT DISTINCT session_id FROM {table} WHERE typeof(session_id) = 'text'"))
+            for session_id in sorted(names):
+                self.audit(session_id)
         except BaseException:
             self._db.close()
             raise
@@ -177,6 +224,8 @@ class HandStore:
         except (TypeError, ValueError):
             text = None
         hand_no = record.get("hand_no")
+        if type(hand_no) is int and abs(hand_no) > _INT64:
+            return Result(REJECTED, "out_of_range", "hand_no")
 
         db = self._db
         db.execute("BEGIN IMMEDIATE")
@@ -190,10 +239,24 @@ class HandStore:
             raise
         if result.status == ACCEPTED:
             self._hook("after_commit")
+        elif result.code == "session_blocked" and session_id not in self._blocked:
+            self.audit(session_id)  # the quick check saw damage: find and keep the place
+            result = Result(REJECTED, "session_blocked", self._blocked[session_id].path)
         return result
 
     def _submit(self, session_id, record, text, hand_no) -> Result:
         db = self._db
+        # 0. the committed last number must agree with the hand rows that exist
+        bound = db.execute(
+            "SELECT table_id, last_hand_no FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        last = bound[1] if bound else 0
+        total, in_range = db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(typeof(hand_no) = 'integer' AND hand_no BETWEEN 1 AND ?), 0)"
+            " FROM hands WHERE session_id = ?", (last if type(last) is int else 0, session_id),
+        ).fetchone()
+        if type(last) is not int or total != last or in_range != last:
+            return Result(REJECTED, "session_blocked")
         # 1. a stored key is answered from what is stored
         if type(hand_no) is int:
             stored = db.execute(
@@ -213,17 +276,17 @@ class HandStore:
             return Result(REJECTED, verdict.code, verdict.path)
         if not record["table"]:
             return Result(REJECTED, "bad_table", "table")
-        bound = db.execute("SELECT table_id FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
         if bound and bound[0] != record["table"]:
             return Result(REJECTED, "table_mismatch", "table")
-        last = db.execute(
-            "SELECT COALESCE(MAX(hand_no), 0), COUNT(*) FROM hands WHERE session_id = ?", (session_id,)
-        ).fetchone()
-        if hand_no != last[0] + 1:
+        if hand_no != last + 1:
             return Result(REJECTED, "hand_number_gap", "hand_no")
-        # 3. one transaction for the whole hand
-        if not bound:
-            db.execute("INSERT INTO sessions VALUES (?, ?)", (session_id, record["table"]))
+        if place := _out_of_range(record):
+            return Result(REJECTED, "out_of_range", place)
+        # 3. one transaction for the whole hand, with the new last number
+        if bound:
+            db.execute("UPDATE sessions SET last_hand_no = ? WHERE session_id = ?", (hand_no, session_id))
+        else:
+            db.execute("INSERT INTO sessions VALUES (?, ?, ?)", (session_id, record["table"], hand_no))
         key = (session_id, hand_no)
         db.execute(
             "INSERT INTO hands VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -252,8 +315,17 @@ class HandStore:
 
     # ------------------------------------------------------------------- read
 
+    def _ordered(self, sql, args, name):
+        """Rows whose first column is an index that must run 0, 1, 2, ... without gaps."""
+        out = []
+        for i, row in enumerate(self._db.execute(sql, args)):
+            if type(row[0]) is not int or row[0] != i:
+                raise _Bad("row_index_gap", f"{name}[{i}]")
+            out.append(row[1:])
+        return out
+
     def _from_rows(self, session_id, hand_no, table_id):
-        """Rebuild a record from its rows alone. None if the hand row is absent."""
+        """Rebuild a record from its rows alone, and return it with the stored text."""
         db = self._db
         key = (session_id, hand_no)
         head = db.execute(
@@ -261,24 +333,23 @@ class HandStore:
             " FROM hands WHERE session_id = ? AND hand_no = ?", key,
         ).fetchone()
         if head is None:
-            return None, None
+            raise _Bad("missing_hand")
         piles = {}
         for pile in ("deck", "board"):
-            piles[pile] = [c for (c,) in db.execute(
-                "SELECT card FROM hand_cards WHERE session_id = ? AND hand_no = ? AND pile = ?"
-                " ORDER BY idx", (*key, pile))]
+            piles[pile] = [c for (c,) in self._ordered(
+                "SELECT idx, card FROM hand_cards WHERE session_id = ? AND hand_no = ? AND pile = ?"
+                " ORDER BY idx", (*key, pile), pile)]
         steps = {}
         for kind in ("forced", "actions"):
-            steps[kind] = [dict(zip(_STEP_FIELDS, row)) for row in db.execute(
-                "SELECT street, seat, action, target, amount, street_total, pot FROM hand_steps"
-                " WHERE session_id = ? AND hand_no = ? AND kind = ? ORDER BY idx", (*key, kind))]
-        seats = db.execute(
-            "SELECT seat, stack_before, contributed, refunded, won, stack_after FROM hand_seats"
-            " WHERE session_id = ? AND hand_no = ? ORDER BY seat", key).fetchall()
-        try:
-            seed = int(head[9])
-        except ValueError:
-            seed = None
+            steps[kind] = [dict(zip(_STEP_FIELDS, row)) for row in self._ordered(
+                "SELECT idx, street, seat, action, target, amount, street_total, pot FROM hand_steps"
+                " WHERE session_id = ? AND hand_no = ? AND kind = ? ORDER BY idx", (*key, kind), kind)]
+        seats = self._ordered(
+            "SELECT seat, seat, stack_before, contributed, refunded, won, stack_after FROM hand_seats"
+            " WHERE session_id = ? AND hand_no = ? ORDER BY seat", key, "seats")
+        seed = head[9]
+        if type(seed) is str and seed.lstrip("-").isdecimal() and str(int(seed)) == seed:
+            seed = int(seed)
         record = {
             "format": head[0], "engine": head[1], "evaluator": head[2],
             "table": table_id, "hand_no": hand_no,
@@ -291,36 +362,55 @@ class HandStore:
         }
         return record, head[11]
 
+    def _check(self, session_id, hand_no, table_id) -> dict:
+        record, text = self._from_rows(session_id, hand_no, table_id)
+        if type(text) is not str:
+            raise _Bad("text_unreadable")
+        try:
+            stored = loads(text)
+        except ValueError:
+            raise _Bad("text_unreadable") from None
+        if _text(stored) != text:
+            raise _Bad("text_not_canonical")
+        if _text(record) != text:  # on the canonical text: 0, false and 0.0 are different
+            raise _Bad("rows_differ_from_text", _first_difference(record, stored))
+        verdict = verify(record)
+        if not verdict.ok:
+            raise _Bad(verdict.code, verdict.path)
+        return record
+
     def _walk(self, session_id):
-        """Yield (hand_no, record or None, code, path) in order, inside one read transaction."""
+        """Yield (hand_no, record or None, code, path) in order; stops at the first bad hand."""
         db = self._db
-        bound = db.execute("SELECT table_id FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+        bound = db.execute(
+            "SELECT table_id, last_hand_no FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
         if bound is None:
+            rows = sum(
+                db.execute(f"SELECT COUNT(*) FROM {t} WHERE session_id = ?", (session_id,)).fetchone()[0]
+                for t in _TABLES[1:])
+            if rows:
+                yield 1, None, "session_missing", ""
             return
-        numbers = [n for (n,) in db.execute(
-            "SELECT hand_no FROM hands WHERE session_id = ? ORDER BY hand_no", (session_id,))]
-        orphans = set()
-        for table in ("hand_cards", "hand_steps", "hand_seats"):
-            orphans.update(n for (n,) in db.execute(
-                f"SELECT DISTINCT hand_no FROM {table} WHERE session_id = ?", (session_id,)))
-        last = max([0, *numbers, *orphans])
+        table_id, last = bound
+        if type(table_id) is not str or not table_id or type(last) is not int or not 1 <= last <= _INT64:
+            yield 1, None, "session_row_invalid", ""
+            return
         for hand_no in range(1, last + 1):
-            record, text = self._from_rows(session_id, hand_no, bound[0])
-            if record is None:
-                yield hand_no, None, "missing_hand", ""
-                continue
             try:
-                stored = loads(text)
-            except ValueError:
-                yield hand_no, None, "text_unreadable", ""
-                continue
-            if dumps(stored) != text:
-                yield hand_no, None, "text_not_canonical", ""
-            elif record != stored:
-                yield hand_no, None, "rows_differ_from_text", _first_difference(record, stored)
-            else:
-                verdict = verify(record)
-                yield hand_no, record, verdict.code, verdict.path
+                yield hand_no, self._check(session_id, hand_no, table_id), "ok", ""
+            except _Bad as bad:
+                yield hand_no, None, bad.code, bad.path
+                return
+        # nothing may exist beyond the committed hands, whatever its number looks like
+        for table in _TABLES[1:]:
+            stray = db.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE session_id = ?"
+                " AND NOT (typeof(hand_no) = 'integer' AND hand_no BETWEEN 1 AND ?)", (session_id, last),
+            ).fetchone()[0]
+            if stray:
+                yield last + 1, None, "uncommitted_rows", ""
+                return
 
     def _read(self, session_id):
         db = self._db
@@ -336,9 +426,11 @@ class HandStore:
         for hand_no, _, code, path in self._read(session_id):
             if code != "ok":
                 place = f"hand[{hand_no}]" + ("." + path if path else "")
-                return Audit(False, good, code, place)
+                found = Audit(False, good, code, place)
+                self._blocked[session_id] = found  # a failed check stops all further writes
+                return found
             good += 1
-        return Audit(True, good)
+        return self._blocked.get(session_id) or Audit(True, good)
 
     def count(self, session_id: str) -> int:
         return self._db.execute(
@@ -351,9 +443,7 @@ class HandStore:
 
     def records(self, session_id: str) -> list[dict]:
         """Offline audit read: the checked records, in order. Contains hidden cards and seeds."""
-        out = []
-        for hand_no, record, code, _ in self._read(session_id):
-            if code != "ok":
-                raise ValueError(f"session does not check out at hand[{hand_no}]")
-            out.append(record)
-        return out
+        found = self.audit(session_id)
+        if not found.ok:
+            raise ValueError(f"session does not check out at {found.path.split('.')[0]}")
+        return [record for _, record, _, _ in self._read(session_id)]
