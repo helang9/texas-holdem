@@ -259,13 +259,13 @@ def stored_two(path):
     store.close()
 
 
-def damaged(path, sql, code, place, good=0):
+def damaged(path, sql, code, place, good=0, args=()):
     """Apply `sql` behind the store's back; reopening must find it and block the session."""
     db = sqlite3.connect(path)
-    assert db.execute(sql).rowcount >= 1
+    assert db.execute(sql, args).rowcount >= 1
     db.commit()
     db.close()
-    before = dump(path)
+    before = Path(path).read_bytes()
     for _ in range(2):
         store = HandStore(path)
         assert store.audit("S") == Audit(False, good, code, place)
@@ -284,7 +284,7 @@ def damaged(path, sql, code, place, good=0):
         # other sessions in the same file are untouched
         assert store.audit("OK") == Audit(True, 1) and store.submit("OK", hand1()) == DUPLICATE
         store.close()
-    assert dump(path) == before  # nothing repaired, nothing filled in
+    assert Path(path).read_bytes() == before  # nothing repaired, nothing filled in
 
 
 def test_deleted_action_row_fails_the_check(path):
@@ -320,9 +320,9 @@ def test_other_damage_is_located_at_the_first_bad_hand(path):
         ("UPDATE hand_cards SET card='2c' WHERE session_id='S' AND hand_no=2 AND pile='deck' AND idx=51",
          "rows_differ_from_text", "hand[2].deck[51]", 1),
         ("UPDATE hands SET record=record||' ' WHERE session_id='S' AND hand_no=2",
-         "text_not_canonical", "hand[2]", 1),
+         "text_not_canonical", "hand[2].record", 1),
         ("UPDATE hands SET record='{' WHERE session_id='S' AND hand_no=1",
-         "text_unreadable", "hand[1]", 0),
+         "text_unreadable", "hand[1].record", 0),
         ("UPDATE sessions SET table_id='U' WHERE session_id='S'",
          "rows_differ_from_text", "hand[1].table", 0),
         ("UPDATE hand_steps SET idx=9 WHERE session_id='S' AND hand_no=1 AND kind='forced' AND idx=0",
@@ -569,3 +569,108 @@ def test_version_one_file_is_refused_unchanged(tmp_path):
     with pytest.raises(IncompatibleStore):
         HandStore(p)
     assert Path(p).read_bytes() == before
+
+
+# ----------------------------------------- second review (7973637058)
+
+
+def negative_two(path):
+    """The two fixed hands with the negative-seed variant of hand 2, plus a healthy session."""
+    second = hand2()
+    second["seed"] = -43
+    store = HandStore(path)
+    assert store.submit("S", hand1()) == ACCEPTED and store.submit("S", second) == ACCEPTED
+    assert store.submit("OK", hand1()) == ACCEPTED
+    store.close()
+    return second
+
+
+def bad_utf8(text):
+    return text.encode()[:-1] + b"\xff"
+
+
+TEXT_DAMAGE = [
+    ("UPDATE hands SET seed='--43' WHERE session_id='S' AND hand_no=2", (),
+     "rows_differ_from_text", "hand[2].seed"),
+    ("UPDATE hands SET seed=? WHERE session_id='S' AND hand_no=2", ("9" * 4301,),
+     "rows_differ_from_text", "hand[2].seed"),
+    ("UPDATE hands SET seed=? WHERE session_id='S' AND hand_no=2", ("-" + "9" * 5000,),
+     "rows_differ_from_text", "hand[2].seed"),
+    ("UPDATE hands SET seed='-0' WHERE session_id='S' AND hand_no=2", (),
+     "rows_differ_from_text", "hand[2].seed"),
+    ("UPDATE hands SET seed=' -43' WHERE session_id='S' AND hand_no=2", (),
+     "rows_differ_from_text", "hand[2].seed"),
+    ("UPDATE hands SET record=CAST(? AS TEXT) WHERE session_id='S' AND hand_no=2", "record",
+     "text_unreadable", "hand[2].record"),
+    ("UPDATE hands SET record=CAST(? AS BLOB) WHERE session_id='S' AND hand_no=2", "record",
+     "text_unreadable", "hand[2].record"),
+    ("UPDATE hands SET seed=CAST(? AS TEXT) WHERE session_id='S' AND hand_no=2", (b"-4\xff",),
+     "rows_differ_from_text", "hand[2].seed"),
+    ("UPDATE hands SET engine=CAST(? AS TEXT) WHERE session_id='S' AND hand_no=2", (b"sha256:\xff",),
+     "rows_differ_from_text", "hand[2].engine"),
+    (("UPDATE hand_cards SET card=CAST(? AS TEXT) WHERE session_id='S' AND hand_no=2 AND pile='deck'"
+     " AND idx=0"), (b"A\xff",), "rows_differ_from_text", "hand[2].deck[0]"),
+    (("UPDATE hand_steps SET action=CAST(? AS TEXT) WHERE session_id='S' AND hand_no=2"
+     " AND kind='actions'"), (b"fol\xff",), "rows_differ_from_text", "hand[2].actions[0]"),
+]
+
+
+def text_damage_args(args, second):
+    return (bad_utf8(dumps(second)),) if args == "record" else args
+
+
+@pytest.mark.parametrize(("sql", "args", "code", "place"), TEXT_DAMAGE)
+def test_p1_damaged_text_found_on_reopening(path, sql, args, code, place):
+    second = negative_two(path)
+    damaged(path, sql, code, place, 1, text_damage_args(args, second))
+    store = HandStore(path)  # the healthy session still reads and writes
+    assert store.records("OK") == [hand1()]
+    assert store.submit("OK", hand2()) == ACCEPTED and store.audit("OK") == Audit(True, 2)
+    store.close()
+
+
+@pytest.mark.parametrize(("sql", "args", "code", "place"), TEXT_DAMAGE)
+@pytest.mark.parametrize("first_call", ["audit", "records", "submit"])
+def test_p1_damaged_text_found_in_an_open_store(path, sql, args, code, place, first_call, caplog):
+    second = negative_two(path)
+    secrets = ["-43", *second["deck"], dumps(second)[:40]]
+    store = HandStore(path)
+    assert store.audit("S") == Audit(True, 2)
+    db = sqlite3.connect(path)
+    assert db.execute(sql, text_damage_args(args, second)).rowcount == 1
+    db.commit()
+    db.close()
+    before = Path(path).read_bytes()
+
+    third = hand2()
+    third["hand_no"] = 3
+    seen = []
+    if first_call == "audit":
+        seen.append(store.audit("S"))
+        assert seen[0] == Audit(False, 1, code, place)
+    elif first_call == "records":
+        with pytest.raises(ValueError) as caught:
+            store.records("S")
+        seen.append(caught.value)
+        assert str(caught.value) == "session does not check out at hand[2]"
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
+    elif "record" in place:
+        # the stored text of hand 2 cannot be read: a resend of that key stops the session
+        assert store.submit("S", second) == Result("rejected", "session_blocked", place)
+    else:
+        assert store.audit("S").ok is False
+    for record in (third, second, hand1(), hand2(seed=44)):
+        seen.append(store.submit("S", record))
+        assert seen[-1] == Result("rejected", "session_blocked", place)
+    with pytest.raises(ValueError) as caught:
+        store.records("S")
+    seen.append(caught.value)
+    assert store.count("S") == 2
+    assert store.records("OK") == [hand1()] and store.submit("OK", hand1()) == DUPLICATE
+    store.close()
+    assert Path(path).read_bytes() == before
+
+    for item in seen:
+        text = repr(item) + repr(getattr(item, "__cause__", None)) + repr(getattr(item, "__context__", None))
+        assert not any(s in text for s in secrets), text
+    assert caplog.text == ""

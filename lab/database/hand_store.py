@@ -24,6 +24,7 @@ Results and errors carry a code and a place, never a value.
 Single table per session, single writer.
 """
 
+import re
 import sqlite3
 from dataclasses import dataclass
 
@@ -86,6 +87,36 @@ CREATE TABLE hand_seats (
     FOREIGN KEY (session_id, hand_no) REFERENCES hands
 ) WITHOUT ROWID
 """
+
+
+_DECIMAL = re.compile(r"0|-?[1-9][0-9]*")
+
+
+class _Undecodable:
+    """Stands in for stored text that is not valid UTF-8. Carries none of it."""
+
+    def __repr__(self):
+        return "<undecodable text>"
+
+
+_UNDECODABLE = _Undecodable()
+
+
+def _strict_text(raw: bytes):
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return _UNDECODABLE
+
+
+def _seed(stored):
+    """The seed column as an integer if it is the canonical decimal text of one."""
+    if type(stored) is str and _DECIMAL.fullmatch(stored):
+        try:
+            return int(stored)
+        except ValueError:  # more digits than this Python converts
+            pass
+    return None
 
 
 class IncompatibleStore(Exception):
@@ -162,6 +193,9 @@ class _Bad(Exception):
 class HandStore:
     def __init__(self, path: str):
         self._db = sqlite3.connect(path, isolation_level=None)
+        # Decode stored text here, strictly, so a damaged value becomes a
+        # located finding instead of a driver error that quotes the content.
+        self._db.text_factory = _strict_text
         self.hooks = {}  # test seams: "partial", "before_commit", "after_commit"
         try:
             self._prepare()
@@ -170,7 +204,8 @@ class HandStore:
             names = set()
             for table in _TABLES:
                 names.update(n for (n,) in self._db.execute(
-                    f"SELECT DISTINCT session_id FROM {table} WHERE typeof(session_id) = 'text'"))
+                    f"SELECT DISTINCT session_id FROM {table} WHERE typeof(session_id) = 'text'"
+                ) if type(n) is str)
             for session_id in sorted(names):
                 self.audit(session_id)
         except BaseException:
@@ -263,6 +298,8 @@ class HandStore:
                 "SELECT record FROM hands WHERE session_id = ? AND hand_no = ?", (session_id, hand_no)
             ).fetchone()
             if stored:
+                if type(stored[0]) is not str:
+                    return Result(REJECTED, "session_blocked")
                 if text == stored[0]:
                     return Result(DUPLICATE, DUPLICATE)
                 try:
@@ -347,15 +384,12 @@ class HandStore:
         seats = self._ordered(
             "SELECT seat, seat, stack_before, contributed, refunded, won, stack_after FROM hand_seats"
             " WHERE session_id = ? AND hand_no = ? ORDER BY seat", key, "seats")
-        seed = head[9]
-        if type(seed) is str and seed.lstrip("-").isdecimal() and str(int(seed)) == seed:
-            seed = int(seed)
         record = {
             "format": head[0], "engine": head[1], "evaluator": head[2],
             "table": table_id, "hand_no": hand_no,
             "stacks": [s[1] for s in seats], "button": head[3],
             "rules": dict(zip(_RULES, head[4:9])),
-            "seed": seed, "deck": piles["deck"],
+            "seed": _seed(head[9]), "deck": piles["deck"],
             "forced": steps["forced"], "actions": steps["actions"], "board": piles["board"],
             "seats": [dict(zip(("seat", *_SEAT), (s[0], *s[2:]))) for s in seats],
             "rake": head[10],
@@ -365,13 +399,13 @@ class HandStore:
     def _check(self, session_id, hand_no, table_id) -> dict:
         record, text = self._from_rows(session_id, hand_no, table_id)
         if type(text) is not str:
-            raise _Bad("text_unreadable")
+            raise _Bad("text_unreadable", "record")
         try:
             stored = loads(text)
         except ValueError:
-            raise _Bad("text_unreadable") from None
+            raise _Bad("text_unreadable", "record") from None
         if _text(stored) != text:
-            raise _Bad("text_not_canonical")
+            raise _Bad("text_not_canonical", "record")
         if _text(record) != text:  # on the canonical text: 0, false and 0.0 are different
             raise _Bad("rows_differ_from_text", _first_difference(record, stored))
         verdict = verify(record)
