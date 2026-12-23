@@ -27,7 +27,7 @@ from pathlib import Path
 import pytest
 
 from database.cash_feed import FeedPlan, FeedResult, feed_session
-from database.cash_ledger_view import check_target
+from database.cash_ledger_view import LedgerTarget
 from database.hand_store import HandStore
 
 from .test_cash_continuity import deal, filled
@@ -107,8 +107,10 @@ class StandIn:
 
     SeatResult, TableHand = SeatResult, TableHand
 
-    def __init__(self):
+    def __init__(self, check=None):
         self.hands = []
+        if check:
+            self.check = check
 
     def submit_hand(self, hand):
         self.hands.append(hand)
@@ -122,19 +124,19 @@ def fits(plan):
 def refused(src, plan, code, place, target=fits):
     """Nothing is sent, the verdict repeats, and the source file is not touched."""
     before = Path(src).read_bytes()
-    ledger = StandIn()
+    ledger = StandIn(target)
     for _ in range(2):
         store = HandStore(src)
         for _ in range(2):
-            assert feed_session(store, ledger, plan, StandIn, target) == FeedResult(False, code, place)
+            assert feed_session(store, ledger, plan) == FeedResult(False, code, place)
         store.close()
     assert ledger.hands == [] and Path(src).read_bytes() == before
 
 
 def test_hands_are_built_from_the_record_and_the_independent_expectation(src):
-    ledger = StandIn()
+    ledger = StandIn(fits)
     store = HandStore(src)
-    assert feed_session(store, ledger, PLAN, StandIn, fits) == FeedResult(True, "ok", "", 3, 0)
+    assert feed_session(store, ledger, PLAN) == FeedResult(True, "ok", "", 3, 0)
     store.close()
     assert ledger.hands == [
         TableHand("T", 1, (SeatResult(0, 1000, 200, 0, 0, 800, "A", 2),
@@ -193,6 +195,12 @@ def test_p2_plan_values_must_be_integers(src):
     refused(src, plan(planned_hands=3.0), "bad_plan", "plan.planned_hands")
     refused(src, plan(planned_hands=True), "bad_plan", "plan.planned_hands")
     refused(src, plan(first_hand_seq=2.0), "bad_plan", "plan.first_hand_seq")
+    for seq in (0, 1, -1):  # OPEN and BUYIN hold 0 and 1
+        refused(src, plan(first_hand_seq=seq), "bad_plan", "plan.first_hand_seq")
+    lone = chr(0xD800)  # cannot be written as UTF-8
+    refused(src, plan(session_id=lone), "bad_plan", "plan.session_id")
+    refused(src, plan(table_id=lone), "bad_plan", "plan.table_id")
+    refused(src, plan(seats=((0, "A"), (1, lone))), "bad_plan", "plan.seats[1]")
     refused(src, plan(table_id=""), "bad_plan", "plan.table_id")
     refused(src, plan(rules=list(RULES)), "bad_plan", "plan.rules")
 
@@ -225,10 +233,9 @@ def test_a_refusal_stops_the_feed(src):
                 return Answer("rejected", "stack_mismatch")
             return Answer("duplicate_ignored", "duplicate_ignored")
 
-    ledger = Refusing()
+    ledger = Refusing(fits)
     store = HandStore(src)
-    assert feed_session(store, ledger, PLAN, StandIn, fits) == FeedResult(
-        False, "stack_mismatch", "hand[2]", 0, 1)
+    assert feed_session(store, ledger, PLAN) == FeedResult(False, "stack_mismatch", "hand[2]", 0, 1)
     store.close()
     assert [h.hand_no for h in ledger.hands] == [1, 2]  # hand 3 was never offered
 
@@ -239,7 +246,6 @@ def test_a_refusal_stops_the_feed(src):
 def opened(dst, spec=None, big_blind=200, planned=3, owners=("A", "B")):
     """Table registered, both trajectories opened and bought in: sequence numbers 0 and 1."""
     ledger = cl.CashLedger(dst)
-    ledger.path = dst
     spec = spec or cl.TableSpec("T", ((0, "A"), (1, "B")), 500, 600)
     assert ledger.register_table(spec).code == "accepted"
     for t in owners:
@@ -250,7 +256,6 @@ def opened(dst, spec=None, big_blind=200, planned=3, owners=("A", "B")):
 
 def reopened(dst):
     ledger = cl.CashLedger(dst)
-    ledger.path = dst
     return ledger
 
 
@@ -258,18 +263,20 @@ class Counting:
     """Passes everything on and counts the calls to the whole-hand entry."""
 
     def __init__(self, ledger):
-        self.ledger, self.calls, self.path = ledger, 0, ledger.path
+        self.target, self.calls = LedgerTarget(ledger, cl), 0
+        self.check, self.SeatResult, self.TableHand = self.target.check, cl.SeatResult, cl.TableHand
 
     def submit_hand(self, hand):
         self.calls += 1
-        return self.ledger.submit_hand(hand)
+        return self.target.submit_hand(hand)
 
 
 def feed(src, ledger, plan=PLAN):
     before = Path(src).read_bytes()
     store = HandStore(src)
     try:
-        return feed_session(store, ledger, plan, cl, lambda p: check_target(ledger.path, p))
+        target = ledger if hasattr(ledger, "check") else LedgerTarget(ledger, cl)
+        return feed_session(store, target, plan)
     finally:
         store.close()
         assert Path(src).read_bytes() == before  # the source is only read
@@ -372,10 +379,8 @@ def test_damaged_source_leaves_only_open_and_buyin(src, dst):
 def test_mispayment_injected_at_the_ledger_entry_is_caught_by_the_independent_expectation(src, dst):
     ledger = opened(dst)
 
-    class Tampering:
+    class Tampering(LedgerTarget):
         """Changes the last hand on its way in; the expected stacks are left as computed."""
-
-        path = dst
 
         def submit_hand(self, hand):
             if hand.hand_no == 3:
@@ -386,9 +391,9 @@ def test_mispayment_injected_at_the_ledger_entry_is_caught_by_the_independent_ex
                 b = cl.SeatResult(**{**b.__dict__, "won_net_of_rake_cents": 199, "stack_after_cents": 1179})
                 assert hand.expected_after_cents == ((0, 800), (1, 1180))
                 hand = cl.TableHand(**{**hand.__dict__, "seats": (a, b)})
-            return ledger.submit_hand(hand)
+            return super().submit_hand(hand)
 
-    assert feed(src, Tampering()) == FeedResult(False, "seat_mismatch", "hand[3]", 2, 0)
+    assert feed(src, Tampering(ledger, cl)) == FeedResult(False, "seat_mismatch", "hand[3]", 2, 0)
     ledger.close()
     ledger = reopened(dst)
     assert facts(ledger, "A") == ("open", True, True, 4, 2, 1000, 900)
@@ -492,7 +497,6 @@ def test_p1_trajectories_planned_hands_and_state(src, tmp_path):
         ledger.close()
     dst = str(tmp_path / "unopened.db")
     ledger = cl.CashLedger(dst)
-    ledger.path = dst
     ledger.register_table(cl.TableSpec("T", ((0, "A"), (1, "B")), 500, 600))
     counting = Counting(ledger)
     assert feed(src, counting) == FeedResult(False, "unknown_trajectory", "plan.seats[0]")
@@ -501,20 +505,133 @@ def test_p1_trajectories_planned_hands_and_state(src, tmp_path):
 
 
 @needs_ledger
-def test_p1_a_file_that_is_not_the_ledger_cannot_be_verified(src, tmp_path):
-    ledger = opened(str(tmp_path / "real.db"))
-    for name, make in (("missing.db", None), ("other.db", "CREATE TABLE t (x)"), ("source", src)):
-        path = src if name == "source" else str(tmp_path / name)
-        if make and name != "source":
-            db = sqlite3.connect(path)
-            db.execute(make)
-            db.commit()
-            db.close()
+def test_p1_a_target_that_cannot_be_looked_at_is_sent_nothing(src, tmp_path):
+    real = opened(str(tmp_path / "real.db"))
+    before = state(real)
+
+    class Sink:
+        """Would book into the real ledger; what it shows for inspection is something else."""
+
+        def __init__(self, db=None):
+            self.calls = 0
+            if db is not None:
+                self._db = db
+
+        def submit_hand(self, hand):
+            self.calls += 1
+            return real.submit_hand(hand)
+
+    other = sqlite3.connect(str(tmp_path / "other.db"))
+    other.execute("CREATE TABLE t (x)")
+    source = sqlite3.connect(src)  # a hand store, not a ledger
+    closed = sqlite3.connect(str(tmp_path / "closed.db"))
+    closed.close()
+    busy = opened(str(tmp_path / "busy.db"))
+    busy._db.execute("BEGIN IMMEDIATE")
+    for sink in (Sink(), Sink(other), Sink(source), Sink(closed), Sink("real.db"), Sink(busy._db)):
+        for _ in range(2):
+            assert feed(src, LedgerTarget(sink, cl)) == FeedResult(False, "target_unverifiable", "target")
+        assert sink.calls == 0
+    busy._db.execute("ROLLBACK")
+    store = HandStore(src)  # the bare ledger, with nothing to check it by
+    assert feed_session(store, real, PLAN) == FeedResult(False, "target_unverifiable", "target")
+    store.close()
+    assert state(real) == before
+    for db in (other, source):
+        db.close()
+    busy.close()
+    real.close()
+
+
+def both(first, second):
+    return [state(ledger) for ledger in (first, second)]
+
+
+@needs_ledger
+def test_p1_changing_directory_does_not_change_the_ledger_checked(src, tmp_path, monkeypatch):
+    for name, big_blind in (("one", 100), ("two", 200)):
+        (tmp_path / name).mkdir()
+        opened(str(tmp_path / name / "ledger.db"), big_blind=big_blind).close()
+    monkeypatch.chdir(tmp_path / "one")
+    ledger = reopened("ledger.db")  # relative: the file in "one", opened on big blind 100
+    counting = Counting(ledger)
+    assert feed(src, counting) == FeedResult(False, "big_blind_mismatch", "plan.seats[0]")
+    monkeypatch.chdir(tmp_path / "two")  # the same name now means the ledger on big blind 200
+    for _ in range(2):
+        assert feed(src, counting) == FeedResult(False, "big_blind_mismatch", "plan.seats[0]")
+    assert counting.calls == 0
+    ledger.close()
+    for _ in range(2):  # reopened by the same name from each directory
+        for name in ("one", "two"):
+            monkeypatch.chdir(tmp_path / name)
+            ledger = reopened("ledger.db")
+            for t in ("A", "B"):
+                assert facts(ledger, t) == ("open", False, False, 2, 0, 1000, 1000)
+                assert ledger.audit(t) == [] and ledger.summary(t).audit_count == 0
+            if name == "one":
+                counting = Counting(ledger)
+                assert feed(src, counting) == FeedResult(False, "big_blind_mismatch", "plan.seats[0]")
+                assert counting.calls == 0
+            ledger.close()
+    # the ledger that does fit takes the session, and the other one still holds nothing
+    ledger = reopened("ledger.db")
+    assert feed(src, ledger) == FeedResult(True, "ok", "", 3, 0)
+    finished(ledger)
+    ledger.close()
+    wrong = reopened(str(tmp_path / "one" / "ledger.db"))
+    assert [wrong.summary(t).hands_played for t in ("A", "B")] == [0, 0]
+    wrong.close()
+
+
+@needs_ledger
+def test_p1_the_check_is_of_the_ledger_written_not_of_another_good_one(src, tmp_path):
+    good = opened(str(tmp_path / "good.db"))
+    wrong = opened(str(tmp_path / "wrong.db"), big_blind=100)
+    before = both(good, wrong)
+    # there is no path to give: the target is the ledger instance, and only it is looked at
+    counting = Counting(wrong)
+    for _ in range(2):
+        assert feed(src, counting) == FeedResult(False, "big_blind_mismatch", "plan.seats[0]")
+    assert counting.calls == 0 and both(good, wrong) == before
+    good.close()
+    wrong.close()
+    good, wrong = reopened(str(tmp_path / "good.db")), reopened(str(tmp_path / "wrong.db"))
+    counting = Counting(wrong)
+    assert feed(src, counting) == FeedResult(False, "big_blind_mismatch", "plan.seats[0]")
+    assert counting.calls == 0 and both(good, wrong) == before
+    good.close()
+    wrong.close()
+
+
+@needs_ledger
+def test_p2_first_hand_number_taken_by_the_opening_events(src, dst):
+    ledger = opened(dst)
+    before = state(ledger)
+    for seq in (0, 1):
         counting = Counting(ledger)
-        counting.path = path
-        assert feed(src, counting) == FeedResult(False, "target_unverifiable", "target")
-        assert counting.calls == 0
-    assert not (tmp_path / "missing.db").exists()  # looking did not create it
+        plan = FeedPlan(**{**PLAN.__dict__, "first_hand_seq": seq})
+        assert feed(src, counting, plan) == FeedResult(False, "bad_plan", "plan.first_hand_seq")
+        assert counting.calls == 0 and state(ledger) == before
+    counting = Counting(ledger)  # 3 is free but leaves a hole: the ledger would refuse hand 1
+    plan = FeedPlan(**{**PLAN.__dict__, "first_hand_seq": 3})
+    assert feed(src, counting, plan) == FeedResult(False, "sequence_mismatch", "plan.seats[0]")
+    assert counting.calls == 0 and state(ledger) == before
+    ledger.close()
+    ledger = reopened(dst)
+    assert state(ledger) == before
+    assert feed(src, ledger) == FeedResult(True, "ok", "", 3, 0)  # put back to 2, it goes through
+    finished(ledger)
+    ledger.close()
+
+
+@needs_ledger
+def test_the_ledger_still_catches_a_real_sequence_conflict(dst):
+    ledger = opened(dst)
+    row = cl.SeatResult(0, 1000, 200, 0, 0, 800, "A", 1)  # sequence number 1 is the BUYIN
+    other = cl.SeatResult(1, 1000, 1000, 800, 380, 1180, "B", 2)
+    answer = ledger.submit_hand(cl.TableHand("T", 1, (row, other), True, 20, ((0, 800), (1, 1180)), 500, 600))
+    assert (answer.status, answer.code) == ("fault", "seq_conflict")
+    assert ledger.summary("A").suspended and ledger.summary("A").audit_count == 1
     ledger.close()
 
 
