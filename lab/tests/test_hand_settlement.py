@@ -220,3 +220,60 @@ def test_agrees_with_the_engine_on_randomly_played_hands():
         splits += any(len(layer.winners) > 1 for layer in s.layers)
         side += len(s.layers) > 1
     assert showdowns > 150 and splits > 3 and side > 50
+
+
+# ------------------------------------------ first review (7979538368)
+
+
+def seat_error(record, seat):
+    before = copy.deepcopy(record)
+    expected = Verdict(False, "settlement_mismatch", f"hand[1].seats[{seat}].seat")
+    settlement = settle_record(stripped(record))
+    for _ in range(2):
+        assert compare(record, settlement) == expected and check_record(record) == expected
+    assert record == before
+
+
+@pytest.mark.parametrize(("button", "after"), [(0, (104, 105)), (1, (105, 104))])
+def test_p2_rows_must_name_their_own_seat(button, after):
+    record = played((110, 110), button, 65, [(button, "call")])
+    assert check_record(record) == OK
+    swapped = copy.deepcopy(record)
+    swapped["seats"][0]["seat"], swapped["seats"][1]["seat"] = 1, 0
+    # read by position it still says `after`; keyed by the declared seat it says the reverse
+    assert tuple(r["stack_after"] for r in swapped["seats"]) == after
+    assert {r["seat"]: r["stack_after"] for r in swapped["seats"]} == {1: after[0], 0: after[1]}
+    assert settle_record(swapped).expected_after_cents == after  # the recomputation never read them
+    seat_error(swapped, 0)
+
+    for seat, value in ((1, 0), (1, 2), (0, False), (0, None), (0, "0"), (0, 0.0), (1, True)):
+        r = copy.deepcopy(record)
+        r["seats"][seat]["seat"] = value
+        seat_error(r, seat)
+    r = copy.deepcopy(record)
+    del r["seats"][1]["seat"]
+    seat_error(r, 1)
+    r = copy.deepcopy(record)
+    r["seats"][0] = None
+    seat_error(r, 0)
+    assert check_record(record) == OK
+
+
+def test_p2_seat_is_checked_before_the_amounts_of_that_row():
+    record = played(**THREE)
+    r = copy.deepcopy(record)
+    r["seats"][1]["seat"] = 2
+    r["seats"][1]["won"] = 5
+    r["seats"][0]["stack_after"] = 578  # an earlier row's amount still comes first
+    assert check_record(r) == Verdict(False, "settlement_mismatch", "hand[1].seats[0].stack_after")
+    r["seats"][0]["stack_after"] = 579
+    seat_error(r, 1)
+
+
+@pytest.mark.parametrize(("button", "after"),
+                         [(0, (104, 105, 105)), (1, (105, 104, 105)), (2, (105, 105, 104))])
+def test_three_way_split_with_two_odd_chips(button, after):
+    record = played((110, 110, 110), button, 334, [(button, "call"), ((button + 1) % 3, "call")])
+    s = both(record)
+    assert s.rake == 16 and s.layers[0].gross == 330 and len(s.layers[0].winners) == 3
+    assert (330 - 16) % 3 == 2 and s.expected_after_cents == after and check_record(record) == OK

@@ -139,6 +139,10 @@ def compare(record: dict, settlement: Settlement) -> Verdict:
     expected = zip(settlement.contributed, settlement.refunded, settlement.won,
                    settlement.expected_after_cents)
     for seat, values in enumerate(expected):
+        # the row must say which seat it is for; rows are not sorted or re-keyed
+        if type(rows[seat]) is not dict or type(rows[seat].get("seat")) is not int \
+                or rows[seat]["seat"] != seat:
+            return Verdict(False, "settlement_mismatch", f"{place}.seats[{seat}].seat")
         for name, value in zip(_FIELDS, values):
             got = rows[seat].get(name)
             if type(got) is not int or got != value:
