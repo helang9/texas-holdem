@@ -6,6 +6,7 @@ by the engine; balances away from the table and equity are worked out by hand
 in the comments. The cash ledger is not needed.
 """
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -156,9 +157,11 @@ def test_a_seat_with_chips_may_not_top_up(tmp_path):
 
 def test_missing_hands_are_not_filled_in(tmp_path):
     funding = ((200, 200), (600, 200))
-    stopped(checked(tmp_path, [BUST, BUST_AGAIN], plan(3), funding), "session_incomplete", "hand[3]", 0)
+    once = (Rebuy(2, 1, 200, 400, 200),)  # the rebuy that happened; none is imagined for the hand that did not
+    stopped(checked(tmp_path, [BUST, BUST_AGAIN], plan(3), funding), "session_incomplete", "hand[3]", 2, once)
     stopped(checked(tmp_path, [BUST, BUST_AGAIN, THIRD], plan(2), funding, "long.db"),
-            "more_hands_than_planned", "hand[3]", 0)
+            "more_hands_than_planned", "hand[3]", 2, once)
+    stopped(checked(tmp_path, [BUST], plan(3), funding, "short.db"), "session_incomplete", "hand[2]", 1)
     found = checked(tmp_path, [BUST], plan(1), funding, "one.db")
     assert found == RebuyCheck(True, "ok", "", 1, (), (0, 400), (380, 0), (180, -200), 20, 800)
 
@@ -209,8 +212,6 @@ def test_bad_plan(tmp_path):
 
 
 def test_damaged_store_and_wrong_settlement_stop_the_check(tmp_path):
-    import sqlite3
-
     funding = ((200, 200), (400, 200))
     path = str(tmp_path / "s.db")
     filled(path, "S", [BUST, FOLD])
@@ -227,3 +228,112 @@ def test_rebuy_leaves_the_seats_equity_alone(tmp_path):
         assert rebuy.bank_before_cents - rebuy.bank_after_cents == rebuy.amount_cents == 200
     # B's equity after hand 1 is 400 away + 0 at the table; at the start of hand 2 it is 200 + 200
     assert found.rebuys[0].bank_before_cents + 0 == found.rebuys[0].bank_after_cents + 200
+
+
+# --------------------------------------------- first review: source identity
+
+
+def two_hands(tmp_path):
+    path = str(tmp_path / "s.db")
+    filled(path, "S", [BUST, FOLD])
+    return path
+
+
+GOOD = RebuyCheck(True, "ok", "", 2, (B_REBUYS,), (0, 0), (480, 100), (280, -300), 20, 600)
+FUNDING = ((200, 200), (400, 200))
+UNVERIFIABLE = RebuyCheck(False, "source_unverifiable", "source")
+
+
+@pytest.mark.parametrize("pragma", ["user_version=3", "application_id=0"])
+def test_p1_source_of_another_identity_is_not_vouched_for(tmp_path, pragma):
+    from database.hand_store import IncompatibleStore
+
+    path = two_hands(tmp_path)
+    store = HandStore(path)
+    assert check_rebuys(store, plan(2), FUNDING) == GOOD  # with the right marks
+    store._db.execute(f"PRAGMA {pragma}")
+    before = Path(path).read_bytes()
+    assert store.audit("S").ok  # the store's own audit does not look at the marks again
+    for _ in range(2):
+        found = check_rebuys(store, plan(2), FUNDING)
+        assert found == UNVERIFIABLE and found.rebuys == () and found.bank_cents is None
+    assert Path(path).read_bytes() == before  # not repaired
+    store.close()
+    with pytest.raises(IncompatibleStore):
+        HandStore(path)
+
+
+def test_p1_source_that_cannot_be_read(tmp_path):
+    path = two_hands(tmp_path)
+    store = HandStore(path)
+    store._db.execute("BEGIN")  # the caller is in the middle of something
+    for _ in range(2):
+        assert check_rebuys(store, plan(2), FUNDING) == UNVERIFIABLE
+        assert store._db.in_transaction
+    store._db.execute("ROLLBACK")
+    assert check_rebuys(store, plan(2), FUNDING) == GOOD
+
+    def deny(action, table, *rest):
+        return sqlite3.SQLITE_DENY if table == "hand_cards" else sqlite3.SQLITE_OK
+
+    store._db.set_authorizer(deny)
+    for _ in range(2):
+        found = check_rebuys(store, plan(2), FUNDING)
+        assert found == UNVERIFIABLE and "hand_cards" not in repr(found)
+        assert not store._db.in_transaction
+    store._db.set_authorizer(None)
+    assert check_rebuys(store, plan(2), FUNDING) == GOOD
+
+    store.close()
+    for _ in range(2):
+        assert check_rebuys(store, plan(2), FUNDING) == UNVERIFIABLE
+    assert check_rebuys(object(), plan(2), FUNDING) == UNVERIFIABLE
+    store = HandStore(path)
+    assert check_rebuys(store, plan(2), FUNDING) == GOOD
+    store.close()
+
+
+def test_p1_the_audits_own_findings_keep_their_place(tmp_path):
+    path = two_hands(tmp_path)
+    db = sqlite3.connect(path)
+    db.execute("DELETE FROM hand_steps WHERE session_id='S' AND hand_no=2 AND kind='actions' AND idx=0")
+    db.commit()
+    db.close()
+    store = HandStore(path)
+    stopped(check_rebuys(store, plan(2), FUNDING), "rows_differ_from_text", "hand[2].actions[0]", 0)
+    store.close()
+
+
+# --------------------------------- first review: the count comes after the hands
+
+
+def test_p2_an_earlier_difference_is_not_hidden_by_a_missing_hand(tmp_path):
+    short = ((200, 200), (399, 200))  # B has 199 away from the table after the first buy-in
+    # one hand stored of three: nothing is inferred about a second
+    stopped(checked(tmp_path, [BUST], plan(3), short, "one.db"), "session_incomplete", "hand[2]", 1)
+    # two stored of three: the second hand was played on money B did not have
+    stopped(checked(tmp_path, [BUST, BUST_AGAIN], plan(3), short, "two.db"),
+            "rebuy_unaffordable", "hand[2].stacks[1]", 1)
+    # resent and completed: the same finding, not a later one
+    stopped(checked(tmp_path, [BUST, BUST_AGAIN, THIRD], plan(3), short, "three.db"),
+            "rebuy_unaffordable", "hand[2].stacks[1]", 1)
+    # with the money, two of three is simply incomplete, and no third rebuy is made up
+    stopped(checked(tmp_path, [BUST, BUST_AGAIN], plan(3), ((200, 200), (600, 200)), "two.db"),
+            "session_incomplete", "hand[3]", 2, (Rebuy(2, 1, 200, 400, 200),))
+
+
+def test_p2_an_earlier_difference_is_not_hidden_by_a_surplus_hand(tmp_path):
+    short = ((200, 200), (399, 200))
+    stopped(checked(tmp_path, [BUST, BUST_AGAIN, THIRD], plan(2), short), "rebuy_unaffordable", "hand[2].stacks[1]", 1)
+    # a surplus hand is not looked into: with hand 2 in order, the third is only too many
+    stopped(checked(tmp_path, [BUST, BUST_AGAIN, THIRD], plan(2), ((200, 200), (400, 200))),
+            "more_hands_than_planned", "hand[3]", 2, (B_REBUYS,))
+    stopped(checked(tmp_path, [BUST, BUST_AGAIN, THIRD], plan(1), short), "more_hands_than_planned", "hand[2]", 1)
+
+
+def test_p2_a_stack_off_by_one_is_found_before_the_missing_hand(tmp_path):
+    funding = ((200, 200), (400, 200))
+    moved = dealt((381, 199), 1, 43, [(1, "fold")], 2)
+    stopped(checked(tmp_path, [BUST, moved], plan(3), funding), "stack_not_carried", "hand[2].stacks[0]", 1)
+    stopped(checked(tmp_path, [BUST, FOLD], plan(3), funding, "fine.db"), "session_incomplete", "hand[3]", 2,
+            (B_REBUYS,))

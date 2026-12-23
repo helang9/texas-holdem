@@ -6,8 +6,16 @@ This module carries each seat's money away from the table along with the
 hands. It takes the hand store, the plan used for the feed, and for each seat
 (total starting bankroll, full buy-in) in virtual cents.
 
+The store checks its file's application id and schema version only when it is
+opened, so they are read again here on every call, through the store's own
+connection: a file that could not be reopened as a hand store is not vouched
+for. A store that is closed, inside the caller's transaction, or fails while
+being read gives `source_unverifiable`; the caller's transaction is left alone.
+
 The plan is checked, then the stored session (`HandStore.audit`), then hand by
-hand: fixed seats, the plan's rules, the button moving one seat on, every
+hand, for the stored hands within the plan; only when those are all in order
+is a missing or surplus hand reported, so a count that is off never hides an
+earlier difference. Per hand: fixed seats, the plan's rules, the button moving one seat on, every
 settlement recomputed independently (`hand_settlement`). A seat starts with
 its buy-in at the table and the rest of its bankroll away from it. A positive
 stack is carried into the next hand unchanged. Only when there is a next hand
@@ -28,11 +36,12 @@ difference is a code and a place; cards, seeds and record text never appear.
 The cash ledger is not used at all.
 """
 
+import sqlite3
 from dataclasses import dataclass
 
 from .cash_feed import FeedPlan, _plan_error
 from .hand_settlement import compare, settle_record
-from .hand_store import HandStore
+from .hand_store import APPLICATION_ID, SCHEMA_VERSION, HandStore
 
 _INT64 = 2**63 - 1
 
@@ -76,10 +85,34 @@ def _input_error(plan: FeedPlan, funding):
     return None
 
 
+def _source_error(store) -> bool:
+    """True unless the store's connection is open, idle, and on a hand store file of this version."""
+    db = getattr(store, "_db", None)
+    if type(db) is not sqlite3.Connection:
+        return True
+    try:
+        if db.in_transaction:
+            return True
+        app = db.execute("PRAGMA application_id").fetchone()[0]
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+    except sqlite3.Error:
+        return True
+    return (app, version) != (APPLICATION_ID, SCHEMA_VERSION)
+
+
 def check_rebuys(store: HandStore, plan: FeedPlan, funding) -> RebuyCheck:
     """`funding` gives (total starting bankroll, full buy-in) for each seat of the plan, in seat order."""
     if found := _input_error(plan, funding):
         return RebuyCheck(False, *found)
+    if _source_error(store):
+        return RebuyCheck(False, "source_unverifiable", "source")
+    try:
+        return _check(store, plan, funding)
+    except sqlite3.Error:  # what the driver said is not passed on
+        return RebuyCheck(False, "source_unverifiable", "source")
+
+
+def _check(store: HandStore, plan: FeedPlan, funding) -> RebuyCheck:
     audit = store.audit(plan.session_id)
     if not audit.ok:
         return RebuyCheck(False, audit.code, audit.path)
@@ -87,10 +120,6 @@ def check_rebuys(store: HandStore, plan: FeedPlan, funding) -> RebuyCheck:
         return RebuyCheck(False, "empty_session")
     if store.table_of(plan.session_id) != plan.table_id:
         return RebuyCheck(False, "table_mismatch", "table")
-    if audit.hands < plan.planned_hands:  # the missing hands are not supplied with rebuys of our own making
-        return RebuyCheck(False, "session_incomplete", f"hand[{audit.hands + 1}]")
-    if audit.hands > plan.planned_hands:
-        return RebuyCheck(False, "more_hands_than_planned", f"hand[{plan.planned_hands + 1}]")
 
     seats = len(plan.seats)
     buyin = [pair[1] for pair in funding]
@@ -101,7 +130,7 @@ def check_rebuys(store: HandStore, plan: FeedPlan, funding) -> RebuyCheck:
     def stop(code, path):
         return RebuyCheck(False, code, path, hands, tuple(rebuys))
 
-    for record in store.records(plan.session_id):
+    for record in store.records(plan.session_id)[:plan.planned_hands]:
         place = f"hand[{record['hand_no']}]"
         if len(record["stacks"]) != seats:
             return stop("seat_count_changed" if table else "mapping_mismatch", place + ".stacks")
@@ -138,6 +167,12 @@ def check_rebuys(store: HandStore, plan: FeedPlan, funding) -> RebuyCheck:
             return stop("chips_not_conserved", place + ".rake")
         bank, table, rake, hands, button = new_bank, after, rake + record["rake"], hands + 1, record["button"]
         rebuys.extend(bought)
+
+    # the stored hands within the plan are in order; only now does their number matter
+    if audit.hands < plan.planned_hands:  # the missing hands are not supplied with rebuys of our own making
+        return stop("session_incomplete", f"hand[{audit.hands + 1}]")
+    if audit.hands > plan.planned_hands:  # and surplus hands are not counted
+        return stop("more_hands_than_planned", f"hand[{plan.planned_hands + 1}]")
 
     net = tuple(b + t - pair[0] for b, t, pair in zip(bank, table, funding))
     return RebuyCheck(True, "ok", "", hands, tuple(rebuys), tuple(bank), tuple(table), net, rake, total)
