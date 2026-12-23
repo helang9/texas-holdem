@@ -674,3 +674,107 @@ def test_p1_damaged_text_found_in_an_open_store(path, sql, args, code, place, fi
         text = repr(item) + repr(getattr(item, "__cause__", None)) + repr(getattr(item, "__context__", None))
         assert not any(s in text for s in secrets), text
     assert caplog.text == ""
+
+
+# ------------------------------------------ third review (7975170633)
+
+
+def hand3():
+    """Starts from (900, 1080), button 0, seed 51, seat 0 folds: ends (800, 1180)."""
+    return {
+        "format": 1, "engine": BASELINE_ENGINE, "evaluator": hr.EVALUATOR,
+        "table": "T", "hand_no": 3, "stacks": [900, 1080], "button": 0, "rules": dict(RULES_JSON),
+        "seed": 51, "deck": shuffled(51),
+        "forced": [step(0, 0, "sb", None, 100, 100, 100), step(0, 1, "bb", None, 200, 200, 300)],
+        "actions": [step(0, 0, "fold", None, 0, 100, 300)],
+        "board": [], "seats": rows((100, 0, 0, 800), (200, 100, 200, 1180)), "rake": 0,
+    }
+
+
+def s_counts(path):
+    db = sqlite3.connect(path)
+    out = tuple(db.execute(f"SELECT COUNT(*) FROM {t} WHERE session_id='S'").fetchone()[0]
+                for t in ("hands", "hand_steps", "hand_seats"))
+    last = db.execute("SELECT last_hand_no FROM sessions WHERE session_id='S'").fetchone()[0]
+    db.close()
+    return (*out, last)
+
+
+def test_hand_three_expectation_is_what_the_engine_plays():
+    hand = Hand([900, 1080], 0, 51, RULES)
+    hand.act(0, "fold")
+    assert record_hand(hand, "T", 3) == hand3()
+
+
+STORED_TEXT_DAMAGE = [
+    # the closing brace of the stored text is gone; every row is intact
+    ("UPDATE hands SET record=substr(record, 1, length(record) - 1) WHERE session_id='S' AND hand_no=2",
+     "correct", "text_unreadable", "hand[2].record"),
+    # the stored text says false where the rows say 0, and that very text is sent again
+    (("""UPDATE hands SET record=replace(record,'"rake":0,','"rake":false,')"""
+     " WHERE session_id='S' AND hand_no=2"), "as_stored", "rows_differ_from_text", "hand[2].rake"),
+]
+
+
+@pytest.mark.parametrize(("sql", "resend", "code", "place"), STORED_TEXT_DAMAGE)
+def test_p1_resend_checks_the_stored_hand_first(path, sql, resend, code, place):
+    stored_two(path)
+    store = HandStore(path)
+    inject(path, sql)
+    before = Path(path).read_bytes()
+    db = sqlite3.connect(path)
+    stored_text = db.execute("SELECT record FROM hands WHERE session_id='S' AND hand_no=2").fetchone()[0]
+    db.close()
+    if resend == "as_stored":
+        assert hr.verify_text(stored_text) == hr.Verdict(False, "bad_type", "rake")
+        first = stored_text
+    else:
+        first = hand2()
+
+    blocked = Result("rejected", "session_blocked", place)
+    assert store.submit("S", first) == blocked  # the first call after the damage is a submit
+    assert store.submit("S", hand3()) == blocked
+    for again in (hand1(), hand2(), hand2(seed=44), stored_text):
+        assert store.submit("S", again) == blocked
+    assert store.audit("S") == Audit(False, 1, code, place)
+    with pytest.raises(ValueError, match=r"^session does not check out at hand\[2\]$"):
+        store.records("S")
+    assert store.submit("OK", hand1()) == DUPLICATE and store.audit("OK") == Audit(True, 1)
+    store.close()
+    assert Path(path).read_bytes() == before and s_counts(path) == (2, 9, 4, 2)
+
+    for _ in range(2):  # reopening still finds the place
+        store = HandStore(path)
+        assert store.audit("S") == Audit(False, 1, code, place)
+        assert store.submit("S", hand3()) == blocked and store.submit("S", first) == blocked
+        store.close()
+    assert Path(path).read_bytes() == before
+    store = HandStore(path)
+    assert store.submit("OK", hand2()) == ACCEPTED and store.audit("OK") == Audit(True, 2)
+    store.close()
+    assert s_counts(path) == (2, 9, 4, 2)
+
+
+def test_p1_resend_of_an_earlier_hand_also_checks_it(path):
+    stored_two(path)
+    store = HandStore(path)
+    inject(path, "DELETE FROM hand_steps WHERE session_id='S' AND hand_no=1 AND kind='actions' AND idx=3")
+    blocked = Result("rejected", "session_blocked", "hand[1].actions[3]")
+    assert store.submit("S", hand1()) == blocked and store.submit("S", hand3()) == blocked
+    store.close()
+    assert s_counts(path) == (2, 8, 4, 2)
+
+
+def test_healthy_store_is_not_blocked_by_resends_or_conflicts(path):
+    stored_two(path)
+    store = HandStore(path)
+    assert store.submit("S", hand2()) == DUPLICATE
+    assert store.submit("S", hand2(seed=44)) == Result("conflict", "hand_conflict", "seed")
+    assert store.submit("S", hand1()) == DUPLICATE
+    assert store.submit("S", hand3()) == ACCEPTED
+    assert store.submit("S", hand3()) == DUPLICATE
+    store.close()
+    store = HandStore(path)
+    assert store.audit("S") == Audit(True, 3) and store.records("S") == [hand1(), hand2(), hand3()]
+    store.close()
+    assert s_counts(path) == (3, 12, 6, 3)

@@ -245,6 +245,8 @@ class HandStore:
         """Store one hand. `record` is a record dict or its JSON text."""
         if type(session_id) is not str or not session_id:
             return Result(REJECTED, "bad_session")
+        if session_id in self._blocked:
+            return Result(REJECTED, "session_blocked", self._blocked[session_id].path)
         if type(record) is str:
             try:
                 record = loads(record)
@@ -252,8 +254,6 @@ class HandStore:
                 return Result(REJECTED, "bad_text")
         if type(record) is not dict:
             return Result(REJECTED, "bad_type")
-        if session_id in self._blocked:
-            return Result(REJECTED, "session_blocked", self._blocked[session_id].path)
         try:
             text = dumps(record)
         except (TypeError, ValueError):
@@ -298,7 +298,11 @@ class HandStore:
                 "SELECT record FROM hands WHERE session_id = ? AND hand_no = ?", (session_id, hand_no)
             ).fetchone()
             if stored:
-                if type(stored[0]) is not str:
+                # the stored hand must itself check out before it can settle
+                # anything; if it does not, the session is blocked instead
+                try:
+                    self._check(session_id, hand_no, bound[0] if bound else None)
+                except _Bad:
                     return Result(REJECTED, "session_blocked")
                 if text == stored[0]:
                     return Result(DUPLICATE, DUPLICATE)
