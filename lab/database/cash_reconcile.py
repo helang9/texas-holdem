@@ -163,6 +163,33 @@ def _registration_types(db, plan: FeedPlan):
     return None
 
 
+def _rake_terms(place, bps, cap):
+    """The ledger's own limits for a registration: 0..10000 basis points, a rate needs a cap."""
+    if not 0 <= bps <= 10000:
+        return "value_mismatch", f"{place}.rake_bps"
+    if cap < 0 or (bps > 0 and cap == 0):
+        return "value_mismatch", f"{place}.rake_cap_cents"
+    return None
+
+
+def _registration_values(db, plan: FeedPlan):
+    """A registration the ledger would never have accepted, whatever its digest says.
+
+    Every override is checked, also beyond the planned hands; kinds were checked before.
+    """
+    for bps, cap in db.execute("SELECT rake_bps, rake_cap_cents FROM tables WHERE table_id = ?",
+                               (plan.table_id,)):
+        if found := _rake_terms("tables", bps, cap):
+            return found
+    for hand_no, bps, cap in sorted(db.execute(
+            "SELECT hand_no, rake_bps, rake_cap_cents FROM table_rake WHERE table_id = ?", (plan.table_id,))):
+        if hand_no < 1:
+            return "value_mismatch", "table_rake.hand_no"
+        if found := _rake_terms(f"table_rake[hand_no={hand_no}]", bps, cap):
+            return found
+    return None
+
+
 def _registration_digest(db, plan: FeedPlan, api):
     """The stored digest must be the one the ledger computes from the stored registration itself."""
     bps, cap, stored = db.execute(
@@ -225,6 +252,42 @@ def _input_error(plan: FeedPlan, funding):
     return None
 
 
+class _OutOfRange(Exception):
+    pass
+
+
+class _Ranged(LedgerTarget):
+    """The fresh ledger, refusing a hand whose equity it could not store as a 64-bit integer.
+
+    Hands arrive here only after the source has been checked, so the amounts are the verified ones.
+    """
+
+    def __init__(self, ledger, api, funding):
+        super().__init__(ledger, api)
+        self._funding = funding
+
+    def submit_hand(self, hand):
+        for row in hand.seats:
+            start, buyin = self._funding[row.seat]
+            if start - buyin + row.stack_after_cents > _INT64:
+                raise _OutOfRange(f"hand[{hand.hand_no}].seats[{row.seat}]")
+        return super().submit_hand(hand)
+
+
+def _source_readable(store) -> bool:
+    """The store's connection is open and not in the middle of the caller's transaction."""
+    db = getattr(store, "_db", None)
+    if type(db) is not sqlite3.Connection:
+        return False
+    try:
+        if db.in_transaction:
+            return False
+        db.execute("SELECT 1").fetchone()
+    except sqlite3.Error:
+        return False
+    return True
+
+
 def _replay(store, ledger, plan, funding, api):
     """Fill the fresh ledger with the expected books; (code, place) if that cannot be done."""
     rules = dict(plan.rules)
@@ -236,7 +299,10 @@ def _replay(store, ledger, plan, funding, api):
         bought = ledger.submit(api.buyin_event(owner, 1, 1, buyin, start - buyin, buyin))
         if (opened.status, bought.status) != ("accepted", "accepted"):
             return "bad_funding", f"funding[{i}]"
-    fed = feed_session(store, LedgerTarget(ledger, api), plan)
+    try:
+        fed = feed_session(store, _Ranged(ledger, api, funding), plan)
+    except _OutOfRange as stop:
+        return "equity_out_of_range", stop.args[0]
     if fed.ok:
         return None
     if (fed.code, fed.path) == ("stack_mismatch", "hand[1]"):
@@ -250,7 +316,8 @@ def _replay(store, ledger, plan, funding, api):
 
 def _examine(expected_db, db, plan, api):
     """(code, place) of the first difference, or the scores."""
-    found = (_registration_types(db, plan) or _check(db, plan) or _registration_digest(db, plan, api)
+    found = (_registration_types(db, plan) or _registration_values(db, plan) or _check(db, plan)
+             or _registration_digest(db, plan, api)
              or _compare(expected_db, db, plan))
     if found:
         return found
@@ -266,9 +333,15 @@ def reconcile(store: HandStore, ledger, plan: FeedPlan, funding, api) -> Reconci
     """`funding` gives (starting bankroll, buy-in) in cents for each seat of the plan, in seat order."""
     if found := _input_error(plan, funding):
         return Reconciliation(False, *found)
+    if not _source_readable(store):  # nothing of the caller's is begun, rolled back or closed
+        return Reconciliation(False, "source_unverifiable", "source")
     expected = api.CashLedger(":memory:")
     try:  # the fresh ledger is closed on every way out; the caller's ledger is left open
-        if found := _replay(store, expected, plan, funding, api):
+        try:
+            found = _replay(store, expected, plan, funding, api)
+        except sqlite3.Error:
+            return Reconciliation(False, "source_unverifiable", "source")
+        if found:
             return Reconciliation(False, *found)
         db = getattr(ledger, "_db", None)
         if type(db) is not sqlite3.Connection:

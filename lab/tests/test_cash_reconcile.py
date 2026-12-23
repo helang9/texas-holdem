@@ -417,3 +417,125 @@ def test_p2_the_fresh_ledger_is_closed_when_the_examined_one_cannot_be_read(full
     assert reconcile(store, ledger, PLAN, FUNDING, cl).ok
     store.close()
     ledger.close()
+
+
+def registered(dst, default, overrides):
+    """Rewrite T's rake registration behind the ledger's back, digest kept in step."""
+    db = sqlite3.connect(dst)
+    db.execute("UPDATE tables SET rake_bps=?, rake_cap_cents=? WHERE table_id='T'", default)
+    db.execute("DELETE FROM table_rake WHERE table_id='T'")
+    db.executemany("INSERT INTO table_rake VALUES ('T', ?, ?, ?)", overrides)
+    digest = cl.spec_hash(cl.TableSpec("T", ((0, "A"), (1, "B")), *default, tuple(overrides)))
+    db.execute("UPDATE tables SET spec_hash=? WHERE table_id='T'", (digest,))
+    db.commit()
+    db.close()
+
+
+ALL_THREE = ((1, 500, 600), (2, 500, 600), (3, 500, 600))
+
+
+@pytest.mark.parametrize(("default", "overrides", "refusal", "place"), [
+    ((500, 600), ((4, 500, 0),), "bad_rake_config", "table_rake[hand_no=4].rake_cap_cents"),
+    ((500, 600), ((0, 0, 0),), "bad_table", "table_rake.hand_no"),
+    ((500, 600), ((-1, 0, 0),), "bad_table", "table_rake.hand_no"),
+    ((500, 600), ((4, 10001, 5),), "bad_rake_config", "table_rake[hand_no=4].rake_bps"),
+    ((500, 600), ((4, -1, 0),), "bad_rake_config", "table_rake[hand_no=4].rake_bps"),
+    ((500, 600), ((4, 0, -1),), "bad_rake_config", "table_rake[hand_no=4].rake_cap_cents"),
+    ((500, 600), ((2, 500, 600), (9, 1, 0)), "bad_rake_config", "table_rake[hand_no=9].rake_cap_cents"),
+    ((500, 0), ALL_THREE, "bad_rake_config", "tables.rake_cap_cents"),
+    ((10001, 600), ALL_THREE, "bad_rake_config", "tables.rake_bps"),
+    ((0, -1), ALL_THREE, "bad_rake_config", "tables.rake_cap_cents"),
+])
+def test_p1_registration_the_ledger_would_refuse_gives_no_scores(full, tmp_path, default, overrides, refusal, place):
+    src, dst = full
+    registered(dst, default, overrides)
+    caught(src, dst, "value_mismatch", place)
+    fresh = cl.CashLedger(str(tmp_path / "fresh.db"))  # the ledger itself, asked to register the same
+    assert fresh.register_table(cl.TableSpec("T", ((0, "A"), (1, "B")), *default, overrides)).code == refusal
+    fresh.close()
+
+
+@pytest.mark.parametrize(("default", "overrides"), [
+    ((0, 0), ALL_THREE),
+    ((500, 600), ((4, 0, 0),)),
+    ((500, 600), ((2, 500, 600), (4, 0, 0), (5, 10000, 1))),
+    ((300, 5), ALL_THREE + ((4, 0, 7),)),
+])
+def test_p1_lawful_registrations_with_the_planned_terms_pass(full, tmp_path, default, overrides):
+    src, dst = full
+    registered(dst, default, overrides)
+    assert examine(src, dst) == Reconciliation(True, "ok", "", SCORES)
+    fresh = cl.CashLedger(str(tmp_path / "fresh.db"))
+    assert fresh.register_table(cl.TableSpec("T", ((0, "A"), (1, "B")), *default, overrides)).code == "accepted"
+    fresh.close()
+
+
+def test_p1_table_registered_at_zero_with_every_hand_overridden_passes_end_to_end(tmp_path):
+    src, dst = str(tmp_path / "source.db"), str(tmp_path / "ledger.db")
+    filled(src, "S", [hand1(), hand2(), hand3()])
+    ledger = opened(dst, cl.TableSpec("T", ((0, "A"), (1, "B")), 0, 0, ALL_THREE))
+    assert feed(src, ledger).sent == 3
+    ledger.close()
+    assert examine(src, dst) == Reconciliation(True, "ok", "", SCORES)
+
+
+def test_p2_equity_beyond_what_can_be_stored(full):
+    src, dst = full
+    top = 2**63 - 1
+    api = CountingApi()
+    store, ledger = HandStore(src), reopened(dst)
+    before = state(ledger)
+    # B wins 180 in the first hand: from top - 179 that is one more than fits
+    found = reconcile(store, ledger, PLAN, (FUNDING[0], (top - 179, 1000)), api)
+    assert found == Reconciliation(False, "equity_out_of_range", "hand[1].seats[1]")
+    assert (len(api.made), len(api.closed)) == (1, 1)
+    # from top - 180 the peak is exactly top: carried through, and the real difference is found
+    found = reconcile(store, ledger, PLAN, (FUNDING[0], (top - 180, 1000)), api)
+    assert found == Reconciliation(False, "value_mismatch", "trajectories[seat=1].start_cents")
+    assert (len(api.made), len(api.closed)) == (2, 2)
+    # seat 0 only loses: its first equity is its largest
+    found = reconcile(store, ledger, PLAN, ((top, 1000), FUNDING[1]), api)
+    assert found == Reconciliation(False, "value_mismatch", "trajectories[seat=0].start_cents")
+    assert state(ledger) == before
+    assert reconcile(store, ledger, PLAN, FUNDING, api).ok
+    store.close()
+    ledger.close()
+
+
+def test_p2_source_that_cannot_be_read(full):
+    src, dst = full
+    api = CountingApi()
+    unreadable = Reconciliation(False, "source_unverifiable", "source")
+    store, ledger = HandStore(src), reopened(dst)
+    store._db.execute("BEGIN")  # the caller is in the middle of something
+    for _ in range(2):
+        assert reconcile(store, ledger, PLAN, FUNDING, api) == unreadable
+        assert store._db.in_transaction  # and still is
+    store._db.execute("ROLLBACK")
+    assert reconcile(store, ledger, PLAN, FUNDING, api) == Reconciliation(True, "ok", "", SCORES)
+    store.close()
+    for _ in range(2):
+        assert reconcile(store, ledger, PLAN, FUNDING, api) == unreadable
+    assert reconcile(object(), ledger, PLAN, FUNDING, api) == unreadable
+    store = HandStore(src)
+    assert reconcile(store, ledger, PLAN, FUNDING, api) == Reconciliation(True, "ok", "", SCORES)
+    assert (len(api.made), len(api.closed)) == (2, 2)  # only the two that got as far as a replay
+    store.close()
+    ledger.close()
+
+
+def test_p2_source_failing_in_the_middle_of_the_replay(full):
+    src, dst = full
+    api = CountingApi()
+    store, ledger = HandStore(src), reopened(dst)
+
+    def failing(session_id):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    store.records = failing
+    assert reconcile(store, ledger, PLAN, FUNDING, api) == Reconciliation(False, "source_unverifiable", "source")
+    assert (len(api.made), len(api.closed)) == (1, 1)
+    del store.records
+    assert reconcile(store, ledger, PLAN, FUNDING, api).ok
+    store.close()
+    ledger.close()
