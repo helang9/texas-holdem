@@ -371,3 +371,80 @@ def test_a_transfer_invented_for_the_busted_seat_is_found(tmp_path):
     damage(dst, "INSERT INTO postings VALUES ('B', 3, 0, 'TABLE', 'BANK', 1)")
     found = leave(src, dst, ONE, ONE_FUNDING)
     assert found == Leave(False, "extra_row", "postings[seat=1,seq=3,line_no=0]", 0, 0)
+
+
+# ------------------------------------------------ the target's file identity
+
+def count_events(dst):
+    """Without opening it as a ledger: a file of another version cannot be reopened as one."""
+    db = sqlite3.connect(dst)
+    try:
+        return tuple(db.execute("SELECT COUNT(*) FROM events WHERE trajectory_id=?", (t,)).fetchone()[0]
+                     for t in ("A", "B"))
+    finally:
+        db.close()
+
+
+def identity(dst):
+    db = sqlite3.connect(dst)
+    try:
+        return db.execute("PRAGMA application_id").fetchone()[0], db.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("pragma", ["user_version=3", "application_id=0"])
+@pytest.mark.parametrize("already", [0, 1, 2])
+def test_p1_target_of_another_identity_is_not_written_to(full, pragma, already):
+    src, dst = full
+    if already == 1:
+        close_a(dst)
+    if already == 2:
+        assert leave(src, dst) == DONE
+    counts = count_events(dst)
+    assert counts == ((5, 5), (6, 5), (6, 6))[already]
+    store, ledger = HandStore(src), reopened(dst)  # opened as a proper ledger, then the mark is changed
+    ledger._db.execute(f"PRAGMA {pragma}")
+    before = Path(dst).read_bytes(), dump(dst), identity(dst)
+    calls = []
+    honest = ledger.submit
+    ledger.submit = lambda event: calls.append(event) or honest(event)
+    for _ in range(2):
+        assert reconcile(store, ledger, PLAN, FUNDING, cl) == Reconciliation(False, "target_unverifiable", "target")
+        assert leave_session(store, ledger, PLAN, FUNDING, cl) == Leave(False, "target_unverifiable", "target")
+    assert calls == []
+    assert (Path(dst).read_bytes(), dump(dst), identity(dst)) == before  # nothing booked, the mark not repaired
+    store.close()
+    ledger.close()
+    with pytest.raises(cl.IncompatibleLedger):
+        cl.CashLedger(dst)
+    assert count_events(dst) == counts
+
+
+@pytest.mark.parametrize("already", [0, 1, 2])
+def test_p1_with_the_right_identity_the_same_states_go_through(full, control, already):
+    src, dst = full
+    if already == 1:
+        close_a(dst)
+    if already == 2:
+        assert leave(src, dst) == DONE
+    assert leave(src, dst) == Leave(True, "ok", "", 2 - already, already, SCORES)
+    assert dump(dst) == control and identity(dst) == (0x44303142, 2)
+
+
+@pytest.mark.parametrize("pragma", ["user_version=3", "application_id=0"])
+def test_p1_identity_lost_while_leaving_fails_the_final_check(full, pragma):
+    src, dst = full
+
+    def prepare(ledger):
+        def spoil(event):
+            if getattr(event, "type", None) == "CLOSE" and event.trajectory_id == "B":
+                ledger._db.execute(f"PRAGMA {pragma}")
+
+        ledger.after_commit = spoil
+
+    found = leave(src, dst, prepare=prepare)
+    assert found == Leave(False, "target_unverifiable", "target", 2, 0) and found.scores == ()
+    assert count_events(dst) == (6, 6)  # both were booked and stay booked
+    with pytest.raises(cl.IncompatibleLedger):
+        cl.CashLedger(dst)

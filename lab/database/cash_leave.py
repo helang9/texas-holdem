@@ -30,6 +30,7 @@ import sqlite3
 from dataclasses import dataclass
 
 from .cash_feed import FeedPlan
+from .cash_ledger_view import APPLICATION_ID, SCHEMA_VERSION
 from .cash_reconcile import (
     SeatScore,
     _compare,
@@ -104,12 +105,20 @@ def _registration(db, plan: FeedPlan):
 
 
 def _read(db, work):
-    """Run `work(db)` inside a transaction that is rolled back; (code, place) if the target cannot be read."""
+    """Run `work(db)` inside a transaction that is rolled back.
+
+    (code, place) if the target cannot be read or is not a cash ledger of the expected schema.
+    """
     try:
         if db.in_transaction:
             return _UNVERIFIABLE
         db.execute("BEGIN")
         try:
+            # the same file identity the feed and the reconciliation insist on, on every read
+            app = db.execute("PRAGMA application_id").fetchone()[0]
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if (app, version) != (APPLICATION_ID, SCHEMA_VERSION):
+                return _UNVERIFIABLE
             return work(db)
         finally:
             db.execute("ROLLBACK")
