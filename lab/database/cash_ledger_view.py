@@ -18,6 +18,8 @@ Schema: application id 0x44303142, version 2 (the ledger accepted in PR #4).
 
 import sqlite3
 
+from .db_identity import identity_is
+
 APPLICATION_ID = 0x44303142
 SCHEMA_VERSION = 2
 _UNVERIFIABLE = ("target_unverifiable", "target")
@@ -51,9 +53,7 @@ class LedgerTarget:
 
 
 def _check(db, plan) -> tuple[str, str] | None:
-    app = db.execute("PRAGMA application_id").fetchone()[0]
-    version = db.execute("PRAGMA user_version").fetchone()[0]
-    if (app, version) != (APPLICATION_ID, SCHEMA_VERSION):
+    if not identity_is(db, APPLICATION_ID, SCHEMA_VERSION):
         return _UNVERIFIABLE
     rules = dict(plan.rules)
 

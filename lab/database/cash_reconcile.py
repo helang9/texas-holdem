@@ -45,7 +45,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from .cash_feed import FeedPlan, _plan_error, feed_session
-from .cash_ledger_view import LedgerTarget, _check
+from .cash_ledger_view import APPLICATION_ID, SCHEMA_VERSION, LedgerTarget, _check
+from .db_identity import identity_is, source_unverifiable
 from .hand_store import HandStore
 
 
@@ -274,20 +275,6 @@ class _Ranged(LedgerTarget):
         return super().submit_hand(hand)
 
 
-def _source_readable(store) -> bool:
-    """The store's connection is open and not in the middle of the caller's transaction."""
-    db = getattr(store, "_db", None)
-    if type(db) is not sqlite3.Connection:
-        return False
-    try:
-        if db.in_transaction:
-            return False
-        db.execute("SELECT 1").fetchone()
-    except sqlite3.Error:
-        return False
-    return True
-
-
 def _replay(store, ledger, plan, funding, api):
     """Fill the fresh ledger with the expected books; (code, place) if that cannot be done."""
     rules = dict(plan.rules)
@@ -316,6 +303,9 @@ def _replay(store, ledger, plan, funding, api):
 
 def _examine(expected_db, db, plan, api):
     """(code, place) of the first difference, or the scores."""
+    # which kind of file this is comes first: version 2's rules say nothing about another version's rows
+    if not identity_is(db, APPLICATION_ID, SCHEMA_VERSION):
+        return "target_unverifiable", "target"
     found = (_registration_types(db, plan) or _registration_values(db, plan) or _check(db, plan)
              or _registration_digest(db, plan, api)
              or _compare(expected_db, db, plan))
@@ -333,7 +323,7 @@ def reconcile(store: HandStore, ledger, plan: FeedPlan, funding, api) -> Reconci
     """`funding` gives (starting bankroll, buy-in) in cents for each seat of the plan, in seat order."""
     if found := _input_error(plan, funding):
         return Reconciliation(False, *found)
-    if not _source_readable(store):  # nothing of the caller's is begun, rolled back or closed
+    if source_unverifiable(store):  # nothing of the caller's is begun, rolled back or closed
         return Reconciliation(False, "source_unverifiable", "source")
     expected = api.CashLedger(":memory:")
     try:  # the fresh ledger is closed on every way out; the caller's ledger is left open

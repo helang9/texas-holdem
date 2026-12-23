@@ -40,8 +40,8 @@ from .cash_reconcile import (
     _registration_values,
     _replay,
     _score,
-    _source_readable,
 )
+from .db_identity import identity_is, source_unverifiable
 from .hand_store import HandStore
 
 _UNVERIFIABLE = ("target_unverifiable", "target")
@@ -115,9 +115,7 @@ def _read(db, work):
         db.execute("BEGIN")
         try:
             # the same file identity the feed and the reconciliation insist on, on every read
-            app = db.execute("PRAGMA application_id").fetchone()[0]
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            if (app, version) != (APPLICATION_ID, SCHEMA_VERSION):
+            if not identity_is(db, APPLICATION_ID, SCHEMA_VERSION):
                 return _UNVERIFIABLE
             return work(db)
         finally:
@@ -134,7 +132,7 @@ def leave_session(store: HandStore, ledger, plan: FeedPlan, funding, api) -> Lea
     """`funding` gives (starting bankroll, buy-in) in cents for each seat of the plan, in seat order."""
     if found := _input_error(plan, funding):
         return Leave(False, *found)
-    if not _source_readable(store):
+    if source_unverifiable(store):
         return Leave(False, "source_unverifiable", "source")
     db = getattr(ledger, "_db", None)
     if type(db) is not sqlite3.Connection:

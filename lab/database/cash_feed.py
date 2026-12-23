@@ -8,6 +8,9 @@ top-up or rebuy is produced here.
 
 Nothing is sent until the whole session has been checked:
 
+0. the source itself: the store's connection must be open, idle, and on a
+   file that still carries the hand store's application id and schema version
+   (`source_unverifiable` otherwise, also when reading it fails);
 1. the plan against the source: session and table, the planned number of
    hands, the rules, the seat-to-trajectory mapping;
 2. the stored hands themselves (`HandStore.audit`), their connection from hand
@@ -39,9 +42,11 @@ ledgers, and this file works with the ledger of another branch. Cards,
 seeds and record text are never passed on, logged or put in a result.
 """
 
+import sqlite3
 from dataclasses import dataclass
 
 from .cash_continuity import check_session
+from .db_identity import source_unverifiable
 from .hand_settlement import compare, settle_record
 from .hand_store import HandStore
 
@@ -115,6 +120,9 @@ def _prepare(store: HandStore, plan: FeedPlan, api):
     seats = [seat for seat, _ in plan.seats]
     owners = [t for _, t in plan.seats]
 
+    # the store looks at its file's marks only when it opens the file; look again before reading
+    if source_unverifiable(store):
+        return FeedResult(False, "source_unverifiable", "source")
     found = check_session(store, plan.session_id)
     if not found.ok:
         return FeedResult(False, found.code, found.path)
@@ -163,7 +171,10 @@ def feed_session(store: HandStore, target, plan: FeedPlan) -> FeedResult:
     check = getattr(target, "check", None)
     if not callable(check) or not hasattr(target, "SeatResult") or not hasattr(target, "TableHand"):
         return FeedResult(False, "target_unverifiable", "target")
-    hands = _prepare(store, plan, target)
+    try:
+        hands = _prepare(store, plan, target)
+    except sqlite3.Error:  # the source failed while being read; what the driver said is not passed on
+        return FeedResult(False, "source_unverifiable", "source")
     if isinstance(hands, FeedResult):
         return hands
     if found := check(plan):

@@ -40,8 +40,9 @@ import sqlite3
 from dataclasses import dataclass
 
 from .cash_feed import FeedPlan, _plan_error
+from .db_identity import source_unverifiable
 from .hand_settlement import compare, settle_record
-from .hand_store import APPLICATION_ID, SCHEMA_VERSION, HandStore
+from .hand_store import HandStore
 
 _INT64 = 2**63 - 1
 
@@ -85,28 +86,11 @@ def _input_error(plan: FeedPlan, funding):
     return None
 
 
-def _source_error(store) -> bool:
-    """True unless the store's connection is open, idle, and on a hand store file of this version."""
-    db = getattr(store, "_db", None)
-    if type(db) is not sqlite3.Connection:
-        return True
-    try:
-        if db.in_transaction:
-            return True
-        app = db.execute("PRAGMA application_id").fetchone()
-        version = db.execute("PRAGMA user_version").fetchone()
-    except sqlite3.Error:
-        return True
-    if app is None or version is None:  # the query was let through but answered with no row
-        return True
-    return (app[0], version[0]) != (APPLICATION_ID, SCHEMA_VERSION)
-
-
 def check_rebuys(store: HandStore, plan: FeedPlan, funding) -> RebuyCheck:
     """`funding` gives (total starting bankroll, full buy-in) for each seat of the plan, in seat order."""
     if found := _input_error(plan, funding):
         return RebuyCheck(False, *found)
-    if _source_error(store):
+    if source_unverifiable(store):
         return RebuyCheck(False, "source_unverifiable", "source")
     try:
         return _check(store, plan, funding)
