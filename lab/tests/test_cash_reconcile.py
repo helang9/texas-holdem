@@ -97,6 +97,7 @@ def damage(dst, statement, *args, rows=1):
 def caught(src, dst, code, place):
     found = examine(src, dst)
     assert found == Reconciliation(False, code, place) and found.scores == ()
+    assert "CANARY" not in repr(found) and "bad" not in found.path
 
 
 def test_three_hands_reconcile(full):
@@ -182,7 +183,34 @@ def test_balances_moved_between_accounts_with_equity_unchanged(full):
     ("INSERT INTO equity_samples VALUES ('A', 1, 2000)", "extra_row", "equity_samples[seat=0,seq=1]"),
     ("INSERT INTO postings VALUES ('B', 2, 1, 'OTHERS', 'TABLE', 1)", "extra_row",
      "postings[seat=1,seq=2,line_no=1]"),
-    ("INSERT INTO balances VALUES ('B', 'EXTRA', 1)", "extra_row", "balances[seat=1,account=EXTRA]"),
+    ("INSERT INTO balances VALUES ('B', 'CANARY_NO_ECHO', 1)", "extra_row", "balances[seat=1].account"),
+    ("INSERT INTO balances VALUES ('B', x'00ff', 1)", "value_mismatch", "balances[seat=1].account"),
+    ("DELETE FROM balances WHERE trajectory_id='A' AND account='TABLE'", "missing_row",
+     "balances[seat=0,account=TABLE]"),
+    ("UPDATE equity_samples SET seq='bad' WHERE trajectory_id='B' AND seq=3", "value_mismatch",
+     "equity_samples[seat=1].seq"),
+    ("UPDATE postings SET line_no='bad' WHERE trajectory_id='B' AND seq=3", "value_mismatch",
+     "postings[seat=1,seq=3].line_no"),
+    ("UPDATE postings SET seq='CANARY_NO_ECHO' WHERE trajectory_id='B' AND seq=3", "value_mismatch",
+     "postings[seat=1].seq"),
+    ("UPDATE hands SET hand_no='bad' WHERE hand_no=2", "value_mismatch", "hands.hand_no"),
+    ("UPDATE hands SET hand_hash=7 WHERE hand_no=2", "value_mismatch", "hands[hand_no=2].hand_hash"),
+    ("UPDATE trajectories SET hands_played='bad' WHERE trajectory_id='B'", "value_mismatch",
+     "trajectories[seat=1].hands_played"),
+    ("UPDATE trajectories SET next_seq='5' || 'x' WHERE trajectory_id='A'", "value_mismatch",
+     "trajectories[seat=0].next_seq"),
+    ("UPDATE equity_samples SET equity_cents='CANARY_NO_ECHO' WHERE trajectory_id='A' AND seq=4", "value_mismatch",
+     "equity_samples[seat=0,seq=4].equity_cents"),
+    ("UPDATE events SET detail_json=x'00' WHERE trajectory_id='A' AND seq=2", "value_mismatch",
+     "events[seat=0,seq=2].detail_json"),
+    ("UPDATE tables SET spec_hash='0'", "value_mismatch", "tables.spec_hash"),
+    ("UPDATE tables SET spec_hash=0", "value_mismatch", "tables.spec_hash"),
+    ("UPDATE tables SET rake_bps='bad'", "value_mismatch", "tables.rake_bps"),
+    ("INSERT INTO table_rake VALUES ('T', 'bad', 500, 600)", "value_mismatch", "table_rake.hand_no"),
+    ("INSERT INTO table_rake VALUES ('T', 2, 500, 600)", "value_mismatch", "tables.spec_hash"),
+    ("INSERT INTO table_rake VALUES ('T', 4, 0, 0)", "value_mismatch", "tables.spec_hash"),
+    ("INSERT INTO table_seats VALUES ('T', 'bad', NULL)", "value_mismatch", "table_seats.seat"),
+    ("UPDATE table_seats SET trajectory_id=x'00' WHERE seat=1", "value_mismatch", "table_seats.trajectory_id"),
     ("UPDATE events SET table_after_cents=1081 WHERE trajectory_id='B' AND seq=3", "value_mismatch",
      "events[seat=1,seq=3].table_after_cents"),
     (("UPDATE events SET detail_json=replace(detail_json, '\"contributed_cents\": 100', '\"contributed_cents\": 101')"
@@ -277,3 +305,115 @@ def test_results_carry_no_cards_or_values(full):
     text = repr(examine(src, dst))
     assert "1901" not in text and "1900" not in text
     assert not any(card in text for card in hand1()["deck"])
+
+
+def test_p1_registration_digest_is_what_a_second_registration_would_meet(full):
+    src, dst = full
+    spec = cl.TableSpec("T", ((0, "A"), (1, "B")), 500, 600)
+    ledger = reopened(dst)
+    assert ledger.register_table(spec).code == "duplicate_ignored"
+    ledger.close()
+    damage(dst, "UPDATE tables SET spec_hash='0'")
+    caught(src, dst, "value_mismatch", "tables.spec_hash")  # examined first: it must not be registered into
+    ledger = reopened(dst)
+    assert ledger.register_table(spec).code == "table_conflict"
+    ledger.close()
+
+
+def test_p1_overrides_that_change_nothing_for_the_planned_hands_pass(tmp_path):
+    src, dst = str(tmp_path / "source.db"), str(tmp_path / "ledger.db")
+    filled(src, "S", [hand1(), hand2(), hand3()])
+    ledger = opened(dst, cl.TableSpec("T", ((0, "A"), (1, "B")), 500, 600, ((2, 500, 600), (4, 0, 0))))
+    assert feed(src, ledger).sent == 3
+    ledger.close()
+    assert examine(src, dst) == Reconciliation(True, "ok", "", SCORES)
+    damage(dst, "UPDATE table_rake SET rake_cap_cents=1 WHERE hand_no=4")  # beyond the plan, but not as registered
+    caught(src, dst, "value_mismatch", "tables.spec_hash")
+
+
+class CountingApi:
+    """The ledger module with its fresh ledgers counted."""
+
+    def __init__(self):
+        self.made, self.closed = [], []
+        outer = self
+
+        class Ledger(cl.CashLedger):
+            def __init__(self, path):
+                super().__init__(path)
+                outer.made.append(path)
+
+            def close(self):
+                outer.closed.append(1)
+                super().close()
+
+        self.CashLedger = Ledger
+
+    def __getattr__(self, name):
+        return getattr(cl, name)
+
+
+def plan_with(**changes):
+    return FeedPlan(**{**PLAN.__dict__, **changes})
+
+
+def rules_with(name, value):
+    return tuple((k, value if k == name else v) for k, v in PLAN.rules)
+
+
+@pytest.mark.parametrize(("plan", "funding", "code", "place", "made"), [
+    (PLAN, FUNDING, "ok", "", 1),
+    (plan_with(rules=PLAN.rules[:4]), FUNDING, "bad_plan", "plan.rules", 0),
+    (plan_with(table_id=chr(0xD800)), FUNDING, "bad_plan", "plan.table_id", 0),
+    (plan_with(seats=((0, "A"), (1, chr(0xD800)))), FUNDING, "bad_plan", "plan.seats[1]", 0),
+    (plan_with(first_hand_seq=1), FUNDING, "bad_plan", "plan.first_hand_seq", 0),
+    (plan_with(planned_hands=2**63), FUNDING, "bad_plan", "plan.planned_hands", 0),
+    (plan_with(first_hand_seq=2**63 - 3), FUNDING, "bad_plan", "plan.first_hand_seq", 0),
+    (plan_with(rules=rules_with("cap", 2**63)), FUNDING, "bad_plan", "plan.rules.cap", 0),
+    (plan_with(rules=rules_with("bb", 0)), FUNDING, "bad_plan", "plan.rules.bb", 0),
+    (PLAN, ((2**63, 1000), (2000, 1000)), "bad_funding", "funding[0]", 0),
+    (PLAN, ((2000, 1000), (2000, True)), "bad_funding", "funding[1]", 0),
+    (PLAN, ((2000, 1000), (2000, 0)), "bad_funding", "funding[1]", 0),
+    (PLAN, [(2000, 1000), (2000, 1000)], "bad_funding", "funding", 0),
+    (PLAN, ((2**63 - 1, 1000), (2000, 1000)), "value_mismatch", "trajectories[seat=0].start_cents", 1),
+    (plan_with(session_id="nobody"), FUNDING, "empty_session", "", 1),
+    (plan_with(table_id="U"), FUNDING, "table_mismatch", "table", 1),
+    (PLAN, ((2000, 1000), (2000, 900)), "bad_funding", "funding[1]", 1),
+])
+def test_p2_inputs_are_checked_first_and_the_fresh_ledger_is_closed_once(full, plan, funding, code, place, made):
+    src, dst = full
+    api = CountingApi()
+    store, ledger = HandStore(src), reopened(dst)
+    before = state(ledger)
+    found = reconcile(store, ledger, plan, funding, api)
+    assert (found.ok, found.code, found.path) == (code == "ok", code, place)
+    assert api.made == [":memory:"] * made and len(api.closed) == made
+    assert state(ledger) == before  # the caller's ledger is still open and as it was
+    store.close()
+    ledger.close()
+
+
+def test_p2_the_fresh_ledger_is_closed_when_the_examined_one_cannot_be_read(full):
+    src, dst = full
+    api = CountingApi()
+    store, ledger = HandStore(src), reopened(dst)
+    ledger.close()
+    assert reconcile(store, ledger, PLAN, FUNDING, api).code == "target_unverifiable"
+    assert (len(api.made), len(api.closed)) == (1, 1)
+
+    class Broken(Exception):
+        pass
+
+    def broken(spec):
+        raise Broken
+
+    api = CountingApi()
+    api.spec_hash = broken
+    ledger = reopened(dst)
+    with pytest.raises(Broken):
+        reconcile(store, ledger, PLAN, FUNDING, api)
+    assert (len(api.made), len(api.closed)) == (1, 1)
+    assert not ledger._db.in_transaction
+    assert reconcile(store, ledger, PLAN, FUNDING, cl).ok
+    store.close()
+    ledger.close()
