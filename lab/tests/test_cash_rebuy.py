@@ -337,3 +337,42 @@ def test_p2_a_stack_off_by_one_is_found_before_the_missing_hand(tmp_path):
     stopped(checked(tmp_path, [BUST, moved], plan(3), funding), "stack_not_carried", "hand[2].stacks[0]", 1)
     stopped(checked(tmp_path, [BUST, FOLD], plan(3), funding, "fine.db"), "session_incomplete", "hand[3]", 2,
             (B_REBUYS,))
+
+
+@pytest.mark.parametrize("hidden", ["application_id", "user_version"])
+@pytest.mark.parametrize("verdict", [sqlite3.SQLITE_IGNORE, sqlite3.SQLITE_DENY])
+def test_p2_identity_that_cannot_be_read_at_all(tmp_path, hidden, verdict):
+    path = two_hands(tmp_path)
+    before = Path(path).read_bytes()
+    store = HandStore(path)
+
+    def hide(action, name, *rest):
+        return verdict if action == sqlite3.SQLITE_PRAGMA and name == hidden else sqlite3.SQLITE_OK
+
+    store._db.set_authorizer(hide)
+    if verdict == sqlite3.SQLITE_IGNORE:  # the query runs and yields no row
+        assert store._db.execute(f"PRAGMA {hidden}").fetchone() is None
+    for _ in range(2):
+        found = check_rebuys(store, plan(2), FUNDING)
+        assert found == UNVERIFIABLE and found.rebuys == () and found.bank_cents is None
+        assert not store._db.in_transaction
+    store._db.set_authorizer(None)
+    assert check_rebuys(store, plan(2), FUNDING) == GOOD  # the same connection goes on
+    store.close()
+    assert Path(path).read_bytes() == before
+    store = HandStore(path)
+    assert check_rebuys(store, plan(2), FUNDING) == GOOD
+    store.close()
+
+
+def test_p2_other_errors_are_not_swallowed(tmp_path):
+    path = two_hands(tmp_path)
+    store = HandStore(path)
+
+    def broken(session_id):
+        raise TypeError("not a database error")
+
+    store.audit = broken
+    with pytest.raises(TypeError):
+        check_rebuys(store, plan(2), FUNDING)
+    store.close()

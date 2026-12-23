@@ -93,11 +93,13 @@ def _source_error(store) -> bool:
     try:
         if db.in_transaction:
             return True
-        app = db.execute("PRAGMA application_id").fetchone()[0]
-        version = db.execute("PRAGMA user_version").fetchone()[0]
+        app = db.execute("PRAGMA application_id").fetchone()
+        version = db.execute("PRAGMA user_version").fetchone()
     except sqlite3.Error:
         return True
-    return (app, version) != (APPLICATION_ID, SCHEMA_VERSION)
+    if app is None or version is None:  # the query was let through but answered with no row
+        return True
+    return (app[0], version[0]) != (APPLICATION_ID, SCHEMA_VERSION)
 
 
 def check_rebuys(store: HandStore, plan: FeedPlan, funding) -> RebuyCheck:
