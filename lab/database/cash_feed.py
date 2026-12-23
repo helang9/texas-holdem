@@ -13,8 +13,12 @@ Nothing is sent until the whole session has been checked:
 2. the stored hands themselves (`HandStore.audit`), their connection from hand
    to hand (`cash_continuity`), and each hand's settlement recomputed without
    the engine (`hand_settlement`);
-3. the plan against the ledger: every trajectory exists with the same planned
-   number of hands.
+3. the plan against the target ledger, through a read-only check handed in by
+   the caller (`cash_ledger_view.check_target` for the ledger of PR #4): the
+   table, the complete seat-to-trajectory roster, every trajectory's planned
+   hands and big blind, and the rake terms in force for each planned hand. A
+   hand sent to the ledger carries no big blind, so a wrong one would not be
+   refused hand by hand; it would silently change every bb/100 figure.
 
 A session with no hands, a damaged store, a break between hands, a settlement
 that does not recompute, or fewer or more hands than planned sends nothing and
@@ -62,19 +66,41 @@ class FeedResult:
     duplicates: int = 0
 
 
-def _prepare(store: HandStore, ledger, plan: FeedPlan, api):
+def _plan_error(plan: FeedPlan) -> str | None:
+    """Place of the first thing wrong with the plan itself. Types are strict: no bool, no float."""
+    for name in ("session_id", "table_id"):
+        value = getattr(plan, name)
+        if type(value) is not str or not value:
+            return "plan." + name
+    if type(plan.planned_hands) is not int or plan.planned_hands < 1:
+        return "plan.planned_hands"
+    if type(plan.first_hand_seq) is not int or plan.first_hand_seq < 0:
+        return "plan.first_hand_seq"
+    if type(plan.rules) is not tuple or len(plan.rules) != len(_RULES):
+        return "plan.rules"
+    for name, pair in zip(_RULES, plan.rules):
+        if type(pair) is not tuple or len(pair) != 2 or pair[0] != name:
+            return "plan.rules"
+        if type(pair[1]) is not int or pair[1] < 0:
+            return "plan.rules." + name
+    if type(plan.seats) is not tuple or len(plan.seats) < 2:
+        return "plan.seats"
+    owners = set()
+    for i, pair in enumerate(plan.seats):
+        if (type(pair) is not tuple or len(pair) != 2 or type(pair[0]) is not int or pair[0] != i
+                or type(pair[1]) is not str or not pair[1] or pair[1] in owners):
+            return f"plan.seats[{i}]"
+        owners.add(pair[1])
+    return None
+
+
+def _prepare(store: HandStore, plan: FeedPlan, api, check_target):
     """Check everything and build every hand for the ledger, or return a refusal."""
-    if (type(plan.planned_hands) is not int or plan.planned_hands < 1
-            or type(plan.first_hand_seq) is not int or plan.first_hand_seq < 0):
-        return FeedResult(False, "bad_plan", "plan")
+    if place := _plan_error(plan):
+        return FeedResult(False, "bad_plan", place)
     rules = dict(plan.rules)
-    if tuple(rules) != _RULES or len(plan.rules) != len(_RULES):
-        return FeedResult(False, "bad_plan", "plan.rules")
     seats = [seat for seat, _ in plan.seats]
     owners = [t for _, t in plan.seats]
-    if (seats != list(range(len(seats))) or len(seats) < 2 or len(set(owners)) != len(owners)
-            or any(type(t) is not str or not t for t in owners)):
-        return FeedResult(False, "bad_plan", "plan.seats")
 
     found = check_session(store, plan.session_id)
     if not found.ok:
@@ -113,19 +139,20 @@ def _prepare(store: HandStore, ledger, plan: FeedPlan, api):
             tuple(enumerate(settlement.expected_after_cents)), rules["rake_bps"], rules["cap"],
         ))
 
-    for seat, owner in plan.seats:
-        try:
-            summary = ledger.summary(owner)
-        except KeyError:
-            return FeedResult(False, "unknown_trajectory", f"plan.seats[{seat}]")
-        if summary.planned_hands != plan.planned_hands:
-            return FeedResult(False, "planned_hands_mismatch", f"plan.seats[{seat}]")
+    if check_target is None:
+        return FeedResult(False, "target_unverifiable", "target")
+    if found := check_target(plan):
+        return FeedResult(False, *found)
     return hands
 
 
-def feed_session(store: HandStore, ledger, plan: FeedPlan, api) -> FeedResult:
-    """`api` supplies the ledger's `TableHand` and `SeatResult` types (its module will do)."""
-    hands = _prepare(store, ledger, plan, api)
+def feed_session(store: HandStore, ledger, plan: FeedPlan, api, check_target) -> FeedResult:
+    """`api` supplies the ledger's `TableHand` and `SeatResult` types (its module will do).
+
+    `check_target(plan)` looks at the target ledger without writing and returns
+    None or (code, place). Without one, nothing is sent.
+    """
+    hands = _prepare(store, plan, api, check_target)
     if isinstance(hands, FeedResult):
         return hands
     sent = duplicates = 0

@@ -16,7 +16,6 @@ Without CASH_LEDGER_FILE those tests are skipped; the checks that need no
 ledger still run against a stand-in.
 """
 
-import copy
 import hashlib
 import importlib.util
 import os
@@ -28,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from database.cash_feed import FeedPlan, FeedResult, feed_session
+from database.cash_ledger_view import check_target
 from database.hand_store import HandStore
 
 from .test_cash_continuity import deal, filled
@@ -102,37 +102,31 @@ class Answer:
     code: str
 
 
-@dataclass(frozen=True)
-class Planned:
-    planned_hands: int
-
-
 class StandIn:
     """Records what it is sent. Not a ledger."""
 
     SeatResult, TableHand = SeatResult, TableHand
 
-    def __init__(self, planned=3, known=("A", "B")):
-        self.hands, self.planned, self.known = [], planned, known
-
-    def summary(self, trajectory_id):
-        if trajectory_id not in self.known:
-            raise KeyError(trajectory_id)
-        return Planned(self.planned)
+    def __init__(self):
+        self.hands = []
 
     def submit_hand(self, hand):
         self.hands.append(hand)
         return Answer("accepted", "accepted")
 
 
-def refused(src, plan, code, place, ledger=None):
+def fits(plan):
+    return None
+
+
+def refused(src, plan, code, place, target=fits):
     """Nothing is sent, the verdict repeats, and the source file is not touched."""
     before = Path(src).read_bytes()
-    ledger = ledger or StandIn()
+    ledger = StandIn()
     for _ in range(2):
         store = HandStore(src)
         for _ in range(2):
-            assert feed_session(store, ledger, plan, StandIn) == FeedResult(False, code, place)
+            assert feed_session(store, ledger, plan, StandIn, target) == FeedResult(False, code, place)
         store.close()
     assert ledger.hands == [] and Path(src).read_bytes() == before
 
@@ -140,7 +134,7 @@ def refused(src, plan, code, place, ledger=None):
 def test_hands_are_built_from_the_record_and_the_independent_expectation(src):
     ledger = StandIn()
     store = HandStore(src)
-    assert feed_session(store, ledger, PLAN, StandIn) == FeedResult(True, "ok", "", 3, 0)
+    assert feed_session(store, ledger, PLAN, StandIn, fits) == FeedResult(True, "ok", "", 3, 0)
     store.close()
     assert ledger.hands == [
         TableHand("T", 1, (SeatResult(0, 1000, 200, 0, 0, 800, "A", 2),
@@ -163,21 +157,44 @@ def test_plan_must_match_the_source(src, tmp_path):
 
     refused(src, plan(session_id="nobody"), "empty_session", "")
     refused(src, plan(table_id="U"), "table_mismatch", "table")
-    refused(src, plan(planned_hands=4), "session_incomplete", "hand[4]", StandIn(4))
-    refused(src, plan(planned_hands=2), "more_hands_than_planned", "hand[3]", StandIn(2))
+    refused(src, plan(planned_hands=4), "session_incomplete", "hand[4]")
+    refused(src, plan(planned_hands=2), "more_hands_than_planned", "hand[3]")
     for i, (name, value) in enumerate((("sb", 50), ("bb", 400), ("ante", 1), ("rake_bps", 0), ("cap", 601))):
         changed = tuple((k, value if k == name else v) for k, v in RULES)
         assert changed[i][0] == name
         refused(src, plan(rules=changed), "rules_mismatch", f"hand[1].rules.{name}")
-    refused(src, plan(seats=((0, "A"), (1, "B"), (2, "C"))), "mapping_mismatch", "hand[1].stacks",
-            StandIn(known=("A", "B", "C")))
-    for bad in (((0, "A"),), ((0, "A"), (1, "A")), ((1, "A"), (0, "B")), ((0, "A"), (2, "B")),
-                ((0, "A"), (1, ""))):
-        refused(src, plan(seats=bad), "bad_plan", "plan.seats")
+    refused(src, plan(seats=((0, "A"), (1, "B"), (2, "C"))), "mapping_mismatch", "hand[1].stacks")
+    for bad, place in ((((0, "A"),), "plan.seats"), (((0, "A"), (1, "A")), "plan.seats[1]"),
+                       (((1, "A"), (0, "B")), "plan.seats[0]"), (((0, "A"), (2, "B")), "plan.seats[1]"),
+                       (((0, "A"), (1, "")), "plan.seats[1]")):
+        refused(src, plan(seats=bad), "bad_plan", place)
     refused(src, plan(rules=RULES[:4]), "bad_plan", "plan.rules")
-    refused(src, plan(planned_hands=0), "bad_plan", "plan")
-    refused(src, PLAN, "unknown_trajectory", "plan.seats[1]", StandIn(known=("A",)))
-    refused(src, PLAN, "planned_hands_mismatch", "plan.seats[0]", StandIn(planned=5))
+    refused(src, plan(planned_hands=0), "bad_plan", "plan.planned_hands")
+    # the target check is asked last and its answer is passed on; without one nothing is sent
+    refused(src, PLAN, "big_blind_mismatch", "plan.seats[1]", lambda p: ("big_blind_mismatch", "plan.seats[1]"))
+    refused(src, PLAN, "target_unverifiable", "target", None)
+
+
+def test_p2_plan_values_must_be_integers(src):
+    def plan(**changes):
+        return FeedPlan(**{**PLAN.__dict__, **changes})
+
+    def rules(name, value):
+        return tuple((k, value if k == name else v) for k, v in RULES)
+
+    for seats, place in ((((False, "A"), (True, "B")), "plan.seats[0]"),
+                         (((0.0, "A"), (1.0, "B")), "plan.seats[0]"),
+                         (((0, "A"), (True, "B")), "plan.seats[1]"),
+                         (((0, "A"), (1.0, "B")), "plan.seats[1]")):
+        refused(src, plan(seats=seats), "bad_plan", place)
+    for name, value in (("ante", False), ("bb", 200.0), ("sb", "100"), ("rake_bps", None),
+                        ("cap", True), ("cap", -1)):
+        refused(src, plan(rules=rules(name, value)), "bad_plan", f"plan.rules.{name}")
+    refused(src, plan(planned_hands=3.0), "bad_plan", "plan.planned_hands")
+    refused(src, plan(planned_hands=True), "bad_plan", "plan.planned_hands")
+    refused(src, plan(first_hand_seq=2.0), "bad_plan", "plan.first_hand_seq")
+    refused(src, plan(table_id=""), "bad_plan", "plan.table_id")
+    refused(src, plan(rules=list(RULES)), "bad_plan", "plan.rules")
 
 
 def test_a_checked_prefix_is_not_the_session(tmp_path):
@@ -210,7 +227,8 @@ def test_a_refusal_stops_the_feed(src):
 
     ledger = Refusing()
     store = HandStore(src)
-    assert feed_session(store, ledger, PLAN, StandIn) == FeedResult(False, "stack_mismatch", "hand[2]", 0, 1)
+    assert feed_session(store, ledger, PLAN, StandIn, fits) == FeedResult(
+        False, "stack_mismatch", "hand[2]", 0, 1)
     store.close()
     assert [h.hand_no for h in ledger.hands] == [1, 2]  # hand 3 was never offered
 
@@ -218,21 +236,40 @@ def test_a_refusal_stops_the_feed(src):
 # ------------------------------------------- with the ledger of PR #4
 
 
-def opened(dst):
+def opened(dst, spec=None, big_blind=200, planned=3, owners=("A", "B")):
     """Table registered, both trajectories opened and bought in: sequence numbers 0 and 1."""
     ledger = cl.CashLedger(dst)
-    assert ledger.register_table(cl.TableSpec("T", ((0, "A"), (1, "B")), 500, 600)).code == "accepted"
-    for t in ("A", "B"):
-        assert ledger.submit(cl.open_event(t, 2000, 3, 200, 1000)).code == "accepted"
+    ledger.path = dst
+    spec = spec or cl.TableSpec("T", ((0, "A"), (1, "B")), 500, 600)
+    assert ledger.register_table(spec).code == "accepted"
+    for t in owners:
+        assert ledger.submit(cl.open_event(t, 2000, planned, big_blind, 1000)).code == "accepted"
         assert ledger.submit(cl.buyin_event(t, 1, 1, 1000, 1000, 1000)).code == "accepted"
     return ledger
+
+
+def reopened(dst):
+    ledger = cl.CashLedger(dst)
+    ledger.path = dst
+    return ledger
+
+
+class Counting:
+    """Passes everything on and counts the calls to the whole-hand entry."""
+
+    def __init__(self, ledger):
+        self.ledger, self.calls, self.path = ledger, 0, ledger.path
+
+    def submit_hand(self, hand):
+        self.calls += 1
+        return self.ledger.submit_hand(hand)
 
 
 def feed(src, ledger, plan=PLAN):
     before = Path(src).read_bytes()
     store = HandStore(src)
     try:
-        return feed_session(store, ledger, plan, cl)
+        return feed_session(store, ledger, plan, cl, lambda p: check_target(ledger.path, p))
     finally:
         store.close()
         assert Path(src).read_bytes() == before  # the source is only read
@@ -271,7 +308,7 @@ def test_three_hands_reach_the_ledger(src, dst):
         (4, 3, "HAND_RESULT", 1000, 1180)]
     reference = state(ledger)
     ledger.close()
-    ledger = cl.CashLedger(dst)
+    ledger = reopened(dst)
     assert state(ledger) == reference
     assert feed(src, ledger) == FeedResult(True, "ok", "", 0, 3)  # sent again: nothing new
     assert state(ledger) == reference
@@ -305,7 +342,7 @@ def test_interrupted_at_the_second_hand(src, dst, tmp_path, where, hands_after):
         feed(src, ledger)
     ledger.close()
 
-    ledger = cl.CashLedger(dst)
+    ledger = reopened(dst)
     assert [ledger.summary(t).hands_played for t in ("A", "B")] == [hands_after, hands_after]
     assert feed(src, ledger) == FeedResult(True, "ok", "", 3 - hands_after, hands_after)  # from hand 1 again
     assert state(ledger) == reference
@@ -338,8 +375,7 @@ def test_mispayment_injected_at_the_ledger_entry_is_caught_by_the_independent_ex
     class Tampering:
         """Changes the last hand on its way in; the expected stacks are left as computed."""
 
-        def __getattr__(self, name):
-            return getattr(ledger, name)
+        path = dst
 
         def submit_hand(self, hand):
             if hand.hand_no == 3:
@@ -354,34 +390,153 @@ def test_mispayment_injected_at_the_ledger_entry_is_caught_by_the_independent_ex
 
     assert feed(src, Tampering()) == FeedResult(False, "seat_mismatch", "hand[3]", 2, 0)
     ledger.close()
-    ledger = cl.CashLedger(dst)
+    ledger = reopened(dst)
     assert facts(ledger, "A") == ("open", True, True, 4, 2, 1000, 900)
     assert facts(ledger, "B") == ("open", True, True, 4, 2, 1000, 1080)
     assert (ledger.summary("A").audit_count, ledger.summary("B").audit_count) == (1, 1)
-    # the honest feed cannot go on over a suspended table
-    again = feed(src, ledger)
-    assert (again.ok, again.sent, again.path) == (False, 0, "hand[3]")
-    assert facts(ledger, "A")[3:5] == (4, 2)
+    # the honest feed does not go on over a suspended table, and does not even try
+    before = state(ledger)
+    counting = Counting(ledger)
+    assert feed(src, counting) == FeedResult(False, "target_not_open", "plan.seats[0]")
+    assert counting.calls == 0 and state(ledger) == before
+    ledger.close()
+
+
+def untouched(src, dst, code, place, plan=PLAN):
+    """The target does not fit: no hand is offered, now or after reopening, and nothing changes."""
+    for _ in range(2):
+        ledger = reopened(dst)
+        before = state(ledger) if plan is PLAN else None
+        counting = Counting(ledger)
+        for _ in range(2):
+            assert feed(src, counting, plan) == FeedResult(False, code, place)
+        assert counting.calls == 0
+        if before:
+            assert state(ledger) == before
+            for t in ("A", "B"):
+                assert facts(ledger, t) == ("open", False, False, 2, 0, 1000, 1000)
+                assert ledger.summary(t).audit_count == 0 and ledger.audit(t) == []
+        ledger.close()
+
+
+@needs_ledger
+@pytest.mark.parametrize("big_blind", [100, 400])
+def test_p1_big_blind_at_the_target_must_be_the_sessions(src, dst, big_blind):
+    opened(dst, big_blind=big_blind).close()
+    untouched(src, dst, "big_blind_mismatch", "plan.seats[0]")
+
+
+@needs_ledger
+def test_p1_big_blind_of_one_seat_only(src, dst, tmp_path):
+    # the ledger itself refuses mixed blinds at one table, so plant it behind its back
+    opened(dst).close()
+    db = sqlite3.connect(dst)
+    db.execute("UPDATE trajectories SET big_blind_cents = 100 WHERE trajectory_id = 'B'")
+    db.commit()
+    db.close()
+    for _ in range(2):
+        ledger = reopened(dst)
+        counting = Counting(ledger)
+        assert feed(src, counting) == FeedResult(False, "big_blind_mismatch", "plan.seats[1]")
+        assert counting.calls == 0 and [ledger.summary(t).hands_played for t in ("A", "B")] == [0, 0]
+        ledger.close()
+
+
+@needs_ledger
+def test_p1_rake_terms_of_every_planned_hand(src, tmp_path):
+    cases = [
+        (cl.TableSpec("T", ((0, "A"), (1, "B")), 500, 600, ((3, 500, 601),)), "hand[3]"),
+        (cl.TableSpec("T", ((0, "A"), (1, "B")), 500, 600, ((2, 0, 0),)), "hand[2]"),
+        (cl.TableSpec("T", ((0, "A"), (1, "B"))), "hand[1]"),
+        (cl.TableSpec("T", ((0, "A"), (1, "B")), 400, 600, ((1, 500, 600),)), "hand[2]"),
+    ]
+    for i, (spec, place) in enumerate(cases):
+        dst = str(tmp_path / f"rake{i}.db")
+        opened(dst, spec).close()
+        untouched(src, dst, "rake_config_mismatch", place)
+    # an override that says the same as the plan, or lies beyond the planned hands, is fine
+    dst = str(tmp_path / "same.db")
+    ledger = opened(dst, cl.TableSpec("T", ((0, "A"), (1, "B")), 500, 600, ((2, 500, 600), (4, 0, 0))))
+    assert feed(src, ledger) == FeedResult(True, "ok", "", 3, 0)
+    finished(ledger)
     ledger.close()
 
 
 @needs_ledger
-def test_ledger_set_up_differently_refuses_the_first_hand(src, tmp_path):
-    cases = []
-    ledger = cl.CashLedger(str(tmp_path / "norake.db"))  # table registered without rake
-    ledger.register_table(cl.TableSpec("T", ((0, "A"), (1, "B"))))
-    cases.append((ledger, "rake_config_mismatch"))
-    ledger = cl.CashLedger(str(tmp_path / "swapped.db"))  # seats the other way round
-    ledger.register_table(cl.TableSpec("T", ((0, "B"), (1, "A")), 500, 600))
-    cases.append((ledger, "seat_mapping_mismatch"))
-    for ledger, code in cases:
-        for t in ("A", "B"):
-            ledger.submit(cl.open_event(t, 2000, 3, 200, 1000))
-            ledger.submit(cl.buyin_event(t, 1, 1, 1000, 1000, 1000))
-        assert feed(src, ledger) == FeedResult(False, code, "hand[1]", 0, 0)
-        assert [ledger.summary(t).hands_played for t in ("A", "B")] == [0, 0]
+def test_p1_roster_must_be_the_plans_seat_for_seat(src, tmp_path):
+    cases = [
+        (cl.TableSpec("T", ((0, "B"), (1, "A")), 500, 600), ("A", "B"), "seat_mapping_mismatch", "plan.seats[0]"),
+        (cl.TableSpec("T", ((0, "A"), (1, "C")), 500, 600), ("A", "B", "C"), "seat_mapping_mismatch",
+         "plan.seats[1]"),
+        (cl.TableSpec("T", ((0, "A"), (1, "B"), (2, None)), 500, 600), ("A", "B"), "seat_mapping_mismatch",
+         "plan.seats[2]"),
+        (cl.TableSpec("T", ((0, "A"), (1, None)), 500, 600), ("A", "B"), "seat_mapping_mismatch",
+         "plan.seats[1]"),
+        (cl.TableSpec("U", ((0, "A"), (1, "B")), 500, 600), ("A", "B"), "unknown_table", "table"),
+    ]
+    for i, (spec, owners, code, place) in enumerate(cases):
+        dst = str(tmp_path / f"roster{i}.db")
+        opened(dst, spec, owners=owners).close()
+        untouched(src, dst, code, place)
+
+
+@needs_ledger
+def test_p1_trajectories_planned_hands_and_state(src, tmp_path):
+    dst = str(tmp_path / "planned.db")
+    opened(dst, planned=5).close()
+    for _ in range(2):
+        ledger = reopened(dst)
+        counting = Counting(ledger)
+        assert feed(src, counting) == FeedResult(False, "planned_hands_mismatch", "plan.seats[0]")
+        assert counting.calls == 0
         ledger.close()
-    ledger = cl.CashLedger(str(tmp_path / "none.db"))
-    assert feed(src, ledger) == FeedResult(False, "unknown_trajectory", "plan.seats[0]")
+    dst = str(tmp_path / "unopened.db")
+    ledger = cl.CashLedger(dst)
+    ledger.path = dst
+    ledger.register_table(cl.TableSpec("T", ((0, "A"), (1, "B")), 500, 600))
+    counting = Counting(ledger)
+    assert feed(src, counting) == FeedResult(False, "unknown_trajectory", "plan.seats[0]")
+    assert counting.calls == 0
     ledger.close()
-    assert copy.deepcopy(PLAN) == PLAN
+
+
+@needs_ledger
+def test_p1_a_file_that_is_not_the_ledger_cannot_be_verified(src, tmp_path):
+    ledger = opened(str(tmp_path / "real.db"))
+    for name, make in (("missing.db", None), ("other.db", "CREATE TABLE t (x)"), ("source", src)):
+        path = src if name == "source" else str(tmp_path / name)
+        if make and name != "source":
+            db = sqlite3.connect(path)
+            db.execute(make)
+            db.commit()
+            db.close()
+        counting = Counting(ledger)
+        counting.path = path
+        assert feed(src, counting) == FeedResult(False, "target_unverifiable", "target")
+        assert counting.calls == 0
+    assert not (tmp_path / "missing.db").exists()  # looking did not create it
+    ledger.close()
+
+
+@needs_ledger
+def test_p1_correct_prefix_can_still_be_continued(src, dst, tmp_path):
+    two = str(tmp_path / "two.db")
+    filled(two, "S", [hand1(), hand2()])
+    ledger = opened(dst)
+    # two of three planned hands are not a session ...
+    assert feed(two, ledger) == FeedResult(False, "session_incomplete", "hand[3]")
+    # ... but a ledger that already holds a correct prefix takes the rest
+    class FirstTwo(Counting):
+        def submit_hand(self, hand):
+            if hand.hand_no == 3:
+                raise Crash
+            return super().submit_hand(hand)
+
+    with pytest.raises(Crash):
+        feed(src, FirstTwo(ledger))
+    assert [ledger.summary(t).hands_played for t in ("A", "B")] == [2, 2]
+    ledger.close()
+    ledger = reopened(dst)
+    assert feed(src, ledger) == FeedResult(True, "ok", "", 1, 2)
+    finished(ledger)
+    ledger.close()
