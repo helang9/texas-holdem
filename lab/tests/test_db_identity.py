@@ -249,3 +249,67 @@ def test_healthy_databases_go_through_feed_reconciliation_and_leave(fixture_dir,
     assert equity == 3980 and 4000 - equity == 20  # the rake so far
     assert case.idle()
     case.close()
+
+
+# ----------------------------- first review: identity before any business row
+
+
+def traced(case):
+    """Statements the entry runs on the target connection."""
+    seen = []
+    case.ledger._db.set_trace_callback(seen.append)
+    try:
+        return case.run(), seen
+    finally:
+        case.ledger._db.set_trace_callback(None)
+
+
+def only_identity_was_asked(seen):
+    assert seen and all(line in ("BEGIN", "ROLLBACK") or line.startswith("PRAGMA") for line in seen), seen
+    # (a refused pragma never runs, so it may not show; what matters is that no row was read)
+
+
+@pytest.mark.parametrize("pragma", ["user_version=3", "application_id=0"])
+def test_p2_identity_is_settled_before_the_registration_is_judged(case, pragma):
+    case.ledger._db.execute("UPDATE tables SET rake_bps=10001 WHERE table_id='T'")
+    case.ledger._db.execute(f"PRAGMA {pragma}")
+    before = case.state()
+    for _ in range(2):
+        found, seen = traced(case)
+        assert found == (False, *TARGET, ())
+        only_identity_was_asked(seen)
+        assert case.idle()
+    assert case.writes == [] and case.state() == before
+    # with the marks back, and only then, the rate is what is wrong
+    case.ledger._db.execute("PRAGMA user_version=2")
+    case.ledger._db.execute("PRAGMA application_id=0x44303142")
+    found = case.run()
+    if case.entry == "feed":  # the feed compares the rate with the plan and has its own word for it
+        assert found == (False, "rake_config_mismatch", "hand[1]", ())
+    else:
+        assert found == (False, "value_mismatch", "tables.rake_bps", ())
+    assert case.writes == []
+    case.ledger._db.execute("UPDATE tables SET rake_bps=500 WHERE table_id='T'")
+    succeeds(case)
+
+
+@pytest.mark.parametrize("mark", ["application_id", "user_version"])
+@pytest.mark.parametrize("verdict", [sqlite3.SQLITE_IGNORE, sqlite3.SQLITE_DENY])
+def test_p2_identity_is_settled_before_a_column_that_cannot_be_read(case, mark, verdict):
+    def authorizer(action, first, second, *rest):
+        if action == sqlite3.SQLITE_PRAGMA and first == mark:
+            return verdict
+        if action == sqlite3.SQLITE_READ and (first, second) == ("tables", "spec_hash"):
+            return sqlite3.SQLITE_IGNORE
+        return sqlite3.SQLITE_OK
+
+    case.ledger._db.set_authorizer(authorizer)
+    before = case.state()
+    for _ in range(2):
+        found, seen = traced(case)
+        assert found == (False, *TARGET, ())
+        only_identity_was_asked(seen)
+        assert case.idle()
+    assert case.writes == [] and case.state() == before
+    case.ledger._db.set_authorizer(None)
+    succeeds(case)

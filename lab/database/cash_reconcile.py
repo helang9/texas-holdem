@@ -45,8 +45,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from .cash_feed import FeedPlan, _plan_error, feed_session
-from .cash_ledger_view import LedgerTarget, _check
-from .db_identity import source_unverifiable
+from .cash_ledger_view import APPLICATION_ID, SCHEMA_VERSION, LedgerTarget, _check
+from .db_identity import identity_is, source_unverifiable
 from .hand_store import HandStore
 
 
@@ -303,6 +303,9 @@ def _replay(store, ledger, plan, funding, api):
 
 def _examine(expected_db, db, plan, api):
     """(code, place) of the first difference, or the scores."""
+    # which kind of file this is comes first: version 2's rules say nothing about another version's rows
+    if not identity_is(db, APPLICATION_ID, SCHEMA_VERSION):
+        return "target_unverifiable", "target"
     found = (_registration_types(db, plan) or _registration_values(db, plan) or _check(db, plan)
              or _registration_digest(db, plan, api)
              or _compare(expected_db, db, plan))
