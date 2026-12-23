@@ -1,0 +1,229 @@
+"""D02-02H: a seat that busts buys in again in full, checked across hands against its money away from the table.
+
+Cases from Issue #1, comment 8002578088. Synthetic sessions in virtual cents,
+blinds 100/200, no ante, 500 basis points capped at 600. The hands are dealt
+by the engine; balances away from the table and equity are worked out by hand
+in the comments. The cash ledger is not needed.
+"""
+
+from pathlib import Path
+
+import pytest
+
+from database.cash_continuity import check_session
+from database.cash_feed import FeedPlan
+from database.cash_rebuy import Rebuy, RebuyCheck, check_rebuys
+from database.hand_record import record_hand
+from database.hand_store import HandStore
+from engine.game_engine import Hand, Rules
+
+from .test_cash_continuity import filled
+from .test_hand_record import RULES
+
+PLAN_RULES = (("sb", 100), ("bb", 200), ("ante", 0), ("rake_bps", 500), ("cap", 600))
+
+
+def plan(hands, seats=2, **changes):
+    owners = tuple((i, "ABCDEF"[i]) for i in range(seats))
+    return FeedPlan(**{**FeedPlan("S", "T", hands, PLAN_RULES, owners, 2).__dict__, **changes})
+
+
+def dealt(stacks, button, seed, moves, hand_no, rules=RULES):
+    hand = Hand(list(stacks), button, seed, rules)
+    for move in moves:
+        hand.act(*move)
+    return record_hand(hand, "T", hand_no)
+
+
+def after(record):
+    return tuple(row["stack_after"] for row in record["seats"])
+
+
+# heads-up: seat 0 calls all-in on the button, takes 380 of the 400; 20 rake
+BUST = dealt((200, 200), 0, 42, [(0, "call")], 1)
+# seat 1 folds its small blind on the button
+FOLD = dealt((380, 200), 1, 43, [(1, "fold")], 2)
+# seat 1 calls all-in again and loses again
+BUST_AGAIN = dealt((380, 200), 1, 44, [(1, "call")], 2)
+THIRD = dealt((560, 200), 0, 49, [(0, "fold")], 3)
+# three seats, main pot and side pot
+THREE = dealt((203, 209, 209), 0, 42, [(0, "raise_to", 203), (1, "raise_to", 209), (2, "call")], 1)
+THREE_NEXT = dealt((579, 209, 11), 1, 43, [(1, "fold")], 2)
+
+
+def test_the_hands_are_the_ones_the_task_describes():
+    assert (after(BUST), BUST["rake"]) == ((380, 0), 20)
+    assert (after(FOLD), FOLD["rake"]) == ((480, 100), 0)
+    assert (after(BUST_AGAIN), BUST_AGAIN["rake"]) == ((560, 0), 20)
+    assert (after(THIRD), THIRD["rake"]) == ((460, 300), 0)
+    assert (after(THREE), THREE["rake"]) == ((579, 0, 11), 31)
+    assert (after(THREE_NEXT), THREE_NEXT["rake"]) == ((568, 209, 21), 1)
+
+
+def checked(tmp_path, records, plan_, funding, name="s.db"):
+    """Twice on one store, twice more after reopening; the file is left as it was."""
+    path = str(tmp_path / name)
+    if not Path(path).exists():
+        filled(path, "S", records)
+    before = Path(path).read_bytes()
+    answers = []
+    for _ in range(2):
+        store = HandStore(path)
+        for _ in range(2):
+            answers.append(check_rebuys(store, plan_, funding))
+        store.close()
+    assert Path(path).read_bytes() == before
+    assert all(a == answers[0] for a in answers)
+    text = repr(answers[0])
+    assert not any(card in text for card in records[0]["deck"]) and "seed" not in text
+    return answers[0]
+
+
+def stopped(found, code, path, hands, rebuys=()):
+    assert found == RebuyCheck(False, code, path, hands, tuple(rebuys))
+    assert found.bank_cents is None and found.net_cents is None and found.rake_cents is None
+
+
+B_REBUYS = Rebuy(2, 1, 200, 200, 0)
+
+
+def test_one_rebuy(tmp_path):
+    # B: 400 = 200 at the table + 200 away. Busts in hand 1, buys in for hand 2: away 200 -> 0.
+    # After hand 2: A 0 + 480 = 480 (+280), B 0 + 100 = 100 (-300). 480 + 100 + 20 rake = 600.
+    found = checked(tmp_path, [BUST, FOLD], plan(2), ((200, 200), (400, 200)))
+    assert found == RebuyCheck(True, "ok", "", 2, (B_REBUYS,), (0, 0), (480, 100), (280, -300), 20, 600)
+    store = HandStore(str(tmp_path / "s.db"))  # the plain continuity check stops at the bust, as it should
+    assert check_session(store, "S").code == "segment_boundary"
+    store.close()
+
+
+def test_one_cent_short_stops_before_the_second_hand(tmp_path):
+    stopped(checked(tmp_path, [BUST, FOLD], plan(2), ((200, 200), (399, 200))),
+            "rebuy_unaffordable", "hand[2].stacks[1]", 1)
+
+
+def test_second_hand_starting_with_other_stacks_is_located_by_seat(tmp_path):
+    funding = ((200, 200), (400, 200))
+    for stacks, code, place in (((381, 199), "stack_not_carried", "hand[2].stacks[0]"),
+                                ((380, 199), "rebuy_not_full", "hand[2].stacks[1]"),
+                                ((380, 201), "rebuy_not_full", "hand[2].stacks[1]"),
+                                ((379, 200), "stack_not_carried", "hand[2].stacks[0]")):
+        second = dealt(stacks, 1, 43, [(1, "fold")], 2)  # a lawful hand in itself
+        name = f"{stacks[0]}-{stacks[1]}.db"
+        stopped(checked(tmp_path, [BUST, second], plan(2), funding, name), code, place, 1)
+        store = HandStore(str(tmp_path / name))
+        assert store.audit("S").ok  # the store has nothing against it
+        store.close()
+
+
+def test_busted_in_the_last_hand_buys_nothing(tmp_path):
+    # two hands planned: B buys once, busts again in hand 2, and that is the end
+    found = checked(tmp_path, [BUST, BUST_AGAIN], plan(2), ((200, 200), (600, 200)))
+    assert found == RebuyCheck(True, "ok", "", 2, (Rebuy(2, 1, 200, 400, 200),), (0, 200), (560, 0),
+                               (360, -400), 40, 800)
+    # even with nothing left away from the table
+    found = checked(tmp_path, [BUST, BUST_AGAIN], plan(2), ((200, 200), (400, 200)), "broke.db")
+    assert found == RebuyCheck(True, "ok", "", 2, (B_REBUYS,), (0, 0), (560, 0), (360, -400), 40, 600)
+
+
+def test_two_rebuys_in_a_row(tmp_path):
+    # B: 600 = 200 + 400 away; away 400 -> 200 -> 0. A 460 (+260), B 300 (-300), rake 40: 760 + 40 = 800.
+    found = checked(tmp_path, [BUST, BUST_AGAIN, THIRD], plan(3), ((200, 200), (600, 200)))
+    assert found == RebuyCheck(True, "ok", "", 3, (Rebuy(2, 1, 200, 400, 200), Rebuy(3, 1, 200, 200, 0)),
+                               (0, 0), (460, 300), (260, -300), 40, 800)
+
+
+def test_only_the_second_rebuy_is_short(tmp_path):
+    # 599: away 399 -> 199; the first balance may not be used a second time
+    stopped(checked(tmp_path, [BUST, BUST_AGAIN, THIRD], plan(3), ((200, 200), (599, 200))),
+            "rebuy_unaffordable", "hand[3].stacks[1]", 2, (Rebuy(2, 1, 200, 399, 199),))
+
+
+def test_three_seats_only_the_busted_one_rebuys(tmp_path):
+    # each 1000. Seat 1 busts, buys 209: away 791 -> 582. Seat 2 carries its 11.
+    # equity: 797 + 568, 582 + 209, 791 + 21 = 1365 + 791 + 812 = 2968; rake 32; 3000.
+    found = checked(tmp_path, [THREE, THREE_NEXT], plan(2, 3), ((1000, 203), (1000, 209), (1000, 209)))
+    assert found == RebuyCheck(True, "ok", "", 2, (Rebuy(2, 1, 209, 791, 582),), (797, 582, 791),
+                               (568, 209, 21), (365, -209, -188), 32, 3000)
+    assert sum(found.net_cents) + found.rake_cents == 0
+
+
+def test_a_seat_with_chips_may_not_top_up(tmp_path):
+    second = dealt((579, 209, 209), 1, 43, [(1, "fold"), (2, "fold")], 2)
+    stopped(checked(tmp_path, [THREE, second], plan(2, 3), ((1000, 203), (1000, 209), (1000, 209))),
+            "stack_not_carried", "hand[2].stacks[2]", 1)
+
+
+def test_missing_hands_are_not_filled_in(tmp_path):
+    funding = ((200, 200), (600, 200))
+    stopped(checked(tmp_path, [BUST, BUST_AGAIN], plan(3), funding), "session_incomplete", "hand[3]", 0)
+    stopped(checked(tmp_path, [BUST, BUST_AGAIN, THIRD], plan(2), funding, "long.db"),
+            "more_hands_than_planned", "hand[3]", 0)
+    found = checked(tmp_path, [BUST], plan(1), funding, "one.db")
+    assert found == RebuyCheck(True, "ok", "", 1, (), (0, 400), (380, 0), (180, -200), 20, 800)
+
+
+def test_plan_first_buyin_rules_and_button(tmp_path):
+    funding = ((200, 200), (400, 200))
+    stopped(checked(tmp_path, [BUST, FOLD], plan(2), ((300, 201), (400, 200))),
+            "first_buyin_mismatch", "hand[1].stacks[0]", 0)
+    stopped(checked(tmp_path, [BUST, FOLD], plan(2), ((200, 200), (400, 199))),
+            "first_buyin_mismatch", "hand[1].stacks[1]", 0)
+    for i, (name, value) in enumerate((("sb", 50), ("bb", 400), ("ante", 1), ("rake_bps", 0), ("cap", 601))):
+        rules = tuple((k, value if k == name else v) for k, v in PLAN_RULES)
+        assert rules[i][0] == name
+        stopped(checked(tmp_path, [BUST, FOLD], plan(2, rules=rules), funding),
+                "rules_mismatch", f"hand[1].rules.{name}", 0)
+    other = Rules(100, 200, 0, 500, 599)
+    stopped(checked(tmp_path, [BUST, dealt((380, 200), 1, 43, [(1, "fold")], 2, other)], plan(2), funding,
+                    "rules.db"), "rules_mismatch", "hand[2].rules.cap", 1)
+    same_button = dealt((380, 200), 0, 43, [(0, "fold")], 2)
+    stopped(checked(tmp_path, [BUST, same_button], plan(2), funding, "button.db"),
+            "button_not_rotated", "hand[2].button", 1)
+    stopped(checked(tmp_path, [BUST, FOLD], plan(2, 3), funding + ((400, 200),)),
+            "mapping_mismatch", "hand[1].stacks", 0)
+    stopped(checked(tmp_path, [BUST, FOLD], plan(2, table_id="U"), funding), "table_mismatch", "table", 0)
+    stopped(checked(tmp_path, [BUST, FOLD], plan(2, session_id="nobody"), funding), "empty_session", "", 0)
+
+
+@pytest.mark.parametrize(("funding", "place"), [
+    (((200, 200),), "funding"),
+    ([(200, 200), (400, 200)], "funding"),
+    (((200, 200), (400, True)), "funding[1]"),
+    (((200, 200), (400.0, 200)), "funding[1]"),
+    (((200, 200), (100, 200)), "funding[1]"),
+    (((200, 0), (400, 200)), "funding[0]"),
+    (((2**63, 200), (400, 200)), "funding[0]"),
+    (((200, 200), [400, 200]), "funding[1]"),
+])
+def test_bad_funding(tmp_path, funding, place):
+    stopped(checked(tmp_path, [BUST, FOLD], plan(2), funding), "bad_funding", place, 0)
+
+
+def test_bad_plan(tmp_path):
+    funding = ((200, 200), (400, 200))
+    stopped(checked(tmp_path, [BUST, FOLD], plan(2, session_id=chr(0xD800)), funding),
+            "bad_plan", "plan.session_id", 0)
+    stopped(checked(tmp_path, [BUST, FOLD], plan(2, rules=PLAN_RULES[:4]), funding), "bad_plan", "plan.rules", 0)
+    stopped(checked(tmp_path, [BUST, FOLD], plan(True), funding), "bad_plan", "plan.planned_hands", 0)
+
+
+def test_damaged_store_and_wrong_settlement_stop_the_check(tmp_path):
+    import sqlite3
+
+    funding = ((200, 200), (400, 200))
+    path = str(tmp_path / "s.db")
+    filled(path, "S", [BUST, FOLD])
+    db = sqlite3.connect(path)
+    db.execute("DELETE FROM hand_steps WHERE session_id='S' AND hand_no=2 AND kind='actions' AND idx=0")
+    db.commit()
+    db.close()
+    stopped(checked(tmp_path, [BUST, FOLD], plan(2), funding), "rows_differ_from_text", "hand[2].actions[0]", 0)
+
+
+def test_rebuy_leaves_the_seats_equity_alone(tmp_path):
+    found = checked(tmp_path, [BUST, BUST_AGAIN, THIRD], plan(3), ((200, 200), (600, 200)))
+    for rebuy in found.rebuys:
+        assert rebuy.bank_before_cents - rebuy.bank_after_cents == rebuy.amount_cents == 200
+    # B's equity after hand 1 is 400 away + 0 at the table; at the start of hand 2 it is 200 + 200
+    assert found.rebuys[0].bank_before_cents + 0 == found.rebuys[0].bank_after_cents + 200
