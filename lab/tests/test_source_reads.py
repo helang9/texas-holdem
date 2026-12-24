@@ -591,3 +591,178 @@ def test_p2_a_resend_decided_on_reads_that_were_not_made_decides_nothing(tmp_pat
     assert store.submit("S", FOLD).code == "duplicate_ignored"
     store.close()
     assert Path(path).read_bytes() == before
+
+
+# --------------------------------------- second review: one submit, one file, read and written
+
+HAND = {"hands": 1, "hand_cards": 52, "hand_steps": 3, "hand_seats": 2}
+
+
+def one_hand(tmp_path):
+    path = str(tmp_path / "source.db")
+    filled(path, "S", [BUST])
+    return path
+
+
+def stored(path, hand_no=2):
+    """(last hand number, rows of that hand per table) as a fresh connection finds them in the file."""
+    db = sqlite3.connect(path)
+    try:
+        last = db.execute("SELECT last_hand_no FROM main.sessions WHERE session_id = 'S'").fetchone()[0]
+        return last, {table: db.execute(
+            f"SELECT COUNT(*) FROM main.{table} WHERE session_id = 'S' AND hand_no = ?", (hand_no,)
+        ).fetchone()[0] for table in HAND}
+    finally:
+        db.close()
+
+
+def test_p1_a_normal_submit_is_whole_in_the_file(tmp_path):
+    path = one_hand(tmp_path)
+    store = HandStore(path)
+    assert store.submit("S", FOLD).status == "accepted"
+    store.close()
+    assert stored(path) == (2, HAND)
+    again = HandStore(path)
+    assert again.audit("S") == Audit(True, 2)
+    assert again.submit("S", FOLD).code == "duplicate_ignored"
+    again.close()
+
+
+@pytest.mark.parametrize("table", sorted(_COLUMNS))
+@pytest.mark.parametrize("filled_copy", [False, True])
+def test_p1_a_temporary_table_of_the_same_name_takes_no_part_in_a_submit(tmp_path, table, filled_copy):
+    path = one_hand(tmp_path)
+    store = HandStore(path)
+    store._db.execute(
+        f"CREATE TEMP TABLE {table} AS SELECT * FROM main.{table} WHERE {1 if filled_copy else 0}")
+    kept = store._db.execute(f"SELECT * FROM temp.{table}").fetchall()
+    assert store.submit("S", FOLD).status == "accepted"
+    assert store._db.execute(f"SELECT * FROM temp.{table}").fetchall() == kept
+    assert store.audit("S") == Audit(True, 2) and store._blocked == {}
+    store.close()
+    assert stored(path) == (2, HAND)
+    again = HandStore(path)
+    assert again.audit("S") == Audit(True, 2)
+    assert again.submit("S", FOLD).code == "duplicate_ignored"
+    again.close()
+
+
+def once_after_update(table, name):
+    """Blank the one read of table.name that directly follows the update of sessions.last_hand_no."""
+    armed = [False]
+
+    def authorizer(action, first, second, *rest):
+        if action == sqlite3.SQLITE_UPDATE and (first, second) == ("sessions", "last_hand_no"):
+            armed[0] = True
+        elif action == sqlite3.SQLITE_READ and armed[0] and (first, second) == (table, name):
+            armed[0] = False
+            return IGNORE
+        return sqlite3.SQLITE_OK
+
+    return authorizer
+
+
+def test_p1_an_update_whose_condition_was_not_read_is_not_an_accepted_hand(tmp_path):
+    path = one_hand(tmp_path)
+    store = HandStore(path)
+    store._db.set_authorizer(once_after_update("sessions", "session_id"))
+    found = store.submit("S", FOLD)
+    assert (found.status, found.code, found.path) == ("rejected", "source_unverifiable", "source")
+    assert not store._db.in_transaction and store._blocked == {}
+    store._db.set_authorizer(None)
+    assert stored(path) == (1, dict.fromkeys(HAND, 0))  # only the first hand is in the file
+    assert store.audit("S") == Audit(True, 1)
+    assert store.submit("S", FOLD).status == "accepted"  # and the second goes in once reads are made
+    store.close()
+    assert stored(path) == (2, HAND)
+
+
+def submit_references(path, record):
+    store = HandStore(path)
+    total = references(store, lambda: store.submit("S", record))
+    store.close()
+    return total
+
+
+def test_p1_no_single_column_reference_blanked_during_a_submit_leaves_half_a_hand(tmp_path):
+    path = one_hand(tmp_path)
+    before = Path(path).read_bytes()
+    total = submit_references(path, FOLD)
+    assert total > 20
+    for n in range(1, total + 1):
+        Path(path).write_bytes(before)
+        store = HandStore(path)
+        authorizer, _ = reads(n)
+        store._db.set_authorizer(authorizer)
+        found = store.submit("S", FOLD)
+        assert not store._db.in_transaction
+        store._db.set_authorizer(None)
+        blocked = dict(store._blocked)
+        store.close()
+        if found.status == "accepted":
+            assert stored(path) == (2, HAND), n
+        else:
+            assert (found.code, found.path) == ("source_unverifiable", "source"), (n, found)
+            assert blocked == {} and Path(path).read_bytes() == before, n
+        again = HandStore(path)  # whatever was answered, a fresh connection finds a sound session
+        assert again.audit("S").ok and again.submit("S", FOLD).status in ("accepted", "duplicate_ignored"), n
+        again.close()
+
+
+@pytest.mark.parametrize("record", ["FOLD", "BUST", "CHANGED"])
+def test_p2_no_single_column_reference_blanked_during_a_resend_invents_a_new_key(tmp_path, record):
+    path = source(tmp_path)
+    before = Path(path).read_bytes()
+    sent = {"FOLD": FOLD, "BUST": BUST, "CHANGED": {**FOLD, "seed": FOLD["seed"] + 1}}[record]
+    store = HandStore(path)
+    good = store.submit("S", sent)
+    assert good.status == ("conflict" if record == "CHANGED" else "duplicate_ignored")
+    total = references(store, lambda: store.submit("S", sent))
+    assert total > 10
+    for n in range(1, total + 1):
+        authorizer, _ = reads(n)
+        store._db.set_authorizer(authorizer)
+        found = store.submit("S", sent)
+        assert (found.status, found.code, found.path) == ("rejected", "source_unverifiable", "source"), n
+        assert not store._db.in_transaction
+        store._db.set_authorizer(None)
+        assert store._blocked == {}
+    assert store.submit("S", sent) == good
+    store.close()
+    assert Path(path).read_bytes() == before
+
+
+@pytest.mark.parametrize("name", ["session_id", "hand_no"])
+@pytest.mark.parametrize("record", ["FOLD", "BUST"])
+def test_p2_a_resend_with_a_key_column_blanked_everywhere_stays_unverifiable(tmp_path, name, record):
+    path = source(tmp_path)
+    before = Path(path).read_bytes()
+    store = HandStore(path)
+
+    def authorizer(action, first, second, *rest):
+        return IGNORE if action == sqlite3.SQLITE_READ and second == name else sqlite3.SQLITE_OK
+
+    store._db.set_authorizer(authorizer)
+    for _ in range(2):
+        found = store.submit("S", {"FOLD": FOLD, "BUST": BUST}[record])
+        assert (found.status, found.code, found.path) == ("rejected", "source_unverifiable", "source")
+        assert not store._db.in_transaction
+    assert store._blocked == {}
+    store._db.set_authorizer(None)
+    assert store.submit("S", FOLD).code == "duplicate_ignored"
+    store.close()
+    assert Path(path).read_bytes() == before
+
+
+def test_the_walk_looks_at_each_stored_row_once(tmp_path):
+    """Rows are grouped by hand as they are read, so a longer session costs in proportion."""
+    path = source(tmp_path)
+    store = HandStore(path)
+    rows = store._session("S")
+    assert all(sorted(rows[table]) == [1, 2] for table in HAND)
+    assert [len(rows[table][2]) for table in HAND] == list(HAND.values())
+    store._db.execute("PRAGMA foreign_keys = OFF")
+    store._db.execute("INSERT INTO main.hand_cards VALUES ('S', 'x', 'deck', 0, 'As')")
+    assert store._session("S")["hand_cards"][None] == [("deck", 0, "As")]
+    assert store.audit("S") == Audit(False, 2, "uncommitted_rows", "hand[3]")  # out-of-range rows still found
+    store.close()
