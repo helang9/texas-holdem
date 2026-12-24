@@ -24,6 +24,7 @@ Results and errors carry a code and a place, never a value.
 Single table per session, single writer.
 """
 
+import itertools
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -40,6 +41,17 @@ REJECTED = "rejected"
 CONFLICT = "conflict"
 
 _TABLES = ("sessions", "hands", "hand_cards", "hand_steps", "hand_seats")
+# every column of every table, in the order the schema declares them; the session comes first
+_COLUMNS = {
+    "sessions": ("session_id", "table_id", "last_hand_no"),
+    "hands": ("session_id", "hand_no", "format", "engine", "evaluator", "button", "sb", "bb", "ante",
+              "rake_bps", "cap", "seed", "rake", "record"),
+    "hand_cards": ("session_id", "hand_no", "pile", "idx", "card"),
+    "hand_steps": ("session_id", "hand_no", "kind", "idx", "street", "seat", "action", "target", "amount",
+                   "street_total", "pot"),
+    "hand_seats": ("session_id", "hand_no", "seat", "stack_before", "contributed", "refunded", "won",
+                   "stack_after"),
+}
 _RULES = ("sb", "bb", "ante", "rake_bps", "cap")
 _SEAT = ("contributed", "refunded", "won", "stack_after")
 
@@ -140,6 +152,21 @@ class Audit:
     path: str = ""
 
 
+def _is_number(value) -> bool:
+    return type(value) in (int, float)
+
+
+def _storage_order(value):
+    """The order the database itself sorts stored values in: nothing, numbers, text, the rest."""
+    if value is None:
+        return (0, 0)
+    if _is_number(value):
+        return (1, value)
+    if type(value) is str:
+        return (2, value)
+    return (3, 0)
+
+
 def _text(value) -> str | None:
     try:
         return dumps(value)
@@ -184,6 +211,17 @@ def _out_of_range(record: dict) -> str:
     return ""
 
 
+class SourceUnanswered(sqlite3.Error):
+    """A read of the store came back without having been run, or outside a transaction that held.
+
+    It says nothing about the session: neither that it is sound nor that it is damaged. It is a
+    database error, so that whoever already answers for a failing read answers for this one too.
+    """
+
+
+_CALL = itertools.count(1)
+
+
 class _Bad(Exception):
     def __init__(self, code, path=""):
         super().__init__(code)
@@ -204,7 +242,7 @@ class HandStore:
             names = set()
             for table in _TABLES:
                 names.update(n for (n,) in self._db.execute(
-                    f"SELECT DISTINCT session_id FROM {table} WHERE typeof(session_id) = 'text'"
+                    f"SELECT DISTINCT session_id FROM main.{table} WHERE typeof(session_id) = 'text'"
                 ) if type(n) is str)
             for session_id in sorted(names):
                 self.audit(session_id)
@@ -263,54 +301,78 @@ class HandStore:
             return Result(REJECTED, "out_of_range", "hand_no")
 
         db = self._db
-        db.execute("BEGIN IMMEDIATE")
+        if db.in_transaction:
+            # the caller's transaction, or one of this store's that could not be ended: it is not
+            # taken over, committed or rolled back here, and nothing is read or written inside it
+            return Result(REJECTED, "source_unverifiable", "transaction")
+        db.execute(f"BEGIN IMMEDIATE /* {next(_CALL)} */")
+        if not db.in_transaction:  # it did not begin: nothing may be read or written without it
+            return Result(REJECTED, "source_unverifiable", "source")
         try:
             result = self._submit(session_id, record, text, hand_no)
             if result.status == ACCEPTED:
                 self._hook("before_commit")
-            db.execute("COMMIT")
+            db.execute(f"COMMIT /* {next(_CALL)} */")
+            if db.in_transaction:  # not committed: the hand is not stored, whatever was written
+                raise SourceUnanswered
+        except SourceUnanswered:  # a read or a write was not made: nothing is decided or stored
+            return Result(REJECTED, "source_unverifiable", "source" if self._undone() else "transaction")
         except BaseException:
-            db.execute("ROLLBACK")
+            self._undone()
             raise
         if result.status == ACCEPTED:
             self._hook("after_commit")
         elif result.code == "session_blocked" and session_id not in self._blocked:
             self.audit(session_id)  # the quick check saw damage: find and keep the place
+            if session_id not in self._blocked:
+                # the full check does not confirm it: the two did not read the same thing, so
+                # nothing is known, the session is not blocked and nothing is stored
+                return Result(REJECTED, "source_unverifiable", "source")
             result = Result(REJECTED, "session_blocked", self._blocked[session_id].path)
         return result
+
+    def _undone(self) -> bool:
+        """Roll this store's transaction back; False if it is still open afterwards.
+
+        In that case the written rows are still on the connection, uncommitted. That is reported as
+        `source_unverifiable / transaction`, and every later submit, audit and read on the connection
+        is refused the same way until whoever holds the connection has rolled it back.
+        """
+        self._db.execute(f"ROLLBACK /* {next(_CALL)} */")
+        return not self._db.in_transaction
 
     def _submit(self, session_id, record, text, hand_no) -> Result:
         db = self._db
         # 0. the committed last number must agree with the hand rows that exist
-        bound = db.execute(
-            "SELECT table_id, last_hand_no FROM sessions WHERE session_id = ?", (session_id,)
-        ).fetchone()
+        # Both tables are read whole, every column under its own name, and the session's rows are
+        # picked out here: that a key is absent is never concluded from a condition inside a statement.
+        sessions = self._table("sessions", session_id)
+        bound = sessions[0] if sessions else None
         last = bound[1] if bound else 0
-        total, in_range = db.execute(
-            "SELECT COUNT(*), COALESCE(SUM(typeof(hand_no) = 'integer' AND hand_no BETWEEN 1 AND ?), 0)"
-            " FROM hands WHERE session_id = ?", (last if type(last) is int else 0, session_id),
-        ).fetchone()
+        numbers = self._hand_numbers(session_id)
+        total = len(numbers)
+        in_range = sum(1 for n in numbers if type(n) is int and type(last) is int and 1 <= n <= last)
         if type(last) is not int or total != last or in_range != last:
             return Result(REJECTED, "session_blocked")
         # 1. a stored key is answered from what is stored
-        if type(hand_no) is int:
-            stored = db.execute(
-                "SELECT record FROM hands WHERE session_id = ? AND hand_no = ?", (session_id, hand_no)
-            ).fetchone()
-            if stored:
-                # the stored hand must itself check out before it can settle
-                # anything; if it does not, the session is blocked instead
-                try:
-                    self._check(session_id, hand_no, bound[0] if bound else None)
-                except _Bad:
-                    return Result(REJECTED, "session_blocked")
-                if text == stored[0]:
-                    return Result(DUPLICATE, DUPLICATE)
-                try:
-                    path = _first_difference(record, loads(stored[0]))
-                except ValueError:
-                    path = ""
-                return Result(CONFLICT, "hand_conflict", path)
+        if type(hand_no) is int and hand_no in numbers:
+            # the stored hand must itself check out before it can settle
+            # anything; if it does not, the session is blocked instead
+            rows = self._session(session_id)
+            stored = [row[-1] for row in rows["hands"].get(hand_no, [])]
+            if not stored:  # the two reads of the same table do not agree
+                raise SourceUnanswered
+            try:
+                self._check(rows, hand_no, bound[0] if bound else None)
+            except _Bad:
+                return Result(REJECTED, "session_blocked")
+            if text == stored[0]:
+                return Result(DUPLICATE, DUPLICATE)
+            try:
+                path = _first_difference(record, loads(stored[0]))
+            except ValueError:
+                path = ""
+            return Result(CONFLICT, "hand_conflict", path)
         # 2. a new hand must replay
         verdict = verify(record)
         if not verdict.ok:
@@ -323,71 +385,149 @@ class HandStore:
             return Result(REJECTED, "hand_number_gap", "hand_no")
         if place := _out_of_range(record):
             return Result(REJECTED, "out_of_range", place)
-        # 3. one transaction for the whole hand, with the new last number
+        # 3. one transaction for the whole hand, with the new last number; every write names the
+        #    file itself, as the reads do
+        def write(sql, rows):
+            # One statement per row, and each must change exactly one row of the file. A statement
+            # the connection left unrun changes none; it is not an error of the driver's to pass on.
+            for row in rows:
+                before = db.total_changes
+                try:
+                    db.execute(f"{sql} /* {next(_CALL)} */", row)
+                except sqlite3.IntegrityError:
+                    # the reads above found the key free and the session sound; a write that then
+                    # collides contradicts them, so one of the two did not see the file
+                    raise SourceUnanswered from None
+                if db.total_changes - before != 1:
+                    raise SourceUnanswered
+
         if bound:
-            db.execute("UPDATE sessions SET last_hand_no = ? WHERE session_id = ?", (hand_no, session_id))
+            write("UPDATE main.sessions SET last_hand_no = ? WHERE session_id = ?", [(hand_no, session_id)])
         else:
-            db.execute("INSERT INTO sessions VALUES (?, ?, ?)", (session_id, record["table"], hand_no))
+            write("INSERT INTO main.sessions VALUES (?, ?, ?)", [(session_id, record["table"], hand_no)])
         key = (session_id, hand_no)
-        db.execute(
-            "INSERT INTO hands VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (*key, record["format"], record["engine"], record["evaluator"], record["button"],
-             *(record["rules"][k] for k in _RULES), str(record["seed"]), record["rake"], text),
+        write(
+            "INSERT INTO main.hands VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(*key, record["format"], record["engine"], record["evaluator"], record["button"],
+              *(record["rules"][k] for k in _RULES), str(record["seed"]), record["rake"], text)],
         )
         for pile in ("deck", "board"):
-            db.executemany(
-                "INSERT INTO hand_cards VALUES (?, ?, ?, ?, ?)",
-                [(*key, pile, i, card) for i, card in enumerate(record[pile])],
-            )
+            write("INSERT INTO main.hand_cards VALUES (?, ?, ?, ?, ?)",
+                  [(*key, pile, i, card) for i, card in enumerate(record[pile])])
         for kind in ("forced", "actions"):
             for i, step in enumerate(record[kind]):
-                db.execute(
-                    "INSERT INTO hand_steps VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (*key, kind, i, *(step[k] for k in _STEP_FIELDS)),
-                )
+                write("INSERT INTO main.hand_steps VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                      [(*key, kind, i, *(step[k] for k in _STEP_FIELDS))])
                 if kind == "actions" and i == 0:
                     self._hook("partial")
-        db.executemany(
-            "INSERT INTO hand_seats VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [(*key, row["seat"], stack, *(row[k] for k in _SEAT))
-             for row, stack in zip(record["seats"], record["stacks"])],
-        )
+        write("INSERT INTO main.hand_seats VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+              [(*key, row["seat"], stack, *(row[k] for k in _SEAT))
+               for row, stack in zip(record["seats"], record["stacks"])])
+        # 4. the hand is accepted only if the file now holds it: read back, it must be this text again
+        #    under the new last number. Otherwise the caller rolls the whole hand back.
+        if self._written(session_id, hand_no) != ((record["table"], hand_no), text):
+            raise SourceUnanswered
         return Result(ACCEPTED, ACCEPTED)
 
     # ------------------------------------------------------------------- read
 
-    def _ordered(self, sql, args, name):
+    def _answered(self, sql, args, names):
+        """A read of the file's own tables that is known to have been made, column by column.
+
+        Every read names `main`, so a temporary table of the same name on the connection does not
+        stand in for the file's. A statement the connection left unrun has no column description.
+        A column it was told to blank out is no longer a column: selected as `h.name`, it comes
+        back under that spelling instead of the bare name. Either way nothing was read, and that
+        is said, not passed off as an empty or a null value. The text is new each time, because the
+        driver keeps compiled statements by text and one compiled under such an order can outlast it.
+        """
+        cursor = self._db.execute(f"{sql} /* {next(_CALL)} */", args)
+        if cursor.description is None or tuple(d[0] for d in cursor.description) != tuple(names):
+            raise SourceUnanswered
+        return cursor
+
+    def _table(self, table, session_id):
+        """The session's rows of one table, without the session column.
+
+        The whole table is read and the session picked out here: a condition inside the statement
+        would be one more place where a blanked column could silently change which rows come back.
+        """
+        names = _COLUMNS[table]
+        cursor = self._answered(
+            f"SELECT {', '.join('h.' + name for name in names)} FROM main.{table} AS h", (), names)
+        return [row[1:] for row in cursor if type(row[0]) is str and row[0] == session_id]
+
+    def _hand_numbers(self, session_id) -> list:
+        """The hand numbers stored for the session, whatever they look like."""
+        cursor = self._answered("SELECT h.session_id, h.hand_no FROM main.hands AS h", (), ("session_id", "hand_no"))
+        return [n for owner, n in cursor if type(owner) is str and owner == session_id]
+
+    def _session(self, session_id) -> dict:
+        """Everything stored for the session: the session row, then each table's rows by hand number.
+
+        Rows whose hand number is not a number are kept under `None`; they belong to no hand.
+        """
+        found = {"sessions": self._table("sessions", session_id)}
+        for table in _TABLES[1:]:
+            by_hand = {}
+            for row in self._table(table, session_id):
+                by_hand.setdefault(row[0] if _is_number(row[0]) else None, []).append(row[1:])
+            found[table] = by_hand
+        return found
+
+    def _written(self, session_id, hand_no):
+        """What the file holds for one hand just written: (session row, record text), or None.
+
+        These reads are narrowed inside the statement. A blanked column in such a condition can only
+        make rows go missing, and anything missing here means the hand is not accepted.
+        """
+        rows = {}
+        for table in _TABLES:
+            names = _COLUMNS[table]
+            narrowed = "h.session_id = ?" + ("" if table == "sessions" else " AND h.hand_no = ?")
+            cursor = self._answered(
+                f"SELECT {', '.join('h.' + name for name in names)} FROM main.{table} AS h WHERE {narrowed}",
+                (session_id,) if table == "sessions" else (session_id, hand_no), names)
+            found = [row[1:] for row in cursor]
+            rows[table] = found if table == "sessions" else {hand_no: [row[1:] for row in found]}
+        if len(rows["sessions"]) != 1 or len(rows["hands"][hand_no]) != 1:
+            return None
+        table_id = rows["sessions"][0][0]
+        try:
+            record = self._check(rows, hand_no, table_id)
+        except _Bad:
+            return None
+        return rows["sessions"][0], _text(record)
+
+    @staticmethod
+    def _ordered(rows, name):
         """Rows whose first column is an index that must run 0, 1, 2, ... without gaps."""
         out = []
-        for i, row in enumerate(self._db.execute(sql, args)):
+        for i, row in enumerate(sorted(rows, key=lambda row: _storage_order(row[0]))):
             if type(row[0]) is not int or row[0] != i:
                 raise _Bad("row_index_gap", f"{name}[{i}]")
             out.append(row[1:])
         return out
 
-    def _from_rows(self, session_id, hand_no, table_id):
+    def _from_rows(self, rows, hand_no, table_id):
         """Rebuild a record from its rows alone, and return it with the stored text."""
-        db = self._db
-        key = (session_id, hand_no)
-        head = db.execute(
-            "SELECT format, engine, evaluator, button, sb, bb, ante, rake_bps, cap, seed, rake, record"
-            " FROM hands WHERE session_id = ? AND hand_no = ?", key,
-        ).fetchone()
-        if head is None:
+        def of_hand(table):
+            return rows[table].get(hand_no, [])
+
+        heads = of_hand("hands")
+        if not heads:
             raise _Bad("missing_hand")
+        head = heads[0]
+        cards, moves = of_hand("hand_cards"), of_hand("hand_steps")
         piles = {}
         for pile in ("deck", "board"):
             piles[pile] = [c for (c,) in self._ordered(
-                "SELECT idx, card FROM hand_cards WHERE session_id = ? AND hand_no = ? AND pile = ?"
-                " ORDER BY idx", (*key, pile), pile)]
+                [row[1:] for row in cards if type(row[0]) is str and row[0] == pile], pile)]
         steps = {}
         for kind in ("forced", "actions"):
             steps[kind] = [dict(zip(_STEP_FIELDS, row)) for row in self._ordered(
-                "SELECT idx, street, seat, action, target, amount, street_total, pot FROM hand_steps"
-                " WHERE session_id = ? AND hand_no = ? AND kind = ? ORDER BY idx", (*key, kind), kind)]
-        seats = self._ordered(
-            "SELECT seat, seat, stack_before, contributed, refunded, won, stack_after FROM hand_seats"
-            " WHERE session_id = ? AND hand_no = ? ORDER BY seat", key, "seats")
+                [row[1:] for row in moves if type(row[0]) is str and row[0] == kind], kind)]
+        seats = self._ordered([(row[0], *row) for row in of_hand("hand_seats")], "seats")
         record = {
             "format": head[0], "engine": head[1], "evaluator": head[2],
             "table": table_id, "hand_no": hand_no,
@@ -400,8 +540,8 @@ class HandStore:
         }
         return record, head[11]
 
-    def _check(self, session_id, hand_no, table_id) -> dict:
-        record, text = self._from_rows(session_id, hand_no, table_id)
+    def _check(self, rows, hand_no, table_id) -> dict:
+        record, text = self._from_rows(rows, hand_no, table_id)
         if type(text) is not str:
             raise _Bad("text_unreadable", "record")
         try:
@@ -419,69 +559,80 @@ class HandStore:
 
     def _walk(self, session_id):
         """Yield (hand_no, record or None, code, path) in order; stops at the first bad hand."""
-        db = self._db
-        bound = db.execute(
-            "SELECT table_id, last_hand_no FROM sessions WHERE session_id = ?", (session_id,)
-        ).fetchone()
-        if bound is None:
-            rows = sum(
-                db.execute(f"SELECT COUNT(*) FROM {t} WHERE session_id = ?", (session_id,)).fetchone()[0]
-                for t in _TABLES[1:])
-            if rows:
+        rows = self._session(session_id)
+        if not rows["sessions"]:
+            if any(rows[table] for table in _TABLES[1:]):
                 yield 1, None, "session_missing", ""
             return
-        table_id, last = bound
+        table_id, last = rows["sessions"][0]
         if type(table_id) is not str or not table_id or type(last) is not int or not 1 <= last <= _INT64:
             yield 1, None, "session_row_invalid", ""
             return
         for hand_no in range(1, last + 1):
             try:
-                yield hand_no, self._check(session_id, hand_no, table_id), "ok", ""
+                yield hand_no, self._check(rows, hand_no, table_id), "ok", ""
             except _Bad as bad:
                 yield hand_no, None, bad.code, bad.path
                 return
         # nothing may exist beyond the committed hands, whatever its number looks like
         for table in _TABLES[1:]:
-            stray = db.execute(
-                f"SELECT COUNT(*) FROM {table} WHERE session_id = ?"
-                " AND NOT (typeof(hand_no) = 'integer' AND hand_no BETWEEN 1 AND ?)", (session_id, last),
-            ).fetchone()[0]
-            if stray:
+            if any(type(n) is not int or not 1 <= n <= last for n in rows[table]):
                 yield last + 1, None, "uncommitted_rows", ""
                 return
 
     def _read(self, session_id):
-        db = self._db
-        db.execute("BEGIN")
-        try:
-            return list(self._walk(session_id))
-        finally:
-            db.execute("ROLLBACK")
+        """The walk inside one read transaction that really began and really ended.
 
-    def audit(self, session_id: str) -> Audit:
-        """Replay the session from the stored rows, in order. Read only."""
+        A connection already inside a transaction is the caller's: it is not read and not ended.
+        """
+        db = self._db
+        if db.in_transaction:
+            raise SourceUnanswered
+        db.execute(f"BEGIN /* {next(_CALL)} */")
+        if not db.in_transaction:
+            raise SourceUnanswered
+        try:
+            found = list(self._walk(session_id))
+        finally:
+            db.execute(f"ROLLBACK /* {next(_CALL)} */")
+        if db.in_transaction:  # it stays open, with nothing written in it, until the caller rolls back
+            raise SourceUnanswered
+        return found
+
+    def _audited(self, session_id):
+        """The verdict and the walk it was reached on: one read for both."""
         good = 0
-        for hand_no, _, code, path in self._read(session_id):
+        walked = self._read(session_id)
+        for hand_no, _, code, path in walked:
             if code != "ok":
                 place = f"hand[{hand_no}]" + ("." + path if path else "")
                 found = Audit(False, good, code, place)
                 self._blocked[session_id] = found  # a failed check stops all further writes
-                return found
+                return found, walked
             good += 1
-        return self._blocked.get(session_id) or Audit(True, good)
+        return self._blocked.get(session_id) or Audit(True, good), walked
+
+    def audit(self, session_id: str) -> Audit:
+        """Replay the session from the stored rows, in order. Read only."""
+        try:
+            return self._audited(session_id)[0]
+        except SourceUnanswered:
+            # not a finding about the session: it is not blocked for this, and a block it has stays
+            return Audit(False, 0, "source_unverifiable", "source")
 
     def count(self, session_id: str) -> int:
-        return self._db.execute(
-            "SELECT COUNT(*) FROM hands WHERE session_id = ?", (session_id,)).fetchone()[0]
+        return len(self._table("hands", session_id))
 
     def table_of(self, session_id: str):
-        row = self._db.execute(
-            "SELECT table_id FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
-        return row[0] if row else None
+        rows = self._table("sessions", session_id)
+        return rows[0][0] if rows else None
 
     def records(self, session_id: str) -> list[dict]:
-        """Offline audit read: the checked records, in order. Contains hidden cards and seeds."""
-        found = self.audit(session_id)
+        """Offline audit read: the checked records, in order. Contains hidden cards and seeds.
+
+        The records are those of the very read that was checked, never of a second one.
+        """
+        found, walked = self._audited(session_id)
         if not found.ok:
             raise ValueError(f"session does not check out at {found.path.split('.')[0]}")
-        return [record for _, record, _, _ in self._read(session_id)]
+        return [record for _, record, _, _ in walked]
