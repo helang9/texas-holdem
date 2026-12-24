@@ -8,10 +8,16 @@ ledger, which must be kept for this session alone, and says whether its ten
 tables are exactly what the first k steps leave behind.
 
 The target is read through its own connection in one read-only transaction:
-application id and schema version first, business rows after. A target that
+application id and schema version first, business rows after, from the file
+itself (`main`) whatever temporary tables the connection has. The transaction
+must really have begun before anything is read and really have ended before
+an answer is given, and every query must really have been run. A target that
 is closed, inside the caller's transaction, marked as something else, or that
 fails while being read is `target_unverifiable`; the caller's transaction is
-left alone. Nothing is ever submitted to the target, repaired or closed.
+left alone. Nothing is ever submitted to the target, repaired or closed, and
+the connection's authorizer is not touched. If the connection will not let
+the read transaction be rolled back, that empty transaction stays open until
+the caller rolls back; the answer is then `target_unverifiable`.
 
 k is proposed from the target's row counts and then tested: the first k steps
 are replayed on a fresh ledger in memory, and every row of the ten tables is
@@ -30,6 +36,7 @@ What is judged is the state of the tables, not the order in which they were
 written.
 """
 
+import itertools
 import sqlite3
 from dataclasses import dataclass
 
@@ -72,12 +79,35 @@ _TABLES = (
 )
 
 
+_CALL = itertools.count(1)
+
+
+def _fresh(sql: str) -> str:
+    """The statement under a text not used before.
+
+    The driver keeps compiled statements by their text, and one compiled while the connection was
+    told to leave it unrun can stay unrun after that has ended. A text of its own is compiled now.
+    """
+    return f"{sql} /* {next(_CALL)} */"
+
+
+class _Unanswered(Exception):
+    """A query came back without being run: no rows from it mean nothing."""
+
+
 def _tables(db):
-    """Every row of the ten tables as stored, in the order the table keeps them."""
-    return {
-        table: db.execute(f"SELECT {', '.join(keys + values)} FROM {table} ORDER BY rowid").fetchall()
-        for table, keys, values in _TABLES
-    }
+    """Every row of the ten tables of the file itself, as stored, in the order the table keeps them.
+
+    `main.` keeps a temporary table of the same name on the connection from standing in for the file's.
+    A query that was not run has no column description; an empty table still has one.
+    """
+    out = {}
+    for table, keys, values in _TABLES:
+        cursor = db.execute(_fresh(f"SELECT {', '.join(keys + values)} FROM main.{table} ORDER BY rowid"))
+        if cursor.description is None or tuple(d[0] for d in cursor.description) != keys + values:
+            raise _Unanswered
+        out[table] = cursor.fetchall()
+    return out
 
 
 def _kinds(values):
@@ -125,13 +155,20 @@ def _read_target(ledger):
     try:
         if db.in_transaction:  # the caller's; left exactly as it is
             return None
-        db.execute("BEGIN")
+        db.execute(_fresh("BEGIN"))
+        if not db.in_transaction:  # the command came back but nothing began: no reading outside a transaction
+            return None
         try:
-            if not identity_is(db, APPLICATION_ID, SCHEMA_VERSION):
-                return None
-            return _tables(db)
+            found = _tables(db) if identity_is(db, APPLICATION_ID, SCHEMA_VERSION) else None
+        except _Unanswered:
+            found = None
         finally:
-            db.execute("ROLLBACK")
+            db.execute(_fresh("ROLLBACK"))
+        if db.in_transaction:
+            # the read transaction could not be ended. It stays open on the caller's connection until
+            # the caller can roll back; nothing was written in it, and no answer is built on it.
+            return None
+        return found
     except sqlite3.Error:  # what the driver said is not passed on
         return None
 
@@ -189,7 +226,7 @@ def _replayed(steps, api):
             if answer.code != "accepted":
                 return None
         return _tables(ledger._db)
-    except sqlite3.Error:
+    except (sqlite3.Error, _Unanswered):
         return None
     finally:
         ledger.close()

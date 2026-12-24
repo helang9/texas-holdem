@@ -209,7 +209,8 @@ def test_target_marked_as_something_else(tmp_path, pragma):
     for _ in range(2):
         refused(check_progress(store, ledger, session.plan, session.funding, cl), "target_unverifiable", "target")
         assert not ledger._db.in_transaction
-    assert all(line in ("BEGIN", "ROLLBACK") or line.startswith("PRAGMA") for line in seen)  # no business row read
+    assert not any(line.startswith("SELECT") for line in seen)  # no business row read
+    assert all(line.startswith(("BEGIN", "ROLLBACK", "PRAGMA")) for line in seen)
     store.close()
     ledger._db.close()
 
@@ -333,3 +334,171 @@ def test_the_in_memory_ledgers_are_closed(tmp_path):
     api = Api()
     assert session.check(api).done == 7
     assert api.opened == [":memory:"] * 8 and api.closed == 8  # per call: the whole-session trial, then the prefix
+
+
+# ------------- first review: unanswered queries, temporary tables, transactions
+
+CENT = "UPDATE main.postings SET amount_cents = 199 WHERE trajectory_id = 'B' AND seq = 3"
+CENT_PLACE = "postings[trajectory_id=B,seq=3,line_no=0].amount_cents"
+
+
+class Opened:
+    """Source and target held open, so that one connection can be tampered with and then let go."""
+
+    def __init__(self, session):
+        self.session = session
+        self.store, self.ledger = HandStore(session.src), cl.CashLedger(session.dst)
+        self.db = self.ledger._db
+        self.sent = []
+        for name in ("submit", "submit_hand", "register_table"):
+            setattr(self.ledger, name, self.sent.append)
+
+    def check(self):
+        before = Path(self.session.src).read_bytes(), Path(self.session.dst).read_bytes()
+        found = check_progress(self.store, self.ledger, self.session.plan, self.session.funding, cl)
+        assert (Path(self.session.src).read_bytes(), Path(self.session.dst).read_bytes()) == before
+        assert self.sent == [] and not self.store._db.in_transaction
+        return found
+
+    def close(self):
+        self.store.close()
+        self.ledger.close()
+
+
+def at_step_7(tmp_path, *statements):
+    session = Session(tmp_path)
+    session.target(session.steps[:7])
+    if statements:
+        session.sql(*statements)
+    return Opened(session)
+
+
+def ignore_selects(numbers):
+    """An authorizer that leaves the chosen SELECT statements of each call unrun (counted from 1)."""
+    count = [0]
+
+    def authorizer(action, *rest):
+        if action == sqlite3.SQLITE_SELECT:
+            count[0] += 1
+            if count[0] in numbers:
+                return sqlite3.SQLITE_IGNORE
+        return sqlite3.SQLITE_OK
+
+    return authorizer, count
+
+
+@pytest.mark.parametrize("statement, place", [
+    (FAULT_ROW, "fault_audit[id=1]"), (CENT, CENT_PLACE)])
+@pytest.mark.parametrize("unrun", [{10}, {6}, {1}, set(range(1, 11))])
+def test_p1_a_query_that_was_not_run_is_not_an_empty_table(tmp_path, statement, place, unrun):
+    code = "extra_row" if "fault" in place else "value_mismatch"
+    opened = at_step_7(tmp_path, statement)
+    refused(opened.check(), code, place)  # read in full, the fault is found
+    for _ in range(2):
+        authorizer, count = ignore_selects(unrun)
+        opened.db.set_authorizer(authorizer)
+        refused(opened.check(), "target_unverifiable", "target")
+        assert not opened.db.in_transaction and count[0] >= min(unrun)
+    opened.db.set_authorizer(None)
+    refused(opened.check(), code, place)  # the same connection, read in full again
+    opened.close()
+
+
+def test_p1_an_unrun_query_on_a_healthy_target_gives_no_progress_either(tmp_path):
+    opened = at_step_7(tmp_path)
+    for n in range(1, 11):
+        authorizer, _ = ignore_selects({n})
+        opened.db.set_authorizer(authorizer)
+        refused(opened.check(), "target_unverifiable", "target")
+    opened.db.set_authorizer(None)
+    assert opened.check() == Progress(True, "ok", "", 7, 8, "hand[2]", False)
+    opened.close()
+
+
+def test_p1_empty_tables_that_were_really_read_are_still_step_0(tmp_path):
+    session = Session(tmp_path)
+    opened = Opened(session.target([]))
+    seen = []
+    opened.db.set_trace_callback(seen.append)
+    assert opened.check() == Progress(True, "ok", "", 0, 8, "table", False)
+    assert len([line for line in seen if line.startswith("SELECT")]) == 10
+    assert all("FROM main." in line for line in seen if line.startswith("SELECT"))
+    opened.close()
+
+
+@pytest.mark.parametrize("table", ["postings", "fault_audit", "balances", "tables"])
+def test_p1_a_temporary_table_of_the_same_name_does_not_stand_in_for_the_file(tmp_path, table):
+    opened = at_step_7(tmp_path)
+    opened.db.execute(f"CREATE TEMP TABLE {table} AS SELECT * FROM main.{table}")
+    kept = opened.db.execute(f"SELECT * FROM temp.{table}").fetchall()
+    assert opened.check().done == 7  # file and copy agree so far
+    change = {
+        "postings": (CENT, "value_mismatch", CENT_PLACE),
+        "fault_audit": (FAULT_ROW.replace("INTO fault_audit", "INTO main.fault_audit"), "extra_row",
+                        "fault_audit[id=1]"),
+        "balances": ("UPDATE main.balances SET cents = 299 WHERE trajectory_id = 'B' AND account = 'OTHERS'",
+                     "value_mismatch", "balances[trajectory_id=B,account=OTHERS].cents"),
+        "tables": ("UPDATE main.tables SET spec_hash = 'x'", "value_mismatch", "tables[table_id=T].spec_hash"),
+    }[table]
+    assert opened.db.execute(change[0]).rowcount == 1
+    for _ in range(2):
+        refused(check_progress(opened.store, opened.ledger, opened.session.plan, ONE, cl), *change[1:])
+        assert not opened.db.in_transaction
+    assert opened.db.execute(f"SELECT * FROM temp.{table}").fetchall() == kept  # the caller's table is as it was
+    opened.close()
+    refused(opened.session.check(), *change[1:])  # and the same answer after reopening
+
+
+def transactions(verdicts):
+    """An authorizer answering BEGIN and ROLLBACK as told; everything else goes through."""
+    def authorizer(action, operation, *rest):
+        if action == sqlite3.SQLITE_TRANSACTION:
+            return verdicts.get(operation, sqlite3.SQLITE_OK)
+        return sqlite3.SQLITE_OK
+    return authorizer
+
+
+IGNORE, DENY = sqlite3.SQLITE_IGNORE, sqlite3.SQLITE_DENY
+
+
+@pytest.mark.parametrize("verdicts, left_open", [
+    ({"BEGIN": IGNORE, "ROLLBACK": IGNORE}, False),
+    ({"BEGIN": IGNORE}, False),
+    ({"BEGIN": DENY}, False),
+    ({"ROLLBACK": IGNORE}, True),
+    ({"ROLLBACK": DENY}, True),
+])
+def test_p1_a_transaction_that_did_not_begin_or_did_not_end(tmp_path, verdicts, left_open):
+    opened = at_step_7(tmp_path)
+    seen = []
+    opened.db.set_authorizer(transactions(verdicts))
+    opened.db.set_trace_callback(seen.append)
+    refused(opened.check(), "target_unverifiable", "target")
+    opened.db.set_trace_callback(None)
+    if "BEGIN" in verdicts:  # nothing at all was read outside a transaction
+        assert not any(line.startswith(("PRAGMA", "SELECT")) for line in seen)
+    assert opened.db.in_transaction is left_open
+    # asked again while the fault lasts: the same refusal, and no new statement on a transaction left open
+    refused(opened.check(), "target_unverifiable", "target")
+    assert opened.db.in_transaction is left_open
+    # the caller's authorizer was not replaced: it is still the one answering
+    opened.db.set_authorizer(None)
+    if left_open:  # what is left is an empty read transaction; the caller ends it and all is as before
+        refused(opened.check(), "target_unverifiable", "target")
+        opened.db.execute("ROLLBACK")
+    assert opened.check() == Progress(True, "ok", "", 7, 8, "hand[2]", False)
+    assert not opened.db.in_transaction
+    opened.close()
+    assert opened.session.check().done == 7
+
+
+def test_p1_the_callers_own_transaction_is_still_left_alone(tmp_path):
+    opened = at_step_7(tmp_path)
+    opened.db.execute("BEGIN")
+    opened.db.execute("CREATE TABLE main.callers_work (x)")
+    refused(opened.check(), "target_unverifiable", "target")
+    assert opened.db.in_transaction
+    assert opened.db.execute("SELECT COUNT(*) FROM main.callers_work").fetchone() == (0,)  # not rolled back
+    opened.db.execute("ROLLBACK")
+    assert opened.check().done == 7
+    opened.close()
