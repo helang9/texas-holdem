@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from database.cash_rebuy import RebuyCheck, check_rebuys
-from database.hand_store import Audit, HandStore, SourceUnanswered
+from database.hand_store import _COLUMNS, Audit, HandStore, SourceUnanswered
 
 from .test_cash_continuity import filled
 from .test_cash_feed import cl
@@ -121,7 +121,7 @@ def test_p1_every_select_of_the_audit_left_unrun_one_at_a_time(tmp_path):
     store = HandStore(path)
     before = Path(path).read_bytes()
     total = counted(store, lambda: store.audit("S"))
-    assert total >= 6
+    assert total == 5  # one whole read of each table
     for n in range(1, total + 1):
         authorizer, count = selects({n})
         store._db.set_authorizer(authorizer)
@@ -305,7 +305,7 @@ def test_p1_any_one_select_of_the_source_left_unrun_stops_all_three_entries(tmp_
     chain = Chain(tmp_path)
     total = counted(chain.store, chain.all_three)
     chain.target_statements.clear()
-    assert total >= 18
+    assert total >= 10
     for n in range(1, total + 1):
         authorizer, _ = selects({n})
         chain.store._db.set_authorizer(authorizer)
@@ -352,3 +352,242 @@ def test_p1_the_callers_transaction_on_the_source_is_left_alone(tmp_path):
     chain.store._db.execute("ROLLBACK")
     chain.healthy()
     chain.close()
+
+
+# ------------------------- first review: single columns, one read, the caller's work
+
+HIDDEN_TARGET = ("UPDATE main.hand_steps SET target = 1"
+                 " WHERE session_id='S' AND hand_no=2 AND kind='actions' AND idx=0 AND target IS NULL")
+DAMAGED = Audit(False, 1, "rows_differ_from_text", "hand[2].actions[0]")
+COLUMNS = [(table, name) for table, names in sorted(_COLUMNS.items()) for name in names]
+
+
+def column(table, name, verdict=IGNORE):
+    def authorizer(action, first, second, *rest):
+        if action == sqlite3.SQLITE_READ and (first, second) == (table, name):
+            return verdict
+        return sqlite3.SQLITE_OK
+    return authorizer
+
+
+def reads(number=None):
+    """An authorizer that blanks the chosen single column reference (counted from 1) and counts them all."""
+    count = [0]
+
+    def authorizer(action, *rest):
+        if action == sqlite3.SQLITE_READ:
+            count[0] += 1
+            if count[0] == number:
+                return IGNORE
+        return sqlite3.SQLITE_OK
+
+    return authorizer, count
+
+
+def references(store, call):
+    authorizer, count = reads()
+    store._db.set_authorizer(authorizer)
+    try:
+        call()
+    finally:
+        store._db.set_authorizer(None)
+    return count[0]
+
+
+def test_p1_a_blanked_column_does_not_pass_a_wrong_value_off_as_null(tmp_path):
+    path = source(tmp_path)
+    store = HandStore(path)
+    assert store._db.execute(HIDDEN_TARGET).rowcount == 1  # the text of the record is left alone
+    store._db.set_authorizer(column("hand_steps", "target"))
+    for _ in range(2):
+        assert store.audit("S") == UNVERIFIABLE
+        assert check_rebuys(store, plan(2), ONE) == RebuyCheck(False, "source_unverifiable", "source")
+        with pytest.raises(SourceUnanswered):
+            store.records("S")
+    assert store._blocked == {}
+    store._db.set_authorizer(None)
+    assert store.audit("S") == DAMAGED  # the same connection, once the column can be read
+    store.close()
+    again = HandStore(path)
+    assert again.audit("S") == DAMAGED
+    again.close()
+
+
+@pytest.mark.parametrize("table, name", COLUMNS)
+@pytest.mark.parametrize("verdict", [IGNORE, DENY])
+def test_p1_a_healthy_session_is_not_blocked_for_a_column_that_could_not_be_read(tmp_path, table, name, verdict):
+    store = HandStore(source(tmp_path))
+    store._db.set_authorizer(column(table, name, verdict))
+    for _ in range(2):
+        if verdict == IGNORE:
+            assert store.audit("S") == UNVERIFIABLE
+        else:
+            with pytest.raises(sqlite3.Error):
+                store.audit("S")
+        assert check_rebuys(store, plan(2), ONE) == RebuyCheck(False, "source_unverifiable", "source")
+        assert not store._db.in_transaction
+    assert store._blocked == {}
+    store._db.set_authorizer(None)
+    assert store.audit("S") == Audit(True, 2)
+    assert store.submit("S", FOLD).code == "duplicate_ignored"  # and it is not locked
+    store.close()
+
+
+def test_p1_a_null_that_is_really_stored_still_passes(tmp_path):
+    store = HandStore(source(tmp_path))
+    nulls = store._db.execute("SELECT COUNT(*) FROM main.hand_steps WHERE target IS NULL").fetchone()[0]
+    assert nulls > 0 and store.audit("S") == Audit(True, 2)
+    assert any(step["target"] is None for record in store.records("S") for step in record["actions"])
+    store.close()
+
+
+def test_p1_any_single_column_reference_blanked_gives_no_half_answer(tmp_path):
+    path = source(tmp_path)
+    store = HandStore(path)
+    whole = store.records("S")
+    for name, call, good in (
+        ("audit", lambda: store.audit("S"), Audit(True, 2)),
+        ("records", lambda: store.records("S"), whole),
+        ("table_of", lambda: store.table_of("S"), "T"),
+        ("count", lambda: store.count("S"), 2),
+        ("check_rebuys", lambda: check_rebuys(store, plan(2), ONE), check_rebuys(store, plan(2), ONE)),
+    ):
+        total = references(store, call)
+        assert total > 0, name
+        for n in range(1, total + 1):
+            authorizer, _ = reads(n)
+            store._db.set_authorizer(authorizer)
+            try:
+                found = call()
+            except SourceUnanswered:
+                found = None
+            if name == "audit":
+                assert found == UNVERIFIABLE, n
+            elif name == "check_rebuys":
+                assert found == RebuyCheck(False, "source_unverifiable", "source"), n
+            else:
+                assert found is None, (name, n)  # never a shorter list, a None among records, or another error
+            assert not store._db.in_transaction
+        store._db.set_authorizer(None)
+        assert call() == good and store._blocked == {}, name
+    store.close()
+
+
+@needs_ledger
+def test_p1_a_blanked_column_stops_all_three_entries(tmp_path):
+    chain = Chain(tmp_path)
+    assert chain.store._db.execute(HIDDEN_TARGET).rowcount == 1
+    chain.files = Path(chain.src).read_bytes(), Path(chain.dst).read_bytes()
+    chain.store._db.set_authorizer(column("hand_steps", "target"))
+    for _ in range(2):
+        chain.refused("source_unverifiable", "source")
+    chain.store._db.set_authorizer(None)
+    chain.refused("rows_differ_from_text", "hand[2].actions[0]")
+    chain.close()
+
+    (tmp_path / "healthy").mkdir()
+    healthy = Chain(tmp_path / "healthy")
+    healthy.store._db.set_authorizer(column("hands", "rake"))
+    healthy.refused("source_unverifiable", "source")
+    healthy.store._db.set_authorizer(None)
+    assert healthy.store._blocked == {}
+    healthy.healthy()
+    healthy.close()
+
+
+@needs_ledger
+def test_p1_any_single_source_column_reference_blanked_stops_the_entries_without_an_exception(tmp_path):
+    chain = Chain(tmp_path)
+    for index, name in enumerate(("check_rebuys", "rebuy_events", "check_progress")):
+        def call(index=index):
+            return chain.all_three()[index]
+
+        chain.store._db.set_authorizer(None)
+        total = references(chain.store, lambda index=index: (
+            check_rebuys(chain.store, plan(2), ONE) if index == 0 else
+            chain.rebuy_events(chain.store, plan(2), ONE, cl) if index == 1 else
+            chain.check_progress(chain.store, chain.ledger, plan(2), ONE, cl)))
+        chain.target_statements.clear()
+        for n in range(1, total + 1):
+            authorizer, _ = reads(n)
+            chain.store._db.set_authorizer(authorizer)
+            found = (check_rebuys(chain.store, plan(2), ONE) if index == 0 else
+                     chain.rebuy_events(chain.store, plan(2), ONE, cl) if index == 1 else
+                     chain.check_progress(chain.store, chain.ledger, plan(2), ONE, cl))
+            assert (found.ok, found.code, found.path) == (False, "source_unverifiable", "source"), (name, n)
+            assert chain.target_statements == [] and not chain.store._db.in_transaction
+        chain.store._db.set_authorizer(None)
+    assert chain.store._blocked == {}
+    chain.healthy()
+    chain.close()
+
+
+@pytest.mark.parametrize("entry", ["audit", "records"])
+def test_p1_the_direct_reads_do_not_end_the_callers_transaction(tmp_path, entry):
+    store = HandStore(source(tmp_path))
+    db = store._db
+    db.execute("CREATE TEMP TABLE caller (x)")
+    db.execute("BEGIN")
+    db.execute("INSERT INTO caller VALUES (1)")
+    db.set_authorizer(transactions({"BEGIN": IGNORE}))
+    seen = []
+    db.set_trace_callback(seen.append)
+    for _ in range(2):
+        if entry == "audit":
+            assert store.audit("S") == UNVERIFIABLE
+        else:
+            with pytest.raises(SourceUnanswered):
+                store.records("S")
+    db.set_trace_callback(None)
+    assert seen == []  # no business row read, nothing begun, nothing rolled back
+    assert db.in_transaction and store._blocked == {}
+    db.set_authorizer(None)
+    assert db.execute("SELECT x FROM caller").fetchall() == [(1,)]  # kept until the caller decides
+    assert store.audit("S") == UNVERIFIABLE and db.in_transaction  # still the caller's
+    db.execute("ROLLBACK")
+    assert db.execute("SELECT x FROM caller").fetchall() == []
+    assert store.audit("S") == Audit(True, 2) and len(store.records("S")) == 2
+    store.close()
+
+
+# ------------------------------------------------------ first review: resending
+
+
+def test_p2_resending_reads_the_file_like_the_full_check(tmp_path):
+    path = source(tmp_path)
+    store = HandStore(path)
+    store._db.execute("CREATE TEMP TABLE hands AS SELECT * FROM main.hands WHERE hand_no = 1")
+    kept = store._db.execute("SELECT * FROM temp.hands").fetchall()
+    before = Path(path).read_bytes()
+    for _ in range(2):
+        found = store.submit("S", FOLD)
+        assert (found.status, found.code) == ("duplicate_ignored", "duplicate_ignored")
+    assert store._blocked == {} and store.audit("S") == Audit(True, 2)
+    assert store._db.execute("SELECT * FROM temp.hands").fetchall() == kept
+    store.close()
+    assert Path(path).read_bytes() == before
+    again = HandStore(path)
+    assert again.submit("S", FOLD).code == "duplicate_ignored"  # as a fresh connection has always said
+    again.close()
+    assert Path(path).read_bytes() == before
+
+
+@pytest.mark.parametrize("what", ["selects", "hands.record", "hands.hand_no", "sessions.last_hand_no"])
+def test_p2_a_resend_decided_on_reads_that_were_not_made_decides_nothing(tmp_path, what):
+    path = source(tmp_path)
+    store = HandStore(path)
+    before = Path(path).read_bytes()
+    if what == "selects":
+        authorizer, _ = selects(None)
+    else:
+        authorizer = column(*what.split("."))
+    store._db.set_authorizer(authorizer)
+    for record in (FOLD, BUST):
+        found = store.submit("S", record)
+        assert (found.status, found.code, found.path) == ("rejected", "source_unverifiable", "source")
+        assert not store._db.in_transaction
+    assert store._blocked == {}
+    store._db.set_authorizer(None)
+    assert store.submit("S", FOLD).code == "duplicate_ignored"
+    store.close()
+    assert Path(path).read_bytes() == before
