@@ -18,9 +18,12 @@ STOP or CLOSE is listed and no score is given. A seat with nothing left after
 the last planned hand buys nothing.
 
 The list is returned only after a ledger opened in memory has accepted every
-item and its balances, journal, equity samples and total rake (what the seats
-between them paid away at the table, from the booked postings) agree with what
-`check_rebuys` worked out; that ledger is closed on every way out. Otherwise
+item and, seat by seat and sequence number by sequence number, its journal is
+the expected one in full: figures, the stored detail of each hand, and every
+posting's accounts, direction and amount. Balances, equity samples and total
+rake (what the seats between them paid away at the table) must agree with what
+`check_rebuys` worked out. A trial ledger that cannot be read back gives
+`trial_unverifiable`; that ledger is closed on every way out. Otherwise
 the answer is a code and a place and no events at all: part of a session
 cannot be booked from it. An equity above the 64-bit range is refused here by
 seat and hand, before the ledger is asked to store it.
@@ -29,6 +32,7 @@ Only `plan.first_hand_seq == 2` is taken. Results carry codes, places and
 amounts; no cards, seeds or stored text.
 """
 
+import json
 import sqlite3
 from dataclasses import dataclass
 
@@ -65,7 +69,8 @@ def _build(records, plan, funding, check, api):
         steps.append((f"seats[{seat}].open",
                       api.open_event(owner, start, plan.planned_hands, rules["bb"], buyin)))
         steps.append((f"seats[{seat}].buyin", api.buyin_event(owner, 1, 1, buyin, start - buyin, buyin)))
-        journal[seat] += [(0, 0, "OPEN", start, 0), (1, 1, "BUYIN", start - buyin, buyin)]
+        journal[seat] += [(0, 0, "OPEN", start, 0, {}, (("SEED", "BANK", start),)),
+                          (1, 1, "BUYIN", start - buyin, buyin, {}, (("BANK", "TABLE", buyin),))]
         samples[seat].append((0, start))
         bank.append(start - buyin)
     seq = [2] * len(owners)
@@ -78,7 +83,8 @@ def _build(records, plan, funding, check, api):
                 bank[seat] = rebuy.bank_after_cents
                 steps.append((f"hand[{n}].stacks[{seat}]", api.buyin_event(
                     owner, seq[seat], n, rebuy.amount_cents, bank[seat], rebuy.amount_cents)))
-                journal[seat].append((seq[seat], n, "BUYIN", bank[seat], rebuy.amount_cents))
+                journal[seat].append((seq[seat], n, "BUYIN", bank[seat], rebuy.amount_cents, {},
+                                      (("BANK", "TABLE", rebuy.amount_cents),)))
                 seq[seat] += 1
         for seat, row in enumerate(record["seats"]):
             if bank[seat] + row["stack_after"] > _INT64:
@@ -93,13 +99,33 @@ def _build(records, plan, funding, check, api):
             plan.table_id, n, rows, len(record["board"]) >= 3, record["rake"],
             tuple(enumerate(settlement.expected_after_cents)), rules["rake_bps"], rules["cap"])))
         for seat, row in enumerate(record["seats"]):
-            journal[seat].append((seq[seat], n, "HAND_RESULT", bank[seat], row["stack_after"]))
+            before, after = record["stacks"][seat], row["stack_after"]
+            detail = {
+                "table_id": plan.table_id, "hand_no": n, "seat": seat, "stack_before_cents": before,
+                "contributed_cents": row["contributed"], "refunded_uncalled_cents": row["refunded"],
+                "won_net_of_rake_cents": row["won"], "stack_after_cents": after, "rake_info_cents": record["rake"],
+            }
+            moved = ((("OTHERS", "TABLE", after - before),) if after > before
+                     else (("TABLE", "OTHERS", before - after),) if after < before else ())
+            journal[seat].append((seq[seat], n, "HAND_RESULT", bank[seat], after, detail, moved))
             samples[seat].append((seq[seat], bank[seat] + row["stack_after"]))
             seq[seat] += 1
     return steps, journal, samples
 
 
-def _trial(ledger, steps, journal, samples, plan, check, api):
+def _row_difference(booked, expected):
+    """Which part of one journal row is not as expected: "" for its figures, else the part's name."""
+    if type(booked) is not tuple or len(booked) != 7 or tuple(booked[:5]) != expected[:5]:
+        return ""
+    if booked[5] != expected[5]:
+        return ".detail"
+    lines = booked[6]
+    if type(lines) is not tuple or tuple(tuple(line) for line in lines) != expected[6]:
+        return ".postings"  # which accounts, which way, how much, how many lines
+    return None
+
+
+def _trial(ledger, steps, journal, samples, plan, check):
     """None when a fresh ledger takes every step and ends where the check said it would."""
     for place, step in steps:
         if place == "table":
@@ -119,11 +145,14 @@ def _trial(ledger, steps, journal, samples, plan, check, api):
         if (cents["BANK"], cents["TABLE"]) != (check.bank_cents[seat], check.table_cents[seat]):
             return "trial_mismatch", f"balances[seat={seat}]"
         rows = ledger.journal(owner)
-        if [tuple(row[:5]) for row in rows] != journal[seat]:
+        if len(rows) != len(journal[seat]):
             return "trial_mismatch", f"journal[seat={seat}]"
-        for row in rows:
-            for payer, payee, amount in row[6]:
-                lost += amount * ((payee == api.OTHERS) - (payer == api.OTHERS))
+        for booked, expected in zip(rows, journal[seat]):
+            part = _row_difference(booked, expected)
+            if part is not None:
+                return "trial_mismatch", f"journal[seat={seat},seq={expected[0]}]{part}"
+            for payer, payee, amount in expected[6]:  # now known to be what is booked
+                lost += amount * ((payee == "OTHERS") - (payer == "OTHERS"))
         taken = db.execute("SELECT seq, equity_cents FROM equity_samples WHERE trajectory_id = ? ORDER BY seq",
                            (owner,)).fetchall()
         if taken != samples[seat]:
@@ -154,7 +183,11 @@ def rebuy_events(store: HandStore, plan: FeedPlan, funding, api) -> RebuyEvents:
     steps, journal, samples = built
     ledger = api.CashLedger(":memory:")
     try:
-        if found := _trial(ledger, steps, journal, samples, plan, check, api):
+        try:
+            found = _trial(ledger, steps, journal, samples, plan, check)
+        except (sqlite3.Error, json.JSONDecodeError):  # the trial ledger could not be read back
+            return RebuyEvents(False, "trial_unverifiable", "trial")
+        if found:
             return RebuyEvents(False, *found)
     finally:
         ledger.close()

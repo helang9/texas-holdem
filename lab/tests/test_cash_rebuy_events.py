@@ -288,7 +288,7 @@ def test_what_the_trial_ledger_refuses_is_not_returned(tmp_path):
 
 @pytest.mark.parametrize("what, place", [
     ("balances", "balances[seat=1]"), ("journal", "journal[seat=1]"),
-    ("equity", "equity_samples[seat=1]"), ("rake", "rake"),
+    ("equity", "equity_samples[seat=1]"), ("rake", "journal[seat=1,seq=4].postings"),
 ])
 def test_a_trial_ledger_that_ends_elsewhere_is_not_believed(tmp_path, what, place):
     def spoil(ledger):
@@ -344,3 +344,93 @@ def test_refusals_carry_no_cards_seeds_or_stored_text(tmp_path):
     good = built(tmp_path, [BUST, FOLD], plan(2), ONE)
     for step in good.steps:
         assert not any(name in ("seed", "hole", "board", "deck", "actions") for name in step.__dict__)
+
+
+# ------------------------------ first review: every posting and every detail
+
+
+def after_second_hand(*statements, authorizer=None):
+    """Tamper with the trial ledger's own rows once the last hand is booked."""
+    def spoil(ledger):
+        honest = ledger.submit_hand
+
+        def submit_hand(hand):
+            answer = honest(hand)
+            if hand.hand_no == 2:
+                for sql in statements:
+                    assert ledger._db.execute(sql).rowcount == 1, sql
+                if authorizer:
+                    ledger._db.set_authorizer(authorizer)
+            return answer
+
+        ledger.submit_hand = submit_hand
+    return spoil
+
+
+STACK_BEFORE_199 = ("UPDATE events SET detail_json = replace(detail_json, '\"stack_before_cents\": 200',"
+                    " '\"stack_before_cents\": 199') WHERE trajectory_id = 'B' AND seq = 4")
+POSTING = "UPDATE postings SET {} WHERE trajectory_id = '{}' AND seq = {}"
+
+
+@pytest.mark.parametrize("statements, place", [
+    # B's rebuy a cent short, the balance rows left alone: equity and rake still add up
+    ((POSTING.format("amount_cents = 199", "B", 3),), "journal[seat=1,seq=3].postings"),
+    (("DELETE FROM postings WHERE trajectory_id = 'B' AND seq = 3",), "journal[seat=1,seq=3].postings"),
+    ((POSTING.format("payer = 'TABLE', payee = 'BANK'", "B", 3),), "journal[seat=1,seq=3].postings"),
+    # hand 2: A is paid a cent more and B pays a cent more, so the table's total is unchanged
+    ((POSTING.format("amount_cents = amount_cents + 1", "A", 3),
+      POSTING.format("amount_cents = amount_cents + 1", "B", 4)), "journal[seat=0,seq=3].postings"),
+    ((POSTING.format("amount_cents = amount_cents + 1", "B", 4),), "journal[seat=1,seq=4].postings"),
+    ((POSTING.format("amount_cents = 201", "A", 0),), "journal[seat=0,seq=0].postings"),
+    ((POSTING.format("payee = 'OTHERS'", "A", 1),), "journal[seat=0,seq=1].postings"),
+    ((STACK_BEFORE_199,), "journal[seat=1,seq=4].detail"),
+    (("UPDATE events SET detail_json = '{\"x\": 1}' WHERE trajectory_id = 'B' AND seq = 3",),
+     "journal[seat=1,seq=3].detail"),
+    (("UPDATE events SET unit_index = 7 WHERE trajectory_id = 'A' AND seq = 3",), "journal[seat=0,seq=3]"),
+])
+def test_p1_a_trial_journal_wrong_in_one_line_is_located(tmp_path, statements, place):
+    api = Api(after_second_hand(*statements))
+    refused(built(tmp_path, [BUST, FOLD], plan(2), ONE, api=api), "trial_mismatch", place)
+    assert api.closed == len(api.opened) == 4
+    healthy = built(tmp_path, [BUST, FOLD], plan(2), ONE)  # the same source, an honest ledger
+    assert healthy.ok and len(healthy.steps) == 8 and healthy.net_cents == (280, -300)
+
+
+def test_p1_the_expected_journal_is_the_ledgers_own_in_full(tmp_path):
+    found = built(tmp_path, [BUST, FOLD], plan(2), ONE)
+    ledger = replayed(found.steps)
+    rows = ledger.journal("B")
+    assert [row[0] for row in rows] == [0, 1, 2, 3, 4]
+    assert [row[6] for row in rows] == [
+        (("SEED", "BANK", 400),), (("BANK", "TABLE", 200),), (("TABLE", "OTHERS", 200),),
+        (("BANK", "TABLE", 200),), (("TABLE", "OTHERS", 100),)]
+    assert rows[4][5]["stack_before_cents"] == 200 and rows[3][5] == {}
+    ledger.close()
+
+
+def deny_equity(action, table, *rest):
+    return sqlite3.SQLITE_DENY if table == "equity_samples" else sqlite3.SQLITE_OK
+
+
+@pytest.mark.parametrize("fault", ["denied", "not_json"])
+def test_p2_a_trial_ledger_that_cannot_be_read_back(tmp_path, fault):
+    if fault == "denied":
+        spoil = after_second_hand(authorizer=deny_equity)
+    else:
+        spoil = after_second_hand("UPDATE events SET detail_json = '{' WHERE trajectory_id = 'B' AND seq = 4")
+    path = str(tmp_path / "s.db")
+    filled(path, "S", [BUST, FOLD])
+    before = Path(path).read_bytes()
+    store, api = HandStore(path), Api(spoil)
+    for _ in range(2):
+        found = rebuy_events(store, plan(2), ONE, api)
+        refused(found, "trial_unverifiable", "trial")
+        assert "equity_samples" not in repr(found) and "{" not in repr(found)
+        assert not store._db.in_transaction
+    assert api.opened == [":memory:"] * 2 and api.closed == 2
+    # with the fault gone, the same source connection gives the eight steps again
+    good = rebuy_events(store, plan(2), ONE, Api())
+    assert good.ok and len(good.steps) == 8 and hand_seqs(good) == [(2, 2), (3, 4)]
+    store.close()
+    assert Path(path).read_bytes() == before
+    assert good == built(tmp_path, [BUST, FOLD], plan(2), ONE)
