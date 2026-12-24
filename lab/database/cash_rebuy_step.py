@@ -18,10 +18,14 @@ thing to the target per call:
 5. Only when the ledger answers `accepted` and a second `check_progress`
    finds the ten tables at exactly k+1 is the step reported as `advanced`.
 
-Everything else stops there. An error raised by the ledger or a receipt that
-cannot be read is `step_outcome_unknown`: the step may or may not be in the
-file. A receipt other than `accepted` is `step_not_accepted`. An `accepted`
-that the second check does not bear out is `step_unconfirmed`. None of these
+Everything else stops there. The ledger's receipt has a status and a code:
+both must be exactly `accepted`. An error raised by the ledger, a receipt
+with a part missing or unreadable, or one whose parts contradict each other
+is `step_outcome_unknown`: the step may or may not be in the file. A receipt
+neither part of which says `accepted` is `step_not_accepted`. An `accepted`
+that the second check does not bear out, or that it could not be made for,
+is `step_unconfirmed`. A trial ledger in memory that fails before anything
+was sent is `trial_unverifiable`. None of these
 carries a count, none says that anything was rolled back, and nothing is sent
 a second time; the next call starts again from what the file really holds.
 `sent` says whether the ledger's entry was called in this call.
@@ -30,6 +34,7 @@ Results carry codes, places built as in D02-02J and D02-02K, and counts; no
 cards, seeds, stored text or driver messages.
 """
 
+import sqlite3
 from dataclasses import dataclass
 
 from .cash_feed import FeedPlan
@@ -61,12 +66,32 @@ def _send(ledger, step):
     return ledger.submit(step)
 
 
+def _receipt(receipt) -> str:
+    """accepted | refused | unknown, from both parts of the ledger's answer.
+
+    The ledger says the same thing twice, as a status and as a code. Only an answer whose two parts
+    are both exactly `accepted` is one; only an answer neither part of which says so is a refusal.
+    A part that is missing or not text, or two parts that contradict each other, tell nothing.
+    """
+    status, code = getattr(receipt, "status", None), getattr(receipt, "code", None)
+    if type(status) is not str or type(code) is not str:
+        return "unknown"
+    said = (status == "accepted", code == "accepted")
+    return "accepted" if all(said) else "unknown" if any(said) else "refused"
+
+
 def continue_one(store: HandStore, ledger, plan: FeedPlan, funding, api) -> StepResult:
     """`ledger` is the open target; `api` is its module, used for in-memory ledgers only."""
-    events = rebuy_events(store, plan, funding, api)
-    if not events.ok:
-        return StepResult(False, events.code, events.path)
-    before = check_progress(store, ledger, plan, funding, api)
+    # Before anything is sent. The two checks answer for the source and the target themselves; a
+    # database error that still comes out of them is from a trial ledger in memory that could not
+    # be opened, used or closed. What it said is not passed on.
+    try:
+        events = rebuy_events(store, plan, funding, api)
+        if not events.ok:
+            return StepResult(False, events.code, events.path)
+        before = check_progress(store, ledger, plan, funding, api)
+    except sqlite3.Error:
+        return StepResult(False, "trial_unverifiable", "trial")
     if not before.ok:
         return StepResult(False, before.code, before.path)
     steps, k = events.steps, before.done
@@ -80,16 +105,20 @@ def continue_one(store: HandStore, ledger, plan: FeedPlan, funding, api) -> Step
     place = places[k]
     try:
         receipt = _send(ledger, steps[k])
-        answer = receipt.code
     # whatever the ledger raised is not passed on; whether the step is in the file is not known
     except Exception:  # noqa: BLE001
         return StepResult(False, "step_outcome_unknown", place, sent=True)
-    if type(answer) is not str:
+    said = _receipt(receipt)
+    if said == "unknown":
         return StepResult(False, "step_outcome_unknown", place, sent=True)
-    if answer != "accepted":
+    if said == "refused":
         return StepResult(False, "step_not_accepted", place, sent=True)
 
-    after = check_progress(store, ledger, plan, funding, api)
+    # After the step was sent: a check that cannot be made confirms nothing, whatever the receipt said.
+    try:
+        after = check_progress(store, ledger, plan, funding, api)
+    except sqlite3.Error:
+        return StepResult(False, "step_unconfirmed", place, sent=True)
     if not after.ok or after.done != k + 1 or after.total != len(steps):
         return StepResult(False, "step_unconfirmed", place, sent=True)
     return StepResult(True, "advanced", "", after.done, after.total, after.next, after.complete, True)

@@ -456,3 +456,176 @@ def test_answers_carry_no_cards_seeds_or_stored_text(tmp_path):
     refusal, _, _ = one_step(session)
     for answer in (found, refusal):
         assert "secret" not in repr(answer) and not any(f"'{s}'" in repr(answer) for s in secrets)
+
+
+# ------------------------------------ first review: trial ledgers that fail, receipts in two parts
+
+
+class Trials:
+    """The ledger module; its in-memory ledgers are counted per stage and one of them can be made to fail.
+
+    The stage is "before" until an entry of the target has been called and "after" from then on.
+    `fail` is (stage, number within the stage counted from 1, "open" or "close"), or None.
+    """
+
+    def __init__(self, fail=None):
+        self.fail, self.stage, self.count = fail, "before", {"before": 0, "after": 0}
+
+    def __getattr__(self, name):
+        return getattr(cl, name)
+
+    def CashLedger(self, path):
+        self.count[self.stage] += 1
+        here = (self.stage, self.count[self.stage])
+        if self.fail == (*here, "open"):
+            raise sqlite3.OperationalError("trial-test-marker")
+        ledger = cl.CashLedger(path)
+        if self.fail == (*here, "close"):
+            honest = ledger.close
+
+            def close():
+                honest()
+                raise sqlite3.OperationalError("trial-test-marker")
+
+            ledger.close = close
+        return ledger
+
+
+def staged(session, fail=None):
+    """One call with `Trials`: (answer or the exception, entry calls, target statements, the api)."""
+    api = Trials(fail)
+    run = Run(session, lambda honest, step: (setattr(api, "stage", "after"), honest(step))[1])
+    try:
+        try:
+            found = continue_one(run.store, run.ledger, session.plan, session.funding, api)
+        except Exception as error:  # noqa: BLE001 - shown by the assertions
+            found = error
+        return found, list(run.calls), list(run.statements), api
+    finally:
+        run.close()
+
+
+def at_seven(tmp_path):
+    session = Session(tmp_path)
+    session.target(session.steps[:7])
+    return session
+
+
+def trial_counts(tmp_path):
+    folder = tmp_path / "count"
+    folder.mkdir()
+    found, calls, _, api = staged(at_seven(folder))
+    assert found.code == "advanced" and len(calls) == 1
+    assert api.count["before"] > 0 and api.count["after"] > 0
+    return api.count
+
+
+@pytest.mark.parametrize("at", ["open", "close"])
+def test_p1_a_trial_ledger_failing_before_the_step_sends_nothing(tmp_path, at):
+    count = trial_counts(tmp_path)["before"]
+    for n in range(1, count + 1):
+        folder = tmp_path / f"{at}{n}"
+        folder.mkdir()
+        session = at_seven(folder)
+        before = Path(session.dst).read_bytes()
+        found, calls, statements, _ = staged(session, ("before", n, at))
+        refused(found, "trial_unverifiable", "trial")
+        assert calls == [] and "trial-test-marker" not in repr(found)
+        assert [s for s in statements if s.split()[0] in WRITES] == []
+        assert Path(session.dst).read_bytes() == before and session.check().done == 7
+        found, calls, _ = one_step(session)  # with the fault gone only the second hand goes
+        assert (found.code, found.done, calls) == ("advanced", 8, ["submit_hand"])
+
+
+@pytest.mark.parametrize("at", ["open", "close"])
+def test_p1_a_source_check_that_fails_on_its_trial_leaves_the_target_unread(tmp_path, at):
+    session = at_seven(tmp_path)
+    found, calls, statements, _ = staged(session, ("before", 1, at))  # the first is the source's own trial
+    refused(found, "trial_unverifiable", "trial")
+    assert calls == [] and statements == []
+
+
+@pytest.mark.parametrize("at", ["open", "close"])
+def test_p1_a_trial_ledger_failing_after_the_step_confirms_nothing_and_is_not_resent(tmp_path, at):
+    count = trial_counts(tmp_path)["after"]
+    for n in range(1, count + 1):
+        folder = tmp_path / f"{at}{n}"
+        folder.mkdir()
+        session = at_seven(folder)
+        found, calls, _, _ = staged(session, ("after", n, at))
+        refused(found, "step_unconfirmed", "hand[2]", sent=True)
+        assert calls == ["submit_hand"] and "trial-test-marker" not in repr(found)
+        assert session.check().done == 8  # it is in the file all the same
+        found, calls, writes = one_step(session)
+        assert found == StepResult(True, "complete", "", 8, 8, "", True, False)
+        assert calls == [] and writes == []
+
+
+def test_p1_an_error_that_is_not_the_databases_is_not_swallowed(tmp_path):
+    session = at_seven(tmp_path)
+
+    class Broken(Trials):
+        def CashLedger(self, path):
+            raise TypeError("a programming error")
+
+    run = Run(session)
+    with pytest.raises(TypeError):
+        continue_one(run.store, run.ledger, session.plan, session.funding, Broken())
+    assert run.calls == []
+    run.close()
+
+
+class Bare:
+    """A receipt with only the named parts."""
+
+    def __init__(self, **parts):
+        self.__dict__.update(parts)
+
+
+CONTRADICTIONS = {
+    "rejected/accepted": lambda: cl.Result("rejected", "accepted"),
+    "fault/accepted": lambda: cl.Result("fault", "accepted"),
+    "None/accepted": lambda: cl.Result(None, "accepted"),
+    "code only": lambda: Bare(code="accepted"),
+    "accepted/rejected": lambda: cl.Result("accepted", "seq_gap"),
+    "accepted/None": lambda: cl.Result("accepted", None),
+    "status only": lambda: Bare(status="accepted"),
+    "bytes": lambda: cl.Result(b"accepted", b"accepted"),
+}
+
+
+@pytest.mark.parametrize("k", [0, 1, 2, 5, 6, 7])
+@pytest.mark.parametrize("name", sorted(CONTRADICTIONS))
+def test_p2_a_receipt_whose_parts_do_not_both_say_accepted_is_not_progress(tmp_path, k, name):
+    session = Session(tmp_path)
+    session.target(session.steps[:k])
+
+    def wrap(honest, step):
+        assert honest(step) == cl.Result("accepted", "accepted")  # the ledger really booked it
+        return CONTRADICTIONS[name]()
+
+    found, calls, _ = one_step(session, wrap)
+    refused(found, "step_outcome_unknown", NEXT[k], sent=True)
+    assert len(calls) == 1 and session.check().done == k + 1
+    found, calls, writes = one_step(session)  # judged from the file; the step is not sent again
+    if k == 7:
+        assert found == StepResult(True, "complete", "", 8, 8, "", True, False)
+        assert calls == [] and writes == []
+    else:
+        assert (found.code, found.done, len(calls)) == ("advanced", k + 2, 1)
+
+
+@pytest.mark.parametrize("status, code", [
+    ("rejected", "out_of_order"), ("fault", "seat_mismatch"), ("duplicate_ignored", "duplicate_ignored")])
+def test_p2_a_plain_refusal_is_still_a_refusal(tmp_path, status, code):
+    session = at_seven(tmp_path)
+    found, calls, _ = one_step(session, lambda honest, step: cl.Result(status, code))
+    refused(found, "step_not_accepted", "hand[2]", sent=True)
+    assert len(calls) == 1
+
+
+def test_p2_the_ledgers_own_accepted_receipt_has_both_parts(tmp_path):
+    session = empty(Session(tmp_path))
+    ledger = cl.CashLedger(session.dst)
+    assert [send(ledger, step) for step in session.steps] == [cl.Result("accepted", "accepted")] * 8
+    ledger.close()
