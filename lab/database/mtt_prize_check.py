@@ -29,14 +29,19 @@ about bindings, places or amounts is read back out of the events. Then:
   what it was after the entry plus the prize. No fee is taken again.
 
 The order of the events, the order of the bindings and a posting's line
-number make no difference. The first thing found wrong is reported with a
-stable code and a place naming the seat, never a position in the input; then
-nothing at all is passed. The input is not changed. This is not a resend
+number make no difference, to the answer or to which fault is reported. One
+fault is reported, with a stable code and a place naming the seat, never a
+position in the input: first the hand, then the bindings in the order given
+at `_bindings_error`, then events of unknown accounts, then by seat from the
+lowest an event for a survivor, then by place a missing or repeated event,
+then by place the fields of each event. Then nothing at all is passed. A
+seat number of more than 63 bits is not written out in a place. The input is not changed. This is not a resend
 check: what the ledger does with an event it has already booked is its own
 business.
 """
 
 from dataclasses import dataclass
+from itertools import pairwise
 
 from .mtt_busts import bust_prizes
 from .mtt_ledger import BANK, MTT_POOL, PRIZE, Event, Posting
@@ -75,34 +80,53 @@ def _whole(value, least=0) -> bool:
     return type(value) is int and value >= least
 
 
+def _seat(seat) -> str:
+    """A seat as it is written in a place. A number too long to print safely is not printed."""
+    return f"seat={seat}" if seat < 2**63 else "seat=over-63-bits"
+
+
+BINDING_FIELDS = (  # checked in this order
+    ("trajectory_id", lambda value: type(value) is str and value != ""),
+    ("unit_index", lambda value: _whole(value, 1)),
+    ("next_seq", lambda value: _whole(value, 2)),  # an account has opened and entered before it can be paid
+    ("bank_cents", _whole),
+)
+
+
 def _bindings_error(bindings, dealt):
+    """The bindings by seat, or the first fault as (code, place).
+
+    Which fault is first does not depend on the order the bindings come in:
+    1. the shape of the whole, and of each binding with its seat number;
+    2. the lowest seat bound more than once;
+    3. the lowest seat bound but not dealt in;
+    4. the lowest seat dealt in but not bound;
+    5. by seat from the lowest, the fields in the order of BINDING_FIELDS;
+    6. the lowest seat whose account is also bound to a lower seat.
+    """
     if type(bindings) not in (list, tuple):
         return "bad_bindings", "bindings"
-    by_seat, owners = {}, set()
-    for binding in bindings:
-        if type(binding) is not SeatBinding or not _whole(binding.seat):
-            return "bad_bindings", "bindings"
-        place = f"bindings[seat={binding.seat}]"
-        if binding.seat in by_seat:
-            return "duplicate_binding", place
-        if type(binding.trajectory_id) is not str or not binding.trajectory_id:
-            return "bad_bindings", f"{place}.trajectory_id"
-        if not _whole(binding.unit_index, 1):
-            return "bad_bindings", f"{place}.unit_index"
-        if not _whole(binding.next_seq, 2):  # an account has opened and entered before it can be paid
-            return "bad_bindings", f"{place}.next_seq"
-        if not _whole(binding.bank_cents):
-            return "bad_bindings", f"{place}.bank_cents"
-        by_seat[binding.seat] = binding
-    for seat in sorted(by_seat):
+    if any(type(binding) is not SeatBinding or not _whole(binding.seat) for binding in bindings):
+        return "bad_bindings", "bindings"
+    seats = sorted(binding.seat for binding in bindings)
+    for seat, following in pairwise(seats):
+        if seat == following:
+            return "duplicate_binding", f"bindings[{_seat(seat)}]"
+    for seat in seats:
         if seat not in dealt:
-            return "binding_unknown", f"bindings[seat={seat}]"
+            return "binding_unknown", f"bindings[{_seat(seat)}]"
     for seat in sorted(dealt):
-        if seat not in by_seat:
-            return "binding_missing", f"seats[seat={seat}]"
-    for seat in sorted(by_seat):
+        if seat not in seats:
+            return "binding_missing", f"seats[{_seat(seat)}]"
+    by_seat = {binding.seat: binding for binding in bindings}
+    for seat in seats:
+        for field, fits in BINDING_FIELDS:
+            if not fits(getattr(by_seat[seat], field)):
+                return "bad_bindings", f"bindings[{_seat(seat)}].{field}"
+    owners = set()
+    for seat in seats:
         if by_seat[seat].trajectory_id in owners:
-            return "trajectory_reused", f"bindings[seat={seat}].trajectory_id"
+            return "trajectory_reused", f"bindings[{_seat(seat)}].trajectory_id"
         owners.add(by_seat[seat].trajectory_id)
     return by_seat
 
@@ -155,17 +179,17 @@ def check_prizes(remaining, button, seats, prizes, bindings, events) -> PrizeChe
         given.setdefault(seat_of[event.trajectory_id], []).append(event)
     for seat in sorted(given):
         if seat not in busts:  # still in the tournament: paid nothing in this hand
-            return PrizeCheck(False, "survivor_event", f"seats[seat={seat}]")
+            return PrizeCheck(False, "survivor_event", f"seats[{_seat(seat)}]")
     for bust in expected.busts:
         if bust.seat not in given:
-            return PrizeCheck(False, "prize_missing", f"busts[seat={bust.seat}]")
+            return PrizeCheck(False, "prize_missing", f"busts[{_seat(bust.seat)}]")
         if len(given[bust.seat]) > 1:
-            return PrizeCheck(False, "duplicate_event", f"busts[seat={bust.seat}]")
+            return PrizeCheck(False, "duplicate_event", f"busts[{_seat(bust.seat)}]")
     passed = []
     for bust in expected.busts:
         binding = by_seat[bust.seat]
         if error := _event_error(given[bust.seat][0], binding, bust):
-            return PrizeCheck(False, error[0], f"busts[seat={bust.seat}].{error[1]}")
+            return PrizeCheck(False, error[0], f"busts[{_seat(bust.seat)}].{error[1]}")
         passed.append(CheckedPrize(bust.seat, binding.trajectory_id, bust.first_place, bust.last_place,
                                    bust.prize_cents, binding.bank_cents + bust.prize_cents))
     return PrizeCheck(True, "ok", "", tuple(passed))

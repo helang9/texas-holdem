@@ -253,3 +253,97 @@ def test_one_player_out_of_the_money():
     assert found.prizes == (CheckedPrize(2, "P2", 9, 9, 0, 7500),)
     refused(check_prizes(9, BUTTON, seats, PRIZES, bound(seats), [prize(2, 9, 0, 7501)]),
             "wrong_balance", "busts[seat=2].bank_after_cents")
+
+
+# --------------------------------- first review: order of bindings, huge seats
+
+HEADS_UP = [(0, 1000, 0), (1, 1000, 2000)]
+T = [SeatBinding(0, "T0", 1, 2, 7500), SeatBinding(1, "T1", 1, 2, 7500)]
+SECOND = [prize_event("T0", 2, 1, 2, 6500, 14000)]
+
+
+def heads_up(bindings, seats=HEADS_UP, events=SECOND):
+    kept = copy.deepcopy((bindings, seats, events))
+    found = check_prizes(2, 1, seats, PRIZES, bindings, events)
+    assert (bindings, seats, events) == kept
+    return found
+
+
+def same_in_any_order(bindings, code, place):
+    for shuffled in itertools.permutations(bindings):
+        refused(heads_up(list(shuffled)), code, place)
+
+
+def test_the_heads_up_hand_passes():
+    assert heads_up(T).prizes == (CheckedPrize(0, "T0", 2, 2, 6500, 14000),)
+
+
+def test_a_repeated_binding_with_a_bad_field_is_a_repeat_in_any_order():
+    same_in_any_order([*T, SeatBinding(0, "T0", 1, 2, -1)], "duplicate_binding", "bindings[seat=0]")
+
+
+def test_two_bad_fields_at_two_seats_report_the_lower_seat_in_any_order():
+    same_in_any_order([SeatBinding(0, "T0", 1, 1, 7500), SeatBinding(1, "T1", 1, 2, -1)],
+                      "bad_bindings", "bindings[seat=0].next_seq")
+    same_in_any_order([SeatBinding(0, "T0", 0, 1, -1), SeatBinding(1, "", 1, 2, 7500)],
+                      "bad_bindings", "bindings[seat=0].unit_index")  # fields in their fixed order
+
+
+def test_both_seats_repeated_report_the_lower_in_any_order():
+    same_in_any_order([*T, SeatBinding(1, "T9", 1, 2, 7500), SeatBinding(0, "T8", 1, 2, 7500)],
+                      "duplicate_binding", "bindings[seat=0]")
+
+
+def test_the_fixed_order_of_faults_among_bindings():
+    extra, bad = SeatBinding(7, "T7", 1, 2, 7500), SeatBinding(1, "T1", 1, 2, -1)
+    same_in_any_order([T[0], bad, extra, extra], "duplicate_binding", "bindings[seat=7]")  # repeat before unknown
+    same_in_any_order([bad, extra], "binding_unknown", "bindings[seat=7]")  # unknown before missing
+    same_in_any_order([bad], "binding_missing", "seats[seat=0]")  # missing before fields
+    same_in_any_order([SeatBinding(0, "T1", 1, 2, 7500), bad], "bad_bindings", "bindings[seat=1].bank_cents")
+    same_in_any_order([SeatBinding(0, "T1", 1, 2, 7500), T[1]], "trajectory_reused", "bindings[seat=1].trajectory_id")
+    same_in_any_order([*T, None], "bad_bindings", "bindings")  # shape before everything
+
+
+HUGE = 10**4300  # more digits than Python 3.12 will print by default
+
+
+def short(found):
+    assert len(repr(found)) < 200
+    return found
+
+
+def test_an_extra_binding_for_a_seat_too_long_to_print():
+    same_in_any_order([*T, SeatBinding(HUGE, "X", 1, 2, 7500)], "binding_unknown", "bindings[seat=over-63-bits]")
+    short(heads_up([*T, SeatBinding(HUGE, "X", 1, 2, 7500)]))
+    same_in_any_order([*T, SeatBinding(HUGE, "X", 1, 2, 7500), SeatBinding(HUGE, "Y", 1, 2, 7500)],
+                      "duplicate_binding", "bindings[seat=over-63-bits]")
+    assert heads_up(T).ok
+
+
+def test_a_hand_played_at_a_seat_too_long_to_print():
+    seats = [(0, 1000, 0), (HUGE, 1000, 2000)]
+    bindings = [T[0], SeatBinding(HUGE, "T1", 1, 2, 7500)]
+    assert heads_up(bindings, seats).prizes == (CheckedPrize(0, "T0", 2, 2, 6500, 14000),)
+    refused(short(heads_up(bindings[:1], seats)), "binding_missing", "seats[seat=over-63-bits]")
+    refused(short(heads_up([*bindings, bindings[1]], seats)), "duplicate_binding", "bindings[seat=over-63-bits]")
+    refused(short(heads_up([T[0], SeatBinding(HUGE, "T1", 1, 2, -1)], seats)),
+            "bad_bindings", "bindings[seat=over-63-bits].bank_cents")
+    refused(short(heads_up([T[0], SeatBinding(HUGE, "T0", 1, 2, 7500)], seats)),
+            "trajectory_reused", "bindings[seat=over-63-bits].trajectory_id")
+    refused(short(heads_up(bindings, seats, [*SECOND, prize_event("T1", 2, 1, 1, 11000, 18500)])),
+            "survivor_event", "seats[seat=over-63-bits]")
+    # the huge seat is the one knocked out
+    out = [(0, 1000, 2000), (HUGE, 1000, 0)]
+    won = [prize_event("T1", 2, 1, 2, 6500, 14000)]
+    assert heads_up(bindings, out, won).prizes == (CheckedPrize(HUGE, "T1", 2, 2, 6500, 14000),)
+    refused(short(heads_up(bindings, out, [])), "prize_missing", "busts[seat=over-63-bits]")
+    refused(short(heads_up(bindings, out, [*won, *won])), "duplicate_event", "busts[seat=over-63-bits]")
+    refused(short(heads_up(bindings, out, [prize_event("T1", 2, 1, 1, 6500, 14000)])),
+            "wrong_place", "busts[seat=over-63-bits].place")
+    assert heads_up(T).ok
+
+
+def test_the_largest_seat_still_written_out():
+    seats = [(0, 1000, 0), (2**63 - 1, 1000, 2000)]
+    refused(heads_up(T[:1], seats), "binding_missing", f"seats[seat={2**63 - 1}]")
+    refused(heads_up(T[:1], [(0, 1000, 0), (2**63, 1000, 2000)]), "binding_missing", "seats[seat=over-63-bits]")
