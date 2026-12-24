@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from database.cash_feed import FeedPlan
 from database.cash_leave import leave_session
 from database.cash_rebuy_events import rebuy_events
 from database.cash_rebuy_leave import LeaveResult, _closes, leave_one
@@ -555,3 +556,38 @@ def test_answers_carry_no_cards_seeds_or_stored_text(tmp_path):
     refusal, _, _ = one(session)
     for answer in (found, refusal):
         assert "secret" not in repr(answer) and not any(f"'{s}'" in repr(answer) for s in secrets)
+
+
+# ------------------------------------------- first review: a plan that is not well formed
+
+
+def changed(**changes):
+    return FeedPlan(**{**plan(2).__dict__, **changes})
+
+
+BAD_PLANS = {
+    "second seat short": (changed(seats=((0, "A"), (1,))), "plan.seats[1]"),
+    "first seat long": (changed(seats=((0, "A", 0), (1, "B"))), "plan.seats[0]"),
+    "second seat None": (changed(seats=((0, "A"), None)), "plan.seats[1]"),
+    "second seat list": (changed(seats=((0, "A"), (1, []))), "plan.seats[1]"),
+    "no seats": (changed(seats=None), "plan.seats"),
+    "table a list": (changed(table_id=[]), "plan.table_id"),
+    "session first": (changed(session_id="", seats=((0,), (1, "B"))), "plan.session_id"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(BAD_PLANS))
+def test_p2_a_plan_that_is_not_well_formed_is_refused_not_raised(tmp_path, name):
+    session = booked(tmp_path)
+    before = Path(session.src).read_bytes(), Path(session.dst).read_bytes()
+    bad, place = BAD_PLANS[name]
+    run = Run(session)
+    for _ in range(2):
+        refused(leave_one(run.store, run.ledger, bad, session.funding, cl), "bad_plan", place)
+    assert run.statements == [] and run.calls == []  # not one statement on the target
+    assert not run.store._db.in_transaction and not run.ledger._db.in_transaction
+    assert (Path(session.src).read_bytes(), Path(session.dst).read_bytes()) == before
+    found = run.leave()  # the same open ledger, with the plan put right: one departure, A's
+    assert found == LeaveResult(True, "advanced", "", (0,), 2, "seats[1].close", False, True)
+    assert run.calls == [("submit", "CLOSE", "A")]
+    run.close()

@@ -99,13 +99,14 @@ def _left(have, plan):
 
 def leave_one(store: HandStore, ledger, plan: FeedPlan, funding, api) -> LeaveResult:
     """`ledger` is the open target; `api` is its module, used for in-memory ledgers only."""
-    known = {plan.table_id, "SEED", "BANK", "TABLE", "OTHERS"} | {owner for _, owner in plan.seats}
     # Before anything is sent. A database error that comes out here is from a trial ledger in
     # memory; what it said is not passed on.
     try:
         events = rebuy_events(store, plan, funding, api)
         if not events.ok:
             return LeaveResult(False, events.code, events.path)
+        # only now is the plan known to be well formed: its table and seats can be taken apart
+        known = {plan.table_id, "SEED", "BANK", "TABLE", "OTHERS"} | {owner for _, owner in plan.seats}
         have = _read_target(ledger)
         if have is None:
             return LeaveResult(False, "target_unverifiable", "target")
