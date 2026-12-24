@@ -629,3 +629,43 @@ def test_p2_the_ledgers_own_accepted_receipt_has_both_parts(tmp_path):
     ledger = cl.CashLedger(session.dst)
     assert [send(ledger, step) for step in session.steps] == [cl.Result("accepted", "accepted")] * 8
     ledger.close()
+
+
+# ------------------------------------------- second review: a receipt that fails when read
+
+
+def failing_receipt(part, error):
+    """A receipt saying accepted in one part and raising `error` when the named part is read."""
+
+    class Receipt:
+        status = code = "accepted"
+
+    def fail(self):
+        raise error("test-receipt-marker")
+
+    setattr(Receipt, part, property(fail))
+    return Receipt()
+
+
+@pytest.mark.parametrize("part", ["code", "status"])
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, RuntimeError])
+@pytest.mark.parametrize("written", [True, False])
+def test_p2_a_receipt_that_raises_when_read_is_unknown_not_an_exception(tmp_path, part, error, written):
+    session = at_seven(tmp_path)
+
+    def wrap(honest, step):
+        if written:
+            assert honest(step) == cl.Result("accepted", "accepted")
+        return failing_receipt(part, error)
+
+    found, calls, _ = one_step(session, wrap)
+    refused(found, "step_outcome_unknown", "hand[2]", sent=True)
+    assert calls == ["submit_hand"] and "test-receipt-marker" not in repr(found)
+    assert session.check().done == (8 if written else 7)
+    found, calls, writes = one_step(session)  # judged from the file
+    if written:
+        assert found == StepResult(True, "complete", "", 8, 8, "", True, False)
+        assert calls == [] and writes == []
+    else:
+        assert (found.code, found.done, calls) == ("advanced", 8, ["submit_hand"])
+    assert dump(session.dst) == whole(session)

@@ -104,11 +104,11 @@ def continue_one(store: HandStore, ledger, plan: FeedPlan, funding, api) -> Step
 
     place = places[k]
     try:
-        receipt = _send(ledger, steps[k])
-    # whatever the ledger raised is not passed on; whether the step is in the file is not known
+        said = _receipt(_send(ledger, steps[k]))  # sending and reading the answer: one guarded place
+    # whatever was raised, by the ledger or by its receipt, is not passed on; whether the step is in
+    # the file is not known
     except Exception:  # noqa: BLE001
         return StepResult(False, "step_outcome_unknown", place, sent=True)
-    said = _receipt(receipt)
     if said == "unknown":
         return StepResult(False, "step_outcome_unknown", place, sent=True)
     if said == "refused":
