@@ -124,7 +124,7 @@ def test_one_read_transaction_for_the_whole_table(path):
     run = Run(path)
     assert run.check() == PASSED
     assert [s for s in run.statements if not s.startswith("SELECT")] == ["BEGIN", "ROLLBACK"]
-    assert run.statements[0] == "BEGIN" and run.statements[-1] == "ROLLBACK" and len(run.statements) > 10
+    assert run.statements[0] == "BEGIN" and run.statements[-1] == "ROLLBACK" and len(run.statements) == 6
     run.close()
 
 
@@ -299,12 +299,12 @@ def test_the_callers_transaction_is_not_read_in_and_not_ended(path):
 class Deny:
     """Refuse reads of one table (or the BEGIN) on a connection; `off()` restores them."""
 
-    def __init__(self, db, table=None, action=None):
+    def __init__(self, db, table=None, action=None, column=None, verdict=sqlite3.SQLITE_DENY):
         self.db = db
 
-        def decide(act, first, *_):
-            if table and act == sqlite3.SQLITE_READ and first == table:
-                return sqlite3.SQLITE_DENY
+        def decide(act, first, second, *_):
+            if table and act == sqlite3.SQLITE_READ and first == table and column in (None, second):
+                return verdict
             if action and act == sqlite3.SQLITE_TRANSACTION and first == action:
                 return sqlite3.SQLITE_DENY
             return sqlite3.SQLITE_OK
@@ -339,7 +339,7 @@ def test_a_transaction_that_cannot_begin(path):
 
 
 def test_a_read_cut_short_part_of_the_way_through(path):
-    """Seats 1 to 4 are read, then the connection fails: nothing of what was read is given out."""
+    """Three tables are read, then the connection fails: nothing of what was read is given out."""
     run = Run(path)
     real = run.ledger._db
 
@@ -348,7 +348,7 @@ def test_a_read_cut_short_part_of_the_way_through(path):
             self.count = 0
 
         def execute(self, sql, *args):
-            if "P5" in repr(args):
+            if "balances" in sql:
                 raise sqlite3.OperationalError("disk I/O error: secret")
             self.count += 1
             return real.execute(sql, *args)
@@ -360,7 +360,7 @@ def test_a_read_cut_short_part_of_the_way_through(path):
     run.ledger._db = failing = Failing()
     found = run.check()
     refused(found, "ledger_unverifiable", "ledger")
-    assert failing.count > 10 and not real.in_transaction and "secret" not in repr(found)
+    assert failing.count == 5 and not real.in_transaction and "secret" not in repr(found)
     run.ledger._db = real
     assert run.check() == PASSED
     run.close()
@@ -398,3 +398,115 @@ def test_a_binding_too_large_for_the_database_is_a_mismatch_not_a_crash(path):
     refused(once(path, events=events, bindings=[*bound(TIE)[:1], *bound(TIE)[2:],
                                                  SeatBinding(5, "P5", big, big, big)]),
             "unit_mismatch", "seats[seat=5].unsettled_event")
+
+
+# ------------------------- first review: columns not really read, shadowing tables
+
+FAULT_ROW = ("INSERT INTO fault_audit (trajectory_id, kind, unit_index, type, seq, bound_seq, offending_hash,"
+             " booked_hash) VALUES ('{}', 'key_conflict', 1, 'ENTRY', 1, -1, 'a', 'b')")
+
+
+def alter(file, *statements):
+    db = sqlite3.connect(file)
+    db.execute("PRAGMA foreign_keys = OFF")
+    for sql in statements:
+        db.execute(sql)
+    db.commit()
+    db.close()
+
+
+@pytest.mark.parametrize("seat", [3, 5])
+def test_a_fault_record_whose_owner_cannot_be_read_is_not_no_fault(path, seat):
+    alter(path, FAULT_ROW.format(owner(seat)))
+    before, content = Path(path).read_bytes(), dump(path)
+    run = Run(path)
+    refused(run.check(), "trajectory_fault", f"seats[seat={seat}].fault")
+    blind = Deny(run.ledger._db, "fault_audit", column="trajectory_id", verdict=sqlite3.SQLITE_IGNORE)
+    for events in (GOOD, GOOD[::-1]):
+        for bindings in (bound(TIE), bound(TIE)[::-1]):
+            refused(run.check(events, bindings), "ledger_unverifiable", "ledger")
+            assert not run.ledger._db.in_transaction
+    blind.off()
+    refused(run.check(), "trajectory_fault", f"seats[seat={seat}].fault")  # the same connection, sight restored
+    assert run.writes() == []
+    run.close()
+    refused(once(path), "trajectory_fault", f"seats[seat={seat}].fault")  # reopened
+    assert Path(path).read_bytes() == before and dump(path) == content
+
+
+def test_a_fault_record_of_a_player_not_in_the_hand_does_not_stop_it(path):
+    assert dump(path)["fault_audit"] == [] and once(path) == PASSED  # an empty fault table
+    alter(path, FAULT_ROW.format("P8"))
+    assert once(path) == PASSED
+    alter(path, FAULT_ROW.format("P3"))
+    refused(once(path), "trajectory_fault", "seats[seat=3].fault")
+
+
+COLUMNS = [(table, column) for table, columns in (
+    ("trajectories", ("trajectory_id", "status", "suspended", "fault", "next_seq", "settled", "unsettled_event")),
+    ("fault_audit", ("trajectory_id",)),
+    ("events", ("trajectory_id", "seq", "unit_index", "type", "bank_after_cents")),
+    ("balances", ("trajectory_id", "account", "cents")),
+) for column in columns]
+
+
+@pytest.mark.parametrize("table, column", COLUMNS)
+def test_any_column_that_is_not_really_read_makes_the_books_unverifiable(path, table, column):
+    before = Path(path).read_bytes()
+    run = Run(path)
+    assert run.check() == PASSED  # statements prepared while everything could be read
+    blind = Deny(run.ledger._db, table, column=column, verdict=sqlite3.SQLITE_IGNORE)
+    refused(run.check(), "ledger_unverifiable", "ledger")
+    assert not run.ledger._db.in_transaction and run.writes() == []
+    blind.off()
+    assert run.check() == PASSED
+    run.close()
+    assert once(path) == PASSED and Path(path).read_bytes() == before
+
+
+def test_the_callers_own_authorizer_is_left_in_place(path):
+    run = Run(path)
+    seen = []
+
+    def watch(*args):
+        seen.append(args[:3])
+        return sqlite3.SQLITE_OK
+
+    run.ledger._db.set_authorizer(watch)
+    assert run.check() == PASSED
+    count = len(seen)
+    assert count > 0 and run.check() == PASSED and len(seen) >= 2 * count - 2  # still called for every read
+    run.close()
+
+
+@pytest.mark.parametrize("table, change, code, field", [
+    ("balances", "UPDATE main.balances SET cents = 7499 WHERE trajectory_id = 'P3' AND account = 'BANK'",
+     "balance_mismatch", "bank_balance"),
+    ("trajectories", "UPDATE main.trajectories SET next_seq = 6 WHERE trajectory_id = 'P3'",
+     "seq_mismatch", "next_seq"),
+    ("events", "UPDATE main.events SET bank_after_cents = 7499 WHERE trajectory_id = 'P3' AND seq = 1",
+     "balance_mismatch", "entry_balance"),
+    ("fault_audit", FAULT_ROW.format("P3").replace("INTO fault_audit", "INTO main.fault_audit"),
+     "trajectory_fault", "fault"),
+])
+def test_a_temporary_table_of_the_same_name_does_not_hide_the_books(path, table, change, code, field):
+    run = Run(path)
+    db = run.ledger._db
+    db.execute(f"CREATE TEMP TABLE {table} AS SELECT * FROM main.{table}")
+    db.execute("PRAGMA foreign_keys = OFF")
+    db.execute(change)
+    shadow = db.execute(f"SELECT * FROM temp.{table} ORDER BY 1, 2, 3").fetchall()
+    run.statements.clear()
+    refused(run.check(), code, f"seats[seat=3].{field}")  # the connection with the shadow
+    assert run.writes() == [] and not db.in_transaction
+    assert db.execute(f"SELECT * FROM temp.{table} ORDER BY 1, 2, 3").fetchall() == shadow  # not touched
+    run.close()
+    refused(once(path), code, f"seats[seat=3].{field}")  # reopened: the same answer
+
+
+def test_a_shadow_alone_changes_nothing(path):
+    run = Run(path)
+    for table in ("trajectories", "fault_audit", "events", "balances"):
+        run.ledger._db.execute(f"CREATE TEMP TABLE {table} AS SELECT * FROM main.{table} WHERE 0")
+    assert run.check() == PASSED  # empty shadows: the main tables are what is read
+    run.close()
