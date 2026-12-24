@@ -301,17 +301,24 @@ class HandStore:
             return Result(REJECTED, "out_of_range", "hand_no")
 
         db = self._db
-        db.execute("BEGIN IMMEDIATE")
+        if db.in_transaction:
+            # the caller's transaction, or one of this store's that could not be ended: it is not
+            # taken over, committed or rolled back here, and nothing is read or written inside it
+            return Result(REJECTED, "source_unverifiable", "transaction")
+        db.execute(f"BEGIN IMMEDIATE /* {next(_CALL)} */")
+        if not db.in_transaction:  # it did not begin: nothing may be read or written without it
+            return Result(REJECTED, "source_unverifiable", "source")
         try:
             result = self._submit(session_id, record, text, hand_no)
             if result.status == ACCEPTED:
                 self._hook("before_commit")
-            db.execute("COMMIT")
-        except SourceUnanswered:  # a read for the decision was not made: nothing is decided or stored
-            db.execute("ROLLBACK")
-            return Result(REJECTED, "source_unverifiable", "source")
+            db.execute(f"COMMIT /* {next(_CALL)} */")
+            if db.in_transaction:  # not committed: the hand is not stored, whatever was written
+                raise SourceUnanswered
+        except SourceUnanswered:  # a read or a write was not made: nothing is decided or stored
+            return Result(REJECTED, "source_unverifiable", "source" if self._undone() else "transaction")
         except BaseException:
-            db.execute("ROLLBACK")
+            self._undone()
             raise
         if result.status == ACCEPTED:
             self._hook("after_commit")
@@ -323,6 +330,16 @@ class HandStore:
                 return Result(REJECTED, "source_unverifiable", "source")
             result = Result(REJECTED, "session_blocked", self._blocked[session_id].path)
         return result
+
+    def _undone(self) -> bool:
+        """Roll this store's transaction back; False if it is still open afterwards.
+
+        In that case the written rows are still on the connection, uncommitted. That is reported as
+        `source_unverifiable / transaction`, and every later submit, audit and read on the connection
+        is refused the same way until whoever holds the connection has rolled it back.
+        """
+        self._db.execute(f"ROLLBACK /* {next(_CALL)} */")
+        return not self._db.in_transaction
 
     def _submit(self, session_id, record, text, hand_no) -> Result:
         db = self._db
@@ -371,12 +388,18 @@ class HandStore:
         # 3. one transaction for the whole hand, with the new last number; every write names the
         #    file itself, as the reads do
         def write(sql, rows):
-            try:
-                db.executemany(f"{sql} /* {next(_CALL)} */", rows)
-            except sqlite3.IntegrityError:
-                # the reads above found the key free and the session sound; a write that then
-                # collides contradicts them, so one of the two did not see the file
-                raise SourceUnanswered from None
+            # One statement per row, and each must change exactly one row of the file. A statement
+            # the connection left unrun changes none; it is not an error of the driver's to pass on.
+            for row in rows:
+                before = db.total_changes
+                try:
+                    db.execute(f"{sql} /* {next(_CALL)} */", row)
+                except sqlite3.IntegrityError:
+                    # the reads above found the key free and the session sound; a write that then
+                    # collides contradicts them, so one of the two did not see the file
+                    raise SourceUnanswered from None
+                if db.total_changes - before != 1:
+                    raise SourceUnanswered
 
         if bound:
             write("UPDATE main.sessions SET last_hand_no = ? WHERE session_id = ?", [(hand_no, session_id)])

@@ -766,3 +766,237 @@ def test_the_walk_looks_at_each_stored_row_once(tmp_path):
     assert store._session("S")["hand_cards"][None] == [("deck", 0, "As")]
     assert store.audit("S") == Audit(False, 2, "uncommitted_rows", "hand[3]")  # out-of-range rows still found
     store.close()
+
+
+# ------------------------------------- third review: the submit's own transaction, unrun inserts
+
+UNVERIFIED = ("rejected", "source_unverifiable", "source")
+LEFT_OPEN = ("rejected", "source_unverifiable", "transaction")
+
+
+def answer(found):
+    return found.status, found.code, found.path
+
+
+def hooked(store):
+    called = []
+    for name in ("partial", "before_commit", "after_commit"):
+        store.hooks[name] = lambda name=name: called.append(name)
+    return called
+
+
+def traced(store):
+    seen = []
+    store._db.set_trace_callback(seen.append)
+    return seen
+
+
+def test_p1_a_commit_that_did_not_happen_is_not_an_accepted_hand(tmp_path):
+    path = one_hand(tmp_path)
+    store = HandStore(path)
+    called = hooked(store)
+    store._db.set_authorizer(transactions({"COMMIT": IGNORE}))
+    for _ in range(2):
+        assert answer(store.submit("S", FOLD)) == UNVERIFIED
+        assert not store._db.in_transaction  # its own transaction was rolled back
+    assert "after_commit" not in called and store._blocked == {}
+    assert stored(path) == (1, dict.fromkeys(HAND, 0))
+    store._db.set_authorizer(None)
+    assert store.submit("S", FOLD).status == "accepted"
+    assert store.submit("S", FOLD).code == "duplicate_ignored"
+    store.close()
+    assert stored(path) == (2, HAND)
+
+
+def test_p1_a_begin_that_did_not_happen_reads_and_writes_nothing(tmp_path):
+    path = one_hand(tmp_path)
+    before = Path(path).read_bytes()
+    store = HandStore(path)
+
+    def fail():
+        raise RuntimeError("partial")
+
+    called = hooked(store)
+    store.hooks["partial"] = fail
+    store._db.set_authorizer(transactions({"BEGIN": IGNORE}))
+    seen = traced(store)
+    for _ in range(2):
+        assert answer(store.submit("S", FOLD)) == UNVERIFIED
+    store._db.set_trace_callback(None)
+    assert [line for line in seen if not line.startswith("BEGIN")] == []  # no business read or write
+    assert called == [] and store._blocked == {} and not store._db.in_transaction
+    store._db.set_authorizer(None)
+    store.close()
+    assert Path(path).read_bytes() == before
+    again = HandStore(path)
+    assert again.audit("S") == Audit(True, 1) and again.submit("S", FOLD).status == "accepted"
+    again.close()
+
+
+@pytest.mark.parametrize("verdicts", [{}, {"BEGIN": IGNORE}])
+def test_p1_a_submit_does_not_take_over_the_callers_transaction(tmp_path, verdicts):
+    path = one_hand(tmp_path)
+    store = HandStore(path)
+    db = store._db
+    db.execute("CREATE TEMP TABLE caller (x)")
+    db.execute("BEGIN")
+    db.execute("INSERT INTO caller VALUES (1)")
+    db.set_authorizer(transactions(verdicts))
+    called, seen = hooked(store), traced(store)
+    for _ in range(2):
+        assert answer(store.submit("S", FOLD)) == LEFT_OPEN
+    db.set_trace_callback(None)
+    assert seen == [] and called == []  # not begun, read, written, committed or rolled back
+    assert db.in_transaction and store._blocked == {}
+    db.set_authorizer(None)
+    assert db.execute("SELECT x FROM caller").fetchall() == [(1,)]
+    db.execute("ROLLBACK")  # the caller's own
+    assert db.execute("SELECT x FROM caller").fetchall() == []
+    assert store.submit("S", FOLD).status == "accepted"
+    store.close()
+    assert stored(path) == (2, HAND)
+
+
+def nth_select_and(operations, number):
+    """Leave the chosen SELECT (counted from 1) unrun, and the named transaction operations too."""
+    count = [0]
+
+    def authorizer(action, operation, *rest):
+        if action == sqlite3.SQLITE_SELECT:
+            count[0] += 1
+            return IGNORE if count[0] == number else sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_TRANSACTION and operation in operations:
+            return IGNORE
+        return sqlite3.SQLITE_OK
+
+    return authorizer
+
+
+def first_read_back(path):
+    """Which SELECT of a submit is the first to follow the writes."""
+    Path(path + ".copy").write_bytes(Path(path).read_bytes())
+    store = HandStore(path + ".copy")
+    seen = traced(store)
+    assert store.submit("S", FOLD).status == "accepted"
+    store.close()
+    kinds = [line.split()[0] for line in seen if line.split()[0] in ("SELECT", "INSERT", "UPDATE")]
+    last_write = max(i for i, kind in enumerate(kinds) if kind != "SELECT")
+    return kinds[:last_write + 1].count("SELECT") + 1
+
+
+def test_p1_a_failed_read_back_rolls_the_hand_back(tmp_path):
+    path = one_hand(tmp_path)
+    before = Path(path).read_bytes()
+    number = first_read_back(path)
+    store = HandStore(path)
+    called = hooked(store)
+    store._db.set_authorizer(nth_select_and((), number))
+    assert answer(store.submit("S", FOLD)) == UNVERIFIED
+    assert not store._db.in_transaction and store._blocked == {}
+    assert "before_commit" not in called and "after_commit" not in called
+    store._db.set_authorizer(None)
+    store.close()
+    assert Path(path).read_bytes() == before
+
+
+def test_p1_a_rollback_that_did_not_happen_is_said_and_not_retried_over(tmp_path):
+    path = one_hand(tmp_path)
+    number = first_read_back(path)
+    store = HandStore(path)
+    db = store._db
+    called = hooked(store)
+    authorizer = nth_select_and(("ROLLBACK",), number)
+    db.set_authorizer(authorizer)
+    assert answer(store.submit("S", FOLD)) == LEFT_OPEN  # not undone, and not said to be
+    assert db.in_transaction
+    assert db.execute("SELECT COUNT(*) FROM main.hands /* left */").fetchone() == (2,)  # still on the connection
+    assert stored(path) == (1, dict.fromkeys(HAND, 0))  # and not in the file
+    seen = traced(store)
+    for _ in range(2):
+        assert answer(store.submit("S", FOLD)) == LEFT_OPEN  # no retry inside the leftover
+        assert store.audit("S") == UNVERIFIABLE
+        with pytest.raises(SourceUnanswered):
+            store.records("S")
+    db.set_trace_callback(None)
+    assert seen == [] and db.in_transaction and store._blocked == {}
+    assert "after_commit" not in called
+    db.set_authorizer(None)
+    db.execute("ROLLBACK")  # by whoever holds the connection
+    assert store.audit("S") == Audit(True, 1)
+    assert store.submit("S", FOLD).status == "accepted"
+    assert store.submit("S", FOLD).code == "duplicate_ignored"
+    store.close()
+    assert stored(path) == (2, HAND)
+
+
+def test_p1_a_hook_failure_is_still_the_hooks_own(tmp_path):
+    path = one_hand(tmp_path)
+    before = Path(path).read_bytes()
+    store = HandStore(path)
+
+    def fail():
+        raise RuntimeError("partial")
+
+    store.hooks["partial"] = fail
+    with pytest.raises(RuntimeError, match="partial"):
+        store.submit("S", FOLD)
+    assert not store._db.in_transaction
+    store.close()
+    assert Path(path).read_bytes() == before
+
+
+def nth_insert(table, number=1):
+    count = [0]
+
+    def authorizer(action, first, *rest):
+        if action == sqlite3.SQLITE_INSERT and first == table:
+            count[0] += 1
+            if count[0] == number:
+                return IGNORE
+        return sqlite3.SQLITE_OK
+
+    return authorizer
+
+
+@pytest.mark.parametrize("first_hand", [False, True])
+@pytest.mark.parametrize("table", sorted(_COLUMNS))
+def test_p2_an_insert_left_unrun_is_answered_not_raised(tmp_path, table, first_hand):
+    if table == "sessions" and not first_hand:
+        pytest.skip("a later hand updates the session row")
+    path = str(tmp_path / "source.db")
+    record = BUST if first_hand else FOLD
+    if first_hand:
+        HandStore(path).close()
+    else:
+        filled(path, "S", [BUST])
+    before = Path(path).read_bytes()
+    store = HandStore(path)
+    store._db.set_authorizer(nth_insert(table))
+    assert answer(store.submit("S", record)) == UNVERIFIED
+    assert not store._db.in_transaction and store._blocked == {}
+    store._db.set_authorizer(None)
+    assert Path(path).read_bytes() == before
+    assert store.submit("S", record).status == "accepted"  # once the fault is gone
+    assert store.submit("S", record).code == "duplicate_ignored"
+    store.close()
+    again = HandStore(path)
+    assert again.audit("S") == Audit(True, 1 if first_hand else 2)
+    assert again.submit("S", record).code == "duplicate_ignored"
+    again.close()
+
+
+def test_p2_an_update_left_unrun_is_answered_not_raised(tmp_path):
+    path = one_hand(tmp_path)
+    before = Path(path).read_bytes()
+    store = HandStore(path)
+
+    def authorizer(action, first, *rest):
+        return IGNORE if action == sqlite3.SQLITE_UPDATE and first == "sessions" else sqlite3.SQLITE_OK
+
+    store._db.set_authorizer(authorizer)
+    assert answer(store.submit("S", FOLD)) == UNVERIFIED
+    store._db.set_authorizer(None)
+    assert Path(path).read_bytes() == before
+    assert store.submit("S", FOLD).status == "accepted"
+    store.close()
+    assert stored(path) == (2, HAND)
