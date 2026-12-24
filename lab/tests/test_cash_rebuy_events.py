@@ -434,3 +434,95 @@ def test_p2_a_trial_ledger_that_cannot_be_read_back(tmp_path, fault):
     store.close()
     assert Path(path).read_bytes() == before
     assert good == built(tmp_path, [BUST, FOLD], plan(2), ONE)
+
+
+# ------------------- second review: all the balance rows, kinds, absent detail
+
+BALANCE = "UPDATE balances SET cents = {} WHERE trajectory_id = 'B' AND account = '{}'"
+DETAIL = ("UPDATE events SET detail_json = replace(detail_json, '{}', '{}')"
+          " WHERE trajectory_id = 'B' AND seq = 4 AND instr(detail_json, '{}')")
+
+
+def test_the_healthy_balance_rows_are_the_four_accounts(tmp_path):
+    ledger = replayed(built(tmp_path, [BUST, FOLD], plan(2), ONE).steps)
+    assert ledger.balances("B") == {"SEED": -400, "BANK": 0, "TABLE": 100, "OTHERS": 300}
+    assert ledger.balances("A") == {"SEED": -200, "BANK": 0, "TABLE": 480, "OTHERS": -280}
+    ledger.close()
+
+
+@pytest.mark.parametrize("statements", [
+    (BALANCE.format(299, "OTHERS"),),  # one account a cent off: the seat no longer sums to zero
+    (BALANCE.format(299, "OTHERS"), BALANCE.format(-399, "SEED")),  # two that cancel
+    ("DELETE FROM balances WHERE trajectory_id = 'B' AND account = 'OTHERS'",),
+    ("INSERT INTO balances VALUES ('B', 'EXTRA', 0)",),
+    ("DELETE FROM balances WHERE trajectory_id = 'B' AND account = 'BANK'",),  # a missing row is not a zero
+    ("DELETE FROM balances WHERE trajectory_id = 'B' AND account = 'TABLE'",),
+    (BALANCE.format(1, "BANK"), BALANCE.format(99, "TABLE")),  # equity unchanged
+])
+def test_p1_balance_rows_that_are_not_what_the_postings_leave(tmp_path, statements):
+    api = Api(after_second_hand(*statements))
+    refused(built(tmp_path, [BUST, FOLD], plan(2), ONE, api=api), "trial_mismatch", "balances[seat=1]")
+    assert api.closed == len(api.opened) == 4
+    healthy = built(tmp_path, [BUST, FOLD], plan(2), ONE)
+    assert healthy.ok and len(healthy.steps) == 8
+
+
+@pytest.mark.parametrize("old, new", [
+    ('"seat": 1', '"seat": true'),
+    ('"stack_before_cents": 200', '"stack_before_cents": 200.0'),
+    ('"rake_info_cents": 0', '"rake_info_cents": false'),
+    ('"hand_no": 2', '"hand_no": "2"'),
+])
+def test_p2_detail_of_another_kind_is_not_the_same_detail(tmp_path, old, new):
+    api = Api(after_second_hand(DETAIL.format(old, new, old)))
+    refused(built(tmp_path, [BUST, FOLD], plan(2), ONE, api=api),
+            "trial_mismatch", "journal[seat=1,seq=4].detail")
+    assert api.closed == len(api.opened) == 4
+
+
+def ignore_detail(action, table, column, *rest):
+    if action == sqlite3.SQLITE_READ and (table, column) == ("events", "detail_json"):
+        return sqlite3.SQLITE_IGNORE
+    return sqlite3.SQLITE_OK
+
+
+@pytest.mark.parametrize("fault", ["detail_ignored", "detail_blob", "detail_null_text"])
+def test_p2_stored_detail_that_cannot_be_read_back(tmp_path, fault):
+    if fault == "detail_ignored":
+        spoil = after_second_hand(authorizer=ignore_detail)
+    elif fault == "detail_blob":
+        spoil = after_second_hand("UPDATE events SET detail_json = X'FF' WHERE trajectory_id = 'B' AND seq = 4")
+    else:
+        spoil = after_second_hand("UPDATE events SET detail_json = 'null' WHERE trajectory_id = 'B' AND seq = 4")
+    path = str(tmp_path / "s.db")
+    filled(path, "S", [BUST, FOLD])
+    before = Path(path).read_bytes()
+    store, api = HandStore(path), Api(spoil)
+    for _ in range(2):
+        found = rebuy_events(store, plan(2), ONE, api)
+        if fault == "detail_null_text":  # readable, and not the detail: a difference, with its place
+            refused(found, "trial_mismatch", "journal[seat=1,seq=4].detail")
+        else:
+            refused(found, "trial_unverifiable", "trial")
+        assert "detail_json" not in repr(found) and "xff" not in repr(found).lower()
+        assert not store._db.in_transaction
+    assert api.opened == [":memory:"] * 2 and api.closed == 2
+    good = rebuy_events(store, plan(2), ONE, Api())  # the same source connection, an honest ledger
+    assert good.ok and len(good.steps) == 8 and hand_seqs(good) == [(2, 2), (3, 4)]
+    store.close()
+    assert Path(path).read_bytes() == before
+    assert good == built(tmp_path, [BUST, FOLD], plan(2), ONE)
+
+
+def test_p2_errors_of_this_modules_own_making_are_not_hidden(tmp_path):
+    path = str(tmp_path / "s.db")
+    filled(path, "S", [BUST, FOLD])
+    store = HandStore(path)
+
+    class Broken(Api):
+        def CashLedger(self, path):
+            raise RuntimeError("no ledger today")
+
+    with pytest.raises(RuntimeError):
+        rebuy_events(store, plan(2), ONE, Broken())
+    store.close()

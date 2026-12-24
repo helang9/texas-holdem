@@ -20,8 +20,9 @@ the last planned hand buys nothing.
 The list is returned only after a ledger opened in memory has accepted every
 item and, seat by seat and sequence number by sequence number, its journal is
 the expected one in full: figures, the stored detail of each hand, and every
-posting's accounts, direction and amount. Balances, equity samples and total
-rake (what the seats between them paid away at the table) must agree with what
+posting's accounts, direction and amount, with whole numbers only. Each seat's
+balance rows must be exactly its four accounts as those postings leave them.
+Equity samples and total rake (what the seats between them paid away at the table) must agree with what
 `check_rebuys` worked out. A trial ledger that cannot be read back gives
 `trial_unverifiable`; that ledger is closed on every way out. Otherwise
 the answer is a code and a place and no events at all: part of a session
@@ -32,7 +33,6 @@ Only `plan.first_hand_seq == 2` is taken. Results carry codes, places and
 amounts; no cards, seeds or stored text.
 """
 
-import json
 import sqlite3
 from dataclasses import dataclass
 
@@ -113,16 +113,49 @@ def _build(records, plan, funding, check, api):
     return steps, journal, samples
 
 
+def _same(a, b) -> bool:
+    """Equal and of the same kinds all the way down: 1, True and 1.0 are three different things."""
+    if type(a) is not type(b):
+        return False
+    if type(a) is dict:
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    if type(a) is tuple:
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _accounts(rows) -> dict:
+    """Every account of one seat after the expected postings; each seat's accounts sum to zero."""
+    cents = {"SEED": 0, "BANK": 0, "TABLE": 0, "OTHERS": 0}
+    for row in rows:
+        for payer, payee, amount in row[6]:
+            cents[payer] -= amount
+            cents[payee] += amount
+    return cents
+
+
 def _row_difference(booked, expected):
     """Which part of one journal row is not as expected: "" for its figures, else the part's name."""
-    if type(booked) is not tuple or len(booked) != 7 or tuple(booked[:5]) != expected[:5]:
+    if type(booked) is not tuple or len(booked) != 7 or not _same(tuple(booked[:5]), expected[:5]):
         return ""
-    if booked[5] != expected[5]:
+    if not _same(booked[5], expected[5]):  # field by field, whole numbers only
         return ".detail"
     lines = booked[6]
-    if type(lines) is not tuple or tuple(tuple(line) for line in lines) != expected[6]:
+    if type(lines) is not tuple or not _same(tuple(tuple(line) for line in lines), expected[6]):
         return ".postings"  # which accounts, which way, how much, how many lines
     return None
+
+
+class _Unreadable(Exception):
+    """The trial ledger could not be read back."""
+
+
+def _read(call, *args):
+    """A read of the trial ledger: a refused read, or stored detail that is absent, not text or not JSON."""
+    try:
+        return call(*args)
+    except (sqlite3.Error, ValueError, TypeError):  # what was said or stored is not passed on
+        raise _Unreadable from None
 
 
 def _trial(ledger, steps, journal, samples, plan, check):
@@ -141,10 +174,13 @@ def _trial(ledger, steps, journal, samples, plan, check):
         return "trial_unverifiable", "trial"
     lost = 0  # what the seats together paid to the rest of the table and did not get back: the rake
     for seat, owner in plan.seats:
-        cents = ledger.balances(owner)
-        if (cents["BANK"], cents["TABLE"]) != (check.bank_cents[seat], check.table_cents[seat]):
+        # the balance rows are kept apart from the postings: all of them, no more, to the cent
+        expected_cents = _accounts(journal[seat])
+        if (not _same(_read(ledger.balances, owner), expected_cents)
+                or (expected_cents["BANK"], expected_cents["TABLE"])
+                != (check.bank_cents[seat], check.table_cents[seat])):
             return "trial_mismatch", f"balances[seat={seat}]"
-        rows = ledger.journal(owner)
+        rows = _read(ledger.journal, owner)
         if len(rows) != len(journal[seat]):
             return "trial_mismatch", f"journal[seat={seat}]"
         for booked, expected in zip(rows, journal[seat]):
@@ -153,8 +189,8 @@ def _trial(ledger, steps, journal, samples, plan, check):
                 return "trial_mismatch", f"journal[seat={seat},seq={expected[0]}]{part}"
             for payer, payee, amount in expected[6]:  # now known to be what is booked
                 lost += amount * ((payee == "OTHERS") - (payer == "OTHERS"))
-        taken = db.execute("SELECT seq, equity_cents FROM equity_samples WHERE trajectory_id = ? ORDER BY seq",
-                           (owner,)).fetchall()
+        taken = _read(lambda: db.execute(
+            "SELECT seq, equity_cents FROM equity_samples WHERE trajectory_id = ? ORDER BY seq", (owner,)).fetchall())
         if taken != samples[seat]:
             return "trial_mismatch", f"equity_samples[seat={seat}]"
     if lost != check.rake_cents:
@@ -185,7 +221,7 @@ def rebuy_events(store: HandStore, plan: FeedPlan, funding, api) -> RebuyEvents:
     try:
         try:
             found = _trial(ledger, steps, journal, samples, plan, check)
-        except (sqlite3.Error, json.JSONDecodeError):  # the trial ledger could not be read back
+        except (_Unreadable, sqlite3.Error):  # read back, or a step the driver failed on
             return RebuyEvents(False, "trial_unverifiable", "trial")
         if found:
             return RebuyEvents(False, *found)
