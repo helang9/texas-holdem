@@ -158,6 +158,11 @@ def _read(call, *args):
         raise _Unreadable from None
 
 
+def _samples(db, owner):
+    return db.execute("SELECT seq, equity_cents FROM equity_samples WHERE trajectory_id = ? ORDER BY seq",
+                      (owner,)).fetchall()
+
+
 def _trial(ledger, steps, journal, samples, plan, check):
     """None when a fresh ledger takes every step and ends where the check said it would."""
     for place, step in steps:
@@ -189,8 +194,7 @@ def _trial(ledger, steps, journal, samples, plan, check):
                 return "trial_mismatch", f"journal[seat={seat},seq={expected[0]}]{part}"
             for payer, payee, amount in expected[6]:  # now known to be what is booked
                 lost += amount * ((payee == "OTHERS") - (payer == "OTHERS"))
-        taken = _read(lambda: db.execute(
-            "SELECT seq, equity_cents FROM equity_samples WHERE trajectory_id = ? ORDER BY seq", (owner,)).fetchall())
+        taken = _read(_samples, db, owner)
         if taken != samples[seat]:
             return "trial_mismatch", f"equity_samples[seat={seat}]"
     if lost != check.rake_cents:
