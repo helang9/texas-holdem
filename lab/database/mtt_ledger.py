@@ -235,18 +235,71 @@ class MttLedger:
         if shape:
             return Result(REJECTED, shape)
         db = self._db
-        db.execute("BEGIN IMMEDIATE")
+        db.execute("BEGIN IMMEDIATE")  # raises inside a caller's transaction, which is left as it is
+        if not db.in_transaction:  # told to ignore it: without a transaction of its own nothing is written
+            raise sqlite3.OperationalError("the ledger's transaction did not begin")
         try:
+            before = self._touched(event) if event.type == PRIZE else None
             result = self._decide(event)
+            if result.status == ACCEPTED and before is not None:
+                self._confirm_prize(event, before)
             if result.status == ACCEPTED and self.before_commit:
                 self.before_commit(event)
             db.execute("COMMIT")
+            if db.in_transaction:  # not committed: never reported as accepted, never tried again
+                raise sqlite3.OperationalError("the ledger's commit was not carried out")
         except BaseException:
-            db.execute("ROLLBACK")
+            if db.in_transaction:
+                db.execute("ROLLBACK")
             raise
         if result.status == ACCEPTED and self.after_commit:
             self.after_commit(event)
         return result
+
+    def _touched(self, e: Event) -> dict:
+        """Everything of the trajectory that booking `e` writes or must leave alone, as it is now."""
+        db, key = self._db, (e.trajectory_id, e.seq)
+
+        def rows(sql, args=key):
+            return db.execute(sql, args).fetchall()
+
+        owner = key[:1]
+        return {
+            "trajectory": rows(
+                "SELECT schedule_json, fee_bps, start_cents, status, suspended, fault, next_seq, settled,"
+                " unsettled_event FROM trajectories WHERE trajectory_id = ?", owner),
+            "balances": sorted(rows("SELECT account, cents FROM balances WHERE trajectory_id = ?", owner)),
+            "event": rows("SELECT unit_index, type, place, bank_after_cents, content_hash FROM events"
+                          " WHERE trajectory_id = ? AND seq = ?"),
+            "postings": rows("SELECT line_no, payer, payee, amount_cents FROM postings"
+                             " WHERE trajectory_id = ? AND seq = ? ORDER BY line_no"),
+            "sample": rows("SELECT equity_cents FROM equity_samples WHERE trajectory_id = ? AND seq = ?"),
+            "counts": [rows(f"SELECT COUNT(*) FROM {table} WHERE trajectory_id = ?", owner)[0][0]
+                       for table in ("events", "postings", "equity_samples", "fault_audit")],
+        }
+
+    def _confirm_prize(self, e: Event, before: dict) -> None:
+        """Before the commit: the rows are exactly what they were with this prize added, in value and in kind.
+
+        A write the connection was told to ignore reports no error. The sum of
+        the balances and the number of rows affected do not show it; what was
+        written is read back and compared.
+        """
+        cents = sum(p.amount_cents for p in e.postings)
+        change = {BANK: cents, MTT_POOL: -cents}
+        wanted = dict(before)
+        if len(before["trajectory"]) == 1:
+            row = before["trajectory"][0]
+            wanted["trajectory"] = [(*row[:6], row[6] + 1, row[7] + 1, None)]
+        wanted["balances"] = [(account, held + change.get(account, 0)) for account, held in before["balances"]]
+        wanted["event"] = [(e.unit_index, PRIZE, e.place, e.bank_after_cents, content_hash(e))]
+        wanted["postings"] = [(0, MTT_POOL, BANK, cents)] if cents else []
+        wanted["sample"] = [(e.bank_after_cents,)]
+        events, postings, samples, faults = before["counts"]
+        wanted["counts"] = [events + 1, postings + len(wanted["postings"]), samples + 1, faults]
+        after = self._touched(e)
+        if before["event"] or before["postings"] or before["sample"] or repr(after) != repr(wanted):
+            raise sqlite3.IntegrityError(f"the prize of {e.trajectory_id} seq {e.seq} is not in the books as accepted")
 
     @staticmethod
     def _shape_error(e: Event) -> str | None:
