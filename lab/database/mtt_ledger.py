@@ -612,11 +612,7 @@ class MttLedger:
         return self._read("balances", ("cents",), trajectory_id=trajectory_id, account=account)[0][0]
 
     def balances(self, trajectory_id: str) -> dict[str, int]:
-        return dict(
-            self._db.execute(
-                "SELECT account, cents FROM balances WHERE trajectory_id = ?", (trajectory_id,)
-            ).fetchall()
-        )
+        return dict(self._read("balances", ("account", "cents"), trajectory_id=trajectory_id))
 
     def journal(self, trajectory_id: str) -> list[tuple]:
         """(seq, unit_index, type, place, bank_after_cents, postings) in sequence order."""
@@ -624,68 +620,46 @@ class MttLedger:
             return self._journal(trajectory_id)
 
     def _journal(self, trajectory_id: str) -> list[tuple]:
-        db = self._db
-        out = []
-        for seq, unit, typ, place, bank_after in db.execute(
-            "SELECT seq, unit_index, type, place, bank_after_cents FROM events"
-            " WHERE trajectory_id = ? ORDER BY seq",
-            (trajectory_id,),
-        ).fetchall():
-            lines = tuple(
-                db.execute(
-                    "SELECT payer, payee, amount_cents FROM postings"
-                    " WHERE trajectory_id = ? AND seq = ? ORDER BY line_no",
-                    (trajectory_id, seq),
-                ).fetchall()
-            )
-            out.append((seq, unit, typ, place, bank_after, lines))
-        return out
+        lines: dict[int, list] = {}
+        for seq, _, payer, payee, cents in sorted(self._read(
+                "postings", ("seq", "line_no", "payer", "payee", "amount_cents"), trajectory_id=trajectory_id)):
+            lines.setdefault(seq, []).append((payer, payee, cents))
+        return [(seq, unit, typ, place, bank_after, tuple(lines.get(seq, ())))
+                for seq, unit, typ, place, bank_after in sorted(
+                    self._read("events", ("seq", "unit_index", "type", "place", "bank_after_cents"),
+                               trajectory_id=trajectory_id), key=lambda row: row[0])]
 
     def audit(self, trajectory_id: str) -> list[tuple]:
-        return self._db.execute(
-            "SELECT kind, unit_index, type, seq FROM fault_audit WHERE trajectory_id = ? ORDER BY id",
-            (trajectory_id,),
-        ).fetchall()
+        return [row[1:] for row in sorted(self._read(
+            "fault_audit", ("id", "kind", "unit_index", "type", "seq"), trajectory_id=trajectory_id),
+            key=lambda row: row[0])]
 
     def summary(self, trajectory_id: str) -> Summary:
         with self._snapshot():
             return self._summary(trajectory_id)
 
     def _summary(self, trajectory_id: str) -> Summary:
-        db = self._db
-        row = db.execute(
-            "SELECT schedule_json, start_cents, status, suspended, fault, settled, unsettled_event"
-            " FROM trajectories WHERE trajectory_id = ?",
-            (trajectory_id,),
-        ).fetchone()
-        if row is None:
+        """From whole tables read with their columns checked: a column that cannot be read is an error, not a zero."""
+        found = self._read("trajectories", ("schedule_json", "start_cents", "status", "suspended", "fault", "settled",
+                                            "unsettled_event"), trajectory_id=trajectory_id)
+        if not found:
             raise KeyError(trajectory_id)
-        schedule_json, start, status, suspended, fault, settled, unsettled = row
+        schedule_json, start, status, suspended, fault, settled, unsettled = found[0]
         planned = len(json.loads(schedule_json))
-
-        def one(sql: str) -> int:
-            return db.execute(sql, (trajectory_id,)).fetchone()[0]
-
-        spent = one(
-            "SELECT COALESCE(SUM(p.amount_cents), 0) FROM postings p JOIN events e"
-            " ON e.trajectory_id = p.trajectory_id AND e.seq = p.seq"
-            " WHERE p.trajectory_id = ? AND e.type = 'ENTRY'"
-        )
-        prize = one(
-            "SELECT COALESCE(SUM(p.amount_cents), 0) FROM postings p JOIN events e"
-            " ON e.trajectory_id = p.trajectory_id AND e.seq = p.seq"
-            " WHERE p.trajectory_id = ? AND e.type = 'PRIZE'"
-        )
+        events = self._read("events", ("seq", "type", "place"), trajectory_id=trajectory_id)
+        kind = {seq: typ for seq, typ, _ in events}
+        posted = self._read("postings", ("seq", "amount_cents"), trajectory_id=trajectory_id)
+        spent = sum(cents for seq, cents in posted if kind.get(seq) == ENTRY)
+        prize = sum(cents for seq, cents in posted if kind.get(seq) == PRIZE)
+        audited = len(self._read("fault_audit", ("id",), trajectory_id=trajectory_id))
+        samples = sorted(self._read("equity_samples", ("seq", "equity_cents"), trajectory_id=trajectory_id))
         bank = self._balance(trajectory_id, BANK)
         net = prize - spent
         if bank != start + net:
             raise AssertionError(f"bank {bank} != start {start} + net {net} for {trajectory_id}")
 
         peak, drawdown = 0, Fraction(0)
-        for (equity,) in db.execute(
-            "SELECT equity_cents FROM equity_samples WHERE trajectory_id = ? ORDER BY seq",
-            (trajectory_id,),
-        ).fetchall():
+        for _, equity in samples:
             peak = max(peak, equity)
             drawdown = max(drawdown, Fraction(peak - equity, peak))
 
@@ -695,18 +669,14 @@ class MttLedger:
             status=status,
             suspended=bool(suspended),
             fault=bool(fault),
-            event_count=one("SELECT COUNT(*) FROM events WHERE trajectory_id = ?"),
-            audit_count=one("SELECT COUNT(*) FROM fault_audit WHERE trajectory_id = ?"),
+            event_count=len(events),
+            audit_count=audited,
             bank_cents=bank,
             planned_events=planned,
-            entered_events=one(
-                "SELECT COUNT(*) FROM events WHERE trajectory_id = ? AND type = 'ENTRY'"
-            ),
+            entered_events=sum(1 for _, typ, _ in events if typ == ENTRY),
             settled_events=settled,
             unsettled_event=unsettled,
-            wins=one(
-                "SELECT COUNT(*) FROM events WHERE trajectory_id = ? AND type = 'PRIZE' AND place = 1"
-            ),
+            wins=sum(1 for _, typ, place in events if typ == PRIZE and place == 1),
             total_spent_cents=spent,
             total_prize_cents=prize,
             net_cents=net,

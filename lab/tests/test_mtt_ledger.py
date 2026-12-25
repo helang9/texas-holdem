@@ -582,7 +582,7 @@ def read_summary_while_writer_commits(path, write):
     def trace(sql):
         if seen["fired"]:
             return
-        if "FROM trajectories" in sql:
+        if "trajectories" in sql:
             seen["trajectory_row"] = True
         elif seen["trajectory_row"]:
             seen["fired"] = True
