@@ -43,7 +43,7 @@ bookings that follow all happen or none: that is not promised.
 import sqlite3
 from itertools import count
 
-from .mtt_ledger import BANK, ENTRY, PRIZE
+from .mtt_ledger import ACCOUNTS, BANK, ENTRY, MTT_FEE, MTT_POOL, PRIZE, SEED
 from .mtt_prize_check import PrizeCheck, _seat, check_prizes
 
 
@@ -129,6 +129,37 @@ def _stray_error(tables, owner, start):
                                ("postings", "stray_posting", "postings")):
         if any(row[0] == owner and (type(row[1]) is not int or row[1] >= start) for row in tables[table]):
             return code, field
+    return None
+
+
+def _accounts_error(tables, owner):
+    """An account's four balances against all of its postings, before anything more is booked on it.
+
+    `tables` holds balances and postings in all their columns. The four
+    accounts must all be there, once each, in whole numbers, and each must
+    equal what the account's postings add up to: the bankroll, the pool, the
+    fee and the seed are looked at in that order, one by one and not as a
+    sum. A booking on top of balances that disagree with the postings would
+    be confirmed as written and found in conflict at the next reading.
+    """
+    held = [(row[1], row[2]) for row in tables["balances"] if row[0] == owner]
+    names = [name for name, _ in held]
+    if len(names) != len(ACCOUNTS) or any(type(name) is not str for name in names) or set(names) != set(ACCOUNTS):
+        return "balance_mismatch", "balances"
+    held, moved = dict(held), dict.fromkeys(ACCOUNTS, 0)
+    fields = ((BANK, "bank_balance"), (MTT_POOL, "pool_balance"), (MTT_FEE, "fee_balance"), (SEED, "seed_balance"))
+    for name, field in fields:
+        if type(held[name]) is not int:
+            return "balance_mismatch", field
+    for row in tables["postings"]:
+        if row[0] == owner:
+            if type(row[5]) is not int or row[3] not in moved or row[4] not in moved:
+                return "posting_mismatch", "postings"
+            moved[row[3]] -= row[5]
+            moved[row[4]] += row[5]
+    for name, field in fields:
+        if held[name] != moved[name]:
+            return "balance_mismatch", field
     return None
 
 
