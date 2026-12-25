@@ -266,10 +266,10 @@ class MttLedger:
         if not db.in_transaction:  # told to ignore it: without a transaction of its own nothing is written
             raise sqlite3.OperationalError("the ledger's transaction did not begin")
         try:
-            before = self._tables() if event.type == PRIZE else None
+            before = self._tables() if event.type in (OPEN, ENTRY, PRIZE) else None
             result = self._decide(event)
             if result.status == ACCEPTED and before is not None:
-                self._confirm_prize(event, before)
+                self._confirm(event, before)
             if result.status == ACCEPTED and self.before_commit:
                 self.before_commit(event)
             db.execute("COMMIT")
@@ -308,33 +308,45 @@ class MttLedger:
         return [tuple(row[i] for i in take) for row in self._whole(table)
                 if all(type(row[i]) is type(value) and row[i] == value for i, value in where)]
 
-    def _confirm_prize(self, e: Event, before: dict) -> None:
-        """Before the commit: the six tables are exactly what they were with this prize added, in value and kind.
+    def _confirm(self, e: Event, before: dict) -> None:
+        """Before the commit: the six tables are exactly what they were with this event added, in value and kind.
 
-        A write the connection was told to ignore reports no error. The sum of
-        the balances and the number of rows affected do not show it; the
-        tables are read again and compared. `before` is what `_tables` gave
-        before the rules were applied.
+        For an opening, an entry and a prize. A write the connection was told
+        to ignore reports no error. The sum of the balances and the number of
+        rows affected do not show it; the tables are read again and compared.
+        `before` is what `_tables` gave before the rules were applied.
         """
-        owner, cents = _plain(e.trajectory_id), _plain(sum(p.amount_cents for p in e.postings))
-        seq, unit, place, bank_after = (_plain(v) for v in (e.seq, e.unit_index, e.place, e.bank_after_cents))
+        owner, seq, unit, place, bank_after = (
+            _plain(v) for v in (e.trajectory_id, e.seq, e.unit_index, e.place, e.bank_after_cents))
+        lines = sorted((_plain(p.payer), _plain(p.payee), _plain(p.amount_cents)) for p in e.postings)
+        change = {account: 0 for account in ACCOUNTS}
+        for payer, payee, cents in lines:
+            change[payer] -= cents
+            change[payee] += cents
         mine = [row for row in before["trajectories"] if row[0] == owner]
         held = sorted(row[1] for row in before["balances"] if row[0] == owner)
-        if len(mine) != 1 or held != sorted(ACCOUNTS):  # nothing can be confirmed against rows that are not there
-            raise sqlite3.IntegrityError(f"the account of {owner} is not whole in the books")
-        change = {BANK: cents, MTT_POOL: -cents}
         wanted = {table: list(rows) for table, rows in before.items()}
-        wanted["trajectories"] = [(*row[:7], row[7] + 1, row[8] + 1, None) if row[0] == owner else row
-                                  for row in before["trajectories"]]
-        wanted["balances"] = [(row[0], row[1], row[2] + change.get(row[1], 0)) if row[0] == owner else row
-                              for row in before["balances"]]
-        wanted["events"].append((owner, seq, unit, PRIZE, place, bank_after, content_hash(e)))
-        if cents:
-            wanted["postings"].append((owner, seq, 0, MTT_POOL, BANK, cents))
-        wanted["equity_samples"].append((owner, seq, bank_after))
+        if e.type == OPEN:
+            if mine or held:  # an opening adds the account: nothing of it may have been there
+                raise sqlite3.IntegrityError(f"the account of {owner} was in the books before it was opened")
+            wanted["trajectories"].append((owner, json.dumps([_plain(c) for c in e.schedule_cents]), _plain(e.fee_bps),
+                                           bank_after, "open", 0, 0, 1, 0, None))
+            wanted["balances"] += [(owner, account, change[account]) for account in ACCOUNTS]
+        else:
+            if len(mine) != 1 or held != sorted(ACCOUNTS):  # nothing is confirmed against rows that are not there
+                raise sqlite3.IntegrityError(f"the account of {owner} is not whole in the books")
+            settled, unsettled = (1, None) if e.type == PRIZE else (0, unit)
+            wanted["trajectories"] = [(*row[:7], row[7] + 1, row[8] + settled, unsettled) if row[0] == owner else row
+                                      for row in before["trajectories"]]
+            wanted["balances"] = [(row[0], row[1], row[2] + change[row[1]]) if row[0] == owner else row
+                                  for row in before["balances"]]
+        wanted["events"].append((owner, seq, unit, e.type, place, bank_after, content_hash(e)))
+        wanted["postings"] += [(owner, seq, number, *line) for number, line in enumerate(lines)]
+        if e.type != ENTRY:  # the equity is sampled when the account opens and when a tournament is settled
+            wanted["equity_samples"].append((owner, seq, bank_after))
         after = self._tables()
         if any(sorted(map(repr, after[table])) != sorted(map(repr, wanted[table])) for table in _COLUMNS):
-            raise sqlite3.IntegrityError(f"the prize of {owner} seq {e.seq} is not in the books as accepted")
+            raise sqlite3.IntegrityError(f"the {e.type} of {owner} seq {e.seq} is not in the books as accepted")
 
     def _tables(self) -> dict:
         return {table: self._whole(table) for table in _COLUMNS}
