@@ -54,7 +54,7 @@ from .mtt_ledger import (
 )
 from .mtt_prize_batch import _all, _as_checked
 from .mtt_prize_check import CheckedPrize, _seat, check_prizes
-from .mtt_table_check import _seat_error, _stray_error, _Unanswered
+from .mtt_table_check import _accounts_error, _seat_error, _stray_error, _Unanswered
 
 
 @dataclass(frozen=True)
@@ -196,7 +196,8 @@ def _audit(ledger, bindings, events, prizes, role) -> PrizeAudit:
             place = f"{role(prize)}[{_seat(binding.seat)}]"
             paid.append(binding.seat)
         else:
-            found = _seat_error(read, binding) or _stray_error(tables, owner, binding.next_seq)
+            found = (_seat_error(read, binding) or _stray_error(tables, owner, binding.next_seq)
+                     or _accounts_error(tables, owner))  # as the booking itself requires before it writes
             place = f"seats[{_seat(binding.seat)}]"
         if found:
             return PrizeAudit(False, "conflict", found[0], f"{place}.{found[1]}")

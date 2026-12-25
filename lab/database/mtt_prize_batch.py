@@ -58,6 +58,7 @@ from .mtt_ledger import ACCEPTED, BANK, MTT_POOL, PRIZE, content_hash
 from .mtt_prize_check import CheckedPrize, _seat, check_prizes
 from .mtt_table_check import (
     _READS,
+    _accounts_error,
     _seat_error,
     _serial,
     _stray_error,
@@ -182,7 +183,8 @@ def _book(ledger, bindings, events, due, role) -> PrizeBatch:
         before = _all(db)
         read = _as_checked(before)
         for binding in sorted(bindings, key=lambda binding: binding.seat):
-            found = _seat_error(read, binding) or _stray_error(before, binding.trajectory_id, binding.next_seq)
+            found = (_seat_error(read, binding) or _stray_error(before, binding.trajectory_id, binding.next_seq)
+                     or _accounts_error(before, binding.trajectory_id))  # survivors too, each account by itself
             if found:
                 raise _Stop(found[0], f"seats[{_seat(binding.seat)}].{found[1]}")
         for prize in due:

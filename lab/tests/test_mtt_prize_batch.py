@@ -544,7 +544,7 @@ def test_a_pool_balance_below_that_is_refused_whole(tmp_path, d, mode):
 
 def test_a_float_among_the_balances_is_not_taken_for_a_whole_number(path):
     alter(path, "UPDATE balances SET cents = -1e19 WHERE trajectory_id = 'P5' AND account = 'MTT_POOL'")
-    refused(untouched(path), "balance_mismatch", "busts[seat=5].pool_balance")
+    refused(untouched(path), "balance_mismatch", "seats[seat=5].pool_balance")  # D02-03Q: found seat by seat
 
 
 def test_the_written_books_are_compared_in_kind_as_well_as_in_value(path):
