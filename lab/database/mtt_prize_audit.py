@@ -19,7 +19,9 @@ booking, and the events that were proposed.
    database, every column checked to have really been read.
 4. Each seat dealt in is judged, from the lowest:
    - a survivor, and a knocked-out player with no prize event for the
-     tournament, must be as `check_table` (D02-03C) requires before booking;
+     tournament, must be as `check_table` (D02-03C) requires before booking,
+     and must have no posting or equity sample standing at or after the
+     sequence number its next event must carry;
    - a knocked-out player with a prize event for the tournament must be
      exactly as the proposed event leaves it: see `_booked_error` for the
      fields and their order.
@@ -40,7 +42,16 @@ came to be there: whether by one commit or by several is not known here.
 import sqlite3
 from dataclasses import dataclass
 
-from .mtt_ledger import ACCOUNTS, BANK, ENTRY, MTT_FEE, MTT_POOL, PRIZE, content_hash
+from .mtt_ledger import (
+    ACCOUNTS,
+    BANK,
+    ENTRY,
+    MTT_FEE,
+    MTT_POOL,
+    PRIZE,
+    SEED,
+    content_hash,
+)
 from .mtt_prize_batch import _all, _as_checked
 from .mtt_prize_check import CheckedPrize, _seat, check_prizes
 from .mtt_table_check import _seat_error, _Unanswered
@@ -110,15 +121,18 @@ def _booked_error(tables, binding, prize, event):
         return "entry_mismatch", "entry"
     if not _whole(before[0][4], binding.bank_cents):
         return "balance_mismatch", "entry_balance"
-    lines = sorted(row[2:] for row in tables["postings"] if row[0] == owner and row[1] == seq)
-    wanted = [(0, MTT_POOL, BANK, prize.prize_cents)] if prize.prize_cents else []
-    if [repr(line) for line in lines] != [repr(line) for line in wanted]:
+    lines = [repr(row[2:]) for row in tables["postings"] if row[0] == owner and row[1] == seq]
+    wanted = [repr((0, MTT_POOL, BANK, prize.prize_cents))] if prize.prize_cents else []
+    if lines != wanted:  # compared as written: nothing of mixed kinds is put in order
         return "posting_mismatch", "postings"
     samples = [row[2] for row in tables["equity_samples"] if row[0] == owner and row[1] == seq]
     if len(samples) != 1 or not _whole(samples[0], prize.bank_after_cents):
         return "sample_mismatch", "equity_sample"
     held = [(row[1], row[2]) for row in tables["balances"] if row[0] == owner]
-    if sorted(name for name, _ in held) != sorted(ACCOUNTS) or any(type(cents) is not int for _, cents in held):
+    names = [name for name, _ in held]
+    if len(names) != len(ACCOUNTS) or any(type(name) is not str for name in names) or set(names) != set(ACCOUNTS):
+        return "balance_mismatch", "balances"
+    if any(type(cents) is not int for _, cents in held):
         return "balance_mismatch", "balances"
     held = dict(held)
     if held[BANK] != prize.bank_after_cents:
@@ -130,9 +144,20 @@ def _booked_error(tables, binding, prize, event):
                 return "posting_mismatch", "postings"
             moved[row[3]] -= row[5]
             moved[row[4]] += row[5]
-    for name, field in ((BANK, "bank_balance"), (MTT_POOL, "pool_balance"), (MTT_FEE, "fee_balance")):
+    for name, field in ((BANK, "bank_balance"), (MTT_POOL, "pool_balance"), (MTT_FEE, "fee_balance"),
+                        (SEED, "seed_balance")):
         if held[name] != moved[name]:
             return "balance_mismatch", field
+    return None
+
+
+def _stray_error(tables, binding):
+    """A posting or an equity sample already standing at or after the number the account's next event must carry."""
+    owner, seq = binding.trajectory_id, binding.next_seq
+    for table, code, field in (("equity_samples", "stray_sample", "equity_sample"),
+                               ("postings", "stray_posting", "postings")):
+        if any(row[0] == owner and (type(row[1]) is not int or row[1] >= seq) for row in tables[table]):
+            return code, field
     return None
 
 
@@ -170,7 +195,7 @@ def audit_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> 
             place = f"busts[{_seat(binding.seat)}]"
             paid.append(binding.seat)
         else:
-            found = _seat_error(read, binding)
+            found = _seat_error(read, binding) or _stray_error(tables, binding)
             place = f"seats[{_seat(binding.seat)}]"
         if found:
             return PrizeAudit(False, "conflict", found[0], f"{place}.{found[1]}")

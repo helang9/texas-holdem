@@ -305,3 +305,133 @@ def test_a_temporary_table_of_the_same_name_is_not_what_is_read(path):
     ledger._db.execute("CREATE TEMP TABLE events AS SELECT * FROM main.events WHERE type <> 'PRIZE'")
     assert audit_prizes(5, BUTTON, TIE, PRIZES, bound(TIE), GOOD, ledger).state == "complete"
     ledger.close()
+
+
+# ------------------- first review: stray rows, the fourth account, values of mixed kinds
+
+
+def both_orders(file, **how):
+    """The same audit with events and bindings as given and reversed; the two answers must be one."""
+    seats = how.get("seats", TIE)
+    events = how.get("events", GOOD)
+    first = audit(file, **how)
+    assert audit(file, **{**how, "events": events[::-1], "bindings": bound(seats)[::-1]}) == first
+    return first
+
+
+SAMPLE = "INSERT INTO equity_samples VALUES ('{}', 2, {})"
+
+
+def test_a_sample_without_its_event_where_nothing_is_booked(path):
+    alter(path, SAMPLE.format("P5", 7951))
+    conflict(both_orders(path), "stray_sample", "seats[seat=5].equity_sample")
+
+
+def test_a_sample_without_its_event_beside_one_booked_seat(path):
+    book(path, GOOD[0])
+    alter(path, SAMPLE.format("P5", 7951))
+    conflict(both_orders(path), "stray_sample", "seats[seat=5].equity_sample")  # not "part", no seats listed
+
+
+def test_a_sample_without_its_event_in_the_mixed_hand(path):
+    book(path, *SIX[:2])
+    alter(path, SAMPLE.format("P5", 7500))
+    conflict(both_orders(path, events=SIX, seats=MIXED, remaining=6), "stray_sample", "seats[seat=5].equity_sample")
+
+
+def test_a_stray_sample_at_a_survivor_stops_a_complete_hand(path):
+    book(path, *GOOD)
+    alter(path, SAMPLE.format("P3", 7500))
+    conflict(both_orders(path), "stray_sample", "seats[seat=3].equity_sample")  # no prizes given
+
+
+@pytest.mark.parametrize("sql", [
+    "INSERT INTO postings VALUES ('P5', 2, 0, 'MTT_POOL', 'BANK', 451)",
+    "INSERT INTO postings VALUES ('P5', 3, 0, 'MTT_POOL', 'BANK', 1)",
+    "INSERT INTO postings VALUES ('P5', 'x', 0, 'MTT_POOL', 'BANK', 1)",
+])
+def test_a_posting_without_its_event(path, sql):
+    book(path, GOOD[0])
+    alter(path, sql)
+    conflict(both_orders(path), "stray_posting", "seats[seat=5].postings")
+
+
+def test_a_later_sample_or_one_numbered_in_text_is_stray_too(path):
+    alter(path, "INSERT INTO equity_samples VALUES ('P1', 9, 7500)")
+    conflict(both_orders(path), "stray_sample", "seats[seat=1].equity_sample")
+    alter(path, "DELETE FROM equity_samples WHERE seq = 9", "INSERT INTO equity_samples VALUES ('P1', 'x', 7500)")
+    conflict(both_orders(path), "stray_sample", "seats[seat=1].equity_sample")
+
+
+def test_a_player_not_in_the_hand_with_such_a_sample_changes_nothing(path):
+    alter(path, SAMPLE.format("P9", 7500), "INSERT INTO postings VALUES ('P9', 2, 0, 'MTT_POOL', 'BANK', 1)")
+    assert both_orders(path) == PrizeAudit(False, "not_booked", "not_booked")
+    book(path, GOOD[0])
+    assert both_orders(path) == PrizeAudit(False, "partly_booked", "partly_booked", "busts[seat=5]", (), (2,))
+    book(path, GOOD[1])
+    assert both_orders(path) == PrizeAudit(True, "complete", "ok", "", PAID, (2, 5))
+
+
+SEED_OFF = "UPDATE balances SET cents = -9999 WHERE trajectory_id = 'P5' AND account = 'SEED'"
+
+
+def test_the_fourth_account_a_cent_out_is_not_complete(path):
+    book(path, *GOOD)
+    alter(path, SEED_OFF)  # -9999 + 7951 + 1799 + 250 = 1: the account no longer balances
+    conflict(both_orders(path), "balance_mismatch", "busts[seat=5].seed_balance")
+
+
+def test_the_fourth_account_a_cent_out_is_not_part_either(path):
+    book(path, GOOD[1])
+    alter(path, SEED_OFF)
+    conflict(both_orders(path), "balance_mismatch", "busts[seat=5].seed_balance")
+
+
+@pytest.mark.parametrize("sql, code, field", [
+    ("INSERT INTO postings VALUES ('P5', 2, 'x', 'MTT_POOL', 'BANK', 1)", "posting_mismatch", "postings"),
+    ("UPDATE balances SET account = X'53' WHERE trajectory_id = 'P5' AND account = 'SEED'",
+     "balance_mismatch", "balances"),
+    ("UPDATE postings SET line_no = 'x' WHERE trajectory_id = 'P5' AND seq = 2", "posting_mismatch", "postings"),
+    ("UPDATE postings SET amount_cents = 'x' WHERE trajectory_id = 'P5' AND seq = 1 AND payee = 'MTT_FEE'",
+     "posting_mismatch", "postings"),
+    ("UPDATE postings SET payer = X'53' WHERE trajectory_id = 'P5' AND seq = 0", "posting_mismatch", "postings"),
+    ("UPDATE balances SET account = 7 WHERE trajectory_id = 'P5' AND account = 'SEED'",
+     "balance_mismatch", "balances"),
+    ("UPDATE events SET seq = 'x' WHERE trajectory_id = 'P5' AND seq = 0", "seq_mismatch", "last_seq"),
+    ("UPDATE events SET type = X'53' WHERE trajectory_id = 'P5' AND seq = 1", "entry_mismatch", "entry"),
+])
+def test_values_of_mixed_kinds_are_a_conflict_not_a_crash(path, sql, code, field):
+    book(path, *GOOD)
+    db = sqlite3.connect(path)  # the columns' CHECK and key rules are those of the file as it is
+    db.execute("PRAGMA foreign_keys = OFF")
+    db.execute("PRAGMA ignore_check_constraints = ON")
+    db.execute(sql)
+    db.commit()
+    db.close()
+    conflict(both_orders(path), code, f"busts[seat=5].{field}")
+
+
+def test_a_legitimately_negative_pool_and_the_second_tournament_still_pass(path, tmp_path):
+    from .test_mtt_prize_batch import K, pool_edge
+    from .test_mtt_table_check import second
+
+    second(path)
+    from database.mtt_ledger import prize_event
+
+    events = [GOOD[0], prize_event("P5", 4, 2, 4, 451, 3451)]
+    bindings = bound(TIE, s5={"unit_index": 2, "next_seq": 4, "bank_cents": 3000})
+    assert audit(path, events=events, bindings=bindings).state == "not_booked"
+    book(path, *events)
+    found = audit(path, events=events, bindings=bindings)
+    assert found.state == "complete" and found.prizes[1] == CheckedPrize(5, "P5", 4, 5, 451, 3451)
+    ledger = MttLedger(path)
+    assert (ledger.balances("P5")["MTT_POOL"], ledger.balances("P5")["MTT_FEE"]) == (4049, 500)
+    ledger.close()
+
+    file, how = pool_edge(tmp_path, 0)
+    book(file, *how["events"])
+    found = audit(file, **how)
+    assert found.state == "complete" and found.booked == (2, 5)
+    ledger = MttLedger(file)
+    assert ledger.balances("A")["MTT_POOL"] == -K
+    ledger.close()
