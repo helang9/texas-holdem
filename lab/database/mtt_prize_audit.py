@@ -158,6 +158,15 @@ def audit_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> 
     checked = check_prizes(remaining, button, seats, prizes, bindings, events)
     if not checked.ok:
         return PrizeAudit(False, "refused", checked.code, checked.path)
+    return _audit(ledger, bindings, events, checked.prizes, lambda prize: "busts")
+
+
+def _audit(ledger, bindings, events, prizes, role) -> PrizeAudit:
+    """Steps 2 to 5 of the module text for prizes already checked; `role` names a paid seat's place in a path.
+
+    Shared with the audit of a tournament's last hand (D02-03P), where the
+    winner is paid too and is named `winner[seat=n]`.
+    """
     db = ledger._db
     if db.in_transaction:  # the caller's: not read in, not ended
         return PrizeAudit(False, "unverifiable", "ledger_unverifiable", "ledger.transaction")
@@ -176,7 +185,7 @@ def audit_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> 
         return PrizeAudit(False, "unverifiable", "ledger_unverifiable", "ledger")
 
     read = _as_checked(tables)
-    due = {prize.seat: prize for prize in checked.prizes}
+    due = {prize.seat: prize for prize in prizes}
     proposed = {event.trajectory_id: event for event in events}
     paid = []
     for binding in sorted(bindings, key=lambda binding: binding.seat):
@@ -184,7 +193,7 @@ def audit_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> 
         owner, unit = binding.trajectory_id, binding.unit_index
         if prize and any(row[0] == owner and row[3] == PRIZE and _whole(row[2], unit) for row in tables["events"]):
             found = _booked_error(tables, binding, prize, proposed[owner])
-            place = f"busts[{_seat(binding.seat)}]"
+            place = f"{role(prize)}[{_seat(binding.seat)}]"
             paid.append(binding.seat)
         else:
             found = _seat_error(read, binding) or _stray_error(tables, owner, binding.next_seq)
@@ -197,5 +206,6 @@ def audit_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> 
         return PrizeAudit(False, "not_booked", "not_booked")
     if len(paid) < len(due):
         missing = min(seat for seat in due if seat not in paid)
-        return PrizeAudit(False, "partly_booked", "partly_booked", f"busts[{_seat(missing)}]", (), tuple(paid))
-    return PrizeAudit(True, "complete", "ok", "", checked.prizes, tuple(paid))
+        return PrizeAudit(False, "partly_booked", "partly_booked", f"{role(due[missing])}[{_seat(missing)}]", (),
+                          tuple(paid))
+    return PrizeAudit(True, "complete", "ok", "", tuple(prizes), tuple(paid))
