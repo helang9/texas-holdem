@@ -137,7 +137,7 @@ def summary_while_another_closes(tmp_path, faulty):
     seen = {"row": False, "closed": False}
 
     def trace(sql):
-        if "FROM trajectories" in sql:
+        if "trajectories" in sql:
             seen["row"] = True
         elif seen["row"] and not seen["closed"]:
             seen["closed"] = True
