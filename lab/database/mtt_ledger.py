@@ -340,7 +340,7 @@ class MttLedger:
                                       for row in before["trajectories"]]
             wanted["balances"] = [(row[0], row[1], row[2] + change[row[1]]) if row[0] == owner else row
                                   for row in before["balances"]]
-        wanted["events"].append((owner, seq, unit, e.type, place, bank_after, content_hash(e)))
+        wanted["events"].append((owner, seq, unit, _plain(e.type), place, bank_after, content_hash(e)))
         wanted["postings"] += [(owner, seq, number, *line) for number, line in enumerate(lines)]
         if e.type != ENTRY:  # the equity is sampled when the account opens and when a tournament is settled
             wanted["equity_samples"].append((owner, seq, bank_after))

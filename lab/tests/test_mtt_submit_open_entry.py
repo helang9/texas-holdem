@@ -208,3 +208,54 @@ def test_a_conflicting_entry_is_still_a_fault_and_a_rejected_one_still_rejected(
     assert {t: rows for t, rows in dump(file).items() if t not in ("trajectories", "fault_audit")} == {
         t: rows for t, rows in content.items() if t not in ("trajectories", "fault_audit")}
     ledger.close()
+
+
+# ---------------- first review: the event type given as an equal StrEnum
+
+import dataclasses
+import enum
+
+from database.mtt_ledger import prize_event
+
+
+class Kind(enum.StrEnum):
+    OPEN = "OPEN"
+    ENTRY = "ENTRY"
+    PRIZE = "PRIZE"
+
+
+FIRST_PRIZE = prize_event("P3", 2, 1, 1, 11000, 18500)
+NO_PRIZE = prize_event("P3", 2, 1, 2, 0, 7500)
+TYPED = {  # the plain events before it, the event, then BANK, (next_seq, settled, unsettled), events, postings, samples
+    "open": ([], OPENING, 10000, (1, 0, None), 1, 1, 1),
+    "entry": ([OPENING], ENTRY, 7500, (2, 0, 1), 2, 3, 1),
+    "first prize": ([OPENING, ENTRY], FIRST_PRIZE, 18500, (3, 1, None), 3, 4, 2),
+    "prize of nothing": ([OPENING, ENTRY], NO_PRIZE, 7500, (3, 1, None), 3, 3, 2),  # an event and a sample, no posting
+}
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("first", ["enum", "plain"])
+@pytest.mark.parametrize("case", TYPED)
+def test_an_event_whose_type_is_an_equal_enum_is_booked_as_the_plain_one(tmp_path, journal, first, case):
+    earlier, plain, bank, trajectory, events, postings, samples = TYPED[case]
+    typed = dataclasses.replace(plain, type=Kind(plain.type))
+    assert typed == plain and type(typed.type) is not str
+
+    def booked(name, sent):
+        file, ledger = books(tmp_path, journal, OPENING, name)
+        for event in earlier:
+            assert ledger.submit(event).code == "accepted"
+        for event in sent:
+            assert ledger.submit(event).code == "accepted"
+        return file, ledger
+
+    file, ledger = booked("typed.db", [typed if first == "enum" else plain])
+    assert ledger.submit(plain).code == "duplicate_ignored" and ledger.submit(typed).code == "duplicate_ignored"
+    ledger.close()
+    balances, row, booked_events, lines, sampled = of(file, "P3")
+    assert (balances["BANK"], row, len(booked_events), len(lines), len(sampled)) == (
+        bank, [trajectory], events, postings, samples)
+    clean, reference = booked("plain.db", [plain])
+    reference.close()
+    assert dump(file) == dump(clean)  # reopened: the six tables of the plain booking, a plain string in the file
