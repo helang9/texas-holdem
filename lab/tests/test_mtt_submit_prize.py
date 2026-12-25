@@ -410,3 +410,191 @@ def test_a_sequence_number_at_the_edge_is_answered_by_the_rules_as_before(tmp_pa
     assert ledger.submit(far).code == "duplicate_ignored"  # booked at 2: the same business content sent again
     assert not ledger._db.in_transaction and dump(file) == booked
     ledger.close()
+
+
+# ---------------- second review: a read ignored at one place only, wherever that place is
+
+
+def nth_read(first, table=None, column=None, onward=False):
+    """Ignore the `first`-th read (of one column, or of any), or every one from it on; `.fired` says if it came."""
+
+    def decide(act, a, b, *_):
+        if act != READ or (table, column) not in ((None, None), (a, b)):
+            return sqlite3.SQLITE_OK
+        decide.count += 1
+        if decide.count == first or (onward and decide.count > first):
+            decide.fired = True
+            return sqlite3.SQLITE_IGNORE
+        return sqlite3.SQLITE_OK
+
+    decide.count, decide.fired = 0, False
+    return decide
+
+
+def clean_run(tmp_path, template, event):
+    """Without any fault: the answer and the books after sending once, and after sending again."""
+    file = str(tmp_path / "clean.db")
+    Path(file).write_bytes(template)
+    ledger = MttLedger(file)
+    first = ledger.submit(event).code
+    once = dump(file)
+    second = ledger.submit(event).code
+    ledger.close()
+    return first, once, second, dump(file)
+
+
+def sweep(tmp_path, template, event, faults):
+    """Each fault on a fresh copy: an error with the books untouched, or the true answer with the true books."""
+    first, once, second, twice = clean_run(tmp_path, template, event)
+    file, outcomes = str(tmp_path / "swept.db"), {"refused": 0, "true": 0}
+    for make in faults:
+        position = 0
+        while True:
+            position += 1
+            Path(file).write_bytes(template)
+            before = dump(file)
+            ledger = MttLedger(file)
+            fault = make(position)
+            ledger._db.set_authorizer(fault)
+            try:
+                answer = ledger.submit(event).code
+            except (sqlite3.Error, AssertionError):
+                answer = None
+            assert not ledger._db.in_transaction
+            ledger._db.set_authorizer(None)
+            if answer is None:
+                assert dump(file) == before  # refused whole: nothing booked, no audit row, no suspension
+                assert ledger.submit(event).code == first  # the fault gone: the same connection, sent once
+                outcomes["refused"] += 1
+            else:
+                assert answer == first
+                outcomes["true"] += 1
+            assert dump(file) == once
+            assert ledger.submit(event).code == second and dump(file) == twice
+            ledger.close()
+            if not fault.fired:  # past the last read there is: every place has been tried
+                break
+    return outcomes
+
+
+from pathlib import Path
+
+EVERY_COLUMN = [lambda k, t=table, c=column: nth_read(k, t, c) for table, column in ALL_COLUMNS]
+SWEEPS = {
+    "one read anywhere": [nth_read],
+    "one read of each column": EVERY_COLUMN,
+    "all reads from one on": [lambda k: nth_read(k, onward=True)],
+    "all reads of a column from one on": [lambda k, t=table, c=column: nth_read(k, t, c, onward=True)
+                                          for table, column in ALL_COLUMNS],
+}
+
+
+def templates(tmp_path):
+    file, ledger = entered(tmp_path, "DELETE", "continued", "template.db")
+    ledger.close()
+    fresh = Path(file).read_bytes()
+    ledger = MttLedger(file)
+    assert ledger.submit(WINNER).code == "accepted"
+    ledger.close()
+    return fresh, Path(file).read_bytes()
+
+
+@pytest.mark.parametrize("how", SWEEPS)
+@pytest.mark.parametrize("case", ["first prize", "prize of nothing", "sent again", "sent again as seq 8",
+                                  "sent again as second place"])
+def test_a_read_ignored_at_any_one_place_never_gives_a_wrong_answer_or_wrong_books(tmp_path, case, how):
+    from database.mtt_ledger import prize_event
+
+    fresh, booked = templates(tmp_path)
+    template, event, clean = {
+        "first prize": (fresh, WINNER, "accepted"),
+        "prize of nothing": (fresh, NOTHING, "accepted"),
+        "sent again": (booked, WINNER, "duplicate_ignored"),
+        "sent again as seq 8": (booked, prize_event("P3", 8, 1, 1, 11000, 18500), "duplicate_ignored"),
+        "sent again as second place": (booked, prize_event("P3", 2, 1, 2, 11000, 18500), "key_conflict"),
+    }[case]
+    assert clean_run(tmp_path, template, event)[0] == clean  # what it is with nothing wrong
+    outcomes = sweep(tmp_path, template, event, SWEEPS[how])
+    assert outcomes["refused"] > 0 and outcomes["true"] > 0  # the sweep reached reads that matter and its own end
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_an_identical_resend_with_one_read_ignored_does_not_suspend_the_account(tmp_path, journal):
+    from database.mtt_ledger import close_event
+
+    position = 0
+    while True:
+        position += 1
+        file, ledger = entered(tmp_path, journal, "continued", f"resend{position}.db")
+        assert ledger.submit(WINNER).code == "accepted"
+        booked = dump(file)
+        fault = nth_read(position, "events", "type")
+        ledger._db.set_authorizer(fault)
+        try:
+            assert ledger.submit(WINNER).code == "duplicate_ignored"
+        except (sqlite3.Error, AssertionError):
+            pass
+        ledger._db.set_authorizer(None)
+        assert dump(file) == booked  # no audit row, not suspended, either way
+        assert ledger.summary("P3").audit_count == 0 and not ledger.summary("P3").suspended
+        assert ledger.submit(WINNER).code == "duplicate_ignored"
+        assert ledger.submit(close_event("P3", 3, 2, 18500)).code == "accepted"  # the account goes on
+        ledger.close()
+        if not fault.fired:
+            break
+    assert position > 2  # both places where the column is read were tried
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("event", [WINNER, NOTHING], ids=["winner", "nothing"])
+@pytest.mark.parametrize("table", ["trajectories", "balances"])
+def test_the_owner_column_ignored_wherever_it_is_read_never_leaves_half_a_booking(tmp_path, journal, event, table):
+    """Every set of two or more of the places where the owner's column is read, not only one place."""
+    import itertools
+
+    file, ledger = entered(tmp_path, journal, "continued", "count.db")
+    counter = nth_read(0, table, "trajectory_id")
+    ledger._db.set_authorizer(counter)
+    assert ledger.submit(event).code == "accepted"
+    ledger.close()
+    places = range(1, counter.count + 1)
+    chosen = [set(c) for n in range(2, counter.count + 1) for c in itertools.combinations(places, n)]
+    assert len(chosen) >= 11  # at least four places: 2**4 - 4 - 1
+    reference_books, owner = reference(tmp_path, journal, [event]), event.trajectory_id
+    for number, these in enumerate(chosen):
+        file, ledger = entered(tmp_path, journal, "continued", f"set{number}.db")
+        content, seen = dump(file), [0]
+
+        def decide(act, a, b, *_, these=these, seen=seen):
+            if (act, a, b) != (READ, table, "trajectory_id"):
+                return sqlite3.SQLITE_OK
+            seen[0] += 1
+            return sqlite3.SQLITE_IGNORE if seen[0] in these else sqlite3.SQLITE_OK
+
+        ledger._db.set_authorizer(decide)
+        try:
+            assert ledger.submit(event).code == "accepted"
+        except (sqlite3.Error, AssertionError):
+            assert dump(file) == content and state(file, owner) == ENTERED
+            ledger._db.set_authorizer(None)
+            assert ledger.submit(event).code == "accepted"
+        ledger._db.set_authorizer(None)
+        assert not ledger._db.in_transaction and dump(file) == reference_books
+        assert state(file, owner) == (WON if event is WINNER else PAID_NOTHING)  # (3, 1, NULL)
+        assert ledger.submit(event).code == "duplicate_ignored"
+        ledger.close()
+
+
+def test_an_account_that_is_not_whole_in_the_books_is_not_confirmed(tmp_path):
+    file, ledger = entered(tmp_path, "DELETE", "continued")
+    db = sqlite3.connect(file)
+    db.execute("PRAGMA foreign_keys = OFF")
+    db.execute("DELETE FROM balances WHERE trajectory_id = 'P5' AND account = 'MTT_FEE'")
+    db.execute("UPDATE balances SET cents = 2500 WHERE trajectory_id = 'P5' AND account = 'MTT_POOL'")  # sums to 0
+    db.commit()
+    db.close()
+    content = dump(file)
+    with pytest.raises(sqlite3.IntegrityError, match="not whole"):
+        ledger.submit(NOTHING)  # a prize of nothing touches no balance, and still the account must be all there
+    assert not ledger._db.in_transaction and dump(file) == content
+    ledger.close()

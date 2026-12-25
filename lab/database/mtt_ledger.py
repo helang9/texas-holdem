@@ -210,6 +210,18 @@ def content_hash(event: Event) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
+_COLUMNS = {  # every column of the six tables: what a booking reads, writes or must leave alone
+    "trajectories": ("trajectory_id", "schedule_json", "fee_bps", "start_cents", "status", "suspended", "fault",
+                     "next_seq", "settled", "unsettled_event"),
+    "events": ("trajectory_id", "seq", "unit_index", "type", "place", "bank_after_cents", "content_hash"),
+    "postings": ("trajectory_id", "seq", "line_no", "payer", "payee", "amount_cents"),
+    "balances": ("trajectory_id", "account", "cents"),
+    "equity_samples": ("trajectory_id", "seq", "equity_cents"),
+    "fault_audit": ("id", "trajectory_id", "kind", "unit_index", "type", "seq", "bound_seq", "offending_hash",
+                    "booked_hash"),
+}
+
+
 class MttLedger:
     """One SQLite file, any number of isolated trajectories."""
 
@@ -241,14 +253,9 @@ class MttLedger:
         if not db.in_transaction:  # told to ignore it: without a transaction of its own nothing is written
             raise sqlite3.OperationalError("the ledger's transaction did not begin")
         try:
-            # A sequence number the file cannot hold is never the next one: the rules answer it, as before,
-            # and it is not put to the database here.
-            storable = -(2**63) <= event.seq < 2**63
-            before = self._touched(event) if event.type == PRIZE and storable else None
+            before = self._tables() if event.type == PRIZE else None
             result = self._decide(event)
-            if result.status == ACCEPTED and event.type == PRIZE:
-                if before is None:
-                    raise sqlite3.IntegrityError("a prize was accepted at a sequence number the file cannot hold")
+            if result.status == ACCEPTED and before is not None:
                 self._confirm_prize(event, before)
             if result.status == ACCEPTED and self.before_commit:
                 self.before_commit(event)
@@ -263,62 +270,60 @@ class MttLedger:
             self.after_commit(event)
         return result
 
-    def _read(self, table: str, columns: tuple, where: str, args: tuple) -> list[tuple]:
-        """Rows of a table of the main database; every column named in `where` must be among `columns`.
+    def _whole(self, table: str) -> list[tuple]:
+        """Every row of a table of the main database, in all the columns of _COLUMNS.
 
-        A connection told to ignore a column gives NULL for it and reports no
-        error: a condition on it then matches nothing, and a NULL read back
-        can pass for a value that was to be cleared. Such a column comes back
-        under another name, which is how it is noticed here.
+        No condition is put to the database. A connection told to ignore a
+        column gives NULL for it and reports no error, and it is asked about
+        every mention of the column separately: ignored in a WHERE only, the
+        rows wanted are simply not found and nothing shows it. Read as a
+        result the ignored column comes back under another name, which is
+        noticed here; the rows wanted are then picked out in Python.
         """
+        columns = _COLUMNS[table]
         listed = ", ".join(f"h.{column}" for column in columns)
-        cursor = self._db.execute(f"SELECT {listed} FROM main.{table} AS h WHERE {where}", args)
+        cursor = self._db.execute(f"SELECT {listed} FROM main.{table} AS h")
         if cursor.description is None or tuple(d[0] for d in cursor.description) != columns:
             raise sqlite3.OperationalError(f"{table} could not really be read")
         return cursor.fetchall()
 
-    def _touched(self, e: Event) -> dict:
-        """Everything of the trajectory that booking `e` writes or must leave alone, as it is now."""
-        owner, key = (e.trajectory_id,), (e.trajectory_id, e.seq)
-        mine, here = "h.trajectory_id = ?", "h.trajectory_id = ? AND h.seq = ?"
-        return {
-            "trajectory": self._read("trajectories", (
-                "trajectory_id", "schedule_json", "fee_bps", "start_cents", "status", "suspended", "fault",
-                "next_seq", "settled", "unsettled_event"), mine, owner),
-            "balances": sorted(self._read("balances", ("trajectory_id", "account", "cents"), mine, owner)),
-            "event": self._read("events", ("trajectory_id", "seq", "unit_index", "type", "place", "bank_after_cents",
-                                           "content_hash"), here, key),
-            "postings": sorted(self._read("postings", ("trajectory_id", "seq", "line_no", "payer", "payee",
-                                                       "amount_cents"), here, key)),
-            "sample": self._read("equity_samples", ("trajectory_id", "seq", "equity_cents"), here, key),
-            "counts": [len(self._read(table, ("trajectory_id",), mine, owner))
-                       for table in ("events", "postings", "equity_samples", "fault_audit")],
-        }
+    def _read(self, table: str, columns: tuple, **match) -> list[tuple]:
+        """The `columns` of the rows whose named columns equal the values given, in value and in kind."""
+        names = _COLUMNS[table]
+        where = [(names.index(name), value) for name, value in match.items()]
+        take = [names.index(column) for column in columns]
+        return [tuple(row[i] for i in take) for row in self._whole(table)
+                if all(type(row[i]) is type(value) and row[i] == value for i, value in where)]
 
     def _confirm_prize(self, e: Event, before: dict) -> None:
-        """Before the commit: the rows are exactly what they were with this prize added, in value and in kind.
+        """Before the commit: the six tables are exactly what they were with this prize added, in value and kind.
 
         A write the connection was told to ignore reports no error. The sum of
-        the balances and the number of rows affected do not show it; what was
-        written is read back and compared.
+        the balances and the number of rows affected do not show it; the
+        tables are read again and compared. `before` is what `_tables` gave
+        before the rules were applied.
         """
-        cents = sum(p.amount_cents for p in e.postings)
+        owner, cents = e.trajectory_id, sum(p.amount_cents for p in e.postings)
+        mine = [row for row in before["trajectories"] if row[0] == owner]
+        held = sorted(row[1] for row in before["balances"] if row[0] == owner)
+        if len(mine) != 1 or held != sorted(ACCOUNTS):  # nothing can be confirmed against rows that are not there
+            raise sqlite3.IntegrityError(f"the account of {owner} is not whole in the books")
         change = {BANK: cents, MTT_POOL: -cents}
-        wanted = dict(before)
-        if len(before["trajectory"]) == 1:
-            row = before["trajectory"][0]
-            wanted["trajectory"] = [(*row[:7], row[7] + 1, row[8] + 1, None)]
-        key = (e.trajectory_id, e.seq)
-        wanted["balances"] = [(owner, account, held + change.get(account, 0))
-                              for owner, account, held in before["balances"]]
-        wanted["event"] = [(*key, e.unit_index, PRIZE, e.place, e.bank_after_cents, content_hash(e))]
-        wanted["postings"] = [(*key, 0, MTT_POOL, BANK, cents)] if cents else []
-        wanted["sample"] = [(*key, e.bank_after_cents)]
-        events, postings, samples, faults = before["counts"]
-        wanted["counts"] = [events + 1, postings + len(wanted["postings"]), samples + 1, faults]
-        after = self._touched(e)
-        if before["event"] or before["postings"] or before["sample"] or repr(after) != repr(wanted):
-            raise sqlite3.IntegrityError(f"the prize of {e.trajectory_id} seq {e.seq} is not in the books as accepted")
+        wanted = {table: list(rows) for table, rows in before.items()}
+        wanted["trajectories"] = [(*row[:7], row[7] + 1, row[8] + 1, None) if row[0] == owner else row
+                                  for row in before["trajectories"]]
+        wanted["balances"] = [(row[0], row[1], row[2] + change.get(row[1], 0)) if row[0] == owner else row
+                              for row in before["balances"]]
+        wanted["events"].append((owner, e.seq, e.unit_index, PRIZE, e.place, e.bank_after_cents, content_hash(e)))
+        if cents:
+            wanted["postings"].append((owner, e.seq, 0, MTT_POOL, BANK, cents))
+        wanted["equity_samples"].append((owner, e.seq, e.bank_after_cents))
+        after = self._tables()
+        if any(sorted(map(repr, after[table])) != sorted(map(repr, wanted[table])) for table in _COLUMNS):
+            raise sqlite3.IntegrityError(f"the prize of {owner} seq {e.seq} is not in the books as accepted")
+
+    def _tables(self) -> dict:
+        return {table: self._whole(table) for table in _COLUMNS}
 
     @staticmethod
     def _shape_error(e: Event) -> str | None:
@@ -345,16 +350,14 @@ class MttLedger:
     def _decide(self, e: Event) -> Result:
         db = self._db
         digest = content_hash(e)
-        found = self._read("trajectories", ("trajectory_id", "schedule_json", "fee_bps", "status", "suspended",
-                                            "next_seq", "settled", "unsettled_event"),
-                           "h.trajectory_id = ?", (e.trajectory_id,))
-        traj = found[0][1:] if found else None
+        found = self._read("trajectories", ("schedule_json", "fee_bps", "status", "suspended", "next_seq", "settled",
+                                            "unsettled_event"), trajectory_id=e.trajectory_id)
+        traj = found[0] if found else None
 
         # 1. booked business key: duplicate or conflict, before anything else
-        found = self._read("events", ("trajectory_id", "unit_index", "type", "seq", "content_hash"),
-                           "h.trajectory_id = ? AND h.unit_index = ? AND h.type = ?",
-                           (e.trajectory_id, e.unit_index, e.type))
-        booked = found[0][3:] if found else None
+        found = self._read("events", ("seq", "content_hash"), trajectory_id=e.trajectory_id,
+                           unit_index=e.unit_index, type=e.type)
+        booked = found[0] if found else None
         if booked:
             if booked[1] == digest:
                 return Result(DUPLICATE, DUPLICATE)
@@ -374,10 +377,9 @@ class MttLedger:
         if status == "completed":
             return Result(REJECTED, "after_close")
         if e.seq < next_seq:
-            other = self._read("events", ("trajectory_id", "seq", "content_hash"),
-                               "h.trajectory_id = ? AND h.seq = ?", (e.trajectory_id, e.seq))
+            other = self._read("events", ("content_hash",), trajectory_id=e.trajectory_id, seq=e.seq)
             if other:
-                return self._fault(e, "seq_conflict", digest, other[0][2], status)
+                return self._fault(e, "seq_conflict", digest, other[0][0], status)
         if e.seq != next_seq:
             return Result(REJECTED, "out_of_order")
         if e.type == OPEN:
@@ -507,9 +509,9 @@ class MttLedger:
                 "INSERT INTO postings VALUES (?, ?, ?, ?, ?, ?)",
                 [(e.trajectory_id, e.seq, i, *row) for i, row in enumerate(rows)],
             )
-        written = sorted(self._read("postings", ("trajectory_id", "seq", "line_no", "payer", "payee", "amount_cents"),
-                                    "h.trajectory_id = ? AND h.seq = ?", (e.trajectory_id, e.seq)))
-        if [line[3:] for line in written] != rows:  # a write the connection was told to ignore must not pass for done
+        written = sorted(self._read("postings", ("line_no", "payer", "payee", "amount_cents"),
+                                    trajectory_id=e.trajectory_id, seq=e.seq))
+        if [line[1:] for line in written] != rows:  # a write the connection was told to ignore must not pass for done
             raise sqlite3.IntegrityError(f"postings of {e.trajectory_id} seq {e.seq} were not written")
         for account, d in delta.items():
             if d:
@@ -517,8 +519,9 @@ class MttLedger:
                     "UPDATE balances SET cents = cents + ? WHERE trajectory_id = ? AND account = ?",
                     (d, e.trajectory_id, account),
                 )
-        cents = dict(line[1:] for line in self._read(
-            "balances", ("trajectory_id", "account", "cents"), "h.trajectory_id = ?", (e.trajectory_id,)))
+        cents = dict(sorted(self._read("balances", ("account", "cents"), trajectory_id=e.trajectory_id), key=repr))
+        if sorted(cents) != sorted(ACCOUNTS):
+            raise sqlite3.IntegrityError(f"the account of {e.trajectory_id} is not whole in the books")
         if sum(cents.values()) != 0 or any(cents[a] < 0 for a in NON_NEGATIVE):
             raise AssertionError(f"ledger invariant broken for {e.trajectory_id}: {cents}")
 
@@ -537,6 +540,14 @@ class MttLedger:
             "UPDATE trajectories SET fault = 1, suspended = ? WHERE trajectory_id = ?",
             (1 if status == "open" else 0, e.trajectory_id),
         )
+        # An UPDATE whose condition the connection was told to ignore finds no row and reports no error:
+        # a fault is only answered once its audit row and its flags are read back.
+        bound = e.seq if kind == "seq_conflict" else -1
+        noted = self._read("fault_audit", ("id",), trajectory_id=e.trajectory_id, kind=kind, unit_index=e.unit_index,
+                           type=e.type, bound_seq=bound, offending_hash=digest)  # the key it is kept once under
+        flags = self._read("trajectories", ("fault", "suspended"), trajectory_id=e.trajectory_id)
+        if len(noted) != 1 or flags != [(1, 1 if status == "open" else 0)]:
+            raise sqlite3.IntegrityError(f"the fault of {e.trajectory_id} seq {e.seq} is not in the books as recorded")
         return Result(FAULT, kind)
 
     # ------------------------------------------------------------------- read
@@ -551,8 +562,7 @@ class MttLedger:
             self._db.execute("COMMIT")
 
     def _balance(self, trajectory_id: str, account: str) -> int:
-        return self._read("balances", ("trajectory_id", "account", "cents"),
-                          "h.trajectory_id = ? AND h.account = ?", (trajectory_id, account))[0][2]
+        return self._read("balances", ("cents",), trajectory_id=trajectory_id, account=account)[0][0]
 
     def balances(self, trajectory_id: str) -> dict[str, int]:
         return dict(
