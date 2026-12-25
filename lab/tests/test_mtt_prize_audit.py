@@ -451,15 +451,34 @@ def integrity(file):
 
 
 @pytest.mark.parametrize("journal", ["DELETE", "WAL"])
-@pytest.mark.parametrize("mode", ["before", "after"])
-def test_a_sample_at_the_next_number_is_a_conflict_before_and_after_the_prize(path, mode, journal):
+def test_a_sample_at_the_next_number_stops_the_batch_before_it_starts(path, journal):
     alter(path, f"PRAGMA journal_mode = {journal}")
     alter(path, AFTER)
     assert integrity(path) == ([("ok",)], [])
     conflict(both_orders(path), "stray_sample", "seats[seat=5].equity_sample")
+    content = dump(path)
     ledger = MttLedger(path)
+    ledger._db = proxy = Dying(ledger._db, "COMMIT", "after")
+    found = book_prizes(5, BUTTON, TIE, PRIZES, bound(TIE), GOOD, ledger)
+    assert (found.ok, found.code, found.path, found.booked) == (False, "stray_sample",
+                                                                "seats[seat=5].equity_sample", 0)
+    assert proxy.hit == 0  # the commit was never reached
+    ledger._db = proxy.real
+    ledger.close()
+    assert dump(path) == content
+    conflict(both_orders(path), "stray_sample", "seats[seat=5].equity_sample")
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("mode", ["before", "after"])
+def test_a_sample_that_appears_after_a_lost_answer_is_a_conflict_either_way(path, mode, journal):
+    alter(path, f"PRAGMA journal_mode = {journal}")
+    ledger = MttLedger(path)  # clean books: the batch really reaches its commit and loses the answer there
     ledger._db = Dying(ledger._db, "COMMIT", mode)
-    assert book_prizes(5, BUTTON, TIE, PRIZES, bound(TIE), GOOD, ledger).code == "batch_unconfirmed"
+    found = book_prizes(5, BUTTON, TIE, PRIZES, bound(TIE), GOOD, ledger)
+    assert (found.code, found.path, found.booked, found.prizes) == ("batch_unconfirmed", "ledger.commit", None, ())
+    assert both_orders(path).state == ("complete" if mode == "after" else "not_booked")
+    alter(path, AFTER)  # then the stray sample, in the reopened copy
     place = "busts[seat=5]" if mode == "after" else "seats[seat=5]"
     conflict(both_orders(path), "stray_sample", f"{place}.equity_sample")  # not complete, no prizes
 

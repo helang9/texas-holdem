@@ -18,7 +18,12 @@ booked. `book_prizes` uses one transaction for the hand.
 3. `BEGIN IMMEDIATE`: from here no other connection can write. The six
    tables are read whole from the main database, every column checked to
    have really been read, and every seat dealt in, survivors included, is
-   checked against them as `check_table` (D02-03C) checks it.
+   checked against them as `check_table` (D02-03C) checks it. Nor may any
+   of their accounts have an equity sample or a posting standing at or
+   after the sequence number its next event must carry, or at a number that
+   is not a whole number: the place where an event is about to go must be
+   empty. Seats are taken from the lowest, the sample before the posting.
+   All this is done before anything is put to the ledger's rules.
 4. With nobody knocked out the transaction is given up: nothing is written.
    Otherwise each knocked-out player's event is put through the ledger's own
    rules (its `_decide`, which `submit` uses, without `submit`'s commit), by
@@ -111,6 +116,15 @@ def _expected(before, booked):
     return after
 
 
+def _stray_error(tables, owner, start):
+    """A posting or an equity sample standing at or after `start`, the number the account's next event must carry."""
+    for table, code, field in (("equity_samples", "stray_sample", "equity_sample"),
+                               ("postings", "stray_posting", "postings")):
+        if any(row[0] == owner and (type(row[1]) is not int or row[1] >= start) for row in tables[table]):
+            return code, field
+    return None
+
+
 def _same(left, right):
     """Equal in value and in kind: a whole number is not the same as a float of the same size."""
     return all(sorted(map(repr, left[table])) == sorted(map(repr, right[table])) for table in _ALL)
@@ -161,7 +175,8 @@ def book_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> P
         before = _all(db)
         read = _as_checked(before)
         for binding in sorted(bindings, key=lambda binding: binding.seat):
-            if found := _seat_error(read, binding):
+            found = _seat_error(read, binding) or _stray_error(before, binding.trajectory_id, binding.next_seq)
+            if found:
                 raise _Stop(found[0], f"seats[{_seat(binding.seat)}].{found[1]}")
         for prize in checked.prizes:
             if found := _amount_error(before, prize):
