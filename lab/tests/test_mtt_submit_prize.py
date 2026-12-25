@@ -230,3 +230,183 @@ def test_balances_that_still_add_up_to_nothing_but_are_a_cent_out(tmp_path, monk
         ledger.submit(WINNER)
     assert dump(file) == content
     ledger.close()
+
+
+# ------------------- first review: whose transaction, reads that are ignored, numbers too large
+
+READ = sqlite3.SQLITE_READ
+
+
+def seen_by_another(file):
+    db = sqlite3.connect(file)
+    try:
+        return (db.execute("PRAGMA user_version").fetchone()[0],
+                db.execute("SELECT cents FROM balances WHERE trajectory_id = 'P3' AND account = 'BANK'").fetchone()[0])
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("seam", [False, True])
+def test_a_callers_transaction_with_begin_ignored_is_neither_committed_nor_rolled_back(tmp_path, journal, seam):
+    file, ledger = entered(tmp_path, journal, "continued")
+    content, db, statements = dump(file), ledger._db, []
+    db.execute("BEGIN")
+    db.execute("PRAGMA user_version = 7")
+    db.execute("SAVEPOINT hold")
+    db.execute("PRAGMA user_version = 8")
+    db.set_authorizer(only(TRANSACTION, "BEGIN"))
+    if seam:
+        ledger.before_commit = lambda event: (_ for _ in ()).throw(RuntimeError("before the commit"))
+    db.set_trace_callback(statements.append)
+    with pytest.raises(sqlite3.OperationalError, match="not the ledger's"):
+        ledger.submit(WINNER)
+    db.set_trace_callback(None)
+    assert statements == []  # refused before anything was sent
+    assert db.in_transaction and db.execute("PRAGMA user_version").fetchone()[0] == 8  # the caller's, as it was
+    db.execute("ROLLBACK TO hold")  # the savepoint is still there
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert seen_by_another(file) == (0, 7500) and dump(file) == content  # nothing of it committed
+
+    db.execute("ROLLBACK")  # the caller ends its own transaction and removes its own fault
+    db.set_authorizer(None)
+    ledger.before_commit = None
+    assert ledger.submit(WINNER).code == "accepted" and ledger.submit(WINNER).code == "duplicate_ignored"
+    ledger.close()
+    assert seen_by_another(file) == (0, 18500) and dump(file) == reference(tmp_path, journal, [WINNER])
+
+
+def blind_once_written(table, column):
+    """The UPDATE of one column is ignored, and from then on so is every read of it."""
+    seen = []
+
+    def decide(act, a, b, *_):
+        if (act, a, b) == (UPDATE, table, column):
+            seen.append(True)
+            return sqlite3.SQLITE_IGNORE
+        if seen and (act, a, b) == (READ, table, column):
+            return sqlite3.SQLITE_IGNORE
+        return sqlite3.SQLITE_OK
+
+    return decide
+
+
+BLIND = [(WINNER, "trajectories", "unsettled_event"), (WINNER, "trajectories", "next_seq"),
+         (WINNER, "trajectories", "settled"), (WINNER, "balances", "cents"),
+         (NOTHING, "trajectories", "unsettled_event"), (NOTHING, "trajectories", "next_seq"),
+         (NOTHING, "trajectories", "settled")]  # a prize of nothing updates no balance
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("event, table, column", BLIND,
+                         ids=[f"{'winner' if e is WINNER else 'nothing'}-{c}" for e, _, c in BLIND])
+def test_a_null_read_back_through_an_ignored_read_is_not_evidence(tmp_path, journal, event, table, column):
+    file, ledger = entered(tmp_path, journal, "reopened")
+    content, owner = dump(file), event.trajectory_id
+    ledger._db.set_authorizer(blind_once_written(table, column))
+    with pytest.raises(sqlite3.Error):
+        ledger.submit(event)
+    assert not ledger._db.in_transaction and dump(file) == content and state(file, owner) == ENTERED
+    ledger._db.set_authorizer(None)
+    assert ledger.submit(event).code == "accepted"
+    assert state(file, owner) == (WON if event is WINNER else PAID_NOTHING)  # (3, 1, NULL), really cleared
+    assert ledger.submit(event).code == "duplicate_ignored"
+    ledger.close()
+    assert dump(file) == reference(tmp_path, journal, [event])
+
+
+ALL_COLUMNS = [(table, column) for table, columns in {
+    "trajectories": ("trajectory_id", "schedule_json", "fee_bps", "start_cents", "status", "suspended", "fault",
+                     "next_seq", "settled", "unsettled_event"),
+    "events": ("trajectory_id", "seq", "unit_index", "type", "place", "bank_after_cents", "content_hash"),
+    "postings": ("trajectory_id", "seq", "line_no", "payer", "payee", "amount_cents"),
+    "balances": ("trajectory_id", "account", "cents"),
+    "equity_samples": ("trajectory_id", "seq", "equity_cents"),
+    "fault_audit": ("id", "trajectory_id", "kind", "unit_index", "type", "seq", "bound_seq", "offending_hash",
+                    "booked_hash"),
+}.items() for column in columns]
+
+
+@pytest.mark.parametrize("verdict", [sqlite3.SQLITE_IGNORE, sqlite3.SQLITE_DENY], ids=["ignore", "deny"])
+@pytest.mark.parametrize("table, column", ALL_COLUMNS)
+def test_any_column_that_cannot_be_read_gives_an_error_or_the_true_books(tmp_path, table, column, verdict):
+    file, ledger = entered(tmp_path, "DELETE", "reopened")
+    content = dump(file)
+    ledger._db.set_authorizer(only(READ, table, column, verdict=verdict))
+    try:
+        answer = ledger.submit(WINNER).code
+    except sqlite3.Error:
+        answer = None
+    assert not ledger._db.in_transaction
+    ledger._db.set_authorizer(None)
+    if answer is None:
+        assert dump(file) == content  # refused whole
+        assert ledger.submit(WINNER).code == "accepted"
+    else:  # a column the booking never reads: accepted, and then really all there
+        assert answer == "accepted" and (table, column) in [
+            ("fault_audit", c) for c in ("id", "kind", "unit_index", "type", "seq", "bound_seq", "offending_hash",
+                                         "booked_hash")]
+    assert ledger.submit(WINNER).code == "duplicate_ignored"
+    ledger.close()
+    assert dump(file) == reference(tmp_path, "DELETE", [WINNER])
+
+
+# --- a suspended account (M-B of comment 7927358466, stopped by X1 after the third entry)
+
+
+def suspended_account(tmp_path, journal):
+    from .test_mtt_ledger import T, mb
+
+    file = str(tmp_path / "mb.db")
+    db = sqlite3.connect(file)
+    db.execute(f"PRAGMA journal_mode = {journal}")
+    db.close()
+    ledger = MttLedger(file)
+    events = mb()
+    for event in events[:6]:
+        assert ledger.submit(event).code == "accepted"
+    from database.mtt_ledger import entry_event
+
+    assert ledger.submit(entry_event(T, 5, 3, 450, 50, 2000)).code == "key_conflict"  # X1
+    ledger.close()
+    return file, MttLedger(file), events[6], T  # reopened; X1': the ordinary first prize of 11000
+
+
+def held(ledger, owner):
+    summary = ledger.summary(owner)
+    return summary.event_count, ledger.balances(owner)["BANK"], summary.audit_count, summary.suspended
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("verdict", [sqlite3.SQLITE_IGNORE, sqlite3.SQLITE_DENY, None], ids=["ignore", "deny", "read"])
+def test_a_suspension_that_cannot_be_read_does_not_let_a_prize_in(tmp_path, journal, verdict):
+    file, ledger, first_prize, owner = suspended_account(tmp_path, journal)
+    content = dump(file)
+    assert held(ledger, owner) == (6, 0, 1, True)
+    if verdict is not None:
+        ledger._db.set_authorizer(only(READ, "trajectories", "suspended", verdict=verdict))
+        with pytest.raises(sqlite3.Error):
+            ledger.submit(first_prize)
+        assert not ledger._db.in_transaction and dump(file) == content
+        ledger._db.set_authorizer(None)
+    assert ledger.submit(first_prize).code == "suspended"  # read as it is: refused by the rule, as always
+    assert held(ledger, owner) == (6, 0, 1, True) and dump(file) == content
+    ledger.close()
+
+
+# --- a sequence number the file cannot hold
+
+
+@pytest.mark.parametrize("seq", [2**63 - 1, 2**63, 2**64, -(2**63)])
+def test_a_sequence_number_at_the_edge_is_answered_by_the_rules_as_before(tmp_path, seq):
+    from database.mtt_ledger import prize_event
+
+    file, ledger = entered(tmp_path, "DELETE", "continued")
+    content, far = dump(file), prize_event("P3", seq, 1, 1, 11000, 18500)
+    assert ledger.submit(far).code == "out_of_order"  # not booked yet: simply not the next number
+    assert not ledger._db.in_transaction and dump(file) == content
+    assert ledger.submit(WINNER).code == "accepted"
+    booked = dump(file)
+    assert ledger.submit(far).code == "duplicate_ignored"  # booked at 2: the same business content sent again
+    assert not ledger._db.in_transaction and dump(file) == booked
+    ledger.close()

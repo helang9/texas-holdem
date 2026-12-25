@@ -235,13 +235,20 @@ class MttLedger:
         if shape:
             return Result(REJECTED, shape)
         db = self._db
-        db.execute("BEGIN IMMEDIATE")  # raises inside a caller's transaction, which is left as it is
+        if db.in_transaction:  # the caller's: asked before anything is sent, so it is neither joined nor ended
+            raise sqlite3.OperationalError("the connection is in a transaction that is not the ledger's")
+        db.execute("BEGIN IMMEDIATE")
         if not db.in_transaction:  # told to ignore it: without a transaction of its own nothing is written
             raise sqlite3.OperationalError("the ledger's transaction did not begin")
         try:
-            before = self._touched(event) if event.type == PRIZE else None
+            # A sequence number the file cannot hold is never the next one: the rules answer it, as before,
+            # and it is not put to the database here.
+            storable = -(2**63) <= event.seq < 2**63
+            before = self._touched(event) if event.type == PRIZE and storable else None
             result = self._decide(event)
-            if result.status == ACCEPTED and before is not None:
+            if result.status == ACCEPTED and event.type == PRIZE:
+                if before is None:
+                    raise sqlite3.IntegrityError("a prize was accepted at a sequence number the file cannot hold")
                 self._confirm_prize(event, before)
             if result.status == ACCEPTED and self.before_commit:
                 self.before_commit(event)
@@ -256,25 +263,35 @@ class MttLedger:
             self.after_commit(event)
         return result
 
+    def _read(self, table: str, columns: tuple, where: str, args: tuple) -> list[tuple]:
+        """Rows of a table of the main database; every column named in `where` must be among `columns`.
+
+        A connection told to ignore a column gives NULL for it and reports no
+        error: a condition on it then matches nothing, and a NULL read back
+        can pass for a value that was to be cleared. Such a column comes back
+        under another name, which is how it is noticed here.
+        """
+        listed = ", ".join(f"h.{column}" for column in columns)
+        cursor = self._db.execute(f"SELECT {listed} FROM main.{table} AS h WHERE {where}", args)
+        if cursor.description is None or tuple(d[0] for d in cursor.description) != columns:
+            raise sqlite3.OperationalError(f"{table} could not really be read")
+        return cursor.fetchall()
+
     def _touched(self, e: Event) -> dict:
         """Everything of the trajectory that booking `e` writes or must leave alone, as it is now."""
-        db, key = self._db, (e.trajectory_id, e.seq)
-
-        def rows(sql, args=key):
-            return db.execute(sql, args).fetchall()
-
-        owner = key[:1]
+        owner, key = (e.trajectory_id,), (e.trajectory_id, e.seq)
+        mine, here = "h.trajectory_id = ?", "h.trajectory_id = ? AND h.seq = ?"
         return {
-            "trajectory": rows(
-                "SELECT schedule_json, fee_bps, start_cents, status, suspended, fault, next_seq, settled,"
-                " unsettled_event FROM trajectories WHERE trajectory_id = ?", owner),
-            "balances": sorted(rows("SELECT account, cents FROM balances WHERE trajectory_id = ?", owner)),
-            "event": rows("SELECT unit_index, type, place, bank_after_cents, content_hash FROM events"
-                          " WHERE trajectory_id = ? AND seq = ?"),
-            "postings": rows("SELECT line_no, payer, payee, amount_cents FROM postings"
-                             " WHERE trajectory_id = ? AND seq = ? ORDER BY line_no"),
-            "sample": rows("SELECT equity_cents FROM equity_samples WHERE trajectory_id = ? AND seq = ?"),
-            "counts": [rows(f"SELECT COUNT(*) FROM {table} WHERE trajectory_id = ?", owner)[0][0]
+            "trajectory": self._read("trajectories", (
+                "trajectory_id", "schedule_json", "fee_bps", "start_cents", "status", "suspended", "fault",
+                "next_seq", "settled", "unsettled_event"), mine, owner),
+            "balances": sorted(self._read("balances", ("trajectory_id", "account", "cents"), mine, owner)),
+            "event": self._read("events", ("trajectory_id", "seq", "unit_index", "type", "place", "bank_after_cents",
+                                           "content_hash"), here, key),
+            "postings": sorted(self._read("postings", ("trajectory_id", "seq", "line_no", "payer", "payee",
+                                                       "amount_cents"), here, key)),
+            "sample": self._read("equity_samples", ("trajectory_id", "seq", "equity_cents"), here, key),
+            "counts": [len(self._read(table, ("trajectory_id",), mine, owner))
                        for table in ("events", "postings", "equity_samples", "fault_audit")],
         }
 
@@ -290,11 +307,13 @@ class MttLedger:
         wanted = dict(before)
         if len(before["trajectory"]) == 1:
             row = before["trajectory"][0]
-            wanted["trajectory"] = [(*row[:6], row[6] + 1, row[7] + 1, None)]
-        wanted["balances"] = [(account, held + change.get(account, 0)) for account, held in before["balances"]]
-        wanted["event"] = [(e.unit_index, PRIZE, e.place, e.bank_after_cents, content_hash(e))]
-        wanted["postings"] = [(0, MTT_POOL, BANK, cents)] if cents else []
-        wanted["sample"] = [(e.bank_after_cents,)]
+            wanted["trajectory"] = [(*row[:7], row[7] + 1, row[8] + 1, None)]
+        key = (e.trajectory_id, e.seq)
+        wanted["balances"] = [(owner, account, held + change.get(account, 0))
+                              for owner, account, held in before["balances"]]
+        wanted["event"] = [(*key, e.unit_index, PRIZE, e.place, e.bank_after_cents, content_hash(e))]
+        wanted["postings"] = [(*key, 0, MTT_POOL, BANK, cents)] if cents else []
+        wanted["sample"] = [(*key, e.bank_after_cents)]
         events, postings, samples, faults = before["counts"]
         wanted["counts"] = [events + 1, postings + len(wanted["postings"]), samples + 1, faults]
         after = self._touched(e)
@@ -326,17 +345,16 @@ class MttLedger:
     def _decide(self, e: Event) -> Result:
         db = self._db
         digest = content_hash(e)
-        traj = db.execute(
-            "SELECT schedule_json, fee_bps, status, suspended, next_seq, settled, unsettled_event"
-            " FROM trajectories WHERE trajectory_id = ?",
-            (e.trajectory_id,),
-        ).fetchone()
+        found = self._read("trajectories", ("trajectory_id", "schedule_json", "fee_bps", "status", "suspended",
+                                            "next_seq", "settled", "unsettled_event"),
+                           "h.trajectory_id = ?", (e.trajectory_id,))
+        traj = found[0][1:] if found else None
 
         # 1. booked business key: duplicate or conflict, before anything else
-        booked = db.execute(
-            "SELECT seq, content_hash FROM events WHERE trajectory_id = ? AND unit_index = ? AND type = ?",
-            (e.trajectory_id, e.unit_index, e.type),
-        ).fetchone()
+        found = self._read("events", ("trajectory_id", "unit_index", "type", "seq", "content_hash"),
+                           "h.trajectory_id = ? AND h.unit_index = ? AND h.type = ?",
+                           (e.trajectory_id, e.unit_index, e.type))
+        booked = found[0][3:] if found else None
         if booked:
             if booked[1] == digest:
                 return Result(DUPLICATE, DUPLICATE)
@@ -356,12 +374,10 @@ class MttLedger:
         if status == "completed":
             return Result(REJECTED, "after_close")
         if e.seq < next_seq:
-            other = db.execute(
-                "SELECT content_hash FROM events WHERE trajectory_id = ? AND seq = ?",
-                (e.trajectory_id, e.seq),
-            ).fetchone()
+            other = self._read("events", ("trajectory_id", "seq", "content_hash"),
+                               "h.trajectory_id = ? AND h.seq = ?", (e.trajectory_id, e.seq))
             if other:
-                return self._fault(e, "seq_conflict", digest, other[0], status)
+                return self._fault(e, "seq_conflict", digest, other[0][2], status)
         if e.seq != next_seq:
             return Result(REJECTED, "out_of_order")
         if e.type == OPEN:
@@ -491,11 +507,9 @@ class MttLedger:
                 "INSERT INTO postings VALUES (?, ?, ?, ?, ?, ?)",
                 [(e.trajectory_id, e.seq, i, *row) for i, row in enumerate(rows)],
             )
-        written = db.execute(
-            "SELECT payer, payee, amount_cents FROM postings WHERE trajectory_id = ? AND seq = ? ORDER BY line_no",
-            (e.trajectory_id, e.seq),
-        ).fetchall()
-        if written != rows:  # a write the connection was told to ignore must not pass for done
+        written = sorted(self._read("postings", ("trajectory_id", "seq", "line_no", "payer", "payee", "amount_cents"),
+                                    "h.trajectory_id = ? AND h.seq = ?", (e.trajectory_id, e.seq)))
+        if [line[3:] for line in written] != rows:  # a write the connection was told to ignore must not pass for done
             raise sqlite3.IntegrityError(f"postings of {e.trajectory_id} seq {e.seq} were not written")
         for account, d in delta.items():
             if d:
@@ -503,9 +517,8 @@ class MttLedger:
                     "UPDATE balances SET cents = cents + ? WHERE trajectory_id = ? AND account = ?",
                     (d, e.trajectory_id, account),
                 )
-        cents = dict(
-            db.execute("SELECT account, cents FROM balances WHERE trajectory_id = ?", (e.trajectory_id,))
-        )
+        cents = dict(line[1:] for line in self._read(
+            "balances", ("trajectory_id", "account", "cents"), "h.trajectory_id = ?", (e.trajectory_id,)))
         if sum(cents.values()) != 0 or any(cents[a] < 0 for a in NON_NEGATIVE):
             raise AssertionError(f"ledger invariant broken for {e.trajectory_id}: {cents}")
 
@@ -538,10 +551,8 @@ class MttLedger:
             self._db.execute("COMMIT")
 
     def _balance(self, trajectory_id: str, account: str) -> int:
-        return self._db.execute(
-            "SELECT cents FROM balances WHERE trajectory_id = ? AND account = ?",
-            (trajectory_id, account),
-        ).fetchone()[0]
+        return self._read("balances", ("trajectory_id", "account", "cents"),
+                          "h.trajectory_id = ? AND h.account = ?", (trajectory_id, account))[0][2]
 
     def balances(self, trajectory_id: str) -> dict[str, int]:
         return dict(
