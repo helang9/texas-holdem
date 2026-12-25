@@ -18,7 +18,7 @@ from database.mtt_prize_check import CheckedPrize, PrizeCheck, SeatBinding
 from database.mtt_table_check import check_table
 
 from .test_mtt_busts import BUTTON, PRIZES
-from .test_mtt_prize_check import TIE, bound, owner, prize
+from .test_mtt_prize_check import MIXED, TIE, bound, owner, prize
 
 ACCEPTED = Result("accepted", "accepted")
 TABLES = ("trajectories", "events", "postings", "balances", "equity_samples", "fault_audit")
@@ -124,7 +124,7 @@ def test_one_read_transaction_for_the_whole_table(path):
     run = Run(path)
     assert run.check() == PASSED
     assert [s for s in run.statements if not s.startswith("SELECT")] == ["BEGIN", "ROLLBACK"]
-    assert run.statements[0] == "BEGIN" and run.statements[-1] == "ROLLBACK" and len(run.statements) == 6
+    assert run.statements[0] == "BEGIN" and run.statements[-1] == "ROLLBACK" and len(run.statements) == 8
     run.close()
 
 
@@ -509,4 +509,184 @@ def test_a_shadow_alone_changes_nothing(path):
     for table in ("trajectories", "fault_audit", "events", "balances"):
         run.ledger._db.execute(f"CREATE TEMP TABLE {table} AS SELECT * FROM main.{table} WHERE 0")
     assert run.check() == PASSED  # empty shadows: the main tables are what is read
+    run.close()
+
+
+# ---------------------------------- D02-03G: the place of the next event must be empty
+
+
+def force(file, *statements):
+    """Write rows the ledger itself would not: keys and CHECK rules off, in the temporary file only."""
+    db = sqlite3.connect(file)
+    db.execute("PRAGMA foreign_keys = OFF")
+    db.execute("PRAGMA ignore_check_constraints = ON")
+    for statement in statements:
+        db.execute(statement)
+    db.commit()
+    db.close()
+
+
+def flipped(file, **how):
+    """One check with events and bindings as given, one with both reversed: the two answers must be one."""
+    seats, events = how.get("seats", TIE), how.get("events", GOOD)
+    bindings = how.get("bindings") or bound(seats)
+    first = once(file, **{**how, "bindings": bindings})
+    assert once(file, **{**how, "events": events[::-1], "bindings": bindings[::-1]}) == first
+    return first
+
+
+NOBODY = [(1, 3000, 2900), (3, 5000, 5100), (4, 2000, 2000)]
+SIX = [prize(0, 4, 451), prize(2, 4, 450), prize(5, 6, 0)]
+NIL = "INSERT INTO postings VALUES ('P5', {}, 0, 'MTT_POOL', 'MTT_POOL', 1)"  # adds up to nothing
+
+
+@pytest.mark.parametrize("seq", ["2", "3", "99", "'x'", "1.5", "X'02'"])
+def test_a_sample_where_the_next_event_of_seat_five_will_go(path, seq):
+    force(path, f"INSERT INTO equity_samples VALUES ('P5', {seq}, 0)")
+    refused(flipped(path), "stray_sample", "seats[seat=5].equity_sample")
+
+
+@pytest.mark.parametrize("seq", ["2", "3", "'x'", "1.5"])
+def test_a_posting_where_the_next_event_of_seat_five_will_go(path, seq):
+    force(path, NIL.format(seq))
+    refused(flipped(path), "stray_posting", "seats[seat=5].postings")
+
+
+def test_a_stray_sample_at_a_survivor(path):
+    force(path, "INSERT INTO equity_samples VALUES ('P3', 2, 0)")
+    refused(flipped(path), "stray_sample", "seats[seat=3].equity_sample")
+
+
+def test_a_stray_sample_at_a_table_where_nobody_is_out(path):
+    assert flipped(path, events=[], seats=NOBODY) == PrizeCheck(True, "ok", "", ())
+    force(path, "INSERT INTO equity_samples VALUES ('P4', 2, 0)")
+    refused(flipped(path, events=[], seats=NOBODY), "stray_sample", "seats[seat=4].equity_sample")
+
+
+def test_a_stray_sample_at_the_seat_that_wins_nothing(path):
+    assert [p.prize_cents for p in flipped(path, events=SIX, seats=MIXED, remaining=6).prizes] == [451, 450, 0]
+    force(path, "INSERT INTO equity_samples VALUES ('P5', 3, 7500)")
+    refused(flipped(path, events=SIX, seats=MIXED, remaining=6), "stray_sample", "seats[seat=5].equity_sample")
+
+
+def test_several_things_wrong_at_one_seat(path):
+    force(path, NIL.format(3))
+    refused(flipped(path), "stray_posting", "seats[seat=5].postings")
+    force(path, "INSERT INTO equity_samples VALUES ('P5', 3, 0)")
+    refused(flipped(path), "stray_sample", "seats[seat=5].equity_sample")  # the sample before the posting
+    force(path, "UPDATE balances SET cents = 7499 WHERE trajectory_id = 'P5' AND account = 'BANK'")
+    refused(flipped(path), "balance_mismatch", "seats[seat=5].bank_balance")  # what D02-03C checks comes first
+
+
+def test_several_seats_wrong(path):
+    force(path, "INSERT INTO equity_samples VALUES ('P5', 2, 0)", NIL.format(2).replace("P5", "P2"))
+    refused(flipped(path), "stray_posting", "seats[seat=2].postings")  # the lowest seat, whatever is wrong there
+    force(path, "UPDATE trajectories SET suspended = 1 WHERE trajectory_id = 'P4'")
+    refused(flipped(path), "stray_posting", "seats[seat=2].postings")
+    force(path, "INSERT INTO equity_samples VALUES ('P1', 7, 0)")
+    refused(flipped(path), "stray_sample", "seats[seat=1].equity_sample")
+
+
+def test_such_rows_at_a_player_not_in_the_hand_do_not_stop_it(path):
+    force(path, "INSERT INTO equity_samples VALUES ('P9', 2, 0)", "INSERT INTO equity_samples VALUES ('P9', 'x', 0)",
+          NIL.format(3).replace("P5", "P9"))
+    assert flipped(path) == PASSED
+
+
+def test_the_second_tournament_has_a_lawful_sample_at_two(path):
+    second(path)
+    events = [GOOD[0], prize_event("P5", 4, 2, 4, 451, 3451)]
+    bindings = at_five(unit_index=2, next_seq=4, bank_cents=3000)
+    db = sqlite3.connect(path)
+    assert db.execute("SELECT seq FROM equity_samples WHERE trajectory_id = 'P5' ORDER BY seq").fetchall() == [
+        (0,), (2,)]  # opening, and the first tournament's prize of nothing: a lawful sample below the next number
+    db.close()
+    found = flipped(path, events=events, bindings=bindings)
+    assert found.ok and found.prizes[1] == CheckedPrize(5, "P5", 4, 5, 451, 3451)
+    force(path, "INSERT INTO equity_samples VALUES ('P5', 4, 0)")
+    refused(flipped(path, events=events, bindings=bindings), "stray_sample", "seats[seat=5].equity_sample")
+
+
+NEW_COLUMNS = [(table, column) for table in ("equity_samples", "postings") for column in ("trajectory_id", "seq")]
+
+
+@pytest.mark.parametrize("verdict", [sqlite3.SQLITE_DENY, sqlite3.SQLITE_IGNORE])
+@pytest.mark.parametrize("table, column", NEW_COLUMNS)
+def test_the_new_columns_not_really_read_make_the_books_unverifiable(path, table, column, verdict):
+    force(path, "INSERT INTO equity_samples VALUES ('P5', 3, 0)", NIL.format(3))
+    before = Path(path).read_bytes()
+    run = Run(path)
+    refused(run.check(), "stray_sample", "seats[seat=5].equity_sample")  # prepared while all could be read
+    blind = Deny(run.ledger._db, table, column=column, verdict=verdict)
+    refused(run.check(), "ledger_unverifiable", "ledger")
+    assert not run.ledger._db.in_transaction and run.writes() == []
+    blind.off()
+    refused(run.check(), "stray_sample", "seats[seat=5].equity_sample")  # the same connection: the true answer again
+    run.close()
+    assert Path(path).read_bytes() == before
+
+
+@pytest.mark.parametrize("table", ["equity_samples", "postings"])
+def test_a_shadow_of_the_new_tables_does_not_hide_or_invent_a_stray_row(path, table):
+    row = "('P5', 3, 0)" if table == "equity_samples" else "('P5', 3, 0, 'MTT_POOL', 'MTT_POOL', 1)"
+    code, field = ("stray_sample", "equity_sample") if table == "equity_samples" else ("stray_posting", "postings")
+    run = Run(path)
+    db = run.ledger._db
+    db.execute(f"CREATE TEMP TABLE {table} AS SELECT * FROM main.{table}")
+    db.execute(f"INSERT INTO temp.{table} VALUES {row}")  # only in the shadow: the books are clean
+    assert run.check() == PASSED
+    db.execute(f"DELETE FROM temp.{table} WHERE seq = 3")
+    db.execute("PRAGMA foreign_keys = OFF")
+    db.execute(f"INSERT INTO main.{table} VALUES {row}")  # only in the books: the shadow is clean
+    shadow = db.execute(f"SELECT * FROM temp.{table} ORDER BY 1, 2, 3").fetchall()
+    run.statements.clear()
+    refused(run.check(), code, f"seats[seat=5].{field}")
+    assert run.writes() == [] and not db.in_transaction
+    assert db.execute(f"SELECT * FROM temp.{table} ORDER BY 1, 2, 3").fetchall() == shadow
+    run.close()
+    refused(once(path), code, f"seats[seat=5].{field}")
+
+
+def test_a_row_committed_by_another_connection_after_the_first_read_is_seen_next_time(path):
+    force(path, "PRAGMA journal_mode = WAL")
+    run = Run(path)
+    real = run.ledger._db
+
+    class Between:
+        """Before the samples are read, another connection commits a stray sample."""
+
+        done = False
+
+        def execute(self, sql, *args):
+            if "equity_samples" in sql and not self.done:
+                self.done = True
+                other = sqlite3.connect(path)
+                other.execute("PRAGMA foreign_keys = ON")
+                other.execute("INSERT INTO equity_samples VALUES ('P5', 3, 0)")
+                other.commit()
+                other.close()
+            return real.execute(sql, *args)
+
+        @property
+        def in_transaction(self):
+            return real.in_transaction
+
+    run.ledger._db = proxy = Between()
+    assert run.check() == PASSED and proxy.done  # the snapshot taken at the first read is what is judged
+    refused(run.check(), "stray_sample", "seats[seat=5].equity_sample")
+    run.ledger._db = real
+    assert run.writes() == [] and not real.in_transaction
+    run.close()
+    refused(once(path), "stray_sample", "seats[seat=5].equity_sample")
+
+
+def test_invalid_input_and_a_callers_transaction_still_send_nothing(path):
+    force(path, "INSERT INTO equity_samples VALUES ('P5', 3, 0)")
+    run = Run(path)
+    assert not run.check(remaining=1).ok and run.statements == []
+    run.ledger._db.execute("BEGIN")
+    run.statements.clear()
+    refused(run.check(), "ledger_unverifiable", "ledger.transaction")
+    assert run.statements == [] and run.ledger._db.in_transaction
+    run.ledger._db.execute("ROLLBACK")
     run.close()
