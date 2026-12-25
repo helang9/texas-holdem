@@ -15,7 +15,7 @@ next one's. `check_table` asks the books.
    it is and no statement reaches the ledger.
 2. If the ledger's connection is already in a transaction, that is the
    caller's: nothing is read, and the transaction is left as it was.
-3. In one read transaction the four tables needed are read whole from the
+3. In one read transaction the six tables needed are read whole from the
    main database, each column checked to have really been read, and every
    seat dealt in is looked up in what was read, survivors included, by the
    account its binding names. That a seat is that account
@@ -27,7 +27,10 @@ next one's. `check_table` asks the books.
    are one fewer; the last event booked is the entry to that tournament; the
    account's next sequence number, and the last event's number plus one, are
    the binding's; the balance after that entry, and the bankroll, are the
-   binding's.
+   binding's; and then (D02-03G) the account has no equity sample, and no
+   posting, at or after that next sequence number or at a number that is
+   not a whole number, the sample looked for before the posting: the place
+   where its next event will go must be empty.
 5. Only if every seat passes is the answer of `check_prizes` returned.
    Otherwise one fault is given, with a code and a place naming the seat,
    and no prize for anyone. A read that fails, or a transaction that does
@@ -53,6 +56,8 @@ _READS = {  # the columns read, all of them from the main database
     "fault_audit": ("trajectory_id",),
     "events": ("trajectory_id", "seq", "unit_index", "type", "bank_after_cents"),
     "balances": ("trajectory_id", "account", "cents"),
+    "equity_samples": ("trajectory_id", "seq"),
+    "postings": ("trajectory_id", "seq"),
 }
 _serial = count()
 
@@ -118,6 +123,15 @@ def _seat_error(read, binding):
     return None
 
 
+def _stray_error(tables, owner, start):
+    """A posting or an equity sample standing at or after `start`, the number the account's next event must carry."""
+    for table, code, field in (("equity_samples", "stray_sample", "equity_sample"),
+                               ("postings", "stray_posting", "postings")):
+        if any(row[0] == owner and (type(row[1]) is not int or row[1] >= start) for row in tables[table]):
+            return code, field
+    return None
+
+
 def check_table(remaining, button, seats, prizes, bindings, events, ledger) -> PrizeCheck:
     """`ledger` is the open tournament ledger. See the module text."""
     checked = check_prizes(remaining, button, seats, prizes, bindings, events)
@@ -134,7 +148,8 @@ def check_table(remaining, button, seats, prizes, bindings, events, ledger) -> P
         try:
             read = {table: _table(db, table) for table in _READS}
             for binding in sorted(bindings, key=lambda binding: binding.seat):
-                if found := _seat_error(read, binding):
+                found = _seat_error(read, binding) or _stray_error(read, binding.trajectory_id, binding.next_seq)
+                if found:
                     error = found[0], f"seats[{_seat(binding.seat)}].{found[1]}"
                     break
         finally:

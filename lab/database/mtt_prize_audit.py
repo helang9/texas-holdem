@@ -52,9 +52,9 @@ from .mtt_ledger import (
     SEED,
     content_hash,
 )
-from .mtt_prize_batch import _all, _as_checked, _stray_error
+from .mtt_prize_batch import _all, _as_checked
 from .mtt_prize_check import CheckedPrize, _seat, check_prizes
-from .mtt_table_check import _seat_error, _Unanswered
+from .mtt_table_check import _seat_error, _stray_error, _Unanswered
 
 
 @dataclass(frozen=True)
