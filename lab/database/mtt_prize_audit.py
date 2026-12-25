@@ -52,7 +52,7 @@ from .mtt_ledger import (
     SEED,
     content_hash,
 )
-from .mtt_prize_batch import _all, _as_checked
+from .mtt_prize_batch import _all, _as_checked, _stray_error
 from .mtt_prize_check import CheckedPrize, _seat, check_prizes
 from .mtt_table_check import _seat_error, _Unanswered
 
@@ -69,15 +69,6 @@ class PrizeAudit:
 
 def _whole(value, wanted) -> bool:
     return type(value) is int and value == wanted
-
-
-def _stray_error(tables, owner, start):
-    """A posting or an equity sample standing at or after `start`, the number the account's next event must carry."""
-    for table, code, field in (("equity_samples", "stray_sample", "equity_sample"),
-                               ("postings", "stray_posting", "postings")):
-        if any(row[0] == owner and (type(row[1]) is not int or row[1] >= start) for row in tables[table]):
-            return code, field
-    return None
 
 
 def _booked_error(tables, binding, prize, event):

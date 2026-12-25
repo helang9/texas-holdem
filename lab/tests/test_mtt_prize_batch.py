@@ -647,3 +647,125 @@ def test_a_connection_lost_before_anything_is_written(path):
     found = book_prizes(5, BUTTON, TIE, PRIZES, bound(TIE), GOOD, ledger)
     assert found == PrizeBatch(False, "batch_unconfirmed", "ledger.transaction", (), None)
     assert dump(path) == content and once(path)[0].booked == 2
+
+
+# -------------------------- D02-03F: the place an event is about to go must be empty
+
+
+class Watched(Run):
+    """As Run, and every event put to the ledger's rules is recorded."""
+
+    def __init__(self, file):
+        super().__init__(file)
+        self.decided = []
+        honest = self.ledger._decide
+        self.ledger._decide = lambda event: (self.decided.append(event), honest(event))[1]
+
+
+def stopped(file, code, place, **how):
+    """The batch refused before anything was put to the ledger; the file is exactly as it was. Both input orders."""
+    before, content = Path(file).read_bytes(), dump(file)
+    seats, events = how.get("seats", TIE), how.get("events", GOOD)
+    for flip in (False, True):
+        run = Watched(file)
+        given = {**how, "events": events[::-1], "bindings": bound(seats)[::-1]} if flip else how
+        found = run.book(**given)
+        assert found == PrizeBatch(False, code, place, (), 0)
+        assert run.decided == [] and run.writes() == [] and run.commits() == []
+        assert not run.ledger._db.in_transaction
+        run.close()
+    assert Path(file).read_bytes() == before and dump(file) == content
+
+
+def audited(file, **how):
+    from database.mtt_prize_audit import audit_prizes
+
+    how = {"remaining": 5, "seats": TIE, "events": GOOD, **how}
+    ledger = MttLedger(file)
+    try:
+        return audit_prizes(how["remaining"], BUTTON, how["seats"], PRIZES, bound(how["seats"]), how["events"], ledger)
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("sql, place", [
+    ("INSERT INTO equity_samples VALUES ('P5', 3, 0)", "seats[seat=5].equity_sample"),
+    ("INSERT INTO equity_samples VALUES ('P3', 2, 0)", "seats[seat=3].equity_sample"),
+    ("INSERT INTO equity_samples VALUES ('P5', 2, 0)", "seats[seat=5].equity_sample"),
+    ("INSERT INTO equity_samples VALUES ('P5', 'x', 0)", "seats[seat=5].equity_sample"),
+    ("INSERT INTO equity_samples VALUES ('P1', 99, 7500)", "seats[seat=1].equity_sample"),
+])
+def test_a_sample_put_there_by_another_connection_after_the_audit_stops_the_batch(path, journal, sql, place):
+    alter(path, f"PRAGMA journal_mode = {journal}")
+    assert audited(path).state == "not_booked"
+    other = sqlite3.connect(path)  # foreign keys and CHECK as the file has them
+    other.execute("PRAGMA foreign_keys = ON")
+    other.execute(sql)
+    other.commit()
+    other.close()
+    stopped(path, "stray_sample", place)
+    assert audited(path).state == "conflict"  # the audit and the batch agree
+
+
+@pytest.mark.parametrize("sql", [
+    "INSERT INTO postings VALUES ('P5', 3, 0, 'MTT_POOL', 'MTT_POOL', 1)",
+    "INSERT INTO postings VALUES ('P5', 2, 0, 'MTT_POOL', 'BANK', 451)",
+    "INSERT INTO postings VALUES ('P5', 'x', 0, 'MTT_POOL', 'MTT_POOL', 1)",
+])
+def test_a_posting_without_its_event_stops_the_batch(path, sql):
+    alter(path, sql)  # written with foreign keys off, in the temporary file only
+    stopped(path, "stray_posting", "seats[seat=5].postings")
+
+
+def test_the_lowest_seat_and_the_sample_before_the_posting(path):
+    alter(path, "INSERT INTO postings VALUES ('P2', 2, 0, 'MTT_POOL', 'MTT_POOL', 1)",
+          "INSERT INTO equity_samples VALUES ('P5', 3, 0)")
+    stopped(path, "stray_posting", "seats[seat=2].postings")  # seat 2 before seat 5
+    alter(path, "INSERT INTO equity_samples VALUES ('P2', 2, 0)")
+    stopped(path, "stray_sample", "seats[seat=2].equity_sample")  # at one seat, the sample first
+    alter(path, "UPDATE trajectories SET suspended = 1 WHERE trajectory_id = 'P1'")
+    stopped(path, "trajectory_suspended", "seats[seat=1].suspended")  # the earlier checks are still made
+
+
+def test_nobody_out_with_a_stray_sample_at_the_table(path):
+    seats = [(1, 3000, 2900), (3, 5000, 5100), (4, 2000, 2000)]
+    alter(path, "INSERT INTO equity_samples VALUES ('P4', 2, 0)")
+    stopped(path, "stray_sample", "seats[seat=4].equity_sample", events=[], seats=seats)
+
+
+def test_the_mixed_hand_with_a_stray_sample_at_the_seat_that_wins_nothing(path):
+    alter(path, "INSERT INTO equity_samples VALUES ('P5', 3, 7500)")
+    events = [prize(0, 4, 451), prize(2, 4, 450), prize(5, 6, 0)]
+    stopped(path, "stray_sample", "seats[seat=5].equity_sample", events=events, seats=MIXED, remaining=6)
+
+
+def test_such_rows_at_a_player_not_in_the_hand_change_nothing(path):
+    alter(path, "INSERT INTO equity_samples VALUES ('P9', 2, 0)", "INSERT INTO equity_samples VALUES ('P9', 3, 0)",
+          "INSERT INTO postings VALUES ('P9', 2, 0, 'MTT_POOL', 'MTT_POOL', 1)")
+    run = Watched(path)
+    assert run.book() == PrizeBatch(True, "ok", "", PAID, 2) and len(run.decided) == 2 and len(run.commits()) == 1
+    run.close()
+    assert books(path, "P2", "P5") == [(7950, 1800, 250, 1, None, 3), (7951, 1799, 250, 1, None, 3)]
+    assert audited(path).state == "complete"
+
+
+def test_such_rows_at_a_player_not_in_the_mixed_hand_change_nothing(path):
+    alter(path, "INSERT INTO equity_samples VALUES ('P9', 2, 0)")
+    events = [prize(0, 4, 451), prize(2, 4, 450), prize(5, 6, 0)]
+    found, _, commits = once(path, events=events, seats=MIXED, remaining=6)
+    assert found.ok and [p.prize_cents for p in found.prizes] == [451, 450, 0] and len(commits) == 1
+
+
+def test_a_rollback_that_cannot_be_seen_after_a_stray_row_is_still_unconfirmed(path):
+    alter(path, "INSERT INTO equity_samples VALUES ('P5', 3, 0)")
+    run = Watched(path)
+    db = run.ledger._db
+    db.set_authorizer(lambda act, first, *_: sqlite3.SQLITE_DENY
+                      if (act, first) == (sqlite3.SQLITE_TRANSACTION, "ROLLBACK") else sqlite3.SQLITE_OK)
+    assert run.book() == PrizeBatch(False, "batch_unconfirmed", "ledger.transaction", (), None)
+    assert run.decided == [] and db.in_transaction
+    db.set_authorizer(None)
+    db.execute("ROLLBACK /* the holder's own */")
+    refused(run.book(), "stray_sample", "seats[seat=5].equity_sample")
+    run.close()
