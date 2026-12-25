@@ -71,6 +71,15 @@ def _whole(value, wanted) -> bool:
     return type(value) is int and value == wanted
 
 
+def _stray_error(tables, owner, start):
+    """A posting or an equity sample standing at or after `start`, the number the account's next event must carry."""
+    for table, code, field in (("equity_samples", "stray_sample", "equity_sample"),
+                               ("postings", "stray_posting", "postings")):
+        if any(row[0] == owner and (type(row[1]) is not int or row[1] >= start) for row in tables[table]):
+            return code, field
+    return None
+
+
 def _booked_error(tables, binding, prize, event):
     """The first thing not as the proposed event leaves it, as (code, field), or None.
 
@@ -128,6 +137,8 @@ def _booked_error(tables, binding, prize, event):
     samples = [row[2] for row in tables["equity_samples"] if row[0] == owner and row[1] == seq]
     if len(samples) != 1 or not _whole(samples[0], prize.bank_after_cents):
         return "sample_mismatch", "equity_sample"
+    if stray := _stray_error(tables, owner, seq + 1):  # nothing may stand after the prize either
+        return stray
     held = [(row[1], row[2]) for row in tables["balances"] if row[0] == owner]
     names = [name for name, _ in held]
     if len(names) != len(ACCOUNTS) or any(type(name) is not str for name in names) or set(names) != set(ACCOUNTS):
@@ -148,16 +159,6 @@ def _booked_error(tables, binding, prize, event):
                         (SEED, "seed_balance")):
         if held[name] != moved[name]:
             return "balance_mismatch", field
-    return None
-
-
-def _stray_error(tables, binding):
-    """A posting or an equity sample already standing at or after the number the account's next event must carry."""
-    owner, seq = binding.trajectory_id, binding.next_seq
-    for table, code, field in (("equity_samples", "stray_sample", "equity_sample"),
-                               ("postings", "stray_posting", "postings")):
-        if any(row[0] == owner and (type(row[1]) is not int or row[1] >= seq) for row in tables[table]):
-            return code, field
     return None
 
 
@@ -195,7 +196,7 @@ def audit_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> 
             place = f"busts[{_seat(binding.seat)}]"
             paid.append(binding.seat)
         else:
-            found = _seat_error(read, binding) or _stray_error(tables, binding)
+            found = _seat_error(read, binding) or _stray_error(tables, owner, binding.next_seq)
             place = f"seats[{_seat(binding.seat)}]"
         if found:
             return PrizeAudit(False, "conflict", found[0], f"{place}.{found[1]}")

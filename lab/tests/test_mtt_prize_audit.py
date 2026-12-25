@@ -435,3 +435,84 @@ def test_a_legitimately_negative_pool_and_the_second_tournament_still_pass(path,
     ledger = MttLedger(file)
     assert ledger.balances("A")["MTT_POOL"] == -K
     ledger.close()
+
+
+# ------------------------- second review: stray rows after a prize that is booked
+
+AFTER = "INSERT INTO equity_samples VALUES ('P5', 3, 0)"  # passes the file's own key and CHECK rules
+
+
+def integrity(file):
+    db = sqlite3.connect(file)
+    try:
+        return db.execute("PRAGMA integrity_check").fetchall(), db.execute("PRAGMA foreign_key_check").fetchall()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("mode", ["before", "after"])
+def test_a_sample_at_the_next_number_is_a_conflict_before_and_after_the_prize(path, mode, journal):
+    alter(path, f"PRAGMA journal_mode = {journal}")
+    alter(path, AFTER)
+    assert integrity(path) == ([("ok",)], [])
+    conflict(both_orders(path), "stray_sample", "seats[seat=5].equity_sample")
+    ledger = MttLedger(path)
+    ledger._db = Dying(ledger._db, "COMMIT", mode)
+    assert book_prizes(5, BUTTON, TIE, PRIZES, bound(TIE), GOOD, ledger).code == "batch_unconfirmed"
+    place = "busts[seat=5]" if mode == "after" else "seats[seat=5]"
+    conflict(both_orders(path), "stray_sample", f"{place}.equity_sample")  # not complete, no prizes
+
+
+def test_the_drawdown_that_such_a_sample_would_give(path):
+    from fractions import Fraction
+
+    book(path, *GOOD)
+    ledger = MttLedger(path)
+    assert ledger.summary("P5").max_drawdown == Fraction(10000 - 7951, 10000)
+    ledger.close()
+    assert audit(path).state == "complete"
+    alter(path, AFTER)
+    ledger = MttLedger(path)
+    assert ledger.summary("P5").max_drawdown == 1
+    ledger.close()
+    conflict(both_orders(path), "stray_sample", "busts[seat=5].equity_sample")
+
+
+def test_only_seat_five_booked_with_a_sample_after_it_is_not_part(path):
+    book(path, GOOD[1])
+    alter(path, AFTER)
+    conflict(both_orders(path), "stray_sample", "busts[seat=5].equity_sample")  # no seats listed
+
+
+def test_a_prize_of_zero_booked_with_a_sample_after_it(path):
+    book(path, *SIX)
+    alter(path, "INSERT INTO equity_samples VALUES ('P5', 3, 7500)")
+    conflict(both_orders(path, events=SIX, seats=MIXED, remaining=6), "stray_sample", "busts[seat=5].equity_sample")
+
+
+def test_a_posting_after_the_prize_that_adds_up_to_nothing(path):
+    book(path, *GOOD)
+    alter(path, "INSERT INTO postings VALUES ('P5', 3, 0, 'MTT_POOL', 'MTT_POOL', 1)")  # foreign keys off to write it
+    assert integrity(path)[1] != []  # the file's own foreign-key check does see this one
+    conflict(both_orders(path), "stray_posting", "busts[seat=5].postings")
+
+
+@pytest.mark.parametrize("sql, code, field", [
+    ("INSERT INTO equity_samples VALUES ('P5', 'x', 0)", "stray_sample", "equity_sample"),
+    ("INSERT INTO equity_samples VALUES ('P5', 99, 7951)", "stray_sample", "equity_sample"),
+    ("INSERT INTO postings VALUES ('P5', 'x', 0, 'MTT_POOL', 'MTT_POOL', 1)", "stray_posting", "postings"),
+])
+def test_later_or_unnumbered_rows_after_a_booked_prize(path, sql, code, field):
+    book(path, *GOOD)
+    alter(path, sql)
+    conflict(both_orders(path), code, f"busts[seat=5].{field}")
+
+
+def test_after_a_booked_prize_the_other_seats_are_judged_as_before(path):
+    book(path, *GOOD)
+    alter(path, "INSERT INTO equity_samples VALUES ('P3', 3, 0)")
+    conflict(both_orders(path), "stray_sample", "seats[seat=3].equity_sample")
+    alter(path, "DELETE FROM equity_samples WHERE trajectory_id = 'P3' AND seq = 3",
+          "INSERT INTO equity_samples VALUES ('P9', 3, 0)", "INSERT INTO equity_samples VALUES ('P9', 2, 0)")
+    assert both_orders(path) == PrizeAudit(True, "complete", "ok", "", PAID, (2, 5))  # a player not in the hand
