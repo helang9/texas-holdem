@@ -57,7 +57,7 @@ _READS = {  # the columns read, all of them from the main database
     "events": ("trajectory_id", "seq", "unit_index", "type", "bank_after_cents"),
     "balances": ("trajectory_id", "account", "cents"),
     "equity_samples": ("trajectory_id", "seq"),
-    "postings": ("trajectory_id", "seq"),
+    "postings": ("trajectory_id", "seq", "line_no", "payer", "payee", "amount_cents"),  # all: balances are re-added
 }
 _serial = count()
 
@@ -181,7 +181,8 @@ def _books_error(ledger, bindings):
         try:
             read = {table: _table(db, table) for table in _READS}
             for binding in sorted(bindings, key=lambda binding: binding.seat):
-                found = _seat_error(read, binding) or _stray_error(read, binding.trajectory_id, binding.next_seq)
+                found = (_seat_error(read, binding) or _stray_error(read, binding.trajectory_id, binding.next_seq)
+                         or _accounts_error(read, binding.trajectory_id))  # as the booking requires before it writes
                 if found:
                     error = found[0], f"seats[{_seat(binding.seat)}].{found[1]}"
                     break
