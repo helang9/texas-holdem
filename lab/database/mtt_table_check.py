@@ -57,8 +57,8 @@ _READS = {  # the columns read, all of them from the main database
 _serial = count()
 
 
-def _table(db, table):
-    """Every row of a table of the main database, in the columns of _READS.
+def _table(db, table, columns=None):
+    """Every row of a table of the main database, in the columns given, or else those of _READS.
 
     The whole table is read and the rows wanted are picked out afterwards, so
     that no condition is evaluated on a column that could not be read: a
@@ -69,7 +69,7 @@ def _table(db, table):
     its place. The text differs each time so that no statement prepared under
     other rules is used again.
     """
-    columns = _READS[table]
+    columns = columns or _READS[table]
     listed = ", ".join(f"h.{column}" for column in columns)
     cursor = db.execute(f"SELECT {listed} FROM main.{table} AS h /* {next(_serial)} */")
     if cursor.description is None or tuple(d[0] for d in cursor.description) != columns:
