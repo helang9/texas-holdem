@@ -266,9 +266,9 @@ class MttLedger:
         if not db.in_transaction:  # told to ignore it: without a transaction of its own nothing is written
             raise sqlite3.OperationalError("the ledger's transaction did not begin")
         try:
-            before = self._tables() if event.type in (OPEN, ENTRY, PRIZE) else None
+            before = self._tables()
             result = self._decide(event)
-            if result.status == ACCEPTED and before is not None:
+            if result.status == ACCEPTED:
                 self._confirm(event, before)
             if result.status == ACCEPTED and self.before_commit:
                 self.before_commit(event)
@@ -311,8 +311,8 @@ class MttLedger:
     def _confirm(self, e: Event, before: dict) -> None:
         """Before the commit: the six tables are exactly what they were with this event added, in value and kind.
 
-        For an opening, an entry and a prize. A write the connection was told
-        to ignore reports no error. The sum of the balances and the number of
+        For every event that is accepted. A write the connection was told to
+        ignore reports no error. The sum of the balances and the number of
         rows affected do not show it; the tables are read again and compared.
         `before` is what `_tables` gave before the rules were applied.
         """
@@ -335,14 +335,19 @@ class MttLedger:
         else:
             if len(mine) != 1 or held != sorted(ACCOUNTS):  # nothing is confirmed against rows that are not there
                 raise sqlite3.IntegrityError(f"the account of {owner} is not whole in the books")
-            settled, unsettled = (1, None) if e.type == PRIZE else (0, unit)
-            wanted["trajectories"] = [(*row[:7], row[7] + 1, row[8] + settled, unsettled) if row[0] == owner else row
-                                      for row in before["trajectories"]]
+            row = mine[0]  # status is column 4; next_seq, settled and unsettled_event are the last three
+            if e.type == ENTRY:
+                now = (*row[:7], row[7] + 1, row[8], unit)
+            elif e.type == PRIZE:
+                now = (*row[:7], row[7] + 1, row[8] + 1, None)
+            else:  # STOP and CLOSE end the account and leave the tournaments as they are
+                now = (*row[:4], "stopped" if e.type == STOP else "completed", *row[5:7], row[7] + 1, *row[8:])
+            wanted["trajectories"] = [now if row[0] == owner else row for row in before["trajectories"]]
             wanted["balances"] = [(row[0], row[1], row[2] + change[row[1]]) if row[0] == owner else row
                                   for row in before["balances"]]
         wanted["events"].append((owner, seq, unit, _plain(e.type), place, bank_after, content_hash(e)))
         wanted["postings"] += [(owner, seq, number, *line) for number, line in enumerate(lines)]
-        if e.type != ENTRY:  # the equity is sampled when the account opens and when a tournament is settled
+        if e.type in (OPEN, PRIZE):  # the equity is sampled when the account opens and when a tournament is settled
             wanted["equity_samples"].append((owner, seq, bank_after))
         after = self._tables()
         if any(sorted(map(repr, after[table])) != sorted(map(repr, wanted[table])) for table in _COLUMNS):
