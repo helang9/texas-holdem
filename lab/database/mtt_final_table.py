@@ -37,8 +37,8 @@ from .mtt_prize_check import _seat
 from .mtt_table_check import _books_error
 
 
-def check_final_table(remaining, button, seats, prizes, bindings, events, ledger) -> FinalCheck:
-    """`ledger` is the open tournament ledger. See the module text."""
+def _final_hand(remaining, button, seats, prizes, bindings, events) -> FinalCheck:
+    """Steps 1 and 2 of the module text: what is refused without a statement reaching the ledger."""
     checked = check_final_hand(remaining, button, seats, prizes, bindings, events)
     if not checked.ok:
         return checked
@@ -46,5 +46,13 @@ def check_final_table(remaining, button, seats, prizes, bindings, events, ledger
     before = {seat: chips for seat, chips, _ in seats}
     if any(before[winner] < chips for chips in before.values()):
         return FinalCheck(False, "winner_short", f"winner[{_seat(winner)}].before")
+    return checked
+
+
+def check_final_table(remaining, button, seats, prizes, bindings, events, ledger) -> FinalCheck:
+    """`ledger` is the open tournament ledger. See the module text."""
+    checked = _final_hand(remaining, button, seats, prizes, bindings, events)
+    if not checked.ok:
+        return checked
     error = _books_error(ledger, bindings)
     return FinalCheck(False, *error) if error else checked
