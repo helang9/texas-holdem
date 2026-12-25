@@ -132,14 +132,16 @@ def _stray_error(tables, owner, start):
     return None
 
 
-def check_table(remaining, button, seats, prizes, bindings, events, ledger) -> PrizeCheck:
-    """`ledger` is the open tournament ledger. See the module text."""
-    checked = check_prizes(remaining, button, seats, prizes, bindings, events)
-    if not checked.ok:
-        return checked
+def _books_error(ledger, bindings):
+    """Every binding checked against one snapshot of the six tables: None, or the first fault as (code, place).
+
+    Seats are taken from the lowest. A caller's transaction is not read in and
+    not ended; a read that fails, or a transaction that does not begin or
+    end, is `ledger_unverifiable`.
+    """
     db = ledger._db
     if db.in_transaction:  # the caller's: not read in, not ended
-        return PrizeCheck(False, "ledger_unverifiable", "ledger.transaction")
+        return "ledger_unverifiable", "ledger.transaction"
     error = None
     try:
         db.execute("BEGIN")
@@ -158,5 +160,14 @@ def check_table(remaining, button, seats, prizes, bindings, events, ledger) -> P
         if db.in_transaction:
             raise _Unanswered
     except sqlite3.Error:
-        return PrizeCheck(False, "ledger_unverifiable", "ledger")
+        return "ledger_unverifiable", "ledger"
+    return error
+
+
+def check_table(remaining, button, seats, prizes, bindings, events, ledger) -> PrizeCheck:
+    """`ledger` is the open tournament ledger. See the module text."""
+    checked = check_prizes(remaining, button, seats, prizes, bindings, events)
+    if not checked.ok:
+        return checked
+    error = _books_error(ledger, bindings)
     return PrizeCheck(False, *error) if error else checked
