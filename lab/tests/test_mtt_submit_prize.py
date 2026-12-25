@@ -598,3 +598,116 @@ def test_an_account_that_is_not_whole_in_the_books_is_not_confirmed(tmp_path):
         ledger.submit(NOTHING)  # a prize of nothing touches no balance, and still the account must be all there
     assert not ledger._db.in_transaction and dump(file) == content
     ledger.close()
+
+
+# ---------------- third review: values the entry accepts that are not plain int or str
+
+import enum
+from fractions import Fraction
+
+
+class N(enum.IntEnum):
+    ONE = 1
+    TWO = 2
+    FIVE = 5
+
+
+class Name(enum.StrEnum):
+    A = "A"
+    P3 = "P3"
+
+
+def mb_at_t6(tmp_path, journal):
+    """M-B of comments 7867006612 and 7927358466 on trajectory "A", after T6: the first prize of 11000 booked."""
+    from .test_mtt_ledger import mb
+
+    file = str(tmp_path / "enum.db")
+    db = sqlite3.connect(file)
+    db.execute(f"PRAGMA journal_mode = {journal}")
+    db.close()
+    ledger, events = MttLedger(file), mb("A")
+    for event in events[:7]:
+        assert ledger.submit(event).code == "accepted"
+    return file, ledger, events
+
+
+def figures(ledger, owner="A"):
+    s = ledger.summary(owner)
+    return s.event_count, s.audit_count, s.bank_cents, s.settled_events, s.max_drawdown, s.suspended, s.fault
+
+
+T6 = (7, 0, 11000, 3, Fraction(3, 4), False, False)
+STOPPED = (7, 1, 11000, 3, Fraction(3, 4), True, True)
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("plain", [True, False], ids=["plain", "enum"])
+@pytest.mark.parametrize("case, code", [("X4", "seq_conflict"), ("X2", "key_conflict")])
+def test_a_conflict_sent_with_an_equal_enum_is_the_same_conflict(tmp_path, journal, plain, case, code):
+    from database.mtt_ledger import entry_event, prize_event
+
+    file, ledger, events = mb_at_t6(tmp_path, journal)
+    assert figures(ledger) == T6
+    if case == "X4":  # the fourth entry under sequence number 5, which the third entry holds
+        conflict = entry_event("A", 5 if plain else N.FIVE, 4, 450, 50, 10500)
+    else:  # the first prize of the third tournament reported again as second place
+        conflict = prize_event("A" if plain else Name.A, 6, 3, 2, 11000, 11000)
+    assert ledger.submit(conflict).code == code
+    for _ in range(2):  # now, and after the file is opened again
+        assert figures(ledger) == STOPPED
+        assert ledger.submit(events[7]).code == "suspended"  # the 500 of the fourth entry is not taken
+        assert figures(ledger) == STOPPED
+        ledger.close()
+        ledger = MttLedger(file)
+    ledger.close()
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_a_resend_and_a_summary_under_an_equal_enum_are_as_under_the_string(tmp_path, journal):
+    file, ledger, events = mb_at_t6(tmp_path, journal)
+    assert ledger.submit(events[7]).code == "accepted"  # T7
+    content, t7 = dump(file), events[7]
+    again = type(t7)(**{**{f: getattr(t7, f) for f in t7.__dataclass_fields__}, "trajectory_id": Name.A})
+    assert ledger.submit(again).code == "duplicate_ignored" and dump(file) == content
+    assert ledger.summary(Name.A) == ledger.summary("A") and ledger.summary("A").bank_cents == 10500
+    assert ledger.balances(Name.A) == ledger.balances("A")
+    ledger.close()
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_an_occupied_number_sent_as_an_equal_enum_is_a_conflict_not_out_of_order(tmp_path, journal):
+    from database.mtt_ledger import prize_event
+
+    file, ledger = entered(tmp_path, journal, "continued")
+    assert ledger.submit(prize_event("P3", N.ONE, 1, 1, 11000, 18500)).code == "seq_conflict"
+    ledger.close()
+    ledger = MttLedger(file)
+    summary = ledger.summary("P3")
+    assert (summary.audit_count, summary.fault, summary.suspended, summary.bank_cents) == (1, True, True, 7500)
+    assert ledger.submit(WINNER).code == "suspended" and ledger.summary("P3").bank_cents == 7500
+    ledger.close()
+
+
+ENUMS = {"trajectory": {"trajectory_id": Name.P3}, "seq": {"seq": N.TWO}, "unit": {"unit_index": N.ONE},
+         "place": {"place": N.ONE},
+         "all": {"trajectory_id": Name.P3, "seq": N.TWO, "unit_index": N.ONE, "place": N.ONE}}
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("field", ENUMS)
+def test_a_prize_with_enum_fields_is_booked_and_confirmed_as_the_plain_one(tmp_path, journal, field):
+    file, ledger = entered(tmp_path, journal, "continued")
+    event = type(WINNER)(**{**{f: getattr(WINNER, f) for f in WINNER.__dataclass_fields__}, **ENUMS[field]})
+    assert ledger.submit(event).code == "accepted"
+    assert ledger.submit(WINNER).code == "duplicate_ignored" and ledger.submit(event).code == "duplicate_ignored"
+    ledger.close()
+    assert dump(file) == reference(tmp_path, journal, [WINNER])  # plain integers and strings in the file
+
+
+@pytest.mark.parametrize("seq", [True, 2.0])
+def test_a_boolean_or_float_sequence_number_is_still_refused(tmp_path, seq):
+    file, ledger = entered(tmp_path, "DELETE", "continued")
+    content = dump(file)
+    event = type(WINNER)(**{**{f: getattr(WINNER, f) for f in WINNER.__dataclass_fields__}, "seq": seq})
+    assert ledger.submit(event).status == "rejected" and dump(file) == content
+    ledger.close()

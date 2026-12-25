@@ -222,6 +222,19 @@ _COLUMNS = {  # every column of the six tables: what a booking reads, writes or 
 }
 
 
+def _plain(value):
+    """What the database gives back for a value the entry accepts: an IntEnum as its int, a StrEnum as its str.
+
+    The file holds plain integers and strings, and rows are matched in value
+    and in kind; an equal value of a subclass must find the same rows.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        return int.__int__(value)
+    if isinstance(value, str):
+        return str.__str__(value)
+    return value
+
+
 class MttLedger:
     """One SQLite file, any number of isolated trajectories."""
 
@@ -290,7 +303,7 @@ class MttLedger:
     def _read(self, table: str, columns: tuple, **match) -> list[tuple]:
         """The `columns` of the rows whose named columns equal the values given, in value and in kind."""
         names = _COLUMNS[table]
-        where = [(names.index(name), value) for name, value in match.items()]
+        where = [(names.index(name), _plain(value)) for name, value in match.items()]
         take = [names.index(column) for column in columns]
         return [tuple(row[i] for i in take) for row in self._whole(table)
                 if all(type(row[i]) is type(value) and row[i] == value for i, value in where)]
@@ -303,7 +316,8 @@ class MttLedger:
         tables are read again and compared. `before` is what `_tables` gave
         before the rules were applied.
         """
-        owner, cents = e.trajectory_id, sum(p.amount_cents for p in e.postings)
+        owner, cents = _plain(e.trajectory_id), _plain(sum(p.amount_cents for p in e.postings))
+        seq, unit, place, bank_after = (_plain(v) for v in (e.seq, e.unit_index, e.place, e.bank_after_cents))
         mine = [row for row in before["trajectories"] if row[0] == owner]
         held = sorted(row[1] for row in before["balances"] if row[0] == owner)
         if len(mine) != 1 or held != sorted(ACCOUNTS):  # nothing can be confirmed against rows that are not there
@@ -314,10 +328,10 @@ class MttLedger:
                                   for row in before["trajectories"]]
         wanted["balances"] = [(row[0], row[1], row[2] + change.get(row[1], 0)) if row[0] == owner else row
                               for row in before["balances"]]
-        wanted["events"].append((owner, e.seq, e.unit_index, PRIZE, e.place, e.bank_after_cents, content_hash(e)))
+        wanted["events"].append((owner, seq, unit, PRIZE, place, bank_after, content_hash(e)))
         if cents:
-            wanted["postings"].append((owner, e.seq, 0, MTT_POOL, BANK, cents))
-        wanted["equity_samples"].append((owner, e.seq, e.bank_after_cents))
+            wanted["postings"].append((owner, seq, 0, MTT_POOL, BANK, cents))
+        wanted["equity_samples"].append((owner, seq, bank_after))
         after = self._tables()
         if any(sorted(map(repr, after[table])) != sorted(map(repr, wanted[table])) for table in _COLUMNS):
             raise sqlite3.IntegrityError(f"the prize of {owner} seq {e.seq} is not in the books as accepted")
