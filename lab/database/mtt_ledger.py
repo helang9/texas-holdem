@@ -585,12 +585,28 @@ class MttLedger:
 
     @contextmanager
     def _snapshot(self):
-        """One read transaction, so a report never mixes two commits."""
-        self._db.execute("BEGIN")
+        """One read transaction of the ledger's own, so a report never mixes two commits.
+
+        A caller's transaction is neither joined nor ended. Nothing is read
+        unless the transaction is seen to have begun, and nothing is given
+        back unless it is seen to have ended; only the ledger's own
+        transaction is ever rolled back here.
+        """
+        db = self._db
+        if db.in_transaction:  # the caller's: asked before anything is sent
+            raise sqlite3.OperationalError("the connection is in a transaction that is not the ledger's")
+        db.execute("BEGIN")
+        if not db.in_transaction:  # told to ignore it: without a snapshot nothing is read
+            raise sqlite3.OperationalError("the ledger's read transaction did not begin")
         try:
             yield
-        finally:
-            self._db.execute("COMMIT")
+            db.execute("COMMIT")
+            if db.in_transaction:  # not ended: what was read is not given out
+                raise sqlite3.OperationalError("the ledger's read transaction was not ended")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
 
     def _balance(self, trajectory_id: str, account: str) -> int:
         return self._read("balances", ("cents",), trajectory_id=trajectory_id, account=account)[0][0]
