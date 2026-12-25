@@ -474,7 +474,7 @@ def test_the_largest_balance_the_file_can_hold_is_booked(tmp_path):
 
 def test_one_cent_more_is_refused_whole(tmp_path):
     file, how = edge(tmp_path, M - 2799)
-    refused(untouched(file, **how), "batch_not_booked", "busts[seat=5]")
+    refused(untouched(file, **how), "amount_out_of_range", "busts[seat=5].bank_balance")
     assert books(file, "P2") == [(7500, 2250, 250, 0, 1, 2)]
     # what booking them one by one does with the same hand: the first is in, the second raises
     ledger = MttLedger(file)
@@ -483,3 +483,167 @@ def test_one_cent_more_is_refused_whole(tmp_path):
         ledger.submit(how["events"][1])
     ledger.close()
     assert books(file, "P2")[0][0] == 12799
+
+
+# --------------------- first review: the pool's lower edge, outcomes that are not seen
+
+K = 2**63
+
+
+def pool_edge(tmp_path, d):
+    """Seat 5 is account A in its third tournament with the pool at -K + 5300 - d; all by ordinary bookings."""
+    file = str(tmp_path / f"pool{d}.db")
+    v = K - 9618 + d
+    ledger = MttLedger(file)
+    for seat in (2, 3):
+        assert ledger.submit(open_event(owner(seat), 10000, (2500,), 1000)) == ACCEPTED
+        assert ledger.submit(entry_event(owner(seat), 1, 1, 2250, 250, 7500)) == ACCEPTED
+    for event in (open_event("A", 20480, (20480, 250000, 2500), 1000), entry_event("A", 1, 1, 18432, 2048, 0),
+                  prize_event("A", 2, 1, 1, 250000, 250000), entry_event("A", 3, 2, 225000, 25000, 0),
+                  prize_event("A", 4, 2, 1, v, v), entry_event("A", 5, 3, 2250, 250, v - 2500)):
+        assert ledger.submit(event) == ACCEPTED
+    assert ledger.balances("A")["MTT_POOL"] == -K + 5300 - d
+    ledger.close()
+    bindings = [SeatBinding(2, "P2", 1, 2, 7500), SeatBinding(3, "P3", 1, 2, 7500), SeatBinding(5, "A", 3, 6, v - 2500)]
+    events = [prize(2, 2, 5299), prize_event("A", 6, 3, 2, 5300, v + 2800)]
+    return file, {"remaining": 3, "seats": THREE, "bindings": bindings, "events": events}
+
+
+def kinds(file):
+    db = sqlite3.connect(file)
+    try:
+        return {row[0] for row in db.execute("SELECT typeof(cents) FROM balances")}
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("mode", ["DELETE", "WAL"])
+def test_the_lowest_pool_balance_the_file_can_hold(tmp_path, mode):
+    file, how = pool_edge(tmp_path, 0)
+    alter(file, f"PRAGMA journal_mode = {mode}")
+    found, _, commits = once(file, **how)
+    assert found.ok and found.booked == 2 and len(commits) == 1
+    ledger = MttLedger(file)
+    assert ledger.balances("A")["MTT_POOL"] == -K and type(ledger.balances("A")["MTT_POOL"]) is int
+    assert ledger.balances("P2")["BANK"] == 12799
+    ledger.close()
+    assert kinds(file) == {"integer"}
+
+
+@pytest.mark.parametrize("mode", ["DELETE", "WAL"])
+@pytest.mark.parametrize("d", [1, 2048, 2049])
+def test_a_pool_balance_below_that_is_refused_whole(tmp_path, d, mode):
+    file, how = pool_edge(tmp_path, d)  # at d = 2048 the float SQLite would keep is exactly the right size
+    alter(file, f"PRAGMA journal_mode = {mode}")
+    content = dump(file)
+    found, _, commits = once(file, **how)
+    assert found == PrizeBatch(False, "amount_out_of_range", "busts[seat=5].pool_balance", (), 0) and commits == []
+    assert dump(file) == content and kinds(file) == {"integer"}
+    assert books(file, "P2") == [(7500, 2250, 250, 0, 1, 2)]
+
+
+def test_a_float_among_the_balances_is_not_taken_for_a_whole_number(path):
+    alter(path, "UPDATE balances SET cents = -1e19 WHERE trajectory_id = 'P5' AND account = 'MTT_POOL'")
+    refused(untouched(path), "balance_mismatch", "busts[seat=5].pool_balance")
+
+
+def test_the_written_books_are_compared_in_kind_as_well_as_in_value(path):
+    """With the check before writing put out of action, the comparison before the commit still stops a float."""
+    from database import mtt_prize_batch
+
+    assert mtt_prize_batch._same({t: [(1, -K)] for t in mtt_prize_batch._ALL},
+                                 {t: [(1, -K)] for t in mtt_prize_batch._ALL})
+    assert not mtt_prize_batch._same({t: [(1, float(-K - 2048))] for t in mtt_prize_batch._ALL},
+                                     {t: [(1, -K - 2048)] for t in mtt_prize_batch._ALL})
+
+
+def test_through_to_the_commit_a_float_written_is_caught(tmp_path, monkeypatch):
+    from database import mtt_prize_batch
+
+    file, how = pool_edge(tmp_path, 2048)
+    content = dump(file)
+    monkeypatch.setattr(mtt_prize_batch, "_amount_error", lambda before, prize: None)
+    found, _, commits = once(file, **how)
+    assert found == PrizeBatch(False, "batch_not_booked", "ledger.written", (), 0) and commits == []
+    assert dump(file) == content
+
+
+class Dying(Proxy):
+    """At the COMMIT the connection is lost, before or after the commit really happens; then it is closed."""
+
+    def execute(self, sql, *args):
+        if sql.split()[0] == "COMMIT":
+            self.hit += 1
+            if self.mode == "after":
+                self.real.execute(sql, *args)
+            self.real.close()
+            raise sqlite3.OperationalError("connection lost: secret")
+        return self.real.execute(sql, *args)
+
+
+@pytest.mark.parametrize("mode, there", [("before", False), ("after", True)])
+def test_a_connection_lost_at_the_commit_is_unconfirmed_either_way(path, mode, there):
+    content, expected = dump(path), direct(path, GOOD)
+    ledger = MttLedger(path)
+    ledger._db = proxy = Dying(ledger._db, "COMMIT", mode)
+    found = book_prizes(5, BUTTON, TIE, PRIZES, bound(TIE), GOOD, ledger)
+    assert found == PrizeBatch(False, "batch_unconfirmed", "ledger.commit", (), None)
+    assert proxy.hit == 1 and "secret" not in repr(found)  # not tried again
+    assert dump(path) == (expected if there else content)  # reopened: the books say which it was
+    if there:
+        refused(untouched(path), "prize_already_booked", "seats[seat=2].prize")
+    else:
+        assert once(path)[0] == PrizeBatch(True, "ok", "", PAID, 2)
+    assert dump(path) == expected
+
+
+@pytest.mark.parametrize("verdict", [sqlite3.SQLITE_DENY, sqlite3.SQLITE_IGNORE])
+@pytest.mark.parametrize("failure", ["crash", "before"])
+def test_a_rollback_that_cannot_be_seen_to_work_is_not_called_undone(path, verdict, failure):
+    content = dump(path)
+    run = Run(path)
+    real = run.ledger._db
+    real.set_authorizer(lambda act, first, *_: verdict if (act, first) == (sqlite3.SQLITE_TRANSACTION, "ROLLBACK")
+                        else sqlite3.SQLITE_OK)
+    run.ledger._db = Proxy(real, "COMMIT", failure)  # an exception of the caller's, or a database error
+    found = run.book()  # no exception: the transaction is still open and that is what is said
+    assert found == PrizeBatch(False, "batch_unconfirmed", "ledger.transaction", (), None)
+    assert real.in_transaction
+    run.ledger._db = real
+    run.statements.clear()
+    refused(run.book(), "ledger_unverifiable", "ledger.transaction")  # tried again before cleaning up: no SQL
+    assert run.statements == [] and real.in_transaction
+    real.set_authorizer(None)
+    real.execute("ROLLBACK /* the holder's own */")  # whoever holds the connection lifts the restriction and rolls back
+    assert run.book() == PrizeBatch(True, "ok", "", PAID, 2)
+    run.close()
+    assert dump(path) != content
+
+
+def test_an_exception_of_the_callers_still_goes_on_when_the_rollback_worked(path):
+    run = Run(path)
+    real = run.ledger._db
+    run.ledger._db = Proxy(real, "COMMIT", "crash")
+    with pytest.raises(Crash):
+        run.book()
+    assert not real.in_transaction
+    run.ledger._db = real
+    run.close()
+
+
+def test_a_connection_lost_before_anything_is_written(path):
+    content = dump(path)
+    ledger = MttLedger(path)
+    real = ledger._db
+
+    class Gone(Proxy):
+        def execute(self, sql, *args):
+            if sql.split()[0] == "SELECT":
+                self.real.close()
+                raise sqlite3.OperationalError("connection lost: secret")
+            return self.real.execute(sql, *args)
+
+    ledger._db = Gone(real, "SELECT", "x")
+    found = book_prizes(5, BUTTON, TIE, PRIZES, bound(TIE), GOOD, ledger)
+    assert found == PrizeBatch(False, "batch_unconfirmed", "ledger.transaction", (), None)
+    assert dump(path) == content and once(path)[0].booked == 2

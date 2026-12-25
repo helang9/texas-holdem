@@ -27,11 +27,19 @@ booked. `book_prizes` uses one transaction for the hand.
    was read before with these events added: nothing less, nothing else.
 6. One COMMIT.
 
+Before anything is written, each player's bankroll and pool balance must be
+whole numbers and must still fit the file's 64-bit whole numbers after the
+prize; the comparison in 5 tells a whole number from a float of the same
+size. (Past that range SQLite would quietly keep a float.) A pool balance
+below zero is ordinary: the pool is the field's money.
+
 Anything that goes wrong in 3 to 5 is answered by rolling the transaction
 back: `booked` is 0. If the COMMIT, or a ROLLBACK, cannot be seen to have
-done its work, the answer is `batch_unconfirmed` with `booked` None: it is
+done its work, or the connection can no longer say whether it is in a
+transaction, the answer is `batch_unconfirmed` with `booked` None: it is
 not known whether the hand is in the books, no figure is given, and nothing
-is tried again. The books say which it was, the next time they are opened;
+is tried again. An exception that is not the database's goes on to the
+caller only once the transaction is seen to be undone. The books say which it was, the next time they are opened;
 `check_table` then refuses a hand already paid.
 
 The ledger's `before_commit` and `after_commit` seams belong to `submit` and
@@ -43,7 +51,7 @@ from dataclasses import dataclass
 
 from .mtt_ledger import ACCEPTED, BANK, MTT_POOL, PRIZE, content_hash
 from .mtt_prize_check import CheckedPrize, _seat, check_prizes
-from .mtt_table_check import _READS, _seat_error, _table, _Unanswered
+from .mtt_table_check import _READS, _seat_error, _serial, _table, _Unanswered
 
 _ALL = {  # every column that a booking touches or must leave alone
     "trajectories": ("trajectory_id", "schedule_json", "fee_bps", "start_cents", "status", "suspended", "fault",
@@ -104,7 +112,36 @@ def _expected(before, booked):
 
 
 def _same(left, right):
-    return all(sorted(left[table], key=repr) == sorted(right[table], key=repr) for table in _ALL)
+    """Equal in value and in kind: a whole number is not the same as a float of the same size."""
+    return all(sorted(map(repr, left[table])) == sorted(map(repr, right[table])) for table in _ALL)
+
+
+_LEAST, _MOST = -2**63, 2**63 - 1  # what the file holds as a whole number
+
+
+def _amount_error(before, prize):
+    """A balance of the player's that is not a whole number, or that the prize would take out of range."""
+    held = {row[1]: row[2] for row in before["balances"] if row[0] == prize.trajectory_id}
+    for account, change, field in ((BANK, prize.prize_cents, "bank_balance"),
+                                   (MTT_POOL, -prize.prize_cents, "pool_balance")):
+        if type(held.get(account)) is not int:
+            return "balance_mismatch", field
+        if not _LEAST <= held[account] + change <= _MOST:
+            return "amount_out_of_range", field
+    return None
+
+
+def _fresh(statement):
+    """The statement in a text not used before, so that none prepared under other rules is used again."""
+    return f"{statement} /* {next(_serial)} */"
+
+
+def _state(db):
+    """Whether the connection is in a transaction; None if even that cannot be learnt."""
+    try:
+        return bool(db.in_transaction)
+    except sqlite3.Error:
+        return None
 
 
 def book_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> PrizeBatch:
@@ -118,7 +155,7 @@ def book_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> P
     proposed = {event.trajectory_id: event for event in events}
     committing = False
     try:
-        db.execute("BEGIN IMMEDIATE")
+        db.execute(_fresh("BEGIN IMMEDIATE"))
         if not db.in_transaction:
             raise _Unanswered
         before = _all(db)
@@ -126,6 +163,9 @@ def book_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> P
         for binding in sorted(bindings, key=lambda binding: binding.seat):
             if found := _seat_error(read, binding):
                 raise _Stop(found[0], f"seats[{_seat(binding.seat)}].{found[1]}")
+        for prize in checked.prizes:
+            if found := _amount_error(before, prize):
+                raise _Stop(found[0], f"busts[{_seat(prize.seat)}].{found[1]}")
         booked = []
         for prize in checked.prizes:
             event = proposed[prize.trajectory_id]
@@ -142,7 +182,7 @@ def book_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> P
             if not _same(_all(db), _expected(before, booked)):
                 raise _Stop("batch_not_booked", "ledger.written")
             committing = True
-            db.execute("COMMIT")
+            db.execute(_fresh("COMMIT"))
             if db.in_transaction:
                 raise _Unanswered
             return PrizeBatch(True, "ok", "", checked.prizes, len(booked))
@@ -150,13 +190,17 @@ def book_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> P
     except _Stop as stop:
         answer = PrizeBatch(False, *stop.answer)
     except BaseException as error:
-        if committing and not db.in_transaction and isinstance(error, Exception):
-            # the commit was sent and its outcome was not seen
-            return PrizeBatch(False, "batch_unconfirmed", "ledger.commit", (), None)
-        if not isinstance(error, sqlite3.Error):
+        if not isinstance(error, Exception):  # the process is being stopped: clean up as far as possible, go on
             _undo(db)
             raise
-        answer = PrizeBatch(False, "ledger_unverifiable", "ledger")
+        if committing and _state(db) is not True:
+            # the commit was sent; it is not seen to have failed with the transaction still open
+            return PrizeBatch(False, "batch_unconfirmed", "ledger.commit", (), None)
+        if not _undo(db):
+            return PrizeBatch(False, "batch_unconfirmed", "ledger.transaction", (), None)
+        if not isinstance(error, sqlite3.Error):
+            raise  # undone, and seen to be undone: the caller's own exception goes on
+        return PrizeBatch(False, "ledger_unverifiable", "ledger")
     if not _undo(db):
         return PrizeBatch(False, "batch_unconfirmed", "ledger.transaction", (), None)
     return answer
@@ -166,7 +210,7 @@ def _undo(db) -> bool:
     """Give the transaction up; False if it cannot be seen to have ended."""
     try:
         if db.in_transaction:
-            db.execute("ROLLBACK")
-        return not db.in_transaction
+            db.execute(_fresh("ROLLBACK"))
+        return db.in_transaction is False
     except sqlite3.Error:
         return False
