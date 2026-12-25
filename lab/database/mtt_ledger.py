@@ -214,7 +214,9 @@ class MttLedger:
     """One SQLite file, any number of isolated trajectories."""
 
     def __init__(self, path: str):
-        self._db = sqlite3.connect(path, isolation_level=None)
+        # No statement is kept prepared: one prepared under a caller's authorizer
+        # (or before it was set) would otherwise be used again under other rules.
+        self._db = sqlite3.connect(path, isolation_level=None, cached_statements=0)
         self._db.execute("PRAGMA foreign_keys = ON")
         self._db.execute("PRAGMA synchronous = FULL")
         self._db.executescript(SCHEMA)
@@ -431,10 +433,17 @@ class MttLedger:
         )
         # stored in canonical order so equal business content gives equal rows
         rows = sorted((p.payer, p.payee, p.amount_cents) for p in e.postings)
-        db.executemany(
-            "INSERT INTO postings VALUES (?, ?, ?, ?, ?, ?)",
-            [(e.trajectory_id, e.seq, i, *row) for i, row in enumerate(rows)],
-        )
+        if rows:  # an event with nothing to post prepares no statement for it
+            db.executemany(
+                "INSERT INTO postings VALUES (?, ?, ?, ?, ?, ?)",
+                [(e.trajectory_id, e.seq, i, *row) for i, row in enumerate(rows)],
+            )
+        written = db.execute(
+            "SELECT payer, payee, amount_cents FROM postings WHERE trajectory_id = ? AND seq = ? ORDER BY line_no",
+            (e.trajectory_id, e.seq),
+        ).fetchall()
+        if written != rows:  # a write the connection was told to ignore must not pass for done
+            raise sqlite3.IntegrityError(f"postings of {e.trajectory_id} seq {e.seq} were not written")
         for account, d in delta.items():
             if d:
                 db.execute(
