@@ -161,6 +161,15 @@ def book_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> P
     checked = check_prizes(remaining, button, seats, prizes, bindings, events)
     if not checked.ok:
         return PrizeBatch(False, checked.code, checked.path)
+    return _book(ledger, bindings, events, checked.prizes, lambda prize: "busts")
+
+
+def _book(ledger, bindings, events, due, role) -> PrizeBatch:
+    """Steps 2 to 6 of the module text for prizes already checked, `due`, in the order they are to be booked.
+
+    `role(prize)` is the word a prize's seat is named by in a place. Shared
+    with the booking of a tournament's last hand (D02-03J).
+    """
     db = ledger._db
     if db.in_transaction:  # the caller's: not read in, not written in, not ended
         return PrizeBatch(False, "ledger_unverifiable", "ledger.transaction")
@@ -176,20 +185,20 @@ def book_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> P
             found = _seat_error(read, binding) or _stray_error(before, binding.trajectory_id, binding.next_seq)
             if found:
                 raise _Stop(found[0], f"seats[{_seat(binding.seat)}].{found[1]}")
-        for prize in checked.prizes:
+        for prize in due:
             if found := _amount_error(before, prize):
-                raise _Stop(found[0], f"busts[{_seat(prize.seat)}].{found[1]}")
+                raise _Stop(found[0], f"{role(prize)}[{_seat(prize.seat)}].{found[1]}")
         booked = []
-        for prize in checked.prizes:
+        for prize in due:
             event = proposed[prize.trajectory_id]
             try:
                 said = ledger._decide(event)
             except sqlite3.Error:
                 raise
             except Exception as error:  # an amount the file cannot hold, or the ledger's own alarm
-                raise _Stop("batch_not_booked", f"busts[{_seat(prize.seat)}]") from error
+                raise _Stop("batch_not_booked", f"{role(prize)}[{_seat(prize.seat)}]") from error
             if said.status != ACCEPTED:
-                raise _Stop("booking_refused", f"busts[{_seat(prize.seat)}].{said.code}")
+                raise _Stop("booking_refused", f"{role(prize)}[{_seat(prize.seat)}].{said.code}")
             booked.append((prize, event))
         if booked:
             if not _same(_all(db), _expected(before, booked)):
@@ -198,8 +207,8 @@ def book_prizes(remaining, button, seats, prizes, bindings, events, ledger) -> P
             db.execute(_fresh("COMMIT"))
             if db.in_transaction:
                 raise _Unanswered
-            return PrizeBatch(True, "ok", "", checked.prizes, len(booked))
-        answer = PrizeBatch(True, "ok", "", checked.prizes, 0)  # nobody out: checked, nothing to write
+            return PrizeBatch(True, "ok", "", due, len(booked))
+        answer = PrizeBatch(True, "ok", "", due, 0)  # nobody out: checked, nothing to write
     except _Stop as stop:
         answer = PrizeBatch(False, *stop.answer)
     except BaseException as error:
