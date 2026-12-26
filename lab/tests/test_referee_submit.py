@@ -13,7 +13,7 @@ import pytest
 
 from database.hand_record import dumps
 from database.referee_record import audit_record
-from database.referee_submit import Submission, submit_hand
+from database.referee_submit import Submission, _possible, submit_hand
 
 from .test_referee_record import FOLDS, RULES, changed
 
@@ -208,6 +208,18 @@ UNREADABLE = [
     Answer("rejected", "invalid_rules", "rules.cap"), Answer("rejected", "invalid_table", "button[987654]"),
     Answer("rejected", "unsupported_engine", "format"), Answer("rejected", "not_finished", "actions"),
     Answer("rejected", "bad_value", "rules[987654]"), Answer("rejected", "missing_field", "transaction"),
+    # third review (comment 8084687613): HAND_ONE has three seats, two forced posts, three actions and no board
+    Answer("conflict", "hand_conflict", "stacks[987654]"), Answer("conflict", "hand_conflict", "stacks[9]"),
+    Answer("conflict", "hand_conflict", "stacks[4]"), Answer("conflict", "hand_conflict", "seats[4]"),
+    Answer("conflict", "hand_conflict", "seats[5]"), Answer("conflict", "hand_conflict", "deck[52]"),
+    Answer("conflict", "hand_conflict", "board[1]"), Answer("conflict", "hand_conflict", "board[5]"),
+    Answer("conflict", "hand_conflict", "forced[3]"), Answer("conflict", "hand_conflict", "forced[11]"),
+    Answer("conflict", "hand_conflict", "actions[4]"), Answer("conflict", "hand_conflict", "actions[987654]"),
+    Answer("rejected", "out_of_range", "actions[0].action"), Answer("rejected", "out_of_range", "forced[0].action"),
+    Answer("rejected", "out_of_range", "actions[987654].pot"), Answer("rejected", "out_of_range", "actions[3].pot"),
+    Answer("rejected", "out_of_range", "actions[1].target"), Answer("rejected", "out_of_range", "forced[2].amount"),
+    Answer("rejected", "out_of_range", "stacks[3]"), Answer("rejected", "out_of_range", "seats[3].won"),
+    Answer("rejected", "out_of_range", "stacks[987654]"), Answer("rejected", "out_of_range", "seats[987654].seat"),
 ]
 
 
@@ -230,7 +242,15 @@ KEPT = [
     Answer("conflict", "hand_conflict", "table"), Answer("conflict", "hand_conflict"),
     Answer("rejected", "bad_table", "table"), Answer("rejected", "session_blocked", "hand[9223372036854775807].record"),
     Answer("conflict", "hand_conflict", "seed"), Answer("conflict", "hand_conflict", "stacks[0]"),
-    Answer("conflict", "hand_conflict", "seats[5]"), Answer("conflict", "hand_conflict", "rules"),
+    Answer("conflict", "hand_conflict", "seats[3]"), Answer("conflict", "hand_conflict", "rules"),
+    Answer("conflict", "hand_conflict", "stacks[3]"), Answer("conflict", "hand_conflict", "deck[51]"),
+    Answer("conflict", "hand_conflict", "board[0]"), Answer("conflict", "hand_conflict", "forced[2]"),
+    Answer("conflict", "hand_conflict", "actions[3]"), Answer("conflict", "hand_conflict", "actions[0]"),
+    Answer("rejected", "out_of_range", "stacks[2]"), Answer("rejected", "out_of_range", "actions[2].pot"),
+    Answer("rejected", "out_of_range", "actions[0].target"),
+    Answer("rejected", "out_of_range", "forced[1].amount"), Answer("rejected", "out_of_range", "seats[2].seat"),
+    Answer("rejected", "out_of_range", "button"), Answer("rejected", "forced_mismatch", "forced[0].amount"),
+    Answer("rejected", "session_blocked", "hand[1].stacks[9]"), Answer("rejected", "session_blocked", "hand[1].seats[9]"),
     Answer("rejected", "hand_number_gap", "hand_no"), Answer("rejected", "table_mismatch", "table"),
     Answer("rejected", "source_unverifiable", "transaction"), Answer("rejected", "out_of_range", "hand_no"),
     Answer("rejected", "out_of_range", "seats[1].won"), Answer("rejected", "out_of_range", "rules.cap"),
@@ -242,6 +262,19 @@ KEPT = [
     Answer("rejected", "unknown_field", ""), Answer("rejected", "bad_value", "deck[51]"),
     Answer("rejected", "forced_mismatch", "forced[2]"), Answer("rejected", "unsupported_engine", "evaluator"),
 ]
+
+
+def test_a_first_difference_is_looked_for_no_further_than_the_shorter_list_and_the_ninth_seat():
+    def may(place, **lists):
+        return _possible("hand_conflict", place, lists)
+
+    assert may("stacks[3]", stacks=[0] * 3) and may("stacks[3]", stacks=[0] * 4) and not may("stacks[4]", stacks=[0] * 3)
+    assert may("stacks[8]", stacks=[0] * 8) and may("stacks[8]", stacks=[0] * 9) and not may("stacks[9]", stacks=[0] * 9)
+    assert may("seats[8]", seats=[0] * 9) and not may("seats[9]", seats=[0] * 9)
+    assert may("deck[51]", deck=[0] * 52) and not may("deck[52]", deck=[0] * 52)
+    assert may("board[4]", board=[0] * 5) and not may("board[5]", board=[0] * 5)
+    assert may("forced[10]", forced=[0] * 11) and not may("forced[11]", forced=[0] * 11)
+    assert may("actions[60]", actions=[0] * 60) and not may("actions[61]", actions=[0] * 60)  # no limit but its own
 
 
 @pytest.mark.parametrize("answer", KEPT, ids=[f"{a.code}-{a.path}" for a in KEPT])

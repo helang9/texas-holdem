@@ -25,7 +25,9 @@ UNCONFIRMED = "unconfirmed"
 # What the hand store answers with. A stored or repeated hand is said in one way only. A refusal or a
 # conflict carries one of the store's own codes, or one of the replay check's, and a place of the shape
 # that code can have: only a list has an index, only a row of a list has a field, and a code that always
-# points at one place is taken with that place alone. Anything else is not passed on.
+# points at one place is taken with that place alone. A conflict or a number too large is also held
+# against the record that was sent: no index past its lists, no field that is not a whole number in it.
+# Anything else is not passed on.
 _SETTLED = ("accepted", "duplicate_ignored")
 _N = r"\[(?:0|[1-9][0-9]{0,18})\]"
 _STEP = "|".join(_STEP_FIELDS)
@@ -53,16 +55,35 @@ _SHAPES = {
     },
 }
 _SHAPES = {status: {code: re.compile(shape) for code, shape in codes.items()} for status, codes in _SHAPES.items()}
+# Two hands that both check out have at most nine seats, 52 cards, five board cards and eleven forced
+# posts, so the first place two of them differ at is no further than this; steps have no such limit.
+_LAST = {"stacks": 8, "seats": 8, "deck": 51, "board": 4, "forced": 10}
+_PLACE = re.compile(r"([a-z_]+)(?:\[([0-9]+)\])?(?:\.([a-z_]+))?")
 
 
-def _answer(status, code, path):
+def _possible(code, path, record):
+    """Whether this record can be pointed at there: by the length of its lists and the type of its fields."""
+    if code not in ("hand_conflict", "out_of_range") or not path:
+        return True
+    name, index, field = _PLACE.fullmatch(path).groups()
+    if code == "hand_conflict":  # the first difference from a stored hand: not past the end of the shorter list
+        return index is None or int(index) <= min(len(record[name]), _LAST.get(name, len(record[name])))
+    value = record[name]  # out_of_range: a whole number that is in this record
+    if index is not None:
+        value = value[int(index)] if int(index) < len(value) else None
+    if field is not None and value is not None:
+        value = value[field]
+    return type(value) is int
+
+
+def _answer(status, code, path, record):
     """The store's answer if it is one the store gives and its three parts agree, else None."""
     if type(status) is not str or type(code) is not str or type(path) is not str:
         return None
     if status in _SETTLED:
         return (status, code, path) if (code, path) == (status, "") else None
     shape = _SHAPES.get(status, {}).get(code)
-    if shape is None or not shape.fullmatch(path):
+    if shape is None or not shape.fullmatch(path) or not _possible(code, path, record):
         return None
     return status, code, path
 
@@ -104,7 +125,7 @@ def submit_hand(store, session_id, table, hand_no, stacks, button, rules, seed, 
         status, code, path = answer.status, answer.code, answer.path
     except Exception:  # noqa: BLE001 - whatever it was, its text may quote the hand and is not passed on
         return Submission(UNCONFIRMED, "outcome_unknown", "store", True)
-    answer = _answer(status, code, path)
+    answer = _answer(status, code, path, converted.record)
     if answer is None:  # contradicts itself, or holds something that is not a code or a place
         return Submission(UNCONFIRMED, "outcome_unknown", "store", True)
     return Submission(*answer, True)

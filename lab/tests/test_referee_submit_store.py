@@ -6,6 +6,7 @@ throw-away copy with the file added it runs the cases of Issue #1, comment
 """
 
 import sqlite3
+from dataclasses import replace
 
 import pytest
 
@@ -14,7 +15,7 @@ hand_store = pytest.importorskip("database.hand_store", reason="database/hand_st
 from database.hand_record import dumps
 from database.referee_submit import Submission, submit_hand
 
-from .test_referee_record import changed
+from .test_referee_record import RULES, changed, played
 from .test_referee_submit import HALF, HAND_ONE, HAND_TWO, record_of
 
 JOURNALS = pytest.mark.parametrize("journal", ["DELETE", "WAL"])
@@ -338,3 +339,54 @@ def test_a_blocked_session_named_like_its_place_keeps_its_place(file):
     store.close()
     assert found.submitted and (found.status, found.code) == ("rejected", "session_blocked")
     assert found.path.startswith("hand[1].seats[0]")
+
+
+# ------------------------------------- third review (comment 8084687613)
+
+
+@JOURNALS
+@pytest.mark.parametrize("place", ["stacks[987654]", "stacks[9]", "stacks[4]", "board[1]", "actions[4]"])
+def test_a_conflict_placed_past_the_end_of_the_hand_is_not_passed_on(file, journal, place):
+    journal_of(file, journal)
+    store = opened(file)
+    assert send(store, HAND_ONE) == ACCEPTED
+    before = rows(file)
+    altered = Altered(store, path=place)
+    found = send(altered, HAND_ONE, seed=987654)
+    assert found == UNKNOWN and altered.calls == 1
+    assert altered.true == hand_store.Result("conflict", "hand_conflict", "seed")
+    assert "987654" not in repr(found) + str(found)
+    store.close()
+    assert rows(file) == before
+    audit, texts = stored(file)
+    assert (audit.ok, audit.hands) == (True, 1) and texts == [dumps(record_of(HAND_ONE))]
+
+
+@JOURNALS
+@pytest.mark.parametrize("place", ["actions[0].action", "forced[0].action", "actions[987654].pot", "actions[3].pot",
+                                   "stacks[3]", "actions[1].target"])
+def test_a_number_too_large_placed_where_this_hand_has_no_number_is_not_passed_on(file, journal, place):
+    journal_of(file, journal)
+    store = opened(file)
+    before = rows(file)
+    large = {**HAND_ONE, "rules": replace(RULES, cap=2**63)}
+    altered = Altered(store, path=place)
+    found = send(altered, large)
+    assert found == UNKNOWN and altered.calls == 1
+    assert altered.true == hand_store.Result("rejected", "out_of_range", "rules.cap")
+    assert "987654" not in repr(found) + str(found)
+    assert send(store, large) == Submission("rejected", "out_of_range", "rules.cap", True)  # unaltered: kept
+    store.close()
+    assert rows(file) == before and stored(file)[0].hands == 0
+
+
+FOUR = {"table": "T", "hand_no": 1, "stacks": [1000] * 4, "button": 0, "rules": RULES, "seed": 1,
+        "report": played([1000] * 4, 1, RULES, [(3, "fold"), (0, "fold"), (1, "fold")])}
+
+
+@pytest.mark.parametrize("first, then", [(HAND_ONE, FOUR), (FOUR, HAND_ONE)], ids=["three-then-four", "four-then-three"])
+def test_a_conflict_between_tables_of_three_and_four_seats_keeps_its_place(file, first, then):
+    store = opened(file)
+    assert send(store, first) == ACCEPTED
+    assert send(store, then) == Submission("conflict", "hand_conflict", "stacks[3]", True)
+    store.close()
