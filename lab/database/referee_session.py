@@ -54,8 +54,8 @@ def _texts(session_id, hands):
         return None, "bad_type"
     texts = []
     for number, hand in enumerate(hands, 1):
-        if type(hand) is not dict:
-            return None, "bad_type"
+        if type(hand) is not dict or any(type(name) is not str for name in hand):
+            return None, "bad_type"  # a name that only compares equal to a field's cannot be passed on as one
         if set(hand) != _FIELDS:
             return None, "unknown_field" if set(hand) - _FIELDS else "missing_field"
         code = _name_error(hand["table"])

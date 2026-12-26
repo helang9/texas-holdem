@@ -6,6 +6,7 @@ test_referee_session_store.py.
 """
 
 import copy
+from collections import UserString
 from dataclasses import fields
 
 import pytest
@@ -131,6 +132,28 @@ LISTS = [
 def test_a_list_that_cannot_be_used_is_refused_without_a_read(hands, code):
     store = Shelf(held(HAND_ONE, HAND_TWO))
     assert check_session(store, "S", hands) == Check("rejected", code) and store.reads == []
+
+
+# first review (comment 8087765114): a field name that equals a field's name and is not a plain string
+
+
+class Name(str):
+    """A string of another class."""
+
+
+@pytest.mark.parametrize("position", [0, 1], ids=["only-hand", "second-hand"])
+@pytest.mark.parametrize("field", sorted(HAND_ONE))
+@pytest.mark.parametrize("other", [UserString, Name], ids=["UserString", "str-subclass"])
+def test_a_field_name_that_is_not_a_plain_string_refuses_the_list_without_a_read(position, field, other):
+    hands = [HAND_ONE, HAND_TWO][: position + 1]
+    odd = {(other(name) if name == field else name): value for name, value in hands[position].items()}
+    assert set(odd) == set(hands[position]) and type(odd) is dict  # the seven names, to all appearances
+    given = [*hands[:position], odd]
+    kept = [dict(hand) for hand in given]
+    store = Shelf(held(*hands))
+    assert check_session(store, "S", given) == Check("rejected", "bad_type") and store.reads == []
+    assert [dict(hand) for hand in given] == kept and [type(k) for k in odd] == [type(k) for k in kept[position]]
+    assert check(store, hands) == MATCHED and store.reads == ["S"]  # with plain names the same store is checked
 
 
 @pytest.mark.parametrize("name, code", [("", "bad_value"), (HALF, "unencodable"), (None, "bad_type"), (7, "bad_type")])
