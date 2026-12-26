@@ -140,6 +140,31 @@ def test_an_opening_that_cannot_be_dealt_is_refused_with_or_without_seeds(change
     assert deal_session(seeds=seeds, deal=referee, **given) == Dealt("rejected", code) and referee.calls == []
 
 
+# first review (comment 8092010003): a table name the session entries refuse was dealt and reported complete
+BAD_TABLES = [("", "bad_value"), (chr(0xD800), "unencodable"), (chr(0xDC00), "unencodable"),
+              ("T" + chr(0xDFFF), "unencodable"), (7, "bad_type"), (None, "bad_type"), (b"T", "bad_type")]
+
+
+@pytest.mark.parametrize("table, code", BAD_TABLES, ids=["empty", "high", "low", "low-inside", "int", "none", "bytes"])
+@pytest.mark.parametrize("seeds", [(9,), (1, 11), ()], ids=["one", "boundary", "no-seeds"])
+def test_a_table_name_the_session_would_refuse_is_refused_before_any_hand(table, code, seeds):
+    found, referee = run([500, 50], 0, seeds, {}, table=table)
+    assert found == Dealt("rejected", code) and found.hands == () and referee.calls == []
+    if type(table) is str and table:
+        assert table not in repr(found) + str(found)
+
+
+@pytest.mark.parametrize("table", ["一号桌", "桌\U0001F0A1", "\U00020000", "T 1", "\x00"], ids=["chinese", "card", "cjk-b", "space", "nul"])
+def test_a_table_name_the_session_takes_is_dealt_and_passes_its_whole_list_check(table):
+    from database.referee_session import _texts
+
+    found, referee = run(*SHORT, table=table)
+    assert found.status == "complete" and len(referee.calls) == 2
+    assert all(hand["table"] == table for hand in found.hands)
+    converted, code = _texts("S", found.hands)
+    assert not code and converted == texts(found)
+
+
 def test_a_referee_that_cannot_be_called_is_refused():
     assert deal_session("T", [500, 50], 0, RULES, (9,), None) == Dealt("rejected", "bad_type")
 

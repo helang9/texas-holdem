@@ -14,7 +14,8 @@ that hand's values only: no later seed, no earlier report, no store. Who sits
 where and each seat's own random numbers are kept by whatever wraps the
 referee, not here.
 
-The opening and every seed are checked before the referee is called at all: a
+The opening and every seed are checked before the referee is called at all: the
+table's name must be one the session entries take (text, not empty, encodable), a
 seed is a whole number, not a bool and not negative, and none is made up for
 one left out. No seeds gives an empty list and no call. A hand that leaves a
 seat without chips is kept; if seeds are still to be used the answer is
@@ -33,6 +34,7 @@ import copy
 from dataclasses import dataclass, field
 
 from .referee_record import _opening, _Stop, _whole, _writable, audit_record
+from .referee_submit import _name_error
 
 COMPLETE, BOUNDARY, REJECTED = "complete", "segment_boundary", "rejected"
 
@@ -62,6 +64,8 @@ def deal_session(table, stacks, button, rules, seeds, deal) -> Dealt:
     seeds = tuple(seeds)
     if not callable(deal):
         return _refused("bad_type")
+    if code := _name_error(table):  # the table's name as the session entries take it, or the run could not be used
+        return _refused(code)
     try:
         _opening(table, 1, stacks, button, rules, 0)
         _writable(len(seeds), "hand_no")

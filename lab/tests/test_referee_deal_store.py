@@ -13,6 +13,7 @@ cash_continuity = pytest.importorskip("database.cash_continuity",
                                       reason="database/cash_continuity.py of #20 is not in this branch")
 
 from database.referee_cash import advance_cash_session
+from database.referee_deal import Dealt
 from database.referee_resume import Step
 
 from .test_referee_cash_store import advance
@@ -79,3 +80,25 @@ def test_a_dealt_run_against_a_file_holding_another_first_hand_is_a_conflict(fil
     filled(file, journal, *other.hands)
     before = rows(file)
     assert advance(file, found.hands) == (Step("conflict", "hand_conflict", 1), 1, 0) and rows(file) == before
+
+
+# first review (comment 8092010003)
+
+
+@JOURNALS
+@pytest.mark.parametrize("table", ["一号桌", "桌\U0001F0A1"], ids=["chinese", "card"])
+def test_a_run_at_a_table_named_beyond_ascii_is_written_and_matches_on_reopening(file, journal, table):
+    found, _ = run(*SHORT, table=table)
+    filled(file, journal)
+    assert advance(file, found.hands) == (advanced(1), 2, 1) and advance(file, found.hands) == (advanced(2), 2, 1)
+    assert advance(file, found.hands) == (MATCHED, 1, 0) and stored(file) == texts(found)
+
+
+@JOURNALS
+@pytest.mark.parametrize("table, code", [("", "bad_value"), (chr(0xD800), "unencodable")], ids=["empty", "surrogate"])
+def test_hands_at_a_table_the_generator_refuses_would_have_been_refused_by_the_session_too(file, journal, table, code):
+    assert run([500, 50], 0, (9,), {}, table=table)[0] == Dealt("rejected", code)
+    by_hand = [{**hand, "table": table} for hand in run([500, 50], 0, (9,), {})[0].hands]
+    filled(file, journal)
+    before = rows(file)
+    assert advance(file, by_hand) == (Step("rejected", code), 0, 0) and rows(file) == before
