@@ -7,7 +7,9 @@ the opening the referee dealt from (table, hand number, starting stacks,
 button, rules and the deal seed), plays the hand again on the engine from
 that opening, line by line, and returns an audit record only when every line
 and all nine items of the report are what the engine gives and the record
-passes `hand_record.verify`.
+passes `hand_record.verify` and its text reads back as the same record.
+The report is read in the order the hand happened, so the first place that
+differs is the earliest one.
 
 It works in memory only. It shows that the report agrees with the opening it
 was given, and nothing more: a hand that never reaches the flop reads the
@@ -17,11 +19,20 @@ of a record. Only a record that passed holds the seed and the deck; it is for
 the offline audit and must not reach a strategy, an error text or a log.
 """
 
+import json
 from dataclasses import dataclass, field
 
 from engine.game_engine import Hand, Rules
 
-from .hand_record import _FORCED, _RULE_FIELDS, _VOLUNTARY, record_hand, verify
+from .hand_record import (
+    _FORCED,
+    _RULE_FIELDS,
+    _VOLUNTARY,
+    dumps,
+    loads,
+    record_hand,
+    verify,
+)
 
 _REPORT_FIELDS = (
     "history", "board", "rake", "stacks", "awards", "refunds", "net", "raise_opportunities", "raises",
@@ -53,6 +64,21 @@ def _whole(value, path, low=None):
         raise _Stop("bad_value", path)
 
 
+def _writable(value, path):
+    """The value must come back from the record's text as it went in.
+
+    A whole number too long for the text, or a name whose characters the text
+    would join into others, makes a record that cannot be written or that
+    reads back as another hand's.
+    """
+    try:
+        if json.loads(json.dumps(value)) == value:
+            return
+    except ValueError:
+        pass
+    raise _Stop("unwritable", path)
+
+
 def _row(value, path):
     if type(value) not in (tuple, list):
         raise _Stop("bad_type", path)
@@ -62,24 +88,38 @@ def _row(value, path):
 def _opening(table, hand_no, stacks, button, rules, seed):
     if type(table) is not str:
         raise _Stop("bad_type", "table")
+    _writable(table, "table")
     _whole(hand_no, "hand_no", 0)
+    _writable(hand_no, "hand_no")
     for i, chips in enumerate(_row(stacks, "stacks")):
         _whole(chips, f"stacks[{i}]")
+        _writable(chips, f"stacks[{i}]")
     _whole(button, "button", 0)
     if type(rules) is not Rules:
         raise _Stop("bad_type", "rules")
     _whole(seed, "seed", 0)  # the seed the referee dealt from: required, never guessed
+    _writable(seed, "seed")
     try:
         rules = Rules(**{name: getattr(rules, name) for name in _RULE_FIELDS})
     except ValueError:
         raise _Stop("invalid_rules", "rules") from None
+    for name in _RULE_FIELDS:
+        _writable(getattr(rules, name), f"rules.{name}")
+    if not 2 <= len(stacks) <= 9:
+        raise _Stop("invalid_table", "stacks")
+    for i, chips in enumerate(stacks):
+        if chips <= 0:
+            raise _Stop("invalid_table", f"stacks[{i}]")
+    if button >= len(stacks):
+        raise _Stop("invalid_table", "button")
     try:
         return Hand(list(stacks), button, seed, rules)
     except ValueError:
-        raise _Stop("invalid_table", "stacks") from None
+        raise _Stop("invalid_table", "") from None
 
 
-def _shape(report, seats):
+def _shape(report):
+    """The nine items and nothing else. Lines and results are checked as they are reached."""
     if type(report) is not dict:
         raise _Stop("bad_type", "report")
     for name in _REPORT_FIELDS:
@@ -87,34 +127,28 @@ def _shape(report, seats):
             raise _Stop("missing_field", f"report.{name}")
     if len(report) != len(_REPORT_FIELDS):
         raise _Stop("unknown_field", "report")  # the name itself is not quoted
-    for i, line in enumerate(_row(report["history"], "report.history")):
-        path = f"report.history[{i}]"
-        if len(_row(line, path)) != len(_LINE_FIELDS):
-            raise _Stop("bad_value", path)
-        for name, value in zip(_LINE_FIELDS, line):
-            if name == "action":
-                if type(value) is not str:
-                    raise _Stop("bad_type", f"{path}.action")
-                if value not in _FORCED and value not in _VOLUNTARY:
-                    raise _Stop("bad_value", f"{path}.action")
-            else:
-                _whole(value, f"{path}.{name}")
-    for i, card in enumerate(_row(report["board"], "report.board")):
-        if type(card) is not str:
-            raise _Stop("bad_type", f"report.board[{i}]")
-    _whole(report["rake"], "report.rake")
-    for name in _PER_SEAT:
-        path = f"report.{name}"
-        if len(_row(report[name], path)) != seats:
-            raise _Stop("bad_value", path)
-        for i, value in enumerate(report[name]):
-            _whole(value, f"{path}[{i}]")
+    _row(report["history"], "report.history")
+
+
+def _line(line, path):
+    if len(_row(line, path)) != len(_LINE_FIELDS):
+        raise _Stop("bad_value", path)
+    for name, value in zip(_LINE_FIELDS, line):
+        if name == "action":
+            if type(value) is not str:
+                raise _Stop("bad_type", f"{path}.action")
+            if value not in _FORCED and value not in _VOLUNTARY:
+                raise _Stop("bad_value", f"{path}.action")
+        else:
+            _whole(value, f"{path}.{name}")
 
 
 def _differs(line, played, code, path):
     for name, reported, engine in zip(_LINE_FIELDS, line, played):
         if reported != engine:
             raise _Stop(code, f"{path}.{name}")
+    for name, value in zip(_LINE_FIELDS, played):
+        _writable(value, f"{path}.{name}")
 
 
 def _play(hand, history):
@@ -124,12 +158,14 @@ def _play(hand, history):
     for i, played in enumerate(posted):
         if i >= len(history):
             raise _Stop("forced_mismatch", f"report.history[{i}]")
+        _line(history[i], f"report.history[{i}]")
         _differs(history[i], played, "forced_mismatch", f"report.history[{i}]")
     for i in range(len(posted), len(history)):
         line, path = history[i], f"report.history[{i}]"
-        street, seat, action = line[0], line[1], line[2]
         if hand.actor is None:
             raise _Stop("action_after_end", path)
+        _line(line, path)
+        street, seat, action = line[0], line[1], line[2]
         if action in _FORCED:
             raise _Stop("forced_after_prefix", f"{path}.action")
         if seat != hand.actor:
@@ -150,8 +186,11 @@ def _play(hand, history):
 
 def _result(hand, report, could, did):
     board = hand.board
-    for i in range(max(len(board), len(report["board"]))):
-        if i >= len(board) or i >= len(report["board"]) or board[i] != report["board"][i]:
+    reported = _row(report["board"], "report.board")
+    for i in range(max(len(board), len(reported))):
+        if i < len(reported) and type(reported[i]) is not str:
+            raise _Stop("bad_type", f"report.board[{i}]")
+        if i >= len(board) or i >= len(reported) or board[i] != reported[i]:
             raise _Stop("result_mismatch", f"report.board[{i}]")
     engine = {
         "stacks": hand.stacks, "awards": hand.awards, "refunds": hand.refunds,
@@ -159,11 +198,26 @@ def _result(hand, report, could, did):
         "raise_opportunities": could, "raises": did,
     }
     for name in _PER_SEAT:
+        path = f"report.{name}"
+        if len(_row(report[name], path)) != hand.n:
+            raise _Stop("bad_value", path)
         for i, value in enumerate(engine[name]):
+            _whole(report[name][i], f"{path}[{i}]")
             if report[name][i] != value:
-                raise _Stop("result_mismatch", f"report.{name}[{i}]")
+                raise _Stop("result_mismatch", f"{path}[{i}]")
+            _writable(value, f"{path}[{i}]")
+    _whole(report["rake"], "report.rake")
     if report["rake"] != hand.rake:
         raise _Stop("result_mismatch", "report.rake")
+    _writable(hand.rake, "report.rake")
+
+
+def _written(record):
+    """The record's own text must be there to be written and must read back as this record."""
+    try:
+        return loads(dumps(record)) == record
+    except ValueError:
+        return False
 
 
 def audit_record(table, hand_no, stacks, button, rules, seed, report) -> Conversion:
@@ -174,13 +228,15 @@ def audit_record(table, hand_no, stacks, button, rules, seed, report) -> Convers
     """
     try:
         hand = _opening(table, hand_no, stacks, button, rules, seed)
-        _shape(report, hand.n)
+        _shape(report)
         could, did = _play(hand, report["history"])
         _result(hand, report, could, did)
         record = record_hand(hand, table, hand_no)
         checked = verify(record)
         if not checked.ok:
             raise _Stop("record_unverified", checked.path)
+        if not _written(record):
+            raise _Stop("unwritable", "record")  # every value was tried by itself before: kept as a last line
     except _Stop as stop:
         return stop.found
     return Conversion(True, record=record)

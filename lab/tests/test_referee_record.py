@@ -177,10 +177,11 @@ OPENING_FAULTS = [
     ({"hand_no": -1}, "bad_value", "hand_no"),
     ({"stacks": 1000}, "bad_type", "stacks"),
     ({"stacks": [1000, True, 1000]}, "bad_type", "stacks[1]"),
-    ({"stacks": [1000, 1000, 0]}, "invalid_table", "stacks"),
+    ({"stacks": [1000, 1000, 0]}, "invalid_table", "stacks[2]"),
+    ({"stacks": [1000] * 10}, "invalid_table", "stacks"),
     ({"stacks": [1000]}, "invalid_table", "stacks"),
     ({"button": False}, "bad_type", "button"),
-    ({"button": 3}, "invalid_table", "stacks"),
+    ({"button": 3}, "invalid_table", "button"),
     ({"rules": {"sb": 100, "bb": 200, "ante": 0, "rake_bps": 500, "cap": 600}}, "bad_type", "rules"),
     ({"rules": None}, "bad_type", "rules"),
 ]
@@ -415,21 +416,142 @@ def test_nothing_is_kept_between_calls_and_no_file_is_touched(tmp_path, monkeypa
     assert list(tmp_path.iterdir()) == []
 
 
-def test_the_report_of_an_engine_hand_is_the_one_written_by_hand():
-    """The referee's counting rule, played on the engine: the raise counts of the task's examples."""
-    def played(stacks, seed, rules, moves):
-        hand, could, did = Hand(list(stacks), 0, seed, rules), [0] * len(stacks), [0] * len(stacks)
-        for seat, action, *target in moves:
-            could[seat] += hand.legal().minimum is not None
-            hand.act(seat, action, *target)
-            did[seat] += action == "raise_to"
-        return {"history": tuple(hand.history), "board": hand.board, "rake": hand.rake,
-                "stacks": tuple(hand.stacks), "awards": tuple(hand.awards), "refunds": tuple(hand.refunds),
-                "net": tuple(a - b for a, b in zip(hand.stacks, hand.start)),
-                "raise_opportunities": tuple(could), "raises": tuple(did)}
+def played(stacks, seed, rules, moves, button=0):
+    """A report made the referee's way on the engine: raise chances counted before each voluntary action."""
+    hand, could, did = Hand(list(stacks), button, seed, rules), [0] * len(stacks), [0] * len(stacks)
+    for seat, action, *target in moves:
+        could[seat] += hand.legal().minimum is not None
+        hand.act(seat, action, *target)
+        did[seat] += action == "raise_to"
+    return {"history": tuple(hand.history), "board": hand.board, "rake": hand.rake,
+            "stacks": tuple(hand.stacks), "awards": tuple(hand.awards), "refunds": tuple(hand.refunds),
+            "net": tuple(a - b for a, b in zip(hand.stacks, hand.start)),
+            "raise_opportunities": tuple(could), "raises": tuple(did)}
 
+
+def test_the_report_of_an_engine_hand_is_the_one_written_by_hand():
     assert played([1000] * 3, 1, RULES, [(0, "raise_to", 1000), (1, "fold"), (2, "fold")]) == FOLDS
     assert played([1000] * 3, 2, RULES, [(0, "raise_to", 1000), (1, "fold"), (2, "fold")]) == FOLDS
     assert played([1000] * 2, 1, ANTE, [(0, "raise_to", 975), (1, "fold")]) == HEADS_UP
     assert played([500, 50], 9, RULES, []) == BLINDS
     assert played([1000] * 2, 42, RULES, [(0, "call"), (1, "check"), (1, "raise_to", 800), (0, "fold")]) == FLOP
+    assert played([1000] * 3, 1, RULES, [(2, "raise_to", 1000), (0, "fold"), (1, "fold")], button=2) == BUTTON_TWO
+
+
+# ------------------------------------------ first review (comment 8080333947)
+
+# three seats of 1000 with the button at seat 2: seat 0 is the small blind, seat 1 the big, seat 2 acts first
+BUTTON_TWO = {
+    "history": (
+        (0, 0, "sb", 100, 100, 100), (0, 1, "bb", 200, 200, 300),
+        (0, 2, "raise_to", 1000, 1000, 1300), (0, 0, "fold", 0, 100, 1300), (0, 1, "fold", 0, 200, 1300),
+    ),
+    "board": (), "rake": 0,
+    "stacks": (900, 800, 1300), "awards": (0, 0, 500), "refunds": (0, 0, 800), "net": (-100, -200, 300),
+    "raise_opportunities": (0, 0, 1), "raises": (0, 0, 1),
+}
+
+
+def test_the_button_and_the_stacks_are_named_apart():
+    found = convert("folds", report=copy.deepcopy(BUTTON_TWO), button=2)
+    assert found.ok and found.record["button"] == 2 and verify_text(dumps(found.record)).ok
+    refused(convert("folds", report=copy.deepcopy(BUTTON_TWO), button=3), "invalid_table", "button")
+    refused(convert("folds", stacks=[1000, 1000, 0]), "invalid_table", "stacks[2]")
+    refused(convert("folds", stacks=[1000]), "invalid_table", "stacks")
+    refused(convert("folds", stacks=[0], button=5), "invalid_table", "stacks")  # too few seats comes first
+
+
+SPLIT = chr(0xD83D) + chr(0xDE00)  # two halves that the text would join into one character
+WHOLE = chr(0x1F600)
+
+
+def round_trip(found):
+    assert found.ok
+    text = dumps(found.record)
+    assert loads(text) == found.record and verify_text(text).ok
+    return text
+
+
+def test_a_table_name_the_text_would_turn_into_another_is_refused():
+    assert SPLIT != WHOLE and len(SPLIT) == 2 and len(WHOLE) == 1
+    refused(convert("folds", table=SPLIT), "unwritable", "table")
+    refused(convert("folds", table="t" + SPLIT + "1"), "unwritable", "table")
+    texts = {name: round_trip(convert("folds", table=name)) for name in (WHOLE, "一号桌", "t1", "", "é\"\\\n")}
+    assert len(set(texts.values())) == len(texts)
+    assert loads(texts[WHOLE])["table"] == WHOLE and loads(texts["一号桌"])["table"] == "一号桌"
+
+
+LONGEST = 10 ** 4300 - 1  # 4300 digits: the longest whole number the text can hold
+TOO_LONG = 10 ** 4300
+
+
+def test_a_number_too_long_for_the_text_is_refused_where_it_stands():
+    refused(convert("folds", hand_no=TOO_LONG), "unwritable", "hand_no")
+    refused(convert("folds", seed=TOO_LONG), "unwritable", "seed")
+    refused(convert("folds", stacks=[1000, 1000, TOO_LONG]), "unwritable", "stacks[2]")
+    assert loads(round_trip(convert("folds", hand_no=LONGEST)))["hand_no"] == LONGEST
+    assert loads(round_trip(convert("folds", seed=LONGEST)))["seed"] == LONGEST
+
+
+def all_in_blinds(chips):
+    """Two seats of `chips` with both blinds `chips`: the two forced bets put everything in."""
+    rules = Rules(chips, chips, 0, 500, 600)
+    return {"stacks": [chips, chips], "rules": rules, "seed": 1, "report": played([chips, chips], 1, rules, [])}
+
+
+def test_a_figure_the_hand_itself_makes_too_long_is_refused_at_its_first_place():
+    half = 5 * 10 ** 4299  # 4300 digits and writable; the pot after the second blind is 10 ** 4300
+    how = all_in_blinds(half)
+    assert how["report"]["history"][1][5] == TOO_LONG and len(how["report"]["board"]) == 5
+    refused(convert("heads_up", **how), "unwritable", "report.history[1].pot")
+    below = all_in_blinds(4 * 10 ** 4299)  # the pot is 8 * 10 ** 4299: still 4300 digits
+    record = loads(round_trip(convert("heads_up", **below)))
+    assert record["forced"][1]["pot"] == 8 * 10 ** 4299 and record["rake"] == 600
+
+
+def test_the_number_limit_of_the_interpreter_is_left_as_it_was():
+    import sys
+
+    before = sys.get_int_max_str_digits()
+    refused(convert("folds", seed=TOO_LONG), "unwritable", "seed")
+    round_trip(convert("folds", seed=LONGEST))
+    assert sys.get_int_max_str_digits() == before == 4300
+
+
+def mend(report, index, position, value):
+    history = [list(line) for line in report["history"]]
+    history[index][position] = value
+    return {**report, "history": tuple(tuple(line) for line in history)}
+
+
+def test_the_earlier_difference_is_named_before_a_later_wrong_kind():
+    report = mend(mend(changed("folds"), 2, 5, 1301), 3, 3, False)
+    refused(convert("folds", report=report), "history_mismatch", "report.history[2].pot")
+    report = mend(report, 2, 5, 1300)
+    refused(convert("folds", report=report), "bad_type", "report.history[3].amount")
+    assert convert("folds", report=mend(report, 3, 3, 0)).ok
+
+    report = {**mend(changed("folds"), 2, 5, 1301), "raises": (True, 0, 0)}
+    refused(convert("folds", report=report), "history_mismatch", "report.history[2].pot")
+    report = mend(report, 2, 5, 1300)
+    refused(convert("folds", report=report), "bad_type", "report.raises[0]")
+    assert convert("folds", report={**report, "raises": (1, 0, 0)}).ok
+
+
+def test_the_first_forced_bet_is_named_before_a_wrong_kind_in_the_second():
+    report = mend(mend(changed("folds"), 0, 5, 101), 1, 5, True)
+    refused(convert("folds", report=report), "forced_mismatch", "report.history[0].pot")
+    report = mend(report, 0, 5, 100)
+    refused(convert("folds", report=report), "bad_type", "report.history[1].pot")
+    assert convert("folds", report=mend(report, 1, 5, 300)).ok
+
+
+def test_the_result_is_read_in_its_own_order_too():
+    report = changed("flop", stacks=(801, 1180), rake=False)
+    refused(convert("flop", report=report), "result_mismatch", "report.stacks[0]")
+    report = changed("flop", board=("Jh", "6c", 7), rake=19)
+    refused(convert("flop", report=report), "bad_type", "report.board[2]")
+    report = changed("flop", awards=(0, 380.0), raises=(0, 2))
+    refused(convert("flop", report=report), "bad_type", "report.awards[1]")
+    report = changed("flop", net=(-200, 181), raises=None)
+    refused(convert("flop", report=report), "result_mismatch", "report.net[1]")
