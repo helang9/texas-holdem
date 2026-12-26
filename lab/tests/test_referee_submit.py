@@ -162,14 +162,57 @@ def test_a_store_that_raises_leaves_the_outcome_unknown(failure):
         assert word not in repr(found)
 
 
-UNREADABLE = [None, "accepted", Answer("stored", "ok"), Answer("accepted", 7), Answer("accepted", "accepted", None),
-              ("accepted", "accepted", "")]
+class Text(str):
+    """A string of another class: not taken for a plain one."""
+
+
+UNREADABLE = [
+    None, "accepted", Answer("stored", "ok"), Answer("accepted", 7), Answer("accepted", "accepted", None),
+    ("accepted", "accepted", ""),
+    # first review (comment 8082609058): the three parts must agree
+    Answer("accepted", "hand_number_gap", "hand_no"), Answer("rejected", "accepted"),
+    Answer("duplicate_ignored", "hand_conflict", "seed"), Answer("accepted", "duplicate_ignored"),
+    Answer("duplicate_ignored", "accepted"), Answer("accepted", "accepted", "hand_no"),
+    Answer("duplicate_ignored", "duplicate_ignored", "seed"), Answer("conflict", "hand_number_gap", "hand_no"),
+    Answer("rejected", "hand_conflict", "seed"), Answer("conflict", "accepted"), Answer("rejected", "duplicate_ignored"),
+    Answer(Text("accepted"), "accepted"), Answer("accepted", Text("accepted")), Answer("accepted", "accepted", Text("")),
+    Answer(True, "accepted"), Answer(b"accepted", "accepted"),
+    # and neither the code nor the place may be anything but the store's own
+    Answer("rejected", "hand_number_gap", "Session-SYNTHETIC"), Answer("rejected", "disk I/O error MARK-7", "hand_no"),
+    Answer("rejected", "hand_number_gap", "session"), Answer("rejected", "hand_number_gap", "hand_no.987654"),
+    Answer("rejected", "hand_number_gap", "hand[x]"), Answer("rejected", "hand_number_gap", "hand[1].seats[0]]"),
+    Answer("rejected", "hand_number_gap", "hand_no "), Answer("rejected", "hand_number_gap", ".hand_no"),
+    Answer("rejected", "hand_number_gap", "seats[01]"), Answer("rejected", "unknown_code", "hand_no"),
+    Answer("rejected", "", "hand_no"), Answer("conflict", "hand_conflict", "Table-13579"),
+    Answer("rejected", "session_blocked", "hand[1].S"), Answer("rejected", "HAND_NUMBER_GAP", "hand_no"),
+]
 
 
 @pytest.mark.parametrize("answer", UNREADABLE, ids=[str(n) for n in range(len(UNREADABLE))])
 def test_an_answer_that_is_not_one_of_the_stores_is_not_taken_for_one(answer):
     store = Counting(answer)
-    assert send(store) == Submission("unconfirmed", "outcome_unknown", "store", True)
+    found = send(store)
+    assert found == Submission("unconfirmed", "outcome_unknown", "store", True)
+    assert len(store.calls) == 1  # called once, and not again
+    for word in ("SYNTHETIC", "MARK", "987654", "13579", "disk"):
+        assert word not in repr(found) + str(found)
+
+
+KEPT = [
+    Answer("rejected", "session_blocked", "hand[1].seats[0]"), Answer("rejected", "session_blocked", "hand[12].deck[51]"),
+    Answer("rejected", "session_blocked", "hand[1].actions[3].street_total"), Answer("rejected", "session_blocked"),
+    Answer("rejected", "source_unverifiable", "source"), Answer("rejected", "bad_session"),
+    Answer("rejected", "result_mismatch", "seats[2].stack_after"), Answer("rejected", "invalid_rules", "rules"),
+    Answer("rejected", "missing_field", "rules.cap"), Answer("conflict", "hand_conflict", "stacks[1]"),
+    Answer("conflict", "hand_conflict", "table"), Answer("conflict", "hand_conflict"),
+    Answer("rejected", "bad_table", "table"), Answer("rejected", "session_blocked", "hand[9223372036854775807].record"),
+]
+
+
+@pytest.mark.parametrize("answer", KEPT, ids=[f"{a.code}-{a.path}" for a in KEPT])
+def test_refusals_and_conflicts_of_the_stores_own_kind_are_kept_whole(answer):
+    store = Counting(answer)
+    assert send(store) == Submission(answer.status, answer.code, answer.path, True)
     assert len(store.calls) == 1
 
 

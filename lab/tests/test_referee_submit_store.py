@@ -190,3 +190,97 @@ def test_the_entry_does_not_send_a_second_time_by_itself(file, hook):
     store.hooks[hook] = boom
     assert send(store, HAND_ONE).status == "unconfirmed" and calls == [1]
     store.close()
+
+
+# ------------------------------------- first review (comment 8082609058)
+
+
+class Altered:
+    """The real store, with one part of what it answers replaced after it has answered."""
+
+    def __init__(self, store, **parts):
+        self.store, self.parts, self.calls, self.true = store, parts, 0, None
+
+    def submit(self, session_id, record):
+        self.calls += 1
+        self.true = self.store.submit(session_id, record)
+        return hand_store.Result(**{"status": self.true.status, "code": self.true.code, "path": self.true.path,
+                                    **self.parts})
+
+
+UNKNOWN = Submission("unconfirmed", "outcome_unknown", "store", True)
+
+
+@JOURNALS
+def test_stored_is_not_believed_of_a_hand_the_store_refused(file, journal):
+    journal_of(file, journal)
+    store = opened(file)
+    altered = Altered(store, status="accepted")
+    assert send(altered, HAND_TWO) == UNKNOWN  # the store said: rejected, hand_number_gap, hand_no
+    assert altered.calls == 1 and altered.true == hand_store.Result("rejected", "hand_number_gap", "hand_no")
+    store.close()
+    assert stored(file)[0].hands == 0
+    store = opened(file)
+    assert send(store, HAND_ONE) == ACCEPTED and send(store, HAND_TWO) == ACCEPTED  # sent in order by the caller
+    store.close()
+    assert stored(file)[0].hands == 2
+
+
+@JOURNALS
+def test_refused_is_not_believed_of_a_hand_the_store_holds(file, journal):
+    journal_of(file, journal)
+    store = opened(file)
+    altered = Altered(store, status="rejected")
+    assert send(altered, HAND_ONE) == UNKNOWN  # the store said: accepted, accepted
+    assert altered.calls == 1 and altered.true == hand_store.Result("accepted", "accepted")
+    store.close()
+    audit, texts = stored(file)
+    assert (audit.ok, audit.hands) == (True, 1) and texts == [dumps(record_of(HAND_ONE))]
+    store = opened(file)
+    assert send(store, HAND_ONE) == DUPLICATE
+    store.close()
+    assert stored(file)[0].hands == 1
+
+
+@JOURNALS
+def test_repeated_is_not_believed_of_a_conflict(file, journal):
+    journal_of(file, journal)
+    store = opened(file)
+    assert send(store, HAND_ONE) == ACCEPTED
+    altered = Altered(store, status="duplicate_ignored")
+    assert send(altered, HAND_ONE, seed=2) == UNKNOWN  # the store said: conflict, hand_conflict, seed
+    assert altered.calls == 1 and altered.true == hand_store.Result("conflict", "hand_conflict", "seed")
+    assert send(store, HAND_ONE, seed=2) == Submission("conflict", "hand_conflict", "seed", True)
+    assert send(store, HAND_ONE) == DUPLICATE
+    store.close()
+    audit, texts = stored(file)
+    assert (audit.ok, audit.hands) == (True, 1) and texts == [dumps(record_of(HAND_ONE))]
+
+
+@pytest.mark.parametrize("parts", [{"path": "Session-SYNTHETIC"}, {"code": "write failed for Session-SYNTHETIC"}],
+                         ids=["path", "code"])
+def test_a_name_or_an_error_text_in_the_answer_is_not_passed_on(file, parts):
+    store = opened(file)
+    altered = Altered(store, **parts)
+    found = send(altered, HAND_TWO, session_id="Session-SYNTHETIC")
+    assert found == UNKNOWN and altered.calls == 1
+    assert "SYNTHETIC" not in repr(found) + str(found) and "failed" not in repr(found)
+    assert send(store, HAND_TWO, session_id="Session-SYNTHETIC") == Submission(
+        "rejected", "hand_number_gap", "hand_no", True)  # the true refusal, unaltered, is kept
+    store.close()
+    assert stored(file, "Session-SYNTHETIC")[0].hands == 0
+
+
+def test_a_blocked_session_is_reported_with_the_stores_own_place(file):
+    store = opened(file)
+    assert send(store, HAND_ONE) == ACCEPTED
+    store.close()
+    db = sqlite3.connect(file)
+    db.execute("UPDATE hand_seats SET won = won + 1 WHERE seat = 0")
+    db.commit()
+    db.close()
+    store = opened(file)
+    found = send(store, HAND_TWO)
+    store.close()
+    assert found.submitted and (found.status, found.code) == ("rejected", "session_blocked")
+    assert found.path.startswith("hand[1].seats[0]")
