@@ -22,23 +22,37 @@ from .referee_record import audit_record
 
 REJECTED = "rejected"
 UNCONFIRMED = "unconfirmed"
-# What the hand store answers with. A stored or repeated hand is said in one way only; a refusal or a
-# conflict carries one of the store's own codes, or one of the replay check's, and a place made of the
-# record's field names. Anything else is not an answer of the store's and is not passed on.
+# What the hand store answers with. A stored or repeated hand is said in one way only. A refusal or a
+# conflict carries one of the store's own codes, or one of the replay check's, and a place of the shape
+# that code can have: only a list has an index, only a row of a list has a field, and a code that always
+# points at one place is taken with that place alone. Anything else is not passed on.
 _SETTLED = ("accepted", "duplicate_ignored")
-_CODES = {
-    "conflict": frozenset({"hand_conflict"}),
-    REJECTED: frozenset({
-        "bad_session", "bad_table", "bad_text", "bad_type", "hand_number_gap", "out_of_range", "session_blocked",
-        "source_unverifiable", "table_mismatch",
-        "action_after_end", "bad_value", "deck_mismatch", "forced_mismatch", "history_mismatch", "illegal_action",
-        "invalid_rules", "invalid_table", "missing_field", "not_finished", "result_mismatch", "unknown_field",
-        "unsupported_engine", "unsupported_format", "wrong_actor", "wrong_street",
-    }),
+_N = r"\[(?:0|[1-9][0-9]{0,18})\]"
+_STEP = "|".join(_STEP_FIELDS)
+_SEAT = "|".join(_SEAT_FIELDS)
+_RULE = "|".join(_RULE_FIELDS)
+_LISTS = "stacks|deck|forced|actions|board|seats"
+_WHOLE = rf"(?:{'|'.join(_TOP_FIELDS)}|rules\.(?:{_RULE})|(?:{_LISTS}){_N}|(?:forced|actions){_N}\.(?:{_STEP})|seats{_N}\.(?:{_SEAT}))"
+_NUMBERS = rf"(?:format|hand_no|button|rake|rules\.(?:{_RULE})|stacks{_N}|(?:forced|actions){_N}\.(?:{_STEP})|seats{_N}\.(?:{_SEAT}))"
+_SHAPES = {
+    "conflict": {"hand_conflict": rf"|{'|'.join(_TOP_FIELDS)}|(?:{_LISTS}){_N}"},
+    REJECTED: {
+        # the store's own
+        "bad_session": "", "bad_text": "", "bad_table": "table", "table_mismatch": "table",
+        "hand_number_gap": "hand_no", "source_unverifiable": "source|transaction", "out_of_range": _NUMBERS,
+        "session_blocked": rf"|hand{_N}(?:\.(?:record|{_WHOLE}))?",
+        # the replay check's
+        "bad_type": f"|{_WHOLE}", "bad_value": _WHOLE, "missing_field": _WHOLE, "unknown_field": f"|{_WHOLE}",
+        "unsupported_format": "format", "unsupported_engine": "engine|evaluator", "invalid_rules": "rules",
+        "invalid_table": rf"|stacks|stacks{_N}|button", "deck_mismatch": f"deck{_N}",
+        "forced_mismatch": rf"forced{_N}(?:\.(?:{_STEP}))?", "action_after_end": f"actions{_N}",
+        "wrong_actor": rf"actions{_N}\.seat", "wrong_street": rf"actions{_N}\.street",
+        "illegal_action": f"actions{_N}", "history_mismatch": rf"actions{_N}\.(?:{_STEP})",
+        "not_finished": f"actions{_N}",
+        "result_mismatch": rf"board{_N}|seats{_N}\.(?:{'|'.join(_SEAT_FIELDS[1:])})|rake",
+    },
 }
-_PLACES = frozenset({*_TOP_FIELDS, *_STEP_FIELDS, *_SEAT_FIELDS, *_RULE_FIELDS, "hand", "record", "source",
-                     "transaction"})
-_PART = re.compile(r"([a-z_]+)(?:\[(?:0|[1-9][0-9]{0,18})\])?")
+_SHAPES = {status: {code: re.compile(shape) for code, shape in codes.items()} for status, codes in _SHAPES.items()}
 
 
 def _answer(status, code, path):
@@ -47,12 +61,9 @@ def _answer(status, code, path):
         return None
     if status in _SETTLED:
         return (status, code, path) if (code, path) == (status, "") else None
-    if code not in _CODES.get(status, ()):
+    shape = _SHAPES.get(status, {}).get(code)
+    if shape is None or not shape.fullmatch(path):
         return None
-    for part in path.split(".") if path else ():
-        found = _PART.fullmatch(part)
-        if not found or found.group(1) not in _PLACES:
-            return None
     return status, code, path
 
 

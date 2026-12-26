@@ -284,3 +284,57 @@ def test_a_blocked_session_is_reported_with_the_stores_own_place(file):
     store.close()
     assert found.submitted and (found.status, found.code) == ("rejected", "session_blocked")
     assert found.path.startswith("hand[1].seats[0]")
+
+
+# ------------------------------------ second review (comment 8083667475)
+
+
+@JOURNALS
+def test_a_seed_set_as_an_index_on_the_place_is_not_passed_on(file, journal):
+    journal_of(file, journal)
+    store = opened(file)
+    assert send(store, HAND_ONE) == ACCEPTED
+    altered = Altered(store, path="seed[987654]")
+    found = send(altered, HAND_ONE, seed=987654)
+    assert found == UNKNOWN and altered.calls == 1
+    assert altered.true == hand_store.Result("conflict", "hand_conflict", "seed")
+    assert "987654" not in repr(found) + str(found)
+    assert send(store, HAND_ONE, seed=987654) == Submission("conflict", "hand_conflict", "seed", True)
+    store.close()
+    audit, texts = stored(file)
+    assert (audit.ok, audit.hands) == (True, 1) and texts == [dumps(record_of(HAND_ONE))]
+
+
+@JOURNALS
+def test_a_session_named_like_a_place_is_not_passed_on_in_the_place(file, journal):
+    journal_of(file, journal)
+    store = opened(file)
+    altered = Altered(store, path="hand[987654]")
+    found = send(altered, HAND_TWO, session_id="hand[987654]")
+    assert found == UNKNOWN and altered.calls == 1
+    assert altered.true == hand_store.Result("rejected", "hand_number_gap", "hand_no")
+    assert "987654" not in repr(found) + str(found)
+    store.close()
+    assert stored(file, "hand[987654]")[0].hands == 0
+
+
+def test_a_seed_conflict_in_a_session_named_seed_keeps_its_place(file):
+    store = opened(file)
+    assert send(store, HAND_ONE, session_id="seed") == ACCEPTED
+    assert send(store, HAND_ONE, session_id="seed", seed=2) == Submission("conflict", "hand_conflict", "seed", True)
+    store.close()
+
+
+def test_a_blocked_session_named_like_its_place_keeps_its_place(file):
+    store = opened(file)
+    assert send(store, HAND_ONE, session_id="hand[1]") == ACCEPTED
+    store.close()
+    db = sqlite3.connect(file)
+    db.execute("UPDATE hand_seats SET won = won + 1 WHERE seat = 0")
+    db.commit()
+    db.close()
+    store = opened(file)
+    found = send(store, HAND_TWO, session_id="hand[1]")
+    store.close()
+    assert found.submitted and (found.status, found.code) == ("rejected", "session_blocked")
+    assert found.path.startswith("hand[1].seats[0]")

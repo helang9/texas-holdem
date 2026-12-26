@@ -185,6 +185,29 @@ UNREADABLE = [
     Answer("rejected", "hand_number_gap", "seats[01]"), Answer("rejected", "unknown_code", "hand_no"),
     Answer("rejected", "", "hand_no"), Answer("conflict", "hand_conflict", "Table-13579"),
     Answer("rejected", "session_blocked", "hand[1].S"), Answer("rejected", "HAND_NUMBER_GAP", "hand_no"),
+    # second review (comment 8083667475): an index only on a list, and a fixed place for a fixed code
+    Answer("conflict", "hand_conflict", "seed[987654]"), Answer("rejected", "hand_number_gap", "hand[987654]"),
+    Answer("conflict", "hand_conflict", "table[13579]"), Answer("conflict", "hand_conflict", "hand_no[987654]"),
+    Answer("conflict", "hand_conflict", "stacks[987654].seat"), Answer("conflict", "hand_conflict", "hand[987654]"),
+    Answer("conflict", "hand_conflict", "rules.cap"), Answer("conflict", "hand_conflict", "source"),
+    Answer("rejected", "hand_number_gap", "seed"), Answer("rejected", "hand_number_gap", ""),
+    Answer("rejected", "hand_number_gap", "table"), Answer("rejected", "bad_table", "hand_no"),
+    Answer("rejected", "table_mismatch", "stacks[13579]"), Answer("rejected", "bad_session", "hand_no"),
+    Answer("rejected", "bad_text", "record"), Answer("rejected", "source_unverifiable", "hand[987654]"),
+    Answer("rejected", "source_unverifiable", ""), Answer("rejected", "out_of_range", "seed"),
+    Answer("rejected", "out_of_range", "deck[13579]"), Answer("rejected", "out_of_range", "table"),
+    Answer("rejected", "session_blocked", "hand"), Answer("rejected", "session_blocked", "hand_no"),
+    Answer("rejected", "session_blocked", "seats[987654]"), Answer("rejected", "session_blocked", "hand[1].hand[987654]"),
+    Answer("rejected", "session_blocked", "hand[1].seed[987654]"), Answer("rejected", "session_blocked", "hand[1].source"),
+    Answer("rejected", "session_blocked", "hand[1].seats[0].seats[987654]"),
+    Answer("rejected", "session_blocked", "hand[1].stacks[0].seat"), Answer("rejected", "session_blocked", "hand[1].rules[987654]"),
+    Answer("rejected", "session_blocked", "hand[1].seats[0].pot"), Answer("rejected", "session_blocked", "hand[1].actions[0].won"),
+    Answer("rejected", "wrong_actor", "actions[0].street"), Answer("rejected", "wrong_actor", "forced[987654].seat"),
+    Answer("rejected", "deck_mismatch", "deck"), Answer("rejected", "deck_mismatch", "board[13579]"),
+    Answer("rejected", "result_mismatch", "seats[0].seat"), Answer("rejected", "result_mismatch", "seed"),
+    Answer("rejected", "invalid_rules", "rules.cap"), Answer("rejected", "invalid_table", "button[987654]"),
+    Answer("rejected", "unsupported_engine", "format"), Answer("rejected", "not_finished", "actions"),
+    Answer("rejected", "bad_value", "rules[987654]"), Answer("rejected", "missing_field", "transaction"),
 ]
 
 
@@ -206,6 +229,18 @@ KEPT = [
     Answer("rejected", "missing_field", "rules.cap"), Answer("conflict", "hand_conflict", "stacks[1]"),
     Answer("conflict", "hand_conflict", "table"), Answer("conflict", "hand_conflict"),
     Answer("rejected", "bad_table", "table"), Answer("rejected", "session_blocked", "hand[9223372036854775807].record"),
+    Answer("conflict", "hand_conflict", "seed"), Answer("conflict", "hand_conflict", "stacks[0]"),
+    Answer("conflict", "hand_conflict", "seats[5]"), Answer("conflict", "hand_conflict", "rules"),
+    Answer("rejected", "hand_number_gap", "hand_no"), Answer("rejected", "table_mismatch", "table"),
+    Answer("rejected", "source_unverifiable", "transaction"), Answer("rejected", "out_of_range", "hand_no"),
+    Answer("rejected", "out_of_range", "seats[1].won"), Answer("rejected", "out_of_range", "rules.cap"),
+    Answer("rejected", "session_blocked", "hand[1]"), Answer("rejected", "session_blocked", "hand[1].seed"),
+    Answer("rejected", "session_blocked", "hand[3].seats[2].won"), Answer("rejected", "session_blocked", "hand[2].rules.sb"),
+    Answer("rejected", "wrong_actor", "actions[4].seat"), Answer("rejected", "history_mismatch", "actions[4].pot"),
+    Answer("rejected", "result_mismatch", "board[4]"), Answer("rejected", "result_mismatch", "rake"),
+    Answer("rejected", "invalid_table", ""), Answer("rejected", "invalid_table", "stacks[1]"),
+    Answer("rejected", "unknown_field", ""), Answer("rejected", "bad_value", "deck[51]"),
+    Answer("rejected", "forced_mismatch", "forced[2]"), Answer("rejected", "unsupported_engine", "evaluator"),
 ]
 
 
