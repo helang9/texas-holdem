@@ -12,11 +12,11 @@ import json
 import pytest
 
 from agents.seat_policy import PRESSURE, STATION, SeatAgent, load_snapshot
-from agents.seat_table import PolicyReferee, view_of
+from agents.seat_table import PolicyReferee, read_reply, view_of
 from database.referee_deal import deal_session
 from database.referee_rebuy_deal import deal_rebuy_session
 from database.referee_rebuy_ledger import _run_error
-from engine.game_engine import Hand
+from engine.game_engine import Hand, Rules
 
 from .test_referee_record import RULES
 
@@ -113,7 +113,7 @@ def test_other_cards_behind_the_same_view_get_the_same_answer_from_the_same_stre
         other.deck = tuple(reversed(hand.deck))
         other.seed = seed + 1000
         assert other.holes != hand.holes and other.runout != hand.runout
-        one, two = (json.dumps(view_of(h, seat, 0), separators=(",", ":")) for h in (hand, other))
+        one, two = (json.dumps(view_of(h, seat), separators=(",", ":")) for h in (hand, other))
         assert one == two
         for frozen in (PRESSURE, STATION):
             assert SeatAgent(frozen, 7).act(one) == SeatAgent(frozen, 7).act(two)
@@ -137,13 +137,13 @@ class Guarded:
 def test_the_view_is_made_without_reading_the_deck_the_seed_or_another_seat_s_cards():
     hand = Hand([20000] * 6, 5, 60, RULES)
     seat = hand.actor
-    assert view_of(Guarded(hand, seat), seat, 0) == view_of(hand, seat, 0)
-    text = json.dumps(view_of(hand, seat, 0))
+    assert view_of(Guarded(hand, seat), seat) == view_of(hand, seat)
+    text = json.dumps(view_of(hand, seat))
     for i, cards in enumerate(hand.holes):
         if i != seat:
             assert not any(card in text for card in cards)
     with pytest.raises(ValueError):
-        view_of(hand, (seat + 1) % 6, 0)
+        view_of(hand, (seat + 1) % 6)
 
 
 # --------------------------------------------------------------------- seats and memories
@@ -192,3 +192,127 @@ def test_an_answer_for_another_seat_or_turn_or_an_illegal_one_stops_the_run(chan
     agents = [Parrot(change), *[SeatAgent(STATION, n) for n in range(5)]]
     found = deal_session("T", [20000] * 6, 5, RULES, (60, 61), PolicyReferee(agents))
     assert (found.status, found.code, found.hands) == ("rejected", "deal_failed", ())
+
+
+# ------------------------------------------------ review 8127794620: turns and replies as D01 reads them
+
+
+def test_the_first_turn_is_the_number_of_antes_and_blinds_posted():
+    plain = Hand([20000] * 6, 5, 60, RULES)
+    assert plain.actor == 2 and view_of(plain, 2)["turn"] == 2
+    ante = Hand([20000] * 6, 5, 60, Rules(100, 200, 10, 500, 600))
+    assert ante.actor == 2 and view_of(ante, 2)["turn"] == 8
+
+
+@pytest.mark.parametrize("rules, first", [(RULES, 2), (Rules(100, 200, 10, 500, 600), 8)], ids=["no ante", "ante 10"])
+def test_every_turn_handed_over_is_the_length_of_the_history_and_every_answer_repeats_it(rules, first):
+    referee = table()
+    found = deal_rebuy_session("T", FUNDING, 5, rules, (60,), referee)
+    assert found.status == "complete"
+    turns = []
+    for asked, answer in referee.talk:
+        view, reply = json.loads(asked), json.loads(answer)
+        assert view["turn"] == len(view["history"]) == reply["turn"] and type(reply["turn"]) is int
+        turns.append(view["turn"])
+    assert turns[0] == first and turns == list(range(first, first + len(turns)))  # each decision adds one row
+
+
+class Rewriter:
+    """An honest control whose first answer is rewritten as text."""
+
+    def __init__(self, rewrite):
+        self.inner, self.rewrite, self.done = SeatAgent(STATION, 1), rewrite, False
+
+    def act(self, text):
+        answer = self.inner.act(text)
+        if self.done:
+            return answer
+        self.done = True
+        return self.rewrite(answer, json.loads(answer))
+
+
+def _with(reply, **changes):
+    return json.dumps({**reply, **changes}, separators=(",", ":"))
+
+
+BAD_TEXTS = pytest.mark.parametrize("rewrite", [
+    lambda text, reply: text.replace(f'"seat":{reply["seat"]}', f'"seat":{reply["seat"]}.0'),
+    lambda text, reply: text.replace(f'"turn":{reply["turn"]}', f'"turn":{reply["turn"]}.0'),
+    lambda text, reply: text.replace("{", f'{{"turn":{reply["turn"]},', 1),
+    lambda text, reply: text.replace("{", '{"turn":0,', 1),
+    lambda text, reply: text + " " * 513,
+    lambda text, reply: text + " " * (513 - len(text)),
+    lambda text, reply: text.replace('"seat":2', '"seat":true'),
+    lambda text, reply: _with(reply, turn=str(reply["turn"])),
+    lambda text, reply: _with(reply, action="raise_to", target=400.0),
+    lambda text, reply: _with(reply, action="raise_to", target=True),
+    lambda text, reply: _with(reply, action=None),
+    lambda text, reply: text.encode(),
+    lambda text, reply: None,
+    lambda text, reply: "",
+], ids=["seat 2.0", "turn 2.0", "turn twice", "turn twice, first another", "513 spaces more", "513 bytes", "seat true",
+        "turn as text", "target a float", "target True", "no action", "bytes", "nothing", "empty"])
+
+
+@BAD_TEXTS
+def test_an_answer_the_referee_of_d01_refuses_stops_the_run_here_too(rewrite):
+    agents = [SeatAgent(STATION, 0), SeatAgent(STATION, 1), Rewriter(rewrite), *[SeatAgent(STATION, n) for n in (3, 4, 5)]]
+    found = deal_session("T", [20000] * 6, 5, RULES, (60, 61), PolicyReferee(agents))
+    assert (found.status, found.code, found.hand_no, found.hands) == ("rejected", "deal_failed", 1, ())
+    assert agents[2].done and agents[3].raise_opportunities == 0  # stopped at the first answer: nobody after it was asked
+
+
+def test_an_answer_of_exactly_512_bytes_is_read_and_one_byte_more_is_not():
+    text = '{"seat":2,"turn":2,"action":"fold","target":null}'
+    assert read_reply(text + " " * (512 - len(text)), 2, 2) == ("fold", None)
+    with pytest.raises(ValueError):
+        read_reply(text + " " * (513 - len(text)), 2, 2)
+    wide = text.replace("}", "}" + "\u00a0" * 232)  # 232 two-byte spaces: 513 bytes in 281 characters
+    assert len(wide) < 512 < len(wide.encode())
+    with pytest.raises(ValueError):
+        read_reply(wide, 2, 2)
+    agents = [SeatAgent(STATION, n) for n in range(6)]
+    agents[2] = Rewriter(lambda t, reply: t + " " * (512 - len(t)))
+    assert deal_session("T", [20000] * 6, 5, RULES, (60,), PolicyReferee(agents)).status == "complete"
+
+
+@pytest.mark.parametrize("text, wanted", [
+    ('{"seat":2,"turn":2,"action":"call","target":null}', ("call", None)),
+    ('{"target":400,"action":"raise_to","turn":2,"seat":2}', ("raise_to", 400)),
+    ('{"seat":2,"turn":2,"action":"check","target":null}', ("check", None)),
+])
+def test_a_plain_answer_is_read(text, wanted):
+    assert read_reply(text, 2, 2) == wanted
+
+
+# ------------------------------------------- review 8127794620: one agent object is one seat
+
+
+def test_one_agent_object_at_six_seats_is_refused_before_it_is_shown_anything():
+    shared = SeatAgent(PRESSURE, 101)
+    with pytest.raises(ValueError, match="shared_agent"):
+        PolicyReferee([shared] * 6)
+    with pytest.raises(ValueError, match="shared_agent"):
+        PolicyReferee([shared, SeatAgent(STATION, 1), shared, *[SeatAgent(STATION, n) for n in (3, 4, 5)]])
+    assert (shared.memory(), shared.raise_opportunities, shared.raises) == ({}, 0, 0)
+    assert shared.act(json.dumps(view_of(Hand([20000] * 6, 5, 60, RULES), 2))) == \
+        SeatAgent(PRESSURE, 101).act(json.dumps(view_of(Hand([20000] * 6, 5, 60, RULES), 2)))  # its stream was not moved
+
+
+def test_a_seat_given_another_seat_s_agent_after_the_table_was_made_fails_the_hand_before_any_view():
+    referee = table()
+    referee.agents[1] = referee.agents[0]
+    found = deal_session("T", [20000] * 6, 5, RULES, (60, 61), referee)
+    assert (found.status, found.code, found.hand_no) == ("rejected", "deal_failed", 1)
+    assert referee.talk == [] and referee.calls == []
+    for agent in referee.agents:
+        assert (agent.memory(), agent.raise_opportunities, agent.raises) == ({}, 0, 0)
+
+
+def test_six_agents_of_one_snapshot_each_an_object_of_its_own_play_on():
+    referee = PolicyReferee([SeatAgent(PRESSURE, 101 + n) for n in range(6)])
+    found = deal_rebuy_session("T", FUNDING, 5, RULES, SEEDS[:6], referee)
+    assert found.status == "complete" and len({id(agent) for agent in referee.agents}) == 6
+    assert len({agent.snapshot.id for agent in referee.agents}) == 1
+    for seat, agent in enumerate(referee.agents):
+        assert seat not in agent.memory() and agent.memory()
