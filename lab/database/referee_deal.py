@@ -17,7 +17,9 @@ referee, not here.
 The opening and every seed are checked before the referee is called at all: the
 table's name must be one the session entries take (text, not empty, encodable), a
 seed is a whole number, not a bool and not negative, and none is made up for
-one left out. No seeds gives an empty list and no call. A hand that leaves a
+one left out. The seeds are taken once, before that check, and the list given is
+not read again: a list changed while a hand is played changes no later hand
+(review 8095545472). No seeds gives an empty list and no call. A hand that leaves a
 seat without chips is kept; if seeds are still to be used the answer is
 `segment_boundary` with the number of the first hand not opened - nothing is
 topped up or bought back, and whose chips come next is not judged. A call that
@@ -57,40 +59,58 @@ def _refused(code, hand_no=None):
     return Dealt(REJECTED, code, hand_no)
 
 
-def deal_session(table, stacks, button, rules, seeds, deal) -> Dealt:
-    """Deal one hand for each seed, each checked before the next; all of them or none, but for a boundary."""
-    if type(seeds) not in (list, tuple):
-        return _refused("bad_type")
-    seeds = tuple(seeds)
-    if not callable(deal):
-        return _refused("bad_type")
+def _plan_error(table, stacks, button, rules, seeds, deal):
+    """Why nothing may be dealt from this opening and these seeds: (code, hand number), or None."""
+    if type(seeds) not in (list, tuple) or not callable(deal):
+        return "bad_type", None
     if code := _name_error(table):  # the table's name as the session entries take it, or the run could not be used
-        return _refused(code)
+        return code, None
     try:
         _opening(table, 1, stacks, button, rules, 0)
         _writable(len(seeds), "hand_no")
     except _Stop as stop:
-        return _refused(stop.found.code)
+        return stop.found.code, None
     for number, seed in enumerate(seeds, 1):
         try:
             _whole(seed, "seed", 0)
             _writable(seed, "seed")
         except _Stop as stop:
-            return _refused(stop.found.code, number)
+            return stop.found.code, number
+    return None
 
+
+def _fixed(seeds):
+    """The seeds as they are now, held apart: what is checked is what is dealt, whatever becomes of the list given."""
+    return tuple(seeds) if type(seeds) in (list, tuple) else seeds
+
+
+def _one_hand(table, number, stacks, button, rules, seed, deal):
+    """One call of the referee, checked: (the hand, closing stacks, rake), or the fixed code of what went wrong."""
+    try:
+        report = copy.deepcopy(deal(number, list(stacks), button, rules=rules, deal_seed=seed))
+    except Exception:  # noqa: BLE001 - whatever the referee raised, its text is not passed on
+        return "deal_failed"
+    found = audit_record(table, number, list(stacks), button, rules, seed, report)
+    if not found.ok:
+        return found.code
+    hand = {"table": table, "hand_no": number, "stacks": list(stacks), "button": button,
+            "rules": rules, "seed": seed, "report": report}
+    return hand, [row["stack_after"] for row in found.record["seats"]], found.record["rake"]
+
+
+def deal_session(table, stacks, button, rules, seeds, deal) -> Dealt:
+    """Deal one hand for each seed, each checked before the next; all of them or none, but for a boundary."""
+    seeds = _fixed(seeds)
+    if found := _plan_error(table, stacks, button, rules, seeds, deal):
+        return _refused(*found)
     stacks, hands = list(stacks), []
     for number, seed in enumerate(seeds, 1):
         if 0 in stacks:
             return Dealt(BOUNDARY, BOUNDARY, number, tuple(hands))
-        try:
-            report = copy.deepcopy(deal(number, list(stacks), button, rules=rules, deal_seed=seed))
-        except Exception:  # noqa: BLE001 - whatever the referee raised, its text is not passed on
-            return _refused("deal_failed", number)
-        found = audit_record(table, number, list(stacks), button, rules, seed, report)
-        if not found.ok:
-            return _refused(found.code, number)
-        hands.append({"table": table, "hand_no": number, "stacks": list(stacks), "button": button,
-                      "rules": rules, "seed": seed, "report": report})
-        stacks = [row["stack_after"] for row in found.record["seats"]]
+        dealt = _one_hand(table, number, stacks, button, rules, seed, deal)
+        if type(dealt) is str:
+            return _refused(dealt, number)
+        hand, stacks, _ = dealt
+        hands.append(hand)
         button = (button + 1) % len(stacks)
     return Dealt(COMPLETE, COMPLETE, None, tuple(hands))
