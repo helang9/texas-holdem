@@ -32,7 +32,7 @@ def earlier(book, trial_id, cpu_ms, ended=None):
     book._db.execute("INSERT INTO trial VALUES (?, 'stopped', 'cpu_limit', 1800, 1000, 0, ?)", (trial_id, cpu_ms))
     book._db.execute("INSERT INTO run VALUES (?, 't', ?, ?, 0, '[]', '[]', ?, 'cleared', ?)",
                      ("old-" + trial_id, SHA, trial_id.split(":")[0], trial_id,
-                      json.dumps(ended or ["stopped", "cpu_limit", 0, cpu_ms])))
+                      json.dumps(ended or ["stopped", "cpu_limit", 0, cpu_ms, 0])))
 
 
 def plan(path, **more):
@@ -244,7 +244,7 @@ def test_the_registered_run_holds_the_task_version_run_kind_flag_dependencies_in
     run(plan(path, first=True), book, Sim(hand(0.5)))
     assert book._db.execute("SELECT * FROM run").fetchall() == [
         ("run-1", "CASH-02 T0", SHA, "cash", 1, json.dumps([OTHER]), json.dumps(["fixture-60-61"]), "cash:a", "cleared",
-         json.dumps(["stopped", "hand_limit", 1, 500]))]
+         json.dumps(["stopped", "hand_limit", 1, 500, 1]))]
     book.close()
 
 
@@ -394,7 +394,7 @@ CONTRADICTIONS = {
     "the trial is gone": lambda db: db.execute("DELETE FROM trial"),
     "the run is gone": lambda db: db.execute("DELETE FROM run"),
     "a trial of no run": lambda db: db.execute("INSERT INTO trial VALUES ('cash:x', 'stopped', 'cpu_limit', 2, 1, 0, 5)"),
-    "a refused run with a trial": lambda db: db.execute("UPDATE run SET ended = ?", (json.dumps(["refused", "cores", 0, 0]),)),
+    "a refused run with a trial": lambda db: db.execute("UPDATE run SET ended = ?", (json.dumps(["refused", "cores", 0, 0, 0]),)),
     "an end that is no end": lambda db: db.execute("UPDATE run SET ended = 'x'"),
     "two runs of one trial": lambda db: db.execute(
         "INSERT INTO run SELECT 'run-9', task, version, kind, first, depends_on, inputs, trial_id, state, ended FROM run"),
@@ -439,4 +439,93 @@ def test_a_new_run_that_asks_for_the_name_of_a_closed_trial_is_refused_before_it
     assert [row[0] for row in book._db.execute("SELECT * FROM run")] == ["run-1"]  # nothing pending is left behind
     assert run(plan(path, run_id="run-2"), book, sim, name="b").outcome == Outcome("stopped", "hand_limit", 1, 500)  # and run-2 is free
     assert run(plan(path, run_id="run-3", kind="speed"), book, Sim(hand(0.5)), name="a").outcome.status == "stopped"  # speed:a is another
+    book.close()
+
+
+# ------------------------------------------------------------------------ review 8132980594
+
+FIRST_FAULTS = {
+    "the mark is gone": lambda db: db.execute("DELETE FROM once"),
+    "the mark is of another run": lambda db: db.execute("UPDATE once SET run_id = 'run-7'"),
+    "the mark is of another trial": lambda db: db.execute("UPDATE once SET trial_id = 'cash:z'"),
+    "the mark is of another version": lambda db: db.execute("UPDATE once SET version = ?", (OTHER,)),
+    "the mark is of another task": lambda db: db.execute("UPDATE once SET task = 'x'"),
+    "the mark has another name": lambda db: db.execute("UPDATE once SET name = 'x'"),
+    "the run is no longer a first": lambda db: db.execute("UPDATE run SET first = 0"),
+    "the run's flag is 2": lambda db: db.execute("UPDATE run SET first = 2"),
+    "the run is of another kind": lambda db: db.execute("UPDATE run SET kind = 'speed'"),
+    "the trial's hands are 0": lambda db: db.execute("UPDATE trial SET hands = 0"),
+    "the run's hands done are 0": lambda db: db.execute("UPDATE run SET ended = replace(ended, ', 1, 500, 1]', ', 0, 500, 1]')"),
+    "the run's hands booked are 0": lambda db: db.execute("UPDATE run SET ended = replace(ended, ', 500, 1]', ', 500, 0]')"),
+    "more hands done than booked": lambda db: db.execute("UPDATE run SET ended = replace(ended, ', 1, 500, 1]', ', 2, 500, 1]')"),
+}
+
+
+ENDINGS = {"stopped": hand(0.5), "failed": [("ask",), ("spend", 0.5, 0.5), ("raise",)]}
+
+
+@JOURNALS
+@pytest.mark.parametrize("how, ending", [(how, ending) for how in FIRST_FAULTS for ending in ENDINGS
+                                         if "hands" not in how or ending == "stopped"])  # the hand counts are the stopped run's
+def test_a_first_trial_whose_run_trial_and_mark_do_not_agree_stops_everything(path, journal, how, ending):
+    script = ENDINGS[ending]
+    journal_of(path, journal)
+    book = TrialBook(path)
+    assert run(plan(path, first=True), book, Sim(script)).halted is False
+    assert len(book.started_once()) == 1
+    book.close()
+    db = sqlite3.connect(path, isolation_level=None)
+    assert FIRST_FAULTS[how](db).rowcount == 1, "the fault changed nothing"
+    db.close()
+    for more in ({"first": True}, {}, {"kind": "speed"}, {"kind": "mtt"}):  # another first, and an ordinary run of every kind
+        book = TrialBook(path)
+        kept, marks = book.trials(), book.started_once()
+        late = Sim(hand(0.5))
+        found = run(plan(path, run_id="run-2", **more), book, late, name="b")
+        assert found.outcome == Outcome("refused", "book_inconsistent") and found.halted and late.groups == []
+        assert book.trials() == kept and book.started_once() == marks
+        book.close()
+
+
+def test_a_second_first_run_or_a_mark_of_no_run_stops_everything(path):
+    for change in ("INSERT INTO once VALUES ('another', 'cash:q', 't', '" + SHA + "', 'run-q')",
+                   "INSERT INTO run SELECT 'run-9', task, version, kind, 1, depends_on, inputs, 'cash:q', state, ended FROM run"):
+        book = TrialBook(path)
+        book._db.execute("DELETE FROM run") if book._db.execute("SELECT count(*) FROM sqlite_master WHERE name = 'run'").fetchone()[0] \
+            else None
+        book._db.execute("DELETE FROM trial")
+        book._db.execute("DELETE FROM once")
+        assert run(plan(path, first=True), book, Sim(hand(0.5))).halted is False
+        book._db.execute(change)
+        if "run-9" in change:
+            book._db.execute("INSERT INTO trial VALUES ('cash:q', 'stopped', 'hand_limit', 2, 1, 1, 500)")
+        late = Sim(hand(0.5))
+        assert run(plan(path, run_id="run-2"), book, late, name="b").outcome == Outcome("refused", "book_inconsistent")
+        assert late.groups == []
+        book.close()
+
+
+def test_a_first_request_that_was_refused_with_no_trial_does_not_take_the_first_start(path):
+    book = TrialBook(path)
+    sim = Sim(hand(0.5))
+    refused = run_t0(plan(path, first=True), book, "a", SMALL, ROLES, lambda *args: 0, supervisor=supervisor(sim, version=SHA, run_id="run-1"),
+                     meter=sim.meter, clock=sim.clock, cores=lambda: 2)  # two cores: refused by the guard, after registration
+    assert refused.outcome.status == "refused" and refused.halted is False and sim.groups == []
+    assert book.trials() == [] and book.started_once() == []
+    assert run(plan(path, run_id="run-2"), book, Sim(hand(0.5)), name="b").outcome == Outcome("stopped", "hand_limit", 1, 500)  # ordinary
+    assert run(plan(path, run_id="run-3", first=True), book, Sim(hand(0.5)), name="c").outcome == Outcome("stopped", "hand_limit", 1, 500)
+    assert len(book.started_once()) == 1
+    assert run(plan(path, run_id="run-4"), book, Sim(hand(0.5)), name="d").halted is False  # and the book goes on
+    book.close()
+
+
+def test_hands_done_and_hands_booked_are_two_numbers_and_a_trial_stopped_before_its_first_hand_is_a_lawful_record(path):
+    book = TrialBook(path)
+    found = run(plan(path), book, Sim([("spend", 5.0, 5.0)]), budget=Budget(2, 3))  # the processor limit before the first hand
+    assert found.outcome == Outcome("stopped", "cpu_limit", 0, 2000) and found.halted is False
+    assert book.trials() == [("cash:a", "stopped", "cpu_limit", 2, 3, 3, 2000)]  # none done, three booked
+    assert json.loads(book._db.execute("SELECT ended FROM run").fetchone()[0]) == ["stopped", "cpu_limit", 0, 2000, 3]
+    book.close()
+    book = TrialBook(path)
+    assert run(plan(path, run_id="run-2"), book, Sim(hand(0.5)), name="b").outcome == Outcome("stopped", "hand_limit", 1, 500)
     book.close()
