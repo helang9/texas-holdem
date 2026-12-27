@@ -224,6 +224,7 @@ class SeatAgent:
             raise BadSnapshot("bad_snapshot")
         self.snapshot = frozen
         self._stream = Random(stream_seed)
+        self.seat = None  # the seat of the first view; an agent is one seat's for as long as it lives
         self._seen = ()  # the history of the hand in progress, as far as this agent has been shown it
         self._acts = {}  # seat -> [voluntary actions seen, raises seen], other seats only
         self.raise_opportunities = 0
@@ -249,6 +250,9 @@ class SeatAgent:
 
     def act(self, text: str) -> str:
         view = parse_view(text)
+        if self.seat not in (None, view["seat"]):  # what it remembers of the others would include its new self
+            raise BadView("seat_changed")
+        self.seat = view["seat"]
         self._remember(view)
         draw = self._stream.randrange(10000)  # one draw a decision, whatever is decided
         decide = _pressure if self.snapshot.kind == "pressure" else _station
