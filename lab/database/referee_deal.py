@@ -17,7 +17,9 @@ referee, not here.
 The opening and every seed are checked before the referee is called at all: the
 table's name must be one the session entries take (text, not empty, encodable), a
 seed is a whole number, not a bool and not negative, and none is made up for
-one left out. No seeds gives an empty list and no call. A hand that leaves a
+one left out. The seeds are taken once, before that check, and the list given is
+not read again: a list changed while a hand is played changes no later hand
+(review 8095545472). No seeds gives an empty list and no call. A hand that leaves a
 seat without chips is kept; if seeds are still to be used the answer is
 `segment_boundary` with the number of the first hand not opened - nothing is
 topped up or bought back, and whose chips come next is not judged. A call that
@@ -77,6 +79,11 @@ def _plan_error(table, stacks, button, rules, seeds, deal):
     return None
 
 
+def _fixed(seeds):
+    """The seeds as they are now, held apart: what is checked is what is dealt, whatever becomes of the list given."""
+    return tuple(seeds) if type(seeds) in (list, tuple) else seeds
+
+
 def _one_hand(table, number, stacks, button, rules, seed, deal):
     """One call of the referee, checked: (the hand, closing stacks, rake), or the fixed code of what went wrong."""
     try:
@@ -93,6 +100,7 @@ def _one_hand(table, number, stacks, button, rules, seed, deal):
 
 def deal_session(table, stacks, button, rules, seeds, deal) -> Dealt:
     """Deal one hand for each seed, each checked before the next; all of them or none, but for a boundary."""
+    seeds = _fixed(seeds)
     if found := _plan_error(table, stacks, button, rules, seeds, deal):
         return _refused(*found)
     stacks, hands = list(stacks), []

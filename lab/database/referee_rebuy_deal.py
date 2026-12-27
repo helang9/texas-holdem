@@ -34,7 +34,7 @@ seed, no amount and no record.
 
 from dataclasses import dataclass, field
 
-from .referee_deal import COMPLETE, REJECTED, _one_hand, _plan_error
+from .referee_deal import COMPLETE, REJECTED, _fixed, _one_hand, _plan_error
 
 _INT64 = 2**63 - 1
 
@@ -89,6 +89,7 @@ def deal_rebuy_session(table, funding, button, rules, seeds, deal) -> RebuyDealt
     buyin = [pair[1] for pair in funding]
     bank = [pair[0] - pair[1] for pair in funding]
     total = sum(pair[0] for pair in funding)
+    seeds = _fixed(seeds)  # taken once: the list given is not read again
     if found := _plan_error(table, buyin, button, rules, seeds, deal):
         return _refused(*found)
 

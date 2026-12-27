@@ -268,3 +268,74 @@ def test_printing_a_result_shows_no_seed_no_amount_and_no_record():
     assert found.rebuys and not any(word in text for word in ("SYNTHETIC", "209", "791", "582", "42", "history", "Rebuy("))
     short = run(*with_bank(TWO, 1, 399))[0]
     assert not any(word in repr(short) for word in ("399", "199", "200", "380"))
+
+
+# ------------------------------------------------ the seeds are taken once (review 8095545472)
+
+
+class Meddler(Referee):
+    """A referee whose wrapper shares the caller's list of seeds and changes it while the first hand is played."""
+
+    def __init__(self, script, seeds, change):
+        super().__init__(script)
+        self.seeds, self.change = seeds, change
+
+    def __call__(self, hand_no, stacks, button, *, rules, deal_seed):
+        report = super().__call__(hand_no, stacks, button, rules=rules, deal_seed=deal_seed)
+        if hand_no == 1:
+            self.change(self.seeds)
+        return report
+
+
+def _replace(seeds):
+    seeds[1] = 1
+
+
+def _append(seeds):
+    seeds.append(77)
+
+
+def _to_true(seeds):
+    seeds[1] = True
+
+
+CHANGES = pytest.mark.parametrize("change", [_replace, lambda seeds: seeds.pop(0), lambda seeds: seeds.pop(), _append,
+                                             _to_true, lambda seeds: seeds.clear()],
+                                  ids=["replace", "drop_first", "drop_last", "append", "true", "clear"])
+SHORT_FUNDING = ((1000, 500), (1000, 50))
+
+
+def _both(funding, button, seeds, script, change=None):
+    """The same plan through both entries; with `change`, from a list that is changed during the first hand."""
+    found = []
+    for entry, opening in ((deal_rebuy_session, funding), (deal_session, [pair[1] for pair in funding])):
+        given = list(seeds)
+        referee = Meddler(script, given, change) if change else Referee(script)
+        found.append((entry("T", opening, button, RULES, given, referee), referee.calls))
+    return found
+
+
+@CHANGES
+def test_a_list_of_seeds_changed_during_the_first_hand_changes_no_later_hand(change):
+    for (plain, plain_calls), (meddled, calls) in zip(_both(SHORT_FUNDING, 0, [9, 11], {}),
+                                                      _both(SHORT_FUNDING, 0, [9, 11], {}, change), strict=True):
+        assert plain.status == "complete" and [c[4] for c in calls] == [9, 11] and calls == plain_calls
+        assert meddled == plain and texts(meddled) == texts(plain)
+        assert [hand["report"]["stacks"] for hand in meddled.hands][-1] == (536, 0)
+    rebuy = _both(SHORT_FUNDING, 0, [9, 11], {}, change)[0][0]
+    assert (rebuy.rebuys, rebuy.bank_cents, rebuy.table_cents, rebuy.rake_cents) == ((), (500, 950), (536, 0), 14)
+
+
+@CHANGES
+def test_a_changed_list_does_not_hide_a_rebuy_that_cannot_be_paid_or_a_boundary(change):
+    funding, button, seeds, script = with_bank(TWO, 1, 399)
+    (rebuy, rebuy_calls), (plain, plain_calls) = _both(funding, button, list(seeds), script, change)
+    assert rebuy == refused("rebuy_unaffordable", 2, 1) and nothing(rebuy) and len(rebuy_calls) == 1
+    assert (plain.status, plain.code, plain.hand_no, len(plain.hands)) == ("segment_boundary", "segment_boundary", 2, 1)
+    assert [c[4] for c in plain_calls] == [42]
+
+
+@pytest.mark.parametrize("last", [True, -1, None], ids=["true", "negative", "none"])
+def test_a_list_whose_last_seed_is_wrong_from_the_start_is_still_refused_with_no_call(last):
+    for found, calls in _both(SHORT_FUNDING, 0, [9, last], {}, _replace):
+        assert (found.status, found.hand_no, found.hands, calls) == ("rejected", 2, (), [])
