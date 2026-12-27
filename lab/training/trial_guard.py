@@ -82,6 +82,7 @@ callback is not passed on: its text may quote hands.
 
 import math
 import os
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -228,6 +229,11 @@ class TrialBook:
             " trial_id TEXT PRIMARY KEY, state TEXT NOT NULL, code TEXT NOT NULL,"
             " budget_cpu_seconds INTEGER NOT NULL, budget_hands INTEGER NOT NULL,"
             " hands INTEGER NOT NULL, cpu_ms INTEGER NOT NULL) STRICT")
+        # What may be started once only, ever: its fixed name, and what it was started as.
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS once ("
+            " name TEXT PRIMARY KEY, trial_id TEXT NOT NULL, task TEXT NOT NULL, version TEXT NOT NULL,"
+            " run_id TEXT NOT NULL) STRICT")
 
     def close(self):
         self._db.close()
@@ -251,10 +257,21 @@ class TrialBook:
             hands += max(budget_hands, used_hands if _whole(used_hands) else 0) if whole else used_hands
         return cpu, hands
 
-    def open(self, trial_id, budget, allowance):
-        """Open the trial if its id is new and its budget fits what is left; the code of the refusal otherwise."""
+    def started_once(self):
+        return self._db.execute("SELECT * FROM once ORDER BY rowid").fetchall()
+
+    def open(self, trial_id, budget, allowance, once=None):
+        """Open the trial if its id is new and its budget fits what is left; the code of the refusal otherwise.
+
+        `once`: (name, task, version, run_id) of a start that may happen a single time. The name is
+        written with the trial, in the one transaction: if it is there already nothing is opened,
+        whatever the trial is called now and whatever it is started as.
+        """
         self._db.execute("BEGIN IMMEDIATE")
         try:
+            if once is not None and self._db.execute("SELECT 1 FROM once WHERE name = ?", (once[0],)).fetchone():
+                self._db.execute("ROLLBACK")
+                return "started_before"
             if self._db.execute("SELECT 1 FROM trial WHERE trial_id = ?", (trial_id,)).fetchone():
                 self._db.execute("ROLLBACK")
                 return "trial_exists"
@@ -273,6 +290,8 @@ class TrialBook:
                 return "allowance_exhausted"
             self._db.execute("INSERT INTO trial VALUES (?, ?, ?, ?, ?, 0, 0)",
                              (trial_id, _OPEN, _OPEN, budget.cpu_seconds, budget.hands))
+            if once is not None:
+                self._db.execute("INSERT INTO once VALUES (?, ?, ?, ?, ?)", (once[0], trial_id, *once[1:]))
             self._db.execute("COMMIT")
         except BaseException:
             if self._db.in_transaction:
@@ -374,8 +393,30 @@ class _Watch:
         return self.ok
 
 
+FIRST_TRIAL = "CASH-01 first small trial"  # the one name it is written under, whatever it is called or started as
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def run_first_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None, **more) -> Outcome:
+    """`run_trial`, for the first small trial: it is started once, and the book remembers across reopening.
+
+    Issue #1, comment 8131011964. Before the first callback, and in the transaction that opens the
+    trial, `FIRST_TRIAL` is written with the task, the full version and the run the supervisor was
+    made for. Once it is there this entry opens nothing - not under another trial id, not for another
+    run, not at another version, not after a crash - and what the first start used stays as booked.
+    A start that is refused before anything is opened (no supervisor, cores, quota, allowance) writes
+    nothing and may be tried again. Other trials go through `run_trial` as before.
+
+    The memory is the book's: this holds for one book file, which is why a trial has one.
+    """
+    labels = tuple(getattr(supervisor, name, None) for name in ("task", "version", "run_id"))
+    if not all(type(x) is str and 0 < len(x) <= 200 and x.isprintable() for x in labels) or not _SHA.fullmatch(labels[1]):
+        return Outcome(REFUSED, "unlabelled")
+    return run_trial(book, trial_id, budget, roles, allowance, step, supervisor=supervisor, once=(FIRST_TRIAL, *labels), **more)
+
+
 def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None, meter=process_meter, clock=time.monotonic,
-              chunk=1, cores=bound_cores) -> Outcome:
+              chunk=1, cores=bound_cores, once=None) -> Outcome:
     """Have `supervisor` call `step(request, train_seeds, train_opponents, permit)` until a limit, the end, or a failure.
 
     The step must call `permit()` before every hand and train that hand only
@@ -401,7 +442,7 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
     watch = _Watch(meter, clock)
     if not watch.ok:
         return Outcome(REFUSED, "quota_unknown")
-    if code := book.open(trial_id, budget, allowance):
+    if code := book.open(trial_id, budget, allowance, once):
         return Outcome(REFUSED, code)
 
     cpu_limit, hands = budget.cpu_seconds * 1_000_000, 0
