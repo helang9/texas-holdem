@@ -8,9 +8,14 @@ A `Plan` is fixed before the run: what it is for (`kind`), the task, the full
 commit it was reviewed at, the run, the one book it is booked in, and the
 names of what it depends on and is given. `run_t0` then
 
-  refuses, before anything is opened, when the plan is off or malformed, the
-    book is not the plan's book, the supervisor was made for another task,
-    version or run, the book has been halted, or the kind's share is used up;
+  refuses, before anything is opened, when the plan is off or malformed
+    (the first small trial is a cash run and no other kind), the book is not
+    the plan's book, the supervisor was made for another task, version or
+    run, a run of this run id was registered before - under any name, kind or
+    flag - an earlier run is not cleared, or the kind's share is used up;
+  registers the run in the book before it starts: task, version, run id,
+    kind, first, what it depends on and is given, its trial - state
+    "pending". A registration a second connection cannot find starts nothing;
   measures everything from there to the end as one trial of `run_trial` (or
     `run_first_trial`): this process's own time plus the larger of the
     children's count and what the supervisor's groups used - a parent's
@@ -18,12 +23,15 @@ names of what it depends on and is given. `run_t0` then
     700 ms, also when the run fails;
   books the run under its kind. The 24 core-hours are three shares that do
     not lend to each other: speed tests 2, cash 12, MTT 10;
-  halts the book - durably, for every kind - when the run ends in a way that
-    leaves anything not known: a use that is not known, an opening or a
-    closing that was not confirmed, a supervisor that failed, a group not
-    seen to stop. That includes a closing whose every step succeeded and
-    whose last answer was lost: the book may be sound, and it is still for a
-    person to say so. A halt is not lifted here and nothing is retried.
+  clears the run - state "cleared", with how it ended - only when the end,
+    the use and what is left are all known: the outcome is none that leaves
+    something not known, the book's row of the trial says what the outcome
+    says, no closing is unconfirmed, the shares can be read, and the
+    clearing itself is found by a second connection. Short of that the run
+    stays pending, and a pending run stops every kind, across reopening:
+    also when the entry was left by an exception, when the last answer of a
+    sound closing was lost, or when the last reading failed. Nothing is
+    retried and no record is removed; a person clears it.
 
 Every call returns a `Record`: the plan, how it ended, what it used and what
 is left of the kind's share - for a refusal too.
@@ -35,12 +43,13 @@ directory; a reading of this module's own time before the trial is opened
 (the checks above run before the meter starts).
 """
 
+import json
 import os
 import re
 import sqlite3
 from dataclasses import dataclass
 
-from .trial_guard import FAILED, REFUSED, Allowance, Outcome, run_first_trial, run_trial
+from .trial_guard import REFUSED, Allowance, Budget, Outcome, run_first_trial, run_trial
 
 SHARES = {"speed": 2 * 3600, "cash": 12 * 3600, "mtt": 10 * 3600}  # processor seconds of one core; 24 hours in all
 _HALTING = ("usage_unknown", "supervisor_failed", "group_not_stopped", "settle_unconfirmed", "open_unconfirmed",
@@ -77,28 +86,78 @@ def _plan_error(plan):
         return "bad_plan"
     if plan.enabled is not True:
         return "disabled"
-    texts = (plan.task, plan.run_id, plan.book_path, *plan.depends_on, *plan.inputs)
-    if plan.kind not in SHARES or type(plan.depends_on) is not tuple or type(plan.inputs) is not tuple:
+    if type(plan.kind) is not str or plan.kind not in SHARES or type(plan.depends_on) is not tuple or type(plan.inputs) is not tuple:
         return "bad_plan"
+    texts = (plan.task, plan.run_id, plan.book_path, *plan.depends_on, *plan.inputs)
     if any(type(x) is not str or not x or not x.isprintable() or len(x) > 300 for x in texts):
         return "bad_plan"
     if type(plan.version) is not str or not _SHA.fullmatch(plan.version) or any(not _SHA.fullmatch(x) for x in plan.depends_on):
         return "bad_plan"
-    return None if os.path.isabs(plan.book_path) and type(plan.first) is bool else "bad_plan"
+    if not os.path.isabs(plan.book_path) or type(plan.first) is not bool:
+        return "bad_plan"
+    return "first_not_cash" if plan.first and plan.kind != "cash" else None
 
 
-def _halts(db):
-    """The reasons the book was halted for, or None when that cannot be read."""
+_RUN = ("CREATE TABLE IF NOT EXISTS run (run_id TEXT PRIMARY KEY, task TEXT NOT NULL, version TEXT NOT NULL, kind TEXT NOT NULL,"
+        " first INTEGER NOT NULL, depends_on TEXT NOT NULL, inputs TEXT NOT NULL, trial_id TEXT NOT NULL, state TEXT NOT NULL,"
+        " ended TEXT NOT NULL) STRICT")
+_PENDING, _CLEARED = "pending", "cleared"
+
+
+def _runs(db):
+    """The registered runs, or None when they cannot be read."""
     try:
-        rows = db.execute("SELECT trial_id, reason FROM halt ORDER BY rowid").fetchall()
-        count = db.execute("SELECT count(*) FROM halt").fetchall()
+        rows = db.execute("SELECT * FROM run ORDER BY rowid").fetchall()
+        count = db.execute("SELECT count(*), count(DISTINCT run_id) FROM run").fetchall()
     except sqlite3.Error:
         return None
-    return rows if count == [(len(rows),)] and all(type(x) is str for row in rows for x in row) else None
+    if count != [(len(rows), len(rows))]:
+        return None
+    for row in rows:
+        if len(row) != 10 or type(row[4]) is not int or any(type(x) is not str for x in (*row[:4], *row[5:])):
+            return None
+        if row[8] not in (_PENDING, _CLEARED):
+            return None
+    return rows
+
+
+def _elsewhere(path):
+    """The runs as a connection of its own finds them in the file, or None."""
+    try:
+        other = sqlite3.connect(path, isolation_level=None)
+    except sqlite3.Error:
+        return None
+    try:
+        return _runs(other)
+    finally:
+        other.close()
+
+
+def _write(book, sql, args, wanted):
+    """One change of the run table, taken as made only when this connection and another both find `wanted`."""
+    db = book._db
+    try:
+        if db.in_transaction:
+            return False
+        db.execute("BEGIN IMMEDIATE")
+        done = db.in_transaction and db.execute(sql, args).rowcount == 1 and wanted in (_runs(db) or [])
+        if not done:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            return False
+        db.execute("COMMIT")
+    except sqlite3.Error:
+        try:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        return False
+    return not db.in_transaction and wanted in (_elsewhere(book._path) or [])
 
 
 def _used(book, kind):
-    """(milliseconds charged to this kind, to all kinds), or None when either is not known."""
+    """(milliseconds charged to this kind, to all kinds, hands of all), or None when any is not known."""
     read = book._history()
     if read is None:
         return None
@@ -107,6 +166,16 @@ def _used(book, kind):
         return None  # a trial of no kind: whose share it took is not known
     own, every = book.charged(mine), book.charged(read[0])
     return None if own is None or every is None else (own[0], every[0], every[1])
+
+
+def _settled(book, trial_id, outcome):
+    """Whether the book says of the trial what the outcome says, with nothing left to confirm."""
+    if outcome.code in _HALTING or book.unconfirmed() != []:
+        return False
+    rows = [row for row in (book._history() or [[]])[0] if row[0] == trial_id]
+    if outcome.status == REFUSED:
+        return rows == []  # refused before anything was opened: there is nothing of it in the book
+    return len(rows) == 1 and (rows[0][1], rows[0][2], rows[0][6]) == (outcome.status, outcome.code, outcome.cpu_ms)
 
 
 def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) -> Record:
@@ -124,35 +193,40 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) ->
         return refused("book_mismatch")
     if tuple(getattr(supervisor, key, None) for key in ("task", "version", "run_id")) != (plan.task, plan.version, plan.run_id):
         return refused("version_mismatch")
+    if type(budget) is not Budget or any(type(x) is not int or x < 1 for x in (budget.cpu_seconds, budget.hands)):
+        return refused("bad_budget")
     db = book._db
     try:
-        db.execute("CREATE TABLE IF NOT EXISTS halt (trial_id TEXT NOT NULL, reason TEXT NOT NULL) STRICT")
+        db.execute(_RUN)
     except sqlite3.Error:
         return refused("book_unverifiable", True)
-    halts = _halts(db)
-    if halts != []:
-        return refused("halted" if halts else "book_unverifiable", True)
+    runs = _runs(db)
+    if runs is None:
+        return refused("book_unverifiable", True)
+    if any(row[8] != _CLEARED for row in runs):
+        return refused("halted", True)
+    if any(row[0] == plan.run_id for row in runs):
+        return refused("run_started_before")  # whatever its name, kind or flag: a run is started once
     used = _used(book, plan.kind)
     if used is None:
         return refused("quota_unknown", True)
     own, every_ms, every_hands = used
     share = SHARES[plan.kind] * 1000
-    if own + getattr(budget, "cpu_seconds", share) * 1000 > share:
+    if own + budget.cpu_seconds * 1000 > share:
         return refused("share_exhausted", False, share - own)
+    row = (plan.run_id, plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on), json.dumps(plan.inputs),
+           trial_id, _PENDING, "")
+    if not _write(book, "INSERT INTO run VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row, row):
+        return refused("run_unregistered", True)  # nothing starts; if the row is there after all, it stops what follows
     # `run_trial` holds the sum of all trials against one allowance: given what the other kinds have
     # used plus this kind's share, that is this kind's trials against this kind's share - no more, and
     # nothing of another's.
     allowance = Allowance((every_ms - own) // 1000 + 1 + SHARES[plan.kind], every_hands + _HANDS)
     entry = run_first_trial if plan.first else run_trial
-    outcome = entry(book, trial_id, budget, roles, allowance, step, supervisor=supervisor, **more)
-    halted = outcome.code in _HALTING
-    if halted:
-        # Written whatever the book says of itself now: the answer is what was not confirmed.
-        try:
-            done = db.execute("INSERT INTO halt VALUES (?, ?)", (trial_id, outcome.code)).rowcount
-            if done != 1 or (trial_id, outcome.code) not in (_halts(db) or []):
-                raise sqlite3.Error
-        except sqlite3.Error:
-            return Record(plan, trial_id, Outcome(FAILED, "halt_unwritten", outcome.hands, outcome.cpu_ms), True, None)
+    outcome = entry(book, trial_id, budget, roles, allowance, step, supervisor=supervisor, **more)  # an exception leaves it pending
     after = _used(book, plan.kind)
-    return Record(plan, trial_id, outcome, halted, None if after is None or halted else share - after[0])
+    ended = json.dumps([outcome.status, outcome.code, outcome.hands, outcome.cpu_ms])
+    cleared = (after is not None and _settled(book, trial_id, outcome)
+               and _write(book, "UPDATE run SET state = ?, ended = ? WHERE run_id = ? AND state = ?",
+                          (_CLEARED, ended, plan.run_id, _PENDING), (*row[:8], _CLEARED, ended)))
+    return Record(plan, trial_id, outcome, not cleared, share - after[0] if cleared else None)
