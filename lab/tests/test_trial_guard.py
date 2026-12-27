@@ -693,10 +693,13 @@ def test_a_meter_lost_at_the_permit_and_back_on_the_way_out_trains_nothing_and_s
 
 @pytest.mark.parametrize("out, group_us, least", [
     ((2005.0, 1_000_000_003.0), 0, 2_000_000), ((1_000_000_006.0, 2002.0), 0, 2_000_000),
-    ((2005.0, 1_000_000_003.0), 500_000, 2_000_000), ((2005.0, 2.0), 10**15 + 1, 2_000_000), ((5.0, 1_000_000_003.0), 3_000_000, 1_800_000),
-    ((1_000_000_006.0, 1_000_000_003.0), 0, 1_800_000),
-], ids=["children past all bounds", "own past all bounds", "with a group inside the children", "group past all bounds",
-        "nothing sound but the group", "both past all bounds"])
+    ((2005.0, 1_000_000_003.0), 500_000, 2_000_500), ((2005.0, 2.0), 10**15 + 1, 2_000_000), ((5.0, 1_000_000_003.0), 3_000_000, 1_800_000),
+    ((1_000_000_006.0, 1_000_000_003.0), 0, 1_800_000), ((5.0, 1_000_000_003.0), 2_000_000_000, 2_000_000),
+    ((5.0, 2002.0), 10**15 + 1, 2_000_000), ((1_000_000_006.0, 2002.0), 2_500_000_000, 2_500_000),
+    ((2005.0, 1_000_000_003.0), 10**15 + 1, 2_000_000),
+], ids=["children past all bounds", "own past all bounds", "the group beside the own time", "group past all bounds",
+        "a small group alone", "both past all bounds", "the group alone", "the children alone", "own past, the larger of the two",
+        "nothing sound but the own time"])
 def test_a_sum_too_large_to_be_a_trial_s_keeps_the_count_that_is_sound(tmp_path, out, group_us, least):
     path = str(tmp_path / "trials.db")
     book = TrialBook(path)
@@ -715,6 +718,19 @@ def test_a_sum_too_large_to_be_a_trial_s_keeps_the_count_that_is_sound(tmp_path,
     assert book.charged() is None
     assert go(book, late, "B", allowance=Allowance(3600, 2000)) == Outcome("refused", "quota_unknown") and late.calls == []
     book.close()
+
+
+def test_a_group_that_is_in_the_children_s_count_too_is_charged_once_and_a_whole_measure_over_the_limit_is_an_overrun(book):
+    """The control of review 8130765399: own 2000 s, children 0.5 s, the same 0.5 s said by the supervisor."""
+    machine, state = Machine(stop_after=0, hard=False, answer=lambda value: Supervised("returned", value, True, 500_000)), {"out": False}
+
+    def step(request, seeds, opponents, permit):
+        state["out"] = True
+        return 0
+
+    found = run_trial(book, "A", FULL, ROLES, Allowance(3600, 2000), step, meter=lambda: (2005.0, 2.5) if state["out"] else machine.meter(),
+                      clock=machine.clock, cores=lambda: 1, supervisor=machine)
+    assert found == Outcome("failed", "cpu_overrun", 0, 2_000_500) and book.charged() == (2_000_500, 0)
 
 
 @pytest.mark.parametrize("out, least", [

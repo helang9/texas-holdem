@@ -348,17 +348,21 @@ class _Watch:
             else:
                 pair = kept
             self._pair = kept
-        # This process's own time, and what it started: the larger of the children's count and the groups'.
-        own, started = (self._pair[0] - self._own0) * 1_000_000, max((self._pair[1] - self._kids0) * 1_000_000, self.group)
-        if own + started <= _MOST:
-            cpu = round(own + started)
-            self.worst_cpu, self.cpu = max(self.worst_cpu, cpu - self.cpu), cpu
-        else:
-            # Too large to be a trial's: not known. What can be told for itself is still the least it used
-            # (review 8130576141: a children's count past all bounds took the own count's 2000 s with it).
+        # Three counts, each judged for itself: this process's own time, the children's count, and what the
+        # supervisors said their groups used. The last two overlap - a group that was waited for is in the
+        # children's count too - so of those that are sound only the larger is taken, and the own time is
+        # added to it. One too large to be a trial's makes the whole not known, and takes none of the
+        # others with it (reviews 8130576141, 8130765399).
+        own, kids = (self._pair[0] - self._own0) * 1_000_000, (self._pair[1] - self._kids0) * 1_000_000
+        sound = [part for part in (kids, self.group) if part <= _MOST]
+        least = (own if own <= _MOST else 0) + max(sound, default=0)
+        if own > _MOST or len(sound) < 2 or least > _MOST:
             self.known = False
-            sound = [round(part) for part in (own, started) if part <= _MOST]
-            self.cpu = max([self.cpu, sum(sound) if sum(sound) <= _MOST else max(sound)] if sound else [self.cpu])
+            least = min(least, _MOST)
+            self.cpu = max(self.cpu, round(least))
+        else:
+            cpu = round(least)
+            self.worst_cpu, self.cpu = max(self.worst_cpu, cpu - self.cpu), cpu
         if now is not None:
             wall = (now - self._wall0) * 1_000_000
             if not wall <= _MOST:
