@@ -24,6 +24,17 @@ def path(tmp_path):
     return str(tmp_path / "t0.db")
 
 
+def earlier(book, trial_id, cpu_ms, ended=None):
+    """A run of an earlier day, cleared, with its trial: written straight into the book."""
+    from training.t0_entry import _RUN
+
+    book._db.execute(_RUN)
+    book._db.execute("INSERT INTO trial VALUES (?, 'stopped', 'cpu_limit', 1800, 1000, 0, ?)", (trial_id, cpu_ms))
+    book._db.execute("INSERT INTO run VALUES (?, 't', ?, ?, 0, '[]', '[]', ?, 'cleared', ?)",
+                     ("old-" + trial_id, SHA, trial_id.split(":")[0], trial_id,
+                      json.dumps(ended or ["stopped", "cpu_limit", 0, cpu_ms])))
+
+
 def plan(path, **more):
     return Plan(**{"kind": "cash", "task": "CASH-02 T0", "version": SHA, "run_id": "run-1", "book_path": path,
                    "depends_on": (OTHER,), "inputs": ("fixture-60-61",), "enabled": True, **more})
@@ -101,9 +112,8 @@ def test_the_three_shares_are_two_twelve_and_ten_hours_and_none_lends_to_another
 
 def test_a_share_takes_exactly_what_fits_and_not_a_second_more(path):
     book = TrialBook(path)
-    db = book._db
-    db.execute("INSERT INTO trial VALUES ('speed:old', 'stopped', 'cpu_limit', 1800, 1000, 0, ?)", (7200 * 1000 - 2000,))
-    db.execute("INSERT INTO trial VALUES ('cash:old', 'stopped', 'cpu_limit', 1800, 1000, 0, 123456)")
+    earlier(book, "speed:old", 7200 * 1000 - 2000)
+    earlier(book, "cash:old", 123456)
     sim = Sim(hand(0.5))
     assert run(plan(path, kind="speed"), book, sim, name="a", budget=Budget(3, 1)).outcome == Outcome("refused", "share_exhausted")
     assert sim.groups == []
@@ -114,7 +124,7 @@ def test_a_share_takes_exactly_what_fits_and_not_a_second_more(path):
 
 def test_a_trial_of_no_kind_in_the_book_leaves_no_share_known(path):
     book = TrialBook(path)
-    book._db.execute("INSERT INTO trial VALUES ('T1', 'stopped', 'cpu_limit', 1800, 1000, 0, 5)")
+    earlier(book, "T1", 5)
     sim = Sim(hand(0.5))
     found = run(plan(path), book, sim)
     assert found.outcome == Outcome("refused", "quota_unknown") and found.halted and sim.groups == []
@@ -184,7 +194,7 @@ def journal_of(path, journal):
 def spent_cash(path):
     book = TrialBook(path)
     for n in range(24):
-        book._db.execute("INSERT INTO trial VALUES (?, 'stopped', 'cpu_limit', 1800, 1000, 0, 1800000)", (f"cash:old{n}",))
+        earlier(book, f"cash:old{n}", 1800000)
     book.close()
 
 
@@ -329,4 +339,104 @@ def test_a_budget_of_the_wrong_types_is_refused_and_nothing_is_raised(path, budg
     sim = Sim(hand(0.5))
     found = run(plan(path), book, sim, budget=budget)
     assert found.outcome == Outcome("refused", "bad_budget") and sim.groups == [] and book.trials() == []
+    book.close()
+
+
+# ------------------------------------------------------------------------ review 8132733824
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", ["the reading back fails", "the reading back is short"])
+@pytest.mark.parametrize("next_kind", ["cash", "speed", "mtt"])
+def test_an_end_that_is_not_read_back_is_not_cleared_in_the_file_either(path, journal, how, next_kind, monkeypatch):
+    import training.t0_entry as entry
+
+    journal_of(path, journal)
+    book = TrialBook(path)
+    real, calls = entry._elsewhere, []
+
+    def elsewhere(book):  # the registration is read back as it should be; what comes after is not
+        calls.append(1)
+        runs, history = real(book)
+        if len(calls) == 1:
+            return runs, history
+        return (None, None) if how == "the reading back fails" else (runs[:-1], history)
+
+    monkeypatch.setattr(entry, "_elsewhere", elsewhere)
+    found = run(plan(path), book, Sim(hand(0.5)))
+    assert found.outcome == Outcome("stopped", "hand_limit", 1, 500) and found.halted is True and found.kind_left_ms is None
+    monkeypatch.setattr(entry, "_elsewhere", real)
+    book.close()
+    book = TrialBook(path)
+    kept = book.trials()
+    assert kept == [("cash:a", "stopped", "hand_limit", 2, 1, 1, 500)]
+    assert [row[8] for row in book._db.execute("SELECT * FROM run")] == ["ended"]  # the file agrees with what was returned
+    late = Sim(hand(0.5))
+    again = run(plan(path, kind=next_kind, run_id="run-2"), book, late, name="b")
+    assert again.outcome == Outcome("refused", "halted") and late.groups == [] and book.trials() == kept
+    book.close()
+
+
+def test_when_all_is_read_back_the_next_run_goes_on_from_what_is_left(path):
+    book = TrialBook(path)
+    assert run(plan(path), book, Sim(hand(0.5))).kind_left_ms == 43_200_000 - 500
+    book.close()
+    book = TrialBook(path)
+    found = run(plan(path, run_id="run-2"), book, Sim(hand(0.5)), name="b")
+    assert found.outcome == Outcome("stopped", "hand_limit", 1, 500) and found.kind_left_ms == 43_200_000 - 1000
+    book.close()
+
+
+CONTRADICTIONS = {
+    "the trial says less than the run": lambda db: db.execute("UPDATE trial SET cpu_ms = 0"),
+    "the trial says more than the run": lambda db: db.execute("UPDATE trial SET cpu_ms = 900"),
+    "the trial ended otherwise": lambda db: db.execute("UPDATE trial SET state = 'completed', code = 'completed'"),
+    "the trial is gone": lambda db: db.execute("DELETE FROM trial"),
+    "the run is gone": lambda db: db.execute("DELETE FROM run"),
+    "a trial of no run": lambda db: db.execute("INSERT INTO trial VALUES ('cash:x', 'stopped', 'cpu_limit', 2, 1, 0, 5)"),
+    "a refused run with a trial": lambda db: db.execute("UPDATE run SET ended = ?", (json.dumps(["refused", "cores", 0, 0]),)),
+    "an end that is no end": lambda db: db.execute("UPDATE run SET ended = 'x'"),
+    "two runs of one trial": lambda db: db.execute(
+        "INSERT INTO run SELECT 'run-9', task, version, kind, first, depends_on, inputs, trial_id, state, ended FROM run"),
+    "a halt of the first version": lambda db: (db.execute("CREATE TABLE halt (trial_id TEXT NOT NULL, reason TEXT NOT NULL) STRICT"),
+                                               db.execute("INSERT INTO halt VALUES ('cash:a', 'settle_unconfirmed')")),
+}
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", list(CONTRADICTIONS))
+@pytest.mark.parametrize("next_kind", ["cash", "speed", "mtt"])
+def test_runs_and_trials_that_do_not_tell_one_story_stop_every_kind(path, journal, how, next_kind):
+    journal_of(path, journal)
+    book = TrialBook(path)
+    assert run(plan(path), book, Sim(hand(0.5))).halted is False  # A: one hand, 500 ms, cleared
+    book.close()
+    db = sqlite3.connect(path, isolation_level=None)
+    CONTRADICTIONS[how](db)
+    db.close()
+    book = TrialBook(path)
+    kept = book.trials()
+    late = Sim(hand(0.5))
+    found = run(plan(path, kind=next_kind, run_id="run-2"), book, late, name="b")
+    assert found.outcome.status == "refused" and found.outcome.code in ("book_inconsistent", "halted") and found.halted
+    assert late.groups == [] and book.trials() == kept and found.kind_left_ms is None  # not a balance of 43199500
+    book.close()
+
+
+def test_an_empty_halt_table_of_the_first_version_stops_nothing(path):
+    book = TrialBook(path)
+    book._db.execute("CREATE TABLE halt (trial_id TEXT NOT NULL, reason TEXT NOT NULL) STRICT")
+    assert run(plan(path), book, Sim(hand(0.5))).outcome == Outcome("stopped", "hand_limit", 1, 500)
+    book.close()
+
+
+def test_a_new_run_that_asks_for_the_name_of_a_closed_trial_is_refused_before_it_is_registered(path):
+    book = TrialBook(path)
+    run(plan(path), book, Sim(hand(0.5)))
+    sim = Sim(hand(0.5))
+    found = run(plan(path, run_id="run-2"), book, sim)  # the same name `a`
+    assert found.outcome == Outcome("refused", "trial_exists") and found.halted is False and sim.groups == []
+    assert [row[0] for row in book._db.execute("SELECT * FROM run")] == ["run-1"]  # nothing pending is left behind
+    assert run(plan(path, run_id="run-2"), book, sim, name="b").outcome == Outcome("stopped", "hand_limit", 1, 500)  # and run-2 is free
+    assert run(plan(path, run_id="run-3", kind="speed"), book, Sim(hand(0.5)), name="a").outcome.status == "stopped"  # speed:a is another
     book.close()
