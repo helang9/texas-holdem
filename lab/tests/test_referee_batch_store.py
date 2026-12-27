@@ -16,13 +16,16 @@ cl = pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py
 import database.referee_session as session
 from database import cash_rebuy, referee_batch
 from database.referee_batch import settle_run
+from database.referee_rebuy_deal import deal_rebuy_session
 from database.referee_rebuy_ledger import Settled, settle_rebuy_session
 
 from .test_referee_batch import RUNS
+from .test_referee_deal import Referee
 from .test_referee_ledger_store import books, plan_of
-from .test_referee_rebuy_ledger import FUNDING, NET, OTHER, RUN
+from .test_referee_rebuy_ledger import FUNDING, NET, OTHER, RUN, SCRIPT
 from .test_referee_rebuy_ledger_store import DRAWDOWN, MODE, boom, figures, fresh
 from .test_referee_rebuy_ledger_store import settled as settled  # noqa: PLC0414 - the module's settled books, by steps
+from .test_referee_record import RULES
 from .test_referee_submit_store import JOURNALS, opened, rows
 
 PLAN = plan_of(6)
@@ -87,8 +90,6 @@ def test_the_batch_is_checked_against_the_source_twice_however_many_steps_the_bo
 
         monkeypatch.setattr(module, attr, counted)
     monkeypatch.setattr(referee_batch, "check_session", session.check_session)
-    monkeypatch.setattr(referee_batch, "_chain", lambda: (cash_rebuy.check_rebuys, chain.resume_one))
-    monkeypatch.setattr(chain, "resume_one", chain.resume_one)
     assert batch(src, dst).booked == 26
     assert seen["session"] == 4  # two for the writing, one before the books, one after
     assert seen["rebuys"] >= 2  # ours twice; the chain's own entries call it besides
@@ -122,6 +123,31 @@ def test_a_run_not_to_be_settled_writes_and_books_nothing(files_of, journal, dea
     found = batch(src, dst, dealt, plan)
     assert (found.ok, found.code, found.path, found.scores) == (False, code, "batch", ())
     assert books(dst) == before and rows(src) == source
+
+
+@JOURNALS
+@pytest.mark.parametrize("dealt, plan, code", [
+    (deal_rebuy_session("U", FUNDING, 5, RULES, (60, 61), Referee(SCRIPT)), PLAN, "table_mismatch"),
+    (RUN, replace(PLAN, rules=(*PLAN.rules[:4], ("cap", 601))), "rules_mismatch"),
+    (RUN, None, "bad_plan"),
+    (replace(RUN, rebuys=(replace(RUN.rebuys[0], seat=False), *RUN.rebuys[1:])), PLAN, "bad_type"),
+    (replace(RUN, rake_cents=1200.0), PLAN, "bad_type"),
+], ids=["run at U", "cap 601", "no plan", "seat False", "rake a float"])
+def test_a_wrong_plan_or_a_malformed_run_writes_nothing_and_the_right_run_then_settles(files_of, journal, dealt, plan, code):
+    src, dst = files_of(journal)
+    before, source = books(dst), rows(src)
+    assert batch(src, dst, dealt, plan) == Settled(False, code, "batch") and books(dst) == before and rows(src) == source
+    assert batch(src, dst).ok
+
+
+@JOURNALS
+def test_funding_in_lists_settles_as_funding_in_tuples(files_of, journal, settled):
+    src, dst = files_of(journal)
+    store, ledger = opened(src), cl.CashLedger(dst)
+    found = settle_run(RUN, PLAN, [list(pair) for pair in FUNDING], store, ledger, cl)
+    store.close()
+    ledger.close()
+    assert found == settled[2]
 
 
 # -------------------------------------------------------------------------- interruptions

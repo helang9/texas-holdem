@@ -16,7 +16,8 @@ same result:
                4. `check_session` reads once more and must find every hand.
                A submission that is not accepted stops the call there.
 
-`settle_run`   `store_run`; then, once, the rebuy check of the cash-game chain
+`settle_run`   the plan held against the run before anything is written, as in
+               `settle_rebuy_session`; `store_run`; then, once, the rebuy check of the cash-game chain
                on the source, compared with the run; then `resume_one` call
                after call - each of them checks the books itself - until one
                sends nothing and gives the figures; then the source and its
@@ -31,7 +32,7 @@ record or error text is returned or printed.
 from dataclasses import astuple, dataclass
 
 from .referee_deal import COMPLETE
-from .referee_rebuy_ledger import Settled, _chain, _plan_error, _run_error
+from .referee_rebuy_ledger import Settled, _as_tuples, _chain, _plan_error, _run_error
 from .referee_session import (
     MATCHED,
     MISSING,
@@ -75,7 +76,7 @@ def store_run(dealt, funding, store, session_id) -> Stored:
 
 def _source_error(dealt, plan, funding, store, check_rebuys):
     """Why the source is not this run with these rebuys: (code, path, hand number), or None. Read only."""
-    read = check_session(store, getattr(plan, "session_id", None), list(dealt.hands))
+    read = check_session(store, plan.session_id, list(dealt.hands))
     if read.status != MATCHED:
         return read.code, "source", read.hand_no
     seen = check_rebuys(store, plan, funding)
@@ -92,12 +93,13 @@ def settle_run(dealt, plan, funding, store, ledger, api) -> Settled:
     chain = _chain()
     if chain is None:
         return Settled(False, "checks_unavailable")
-    check_rebuys, resume_one = chain
+    check_rebuys, resume_one = chain[:2]
+    funding = _as_tuples(funding)
     if found := _run_error(dealt, funding):
         return Settled(False, found[0], "batch", found[1])
-    if code := _plan_error(dealt, plan):
+    if code := _plan_error(dealt, plan, funding, chain):  # before the first write, as in the step entry
         return Settled(False, code, "batch")
-    kept = store_run(dealt, funding, store, getattr(plan, "session_id", None))
+    kept = store_run(dealt, funding, store, plan.session_id)
     if kept.status != MATCHED:
         return Settled(False, kept.code, "source", kept.hand_no, kept.written)
     if found := _source_error(dealt, plan, funding, store, check_rebuys):
