@@ -15,7 +15,8 @@ opponents of an evaluation run are instances of their own, with streams and
 memories no other partition has, and memories reset for every run.
 
 Manifest. What is to be scored is fixed before it is played:
-    root, bb, buy_in, planned_hands (a run), snapshots {arm: id},
+    root, bb, buy_in, principal (a run's whole stake, at least a buy-in),
+    planned_hands (a run), snapshots {arm: id},
     groups {lineup: [group, ...]} - all five lineups, each with a group
 Every lineup, group, starting seat 0..5 and arm of it must be there once and
 nothing else; a group left out of all three arms alike is still missing.
@@ -32,17 +33,23 @@ A run record:
     partition "evaluation", lineup, group, start_seat, arm ("initial" |
     "incumbent" | "candidate"), snapshot, opponents (the lineup's five ids),
     deal_source, tested_stream, opponent_streams, memory_reset True, status,
-    principal, hand_nets, raises, raise_opportunities
-`hand_nets` is the checked net change of each hand played, after rake and
-fees, in order; a pot given back whole is a hand of 0. status:
+    principal (the manifest's), hands, raises, raise_opportunities
+`hands` is the checked record of each hand played, in order: [rebuy, net] -
+what was brought to the table before the hand and the net change of the hand
+after rake and fees; a pot given back whole is a hand of 0. The money is
+followed hand by hand, on the table and off it (ledger rules 7927358466): a
+seat with nothing on the table brings exactly one buy-in, and must have it;
+a seat with anything on the table - 37 chips - plays on and brings nothing;
+no hand loses more than is on the table. status:
     complete   every planned hand was played - also when the last one left
                nothing
-    busted     another hand was due and a full buy-in could not be paid:
-               fewer hands than planned and less than `buy_in` left. The net
-               is frozen there and the PLANNED hands stay the denominator.
+    busted     another hand was due, the table was empty and what was left
+               off it was less than a buy-in. The net is frozen there and
+               the PLANNED hands stay the denominator.
     refused, truncated   no score at all, only the reason
-A record that contradicts itself - busted with every planned hand played, or
-with a buy-in still in hand - gives no score either.
+A record that contradicts itself - busted with every planned hand played,
+with chips still on the table or with a buy-in still off it, or a hand
+played on money that was not there - gives no score either.
 
 For each arm, each figure is the plain mean of the five lineups' figures:
     bb100_planned  net / bb / planned hands x 100
@@ -76,8 +83,8 @@ PURPOSES = ("training", "screening", "evaluation", "sealed")
 ARMS = ("initial", "incumbent", "candidate")
 SEATS = 6
 RUN_KEYS = ("partition", "lineup", "group", "start_seat", "arm", "snapshot", "opponents", "deal_source", "tested_stream",
-            "opponent_streams", "memory_reset", "status", "principal", "hand_nets", "raises", "raise_opportunities")
-MANIFEST_KEYS = ("root", "bb", "buy_in", "planned_hands", "snapshots", "groups")
+            "opponent_streams", "memory_reset", "status", "principal", "hands", "raises", "raise_opportunities")
+MANIFEST_KEYS = ("root", "bb", "buy_in", "principal", "planned_hands", "snapshots", "groups")
 _LIMIT = 10**15
 _HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -121,13 +128,20 @@ def _manifest_error(manifest):
     if type(manifest) is not dict or set(manifest) != set(MANIFEST_KEYS):
         return "manifest_incomplete"
     snapshots, groups = manifest["snapshots"], manifest["groups"]
-    if (type(manifest["root"]) is not int or not all(_whole(manifest[k], 1) for k in ("bb", "buy_in", "planned_hands"))
+    if (type(manifest["root"]) is not int or not all(_whole(manifest[k], 1) for k in ("bb", "buy_in", "principal", "planned_hands"))
+            or manifest["principal"] < manifest["buy_in"]  # a stake that cannot pay the first buy-in starts nothing
             or type(snapshots) is not dict or set(snapshots) != set(ARMS)
             or any(type(v) is not str or not _HEX.fullmatch(v) for v in snapshots.values())
-            or type(groups) is not dict or set(groups) != set(LINEUPS)
-            or any(type(v) is not list or not v or len(set(v)) != len(v) or not all(_whole(n) for n in v) for v in groups.values())):
+            or type(groups) is not dict or set(groups) != set(LINEUPS)):
         return "manifest_incomplete"
+    for numbers in groups.values():  # the types first: a list in a list is not a group
+        if type(numbers) is not list or not numbers or not all(_whole(n) for n in numbers) or len(set(numbers)) != len(numbers):
+            return "manifest_incomplete"
     return None
+
+
+def nets_of(run):
+    return [hand[1] for hand in run["hands"]]
 
 
 def _run_error(run, manifest):
@@ -135,31 +149,36 @@ def _run_error(run, manifest):
         return "record_incomplete"
     if run["partition"] != "evaluation":
         return "not_evaluation"
-    lineup, nets = (run["lineup"] if type(run["lineup"]) is str else None), run["hand_nets"]
+    lineup, hands = (run["lineup"] if type(run["lineup"]) is str else None), run["hands"]
     if (lineup not in LINEUPS or not _whole(run["group"]) or not _whole(run["start_seat"], 0, SEATS - 1)
             or type(run["arm"]) is not str or run["arm"] not in ARMS or run["memory_reset"] is not True
             or not _whole(run["raises"]) or not _whole(run["raise_opportunities"]) or run["raises"] > run["raise_opportunities"]
-            or not _whole(run["principal"], 1) or type(nets) is not list or not all(_whole(x, -_LIMIT) for x in nets)
+            or not _whole(run["principal"], 1) or type(hands) is not list
+            or any(type(hand) is not list or len(hand) != 2 or not _whole(hand[0]) or not _whole(hand[1], -_LIMIT) for hand in hands)
             or type(run["status"]) is not str or run["status"] not in ("complete", "busted", "refused", "truncated")):
         return "record_incomplete"
     if run["group"] not in manifest["groups"][lineup]:
         return "not_in_manifest"
     if run["snapshot"] != manifest["snapshots"][run["arm"]] or run["opponents"] != [frozen.id for frozen in LINEUPS[lineup]]:
         return "not_frozen"
+    if run["principal"] != manifest["principal"]:
+        return "principal_not_fixed"  # the stake is fixed beforehand: another one makes another drawdown of the same hands
     wanted = sources(manifest["root"], "evaluation", lineup, run["group"], run["start_seat"])
     if any(run[key] != value or type(run[key]) is not type(value) for key, value in wanted.items()):
         return "source_not_evaluation"
     if run["status"] in ("refused", "truncated"):
         return "run_" + run["status"]
-    planned, played, left = manifest["planned_hands"], len(nets), run["principal"]
-    for net in nets:  # settled hand by hand: what is not there cannot be lost
-        left += net
-        if left < 0:
-            return "record_incomplete"
+    planned, buy_in = manifest["planned_hands"], manifest["buy_in"]
+    table, off = 0, run["principal"]
+    for rebuy, net in hands:  # hand by hand, on the table and off it
+        if rebuy != (0 if table else buy_in) or rebuy > off or net < -(table + rebuy):
+            return "record_contradictory"  # played on money that was not there, or topped up when it may not be
+        table, off = table + rebuy + net, off - rebuy
     if run["status"] == "complete":
-        return None if played == planned else "record_incomplete"
-    # busted: another hand was due, and a full buy-in could not be paid. A last hand that leaves nothing is a complete run.
-    return None if 0 < played < planned and left < manifest["buy_in"] else "record_contradictory"
+        return None if len(hands) == planned else "record_incomplete"
+    # busted: another hand was due, nothing was on the table and no buy-in was off it. A last hand that leaves
+    # nothing is a complete run; 37 chips on the table play on.
+    return None if len(hands) < planned and table == 0 and off < buy_in else "record_contradictory"
 
 
 def _ratio(top, bottom):
@@ -198,9 +217,9 @@ def _figures(by_lineup, manifest):
     names = ("bb100_planned", "bb100_played", "win_planned", "win_played", "completion", "bust", "raise_rate_lineups")
     per, falls, counts = {name: [] for name in names}, [], {}
     for lineup, runs in by_lineup.items():
-        net = sum(sum(run["hand_nets"]) for run in runs)
-        planned, played = planned_each * len(runs), sum(len(run["hand_nets"]) for run in runs)
-        won = sum(x > 0 for run in runs for x in run["hand_nets"])
+        net = sum(sum(nets_of(run)) for run in runs)
+        planned, played = planned_each * len(runs), sum(len(run["hands"]) for run in runs)
+        won = sum(x > 0 for run in runs for x in nets_of(run))
         raises, could = sum(run["raises"] for run in runs), sum(run["raise_opportunities"] for run in runs)
         per["bb100_planned"].append(_ratio(net * 100, bb * planned))
         per["bb100_played"].append(_ratio(net * 100, bb * played))
@@ -209,7 +228,7 @@ def _figures(by_lineup, manifest):
         per["completion"].append(_ratio(sum(run["status"] == "complete" for run in runs), len(runs)))
         per["bust"].append(_ratio(sum(run["status"] == "busted" for run in runs), len(runs)))
         per["raise_rate_lineups"].append(_ratio(raises, could))
-        falls += [(drawdown(run["principal"], run["hand_nets"]), Fraction(1, len(LINEUPS) * len(runs))) for run in runs]
+        falls += [(drawdown(run["principal"], nets_of(run)), Fraction(1, len(LINEUPS) * len(runs))) for run in runs]
         counts[lineup] = (raises, could)
     raises, could = sum(pair[0] for pair in counts.values()), sum(pair[1] for pair in counts.values())
     return {**{name: _mean(values) for name, values in per.items()}, "drawdown_p95": _p95(falls), "raises": raises,
@@ -242,7 +261,7 @@ def report(manifest: dict, runs) -> dict:
               for seat in range(SEATS)}
     if set(table) != wanted:
         return none("manifest_not_met")  # by the list fixed beforehand, not by what one arm happens to hold
-    told = ("status", "principal", "hand_nets", "raises", "raise_opportunities")
+    told = ("status", "principal", "hands", "raises", "raise_opportunities")
     for one in ARMS:
         for two in ARMS:
             same = one < two and manifest["snapshots"][one] == manifest["snapshots"][two]

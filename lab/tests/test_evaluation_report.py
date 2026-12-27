@@ -25,22 +25,39 @@ IDS = {"initial": PRESSURE.changed("open_bps", 5600).id, "incumbent": PRESSURE.i
 PLAN = 100
 
 
+STAKE, BUY_IN = 500000, 20000
+
+
 def manifest(groups=1, planned=PLAN, ids=IDS, **more):
-    return {"root": ROOT, "bb": 200, "buy_in": 20000, "planned_hands": planned, "snapshots": dict(ids),
+    return {"root": ROOT, "bb": 200, "buy_in": BUY_IN, "principal": STAKE, "planned_hands": planned, "snapshots": dict(ids),
             "groups": {lineup: list(range(groups)) for lineup in LINEUPS}, **more}
 
 
-def run(arm, lineup, group, seat, nets=None, planned=PLAN, ids=IDS, **more):
+def H(nets, buy_in=BUY_IN):
+    """The hands of these nets as a seat lawfully plays them: a buy-in whenever the table is empty, nothing otherwise."""
+    table, hands = 0, []
+    for net in nets:
+        rebuy = 0 if table else buy_in
+        hands.append([rebuy, net])
+        table += rebuy + net
+    return hands
+
+
+def run(arm, lineup, group, seat, nets=None, planned=PLAN, ids=IDS, principal=STAKE, buy_in=BUY_IN, **more):
     return {"partition": "evaluation", "lineup": lineup, "group": group, "start_seat": seat, "arm": arm, "snapshot": ids[arm],
             "opponents": [frozen.id for frozen in LINEUPS[lineup]], **sources(ROOT, "evaluation", lineup, group, seat),
-            "memory_reset": True, "status": "complete", "principal": 500000,
-            "hand_nets": list(nets) if nets is not None else [0] * planned, "raises": 0, "raise_opportunities": 0, **more}
+            "memory_reset": True, "status": "complete", "principal": principal,
+            "hands": H(nets if nets is not None else [0] * planned, buy_in), "raises": 0, "raise_opportunities": 0, **more}
 
 
 def runs(nets, groups=1, planned=PLAN, ids=IDS, **more):
     """`nets[arm](lineup, group, seat)` gives the hand nets of a run, or None for a level one."""
     return [run(arm, lineup, group, seat, nets[arm](lineup, group, seat), planned, ids, **more)
             for arm in ARMS for lineup in LINEUPS for group in range(groups) for seat in range(6)]
+
+
+ONE_BUY_IN = {"principal": 500000, "buy_in": 500000}  # the whole stake on the table, so that one hand can lose much of it
+SMALL_STAKE = {"principal": 20000, "buy_in": 20000}
 
 
 def first_hand(**totals):
@@ -121,9 +138,8 @@ def test_the_same_snapshot_in_two_arms_differs_in_nothing():
     assert found["arms"]["candidate"] == found["arms"]["incumbent"]
 
 
-@pytest.mark.parametrize("change", [lambda row: row["hand_nets"].__setitem__(-1, 1000), lambda row: row.update(raises=1),
-                                    lambda row: row.update(principal=500001),
-                                    lambda row: row.update(status="busted", hand_nets=[-490000])])
+@pytest.mark.parametrize("change", [lambda row: row["hands"][-1].__setitem__(1, 1000), lambda row: row.update(raises=1),
+                                    lambda row: row.update(hands=H([0] * 98 + [5, -5]))])
 def test_the_same_snapshot_on_the_same_stream_with_another_record_gives_no_score(change):
     same = {**IDS, "candidate": IDS["incumbent"]}
     rows = runs(first_hand(initial=0, incumbent=0, candidate=0), ids=same, raise_opportunities=3)
@@ -147,43 +163,89 @@ def test_a_hand_that_is_level_or_given_back_is_not_won():
 
 
 def test_a_run_that_ran_out_early_keeps_its_frozen_net_and_the_planned_hands_as_the_denominator():
-    rows = runs(LEVEL, planned=10)
+    rows = runs(LEVEL, planned=10, **SMALL_STAKE)
     for row in rows:
         if row["arm"] == "candidate" and row["start_seat"] == 0:
-            row.update(status="busted", principal=20000, hand_nets=[300, 200, -20400])  # two won, then nothing for a buy-in
-    found = report(manifest(planned=10), rows)["arms"]["candidate"]
+            row.update(status="busted", hands=H([300, 200, -20500]))  # two won, then nothing on the table and nothing off it
+    found = report(manifest(planned=10, **SMALL_STAKE), rows)["arms"]["candidate"]
     assert found["win_planned"] == F(2, 60) and found["win_played"] == F(2, 53)  # 60 planned in a lineup, 53 played
-    assert found["bb100_planned"] == F(-19900 * 100, 200 * 60) and found["bb100_played"] == F(-19900 * 100, 200 * 53)
+    assert found["bb100_planned"] == F(-20000 * 100, 200 * 60) and found["bb100_played"] == F(-20000 * 100, 200 * 53)
     assert found["completion"] == F(5, 6) and found["bust"] == F(1, 6)
 
 
-def test_a_last_hand_that_leaves_nothing_is_still_a_complete_run():
-    rows = runs(LEVEL, planned=3)
+def test_ten_planned_five_played_two_won_are_twenty_and_forty_per_cent():
+    rows = runs(LEVEL, planned=10, **SMALL_STAKE)
     for row in rows:
-        row.update(principal=20000, hand_nets=[0, 0, -20000])
-    found = report(manifest(planned=3), rows)
+        row.update(status="busted", hands=H([100, 0, 50, 0, -20150]))
+    found = report(manifest(planned=10, **SMALL_STAKE), rows)["arms"]["candidate"]
+    assert found["win_planned"] == F(20, 100) and found["win_played"] == F(40, 100) and found["bust"] == 1
+
+
+def test_a_last_hand_that_leaves_nothing_is_still_a_complete_run():
+    rows = runs(LEVEL, planned=3, **SMALL_STAKE)
+    for row in rows:
+        row.update(hands=H([0, 0, -20000]))
+    found = report(manifest(planned=3, **SMALL_STAKE), rows)
     assert found["scored"] and found["arms"]["candidate"]["completion"] == 1 and found["arms"]["candidate"]["bust"] == 0
 
 
-@pytest.mark.parametrize("change, reason", [
-    (lambda row: row.update(status="busted"), "record_contradictory"),  # every planned hand played, and called busted
-    (lambda row: row.update(status="busted", hand_nets=[-100]), "record_contradictory"),  # a buy-in still in hand
-    (lambda row: row.update(status="busted", hand_nets=[]), "record_contradictory"),
-    (lambda row: row.update(principal=100, hand_nets=[-101] + [0] * 99), "record_incomplete"),  # lost what it did not have
-    (lambda row: row.update(hand_nets=[0] * 99), "record_incomplete"), (lambda row: row.update(hand_nets=[0] * 101), "record_incomplete"),
-])
-def test_a_record_that_contradicts_itself_gives_no_score(change, reason):
-    rows = runs(LEVEL)
-    for seat_zero in [row for row in rows if row["start_seat"] == 0]:  # one seat in every group
-        change(seat_zero)
-    found = report(manifest(), rows)
-    assert found["scored"] is False and found["reason"] == reason
+def test_thirty_seven_chips_on_the_table_play_on_and_a_seat_off_which_a_buy_in_is_left_buys_in_again():
+    rows = runs(LEVEL, planned=3, principal=40000)
+    for row in rows:
+        row.update(hands=[[20000, -19963], [0, -37], [20000, 5]])  # 37 left: plays on; then empty with 20000 off: buys in
+    found = report(manifest(planned=3, principal=40000), rows)
+    assert found["scored"] and found["arms"]["candidate"]["bust"] == 0 and found["arms"]["candidate"]["win_planned"] == F(1, 3)
+
+
+STOPS = {  # one buy-in is 20000; two hands are planned
+    "busted with chips on the table": (20000, "busted", [[20000, -19963]], "record_contradictory"),
+    "complete on money that was not there": (20000, "complete", [[20000, -20000], [20000, 20200]], "record_contradictory"),
+    "complete on nothing brought": (20000, "complete", [[20000, -20000], [0, 0]], "record_contradictory"),
+    "busted with exactly a buy-in off the table": (40000, "busted", [[20000, -20000]], "record_contradictory"),
+    "busted with every planned hand played": (20000, "busted", [[20000, 0], [0, -20000]], "record_contradictory"),
+    "busted before a hand": (20000, "busted", [], "record_contradictory"),
+    "topped up with chips on the table": (40000, "complete", [[20000, -100], [20000, 0]], "record_contradictory"),
+    "a short buy-in": (40000, "complete", [[10000, 0], [0, 0]], "record_contradictory"),
+    "more lost than was on the table": (40000, "complete", [[20000, -20001], [20000, 0]], "record_contradictory"),
+    "one hand short and called complete": (20000, "complete", [[20000, 0]], "record_incomplete"),
+    "one hand too many": (20000, "complete", [[20000, 0], [0, 0], [0, 0]], "record_incomplete"),
+    "a lawful early stop": (20000, "busted", [[20000, -20000]], None),
+    "a lawful early stop with something off the table": (30000, "busted", [[20000, -20000]], None),
+    "a lawful second buy-in": (40000, "complete", [[20000, -20000], [20000, 0]], None),
+    "a last hand that leaves nothing": (20000, "complete", [[20000, 0], [0, -20000]], None),
+}
+
+
+@pytest.mark.parametrize("how", list(STOPS))
+def test_where_a_run_stopped_is_checked_on_the_table_and_off_it_hand_by_hand(how):
+    stake, status, hands, reason = STOPS[how]
+    rows = runs(LEVEL, planned=2, principal=stake)
+    for row in rows:
+        if row["arm"] == "candidate":
+            row.update(status=status, hands=copy.deepcopy(hands))
+    found = report(manifest(planned=2, principal=stake), rows)
+    assert found["scored"] is (reason is None) and found["reason"] == reason
+
+
+def test_a_stake_that_is_not_the_one_fixed_beforehand_gives_no_score():
+    """Review 8132980594: the same hands on twice the stake read as half the fall."""
+    wanted = manifest(planned=2, principal=20000)
+    rows = runs({arm: (lambda lineup, group, seat: [-10000, 0]) for arm in ARMS}, planned=2, principal=20000)
+    found = report(wanted, rows)
+    assert [found["arms"][arm]["drawdown_p95"] for arm in ARMS] == [F(1, 2)] * 3
+    one = copy.deepcopy(rows)
+    one[-1]["principal"] = 40000  # one row
+    arm = [dict(row, principal=40000) if row["arm"] == "candidate" else row for row in copy.deepcopy(rows)]  # the whole arm
+    for spoiled in (one, arm):
+        assert report(wanted, spoiled) == {"scored": False, "reason": "principal_not_fixed", "calibrated": False,
+                                           "verdict": "insufficient_evidence"}
+    assert report(manifest(planned=2, principal=10000), rows)["reason"] == "manifest_incomplete"  # less than a buy-in to start on
 
 
 @pytest.mark.parametrize("status", ["refused", "truncated"])
 def test_one_refused_or_cut_short_run_and_there_is_no_score(status):
     rows = runs(first_hand(initial=0, incumbent=0, candidate=10**6))
-    rows[-1].update(status=status, hand_nets=[0, 0, 0])
+    rows[-1].update(status=status, hands=H([0, 0, 0]))
     found = report(manifest(), rows)
     assert found == {"scored": False, "reason": "run_" + status, "calibrated": False, "verdict": "insufficient_evidence"}
 
@@ -213,7 +275,7 @@ def test_the_fall_is_measured_from_the_highest_total_reached_principal_included(
 def test_falls_of_forty_forty_four_and_forty_eight_per_cent_of_a_peak_of_500000_are_eight_and_four_points():
     falls = {"initial": 200000, "incumbent": 220000, "candidate": 240000}
     arms = {arm: (lambda lineup, group, seat, fall=fall: [-fall] + [0] * 99) for arm, fall in falls.items()}
-    found = report(manifest(), runs(arms))
+    found = report(manifest(**ONE_BUY_IN), runs(arms, **ONE_BUY_IN))
     assert [found["arms"][arm]["drawdown_p95"] for arm in ARMS] == [F(40, 100), F(44, 100), F(48, 100)]  # shares, not 1000 bb
     assert found["versus"]["initial"]["drawdown_p95"] == F(8, 100) and found["versus"]["incumbent"]["drawdown_p95"] == F(4, 100)
 
@@ -224,24 +286,24 @@ def test_p95_is_the_value_at_which_the_running_weight_first_reaches_95_per_cent(
     assert _p95([(1, F(949, 10)), (9, F(51, 10))]) == 9 and _p95([(7, F(1))]) == 7 and _p95([]) is None
     arms = dict(LEVEL)  # 24 runs a lineup, each 1/120 of the weight, falling 1%..24% in every lineup
     arms["candidate"] = lambda lineup, group, seat: [-5000 * (1 + group * 6 + seat)] + [0] * 99
-    found = report(manifest(groups=4), runs(arms, groups=4))
+    found = report(manifest(groups=4, **ONE_BUY_IN), runs(arms, groups=4, **ONE_BUY_IN))
     assert found["arms"]["candidate"]["drawdown_p95"] == F(23, 100)  # 5 x 23 = 115 of 120 is the first to reach 114
     assert found["arms"]["incumbent"]["drawdown_p95"] == 0
 
 
 def test_a_lineup_with_more_runs_does_not_outweigh_the_others_in_the_p95():
-    rows, wanted = runs(LEVEL), manifest()
+    rows, wanted = runs(LEVEL, **ONE_BUY_IN), manifest(**ONE_BUY_IN)
     wanted["groups"]["tight_weak"] = list(range(30))  # 180 runs that fall by a half against 24 that do not fall
     for arm in ARMS:
-        rows += [run(arm, "tight_weak", group, seat) for group in range(1, 30) for seat in range(6)]
+        rows += [run(arm, "tight_weak", group, seat, **ONE_BUY_IN) for group in range(1, 30) for seat in range(6)]
     for row in rows:
         if row["lineup"] == "tight_weak":
-            row["hand_nets"] = [-250000] + [0] * 99
+            row["hands"] = H([-250000] + [0] * 99, 500000)
     assert report(wanted, rows)["arms"]["candidate"]["drawdown_p95"] == F(1, 2)  # a fifth of the weight, and it is the top fifth
     for row in rows:
-        row["hand_nets"] = [0] * 100
+        row["hands"] = H([0] * 100, 500000)
     for row in rows[:1]:
-        row["hand_nets"] = [-250000] + [0] * 99  # one run in 180 of one lineup: 1/900 of the weight
+        row["hands"] = H([-250000] + [0] * 99, 500000)  # one run in 180 of one lineup: 1/900 of the weight
     assert report(wanted, rows)["arms"]["initial"]["drawdown_p95"] == 0
 
 
@@ -268,11 +330,11 @@ def test_a_zero_denominator_is_left_empty():
             row.update(raises=1, raise_opportunities=4)
     found = report(manifest(), rows)["arms"]["candidate"]
     assert found["raise_rate_pooled"] == F(1, 4) and found["raise_rate_lineups"] is None  # one lineup had no chance to raise
-    busted = runs(LEVEL, planned=2)
+    busted = runs(LEVEL, planned=2, **SMALL_STAKE)
     for row in busted:
-        row.update(status="busted", principal=100, hand_nets=[-100]) if row["arm"] == "candidate" else None
-    found = report(manifest(planned=2), busted)["arms"]["candidate"]
-    assert found["win_played"] == 0 and found["bb100_played"] == F(-100 * 100, 200)  # played hands there were; none is empty here
+        row.update(status="busted", hands=H([-20000])) if row["arm"] == "candidate" else None
+    found = report(manifest(planned=2, **SMALL_STAKE), busted)["arms"]["candidate"]
+    assert found["win_played"] == 0 and found["bb100_played"] == F(-20000 * 100, 200)  # played hands there were; none is empty here
 
 
 # ------------------------------------------------------------------------------ manifest
@@ -295,6 +357,9 @@ def test_a_group_left_out_of_all_three_arms_alike_is_still_missing():
     lambda m: m["snapshots"].pop("initial"), lambda m: m["groups"].pop("strong_baseline"),
     lambda m: m["groups"].update(tight_weak=[]), lambda m: m["groups"].update(tight_weak=[0, 0]),
     lambda m: m.update(bb=0), lambda m: m.update(planned_hands=0), lambda m: m.update(buy_in=None), lambda m: m.pop("root"),
+    lambda m: m["groups"].update(tight_weak=[[]]), lambda m: m["groups"].update(tight_weak=[{}]),
+    lambda m: m["groups"].update(tight_weak=[0, "0"]), lambda m: m["groups"].update(tight_weak=[True]),
+    lambda m: m.update(principal=BUY_IN - 1), lambda m: m.pop("principal"), lambda m: m.update(principal=500000.0),
     lambda m: m.update(extra=1), lambda m: m.update(root=1.0),
 ])
 def test_a_manifest_that_is_not_whole_gives_no_score(change):
@@ -327,8 +392,11 @@ BROKEN = {
     "a seventh seat": (lambda rows: rows[0].update(start_seat=6), "record_incomplete"),
     "a key missing": (lambda rows: rows[0].pop("principal"), "record_incomplete"),
     "a key too many": (lambda rows: rows[0].update(hole="AsAh"), "record_incomplete"),
-    "a net of 1.5": (lambda rows: rows[0]["hand_nets"].__setitem__(0, 1.5), "record_incomplete"),
-    "a net of True": (lambda rows: rows[0]["hand_nets"].__setitem__(0, True), "record_incomplete"),
+    "a net of 1.5": (lambda rows: rows[0]["hands"][0].__setitem__(1, 1.5), "record_incomplete"),
+    "a hand that is a number": (lambda rows: rows[0]["hands"].__setitem__(0, 0), "record_incomplete"),
+    "a hand of three": (lambda rows: rows[0]["hands"][0].append(0), "record_incomplete"),
+    "another stake": (lambda rows: rows[0].update(principal=STAKE + 1), "principal_not_fixed"),
+    "a net of True": (lambda rows: rows[0]["hands"][0].__setitem__(1, True), "record_incomplete"),
     "more raises than chances": (lambda rows: rows[0].update(raises=1), "record_incomplete"),
     "no principal": (lambda rows: rows[0].update(principal=0), "record_incomplete"),
     "a status of its own": (lambda rows: rows[0].update(status="done"), "record_incomplete"),
