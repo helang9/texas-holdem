@@ -94,6 +94,7 @@ CORES = 1
 REFUSED, COMPLETED, STOPPED, FAILED = "refused", "completed", "stopped", "failed"
 _OPEN = "open"
 _UNKNOWN = "unknown"  # closed, and what it used is not a number that can be booked
+_STATES = (_OPEN, _UNKNOWN, COMPLETED, STOPPED, FAILED)
 _UNTOLD = ("usage_unknown", "supervisor_failed", "group_not_stopped")  # after these the book takes no new trial
 _MOST = 10**15  # microseconds: some thirty years; a reading past this is no measure of a trial
 _INT64 = 2**63 - 1
@@ -223,6 +224,7 @@ class TrialBook:
     """Every trial ever opened, in one SQLite file. One writer."""
 
     def __init__(self, path):
+        self._path = path
         self._db = sqlite3.connect(path, isolation_level=None)
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS trial ("
@@ -241,15 +243,44 @@ class TrialBook:
     def trials(self):
         return self._db.execute("SELECT * FROM trial ORDER BY rowid").fetchall()
 
-    def charged(self):
+    def _history(self, db=None):
+        """(trial rows, once rows) if every row is there and can be read as what this book writes, else None.
+
+        A row is counted apart from being read, so a reading that comes back short - or empty - is
+        seen; a state, a code or a number that is not there is not taken for a trial that is closed.
+        """
+        db = db or self._db
+        try:
+            trials = db.execute("SELECT * FROM trial ORDER BY rowid").fetchall()
+            once = db.execute("SELECT * FROM once ORDER BY rowid").fetchall()
+            counts = [db.execute(f"SELECT count(*), count(DISTINCT {key}) FROM {table}").fetchall()
+                      for table, key in (("trial", "trial_id"), ("once", "name"))]
+        except sqlite3.Error:
+            return None
+        if counts != [[(len(trials), len(trials))], [(len(once), len(once))]]:
+            return None
+        for row in trials:
+            if len(row) != 7 or type(row[0]) is not str or row[1] not in _STATES or type(row[2]) is not str:
+                return None
+        if any(len(row) != 5 or any(type(x) is not str for x in row) for row in once):
+            return None
+        return trials, once
+
+    def charged(self, trials=None):
         """(processor milliseconds, hands) taken off the allowance so far, or None when that is not known.
 
         An open trial counts for its whole budget, and so does a closed one booked without a measure
         (a negative number, as this book was first kept). A trial closed as `unknown` - its use could
         not be written as a number, or its processes are not known to have stopped - leaves no sum.
+        Nor does a book whose rows cannot all be read.
         """
+        if trials is None:
+            read = self._history()
+            if read is None:
+                return None
+            trials = read[0]
         cpu = hands = 0
-        for _, state, _, budget_cpu, budget_hands, used_hands, used_ms in self.trials():
+        for _, state, _, budget_cpu, budget_hands, used_hands, used_ms in trials:
             if state == _UNKNOWN or not all(_whole(x) for x in (budget_cpu, budget_hands)):
                 return None
             whole = state == _OPEN or not _whole(used_ms) or not _whole(used_hands)
@@ -266,38 +297,82 @@ class TrialBook:
         `once`: (name, task, version, run_id) of a start that may happen a single time. The name is
         written with the trial, in the one transaction: if it is there already nothing is opened,
         whatever the trial is called now and whatever it is started as.
+
+        None is returned only when the trial - and the name - are known to be in the file (review
+        8131422690): the transaction was seen to begin; every earlier row was there and readable;
+        each row written was read back as written, alone under its key; the transaction was seen
+        to end; and a second connection, opened for nothing else, finds the same rows. Short of
+        that nothing may be started. Where nothing can have been committed the transaction is
+        rolled back and the book is as it was (`book_unverifiable`). Where the commit was asked
+        for and its outcome cannot be told (`open_unconfirmed`) the book is left for a person to
+        look at; it is not tried again here.
         """
-        self._db.execute("BEGIN IMMEDIATE")
+        db = self._db
+        row = (trial_id, _OPEN, _OPEN, budget.cpu_seconds, budget.hands, 0, 0)
+        mark = None if once is None else (once[0], trial_id, *once[1:])
+
+        def back(code):
+            """Nothing of this call stays: rolled back, and seen to be."""
+            try:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+            except sqlite3.Error:
+                return "open_unconfirmed"
+            return "open_unconfirmed" if db.in_transaction else code
+
         try:
-            if once is not None and self._db.execute("SELECT 1 FROM once WHERE name = ?", (once[0],)).fetchone():
-                self._db.execute("ROLLBACK")
-                return "started_before"
-            if self._db.execute("SELECT 1 FROM trial WHERE trial_id = ?", (trial_id,)).fetchone():
-                self._db.execute("ROLLBACK")
-                return "trial_exists"
-            if any(row[1] == _OPEN for row in self.trials()):
+            if db.in_transaction:  # someone else's: not ours to end
+                return "book_unverifiable"
+            db.execute("BEGIN IMMEDIATE")
+            if not db.in_transaction:  # nothing began: a write now would stand on its own
+                return "book_unverifiable"
+            read = self._history()
+            if read is None:
+                return back("book_unverifiable")
+            trials, marks = read
+            if mark is not None and any(kept[0] == mark[0] for kept in marks):
+                return back("started_before")
+            if any(kept[0] == trial_id for kept in trials):
+                return back("trial_exists")
+            if any(kept[1] == _OPEN for kept in trials):
                 # a trial that was never closed: whether its processes have stopped is not known, and no
                 # other may start beside it (review 8129000724)
-                self._db.execute("ROLLBACK")
-                return "trial_open"
-            used = self.charged()
+                return back("trial_open")
+            used = self.charged(trials)
             if used is None:  # what is left is not known: nothing starts
-                self._db.execute("ROLLBACK")
-                return "quota_unknown"
+                return back("quota_unknown")
             cpu, hands = used
             if cpu + budget.cpu_seconds * 1000 > allowance.cpu_seconds * 1000 or hands + budget.hands > allowance.hands:
-                self._db.execute("ROLLBACK")
-                return "allowance_exhausted"
-            self._db.execute("INSERT INTO trial VALUES (?, ?, ?, ?, ?, 0, 0)",
-                             (trial_id, _OPEN, _OPEN, budget.cpu_seconds, budget.hands))
-            if once is not None:
-                self._db.execute("INSERT INTO once VALUES (?, ?, ?, ?, ?)", (once[0], trial_id, *once[1:]))
-            self._db.execute("COMMIT")
+                return back("allowance_exhausted")
+            done = [db.execute("INSERT INTO trial VALUES (?, ?, ?, ?, ?, ?, ?)", row).rowcount]
+            if mark is not None:
+                done.append(db.execute("INSERT INTO once VALUES (?, ?, ?, ?, ?)", mark).rowcount)
+            wanted = (trials + [row], marks + ([mark] if mark else []))
+            if any(n != 1 for n in done) or self._history() != wanted or not db.in_transaction:
+                return back("book_unverifiable")
+        except sqlite3.Error:
+            return back("book_unverifiable")
         except BaseException:
-            if self._db.in_transaction:
-                self._db.execute("ROLLBACK")
+            back(None)
             raise
-        return None
+        try:
+            db.execute("COMMIT")
+        except sqlite3.Error:
+            return back("book_unverifiable") if db.in_transaction else "open_unconfirmed"
+        if db.in_transaction:  # the command came back and nothing ended: not committed
+            return back("book_unverifiable")
+        return None if self._elsewhere() == wanted else "open_unconfirmed"
+
+    def _elsewhere(self):
+        """The rows as a connection of its own finds them in the file, or None."""
+        try:
+            other = sqlite3.connect(self._path, isolation_level=None)
+        except sqlite3.Error:
+            return None
+        try:
+            return self._history(other) if other is not self._db else None
+        finally:
+            other.close()
 
     def settle(self, trial_id, state, code, hands, cpu_ms):
         done = self._db.execute("UPDATE trial SET state = ?, code = ?, hands = ?, cpu_ms = ? WHERE trial_id = ? AND state = ?",
