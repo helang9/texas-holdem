@@ -196,6 +196,29 @@ def test_a_wrong_plan_or_a_malformed_run_writes_nothing_and_the_right_run_then_s
 
 
 @JOURNALS
+@pytest.mark.parametrize("dealt", [RUN, OTHER], ids=["60,61", "60,62"])
+@pytest.mark.parametrize("seq", [3, 1, 0, -1, True, 2.0, 2**63])
+def test_a_plan_the_rebuy_chain_cannot_book_writes_nothing_and_the_session_is_free_for_the_right_one(files_of, journal, dealt, seq):
+    """Review 8128712270: sequence 3 used to store both hands and then be refused, leaving S taken."""
+    src, dst = files_of(journal)
+    before, source = books(dst), rows(src)
+    wrong = replace(PLAN, first_hand_seq=seq)
+    assert batch(src, dst, dealt, wrong) == Settled(False, "bad_plan", "batch")
+    assert books(dst) == before and rows(src) == source
+    done = batch(src, dst)  # the same S, not cleared, with the plan and the run that belong to it
+    assert done.ok and (done.stored, done.booked) == (2, 26) and [s.net_cents for s in done.scores] == list(NET)
+
+
+@pytest.mark.parametrize("dealt", [RUN, OTHER], ids=["60,61", "60,62"])
+def test_such_a_plan_gets_no_figure_from_settled_books_and_changes_nothing(settled, dealt):
+    src, dst, wanted = settled
+    before, source = books(dst), rows(src)
+    assert batch(src, dst, dealt, replace(PLAN, first_hand_seq=3)) == Settled(False, "bad_plan", "batch")
+    assert books(dst) == before and rows(src) == source
+    assert batch(src, dst) == replace(wanted, stored=0, booked=0)
+
+
+@JOURNALS
 def test_funding_in_lists_settles_as_funding_in_tuples(files_of, journal, settled):
     src, dst = files_of(journal)
     store, ledger = opened(src), cl.CashLedger(dst)

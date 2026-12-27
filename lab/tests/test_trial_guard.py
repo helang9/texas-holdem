@@ -17,6 +17,7 @@ from training.trial_guard import (
     Budget,
     Outcome,
     Roles,
+    Supervised,
     TrialBook,
     bound_cores,
     process_meter,
@@ -28,19 +29,28 @@ PLENTY = Allowance(10 * 1800, 10 * 1000)
 ROLES = Roles((1, 2, 3), (101, 102), ("station-a",), ("station-b", "pressure-b"))
 
 
+class Killed(BaseException):
+    """The made-up supervisor stopping the step in the middle of what it was doing."""
+
+
 class Machine:
-    """A meter and a clock. Each hand `step` trains costs `own` + `child` processor seconds and `wall` seconds.
+    """A meter, a clock and a supervisor. Each hand `step` trains costs `own` + `child` processor seconds and `wall` seconds.
 
     The step asks `permit()` before every hand, as the guard requires; `deaf`
     is a step that does not ask. `dear` maps a hand's number to a cost of its
     own, `burn` is processor time spent in the call that trains nothing more.
+    As a supervisor it stops the step the moment either limit it was given
+    is used up - unless `hard` is False - and says the group is gone unless
+    `gone` is False; `answer`, if given, is said instead of the truth.
     """
 
-    def __init__(self, own=1.0, child=0.0, wall=None, stop_after=None, fail_at=None, claim=None, deaf=False, dear=None, burn=0.0):
+    def __init__(self, own=1.0, child=0.0, wall=None, stop_after=None, fail_at=None, claim=None, deaf=False, dear=None, burn=0.0,
+                 hard=True, gone=True, is_ready=True, answer=None):
         self.own_used, self.child_used, self.now = 5.0, 2.0, 1000.0  # already used before the trial: not the trial's
         self.own, self.child, self.wall = own, child, own + child if wall is None else wall
         self.stop_after, self.fail_at, self.claim, self.deaf, self.dear, self.burn = stop_after, fail_at, claim, deaf, dear or {}, burn
-        self.calls, self.trained, self.permits = [], 0, []
+        self.hard, self.gone, self.is_ready, self.answer = hard, gone, is_ready, answer
+        self.calls, self.trained, self.permits, self.limits, self.stops = [], 0, [], [], None
 
     def meter(self):
         return self.own_used, self.child_used
@@ -48,10 +58,37 @@ class Machine:
     def clock(self):
         return self.now
 
+    def ready(self):
+        return self.is_ready() if callable(self.is_ready) else self.is_ready
+
+    def call(self, step, args, cpu_left, wall_left):
+        self.limits.append((cpu_left, wall_left))
+        if self.hard:
+            self.stops = (self.own_used + self.child_used + cpu_left / 1e6, self.now + wall_left / 1e6)
+        try:
+            value = step(*args)
+        except Killed:
+            return Supervised("stopped", None, self.gone)
+        except Exception:  # noqa: BLE001
+            return Supervised("raised", None, self.gone)
+        finally:
+            self.stops = None
+        return self.answer(value) if self.answer else Supervised("returned", value, self.gone)
+
     def spend(self, own, child=0.0, wall=None):
-        self.own_used += own
-        self.child_used += child
-        self.now += own + child if wall is None else wall
+        wall = own + child if wall is None else wall
+        part = 1.0
+        if self.stops:
+            cpu_room, wall_room = self.stops[0] - self.own_used - self.child_used, self.stops[1] - self.now
+            if own + child > cpu_room:
+                part = min(part, cpu_room / (own + child))
+            if wall > wall_room:
+                part = min(part, wall_room / wall)
+        self.own_used += own * part
+        self.child_used += child * part
+        self.now += wall * part
+        if part < 1.0:
+            raise Killed
 
     def step(self, request, seeds, opponents, permit):
         self.calls.append((request, seeds, opponents))
@@ -81,6 +118,7 @@ def book(tmp_path):
 
 def go(book, machine, trial_id="T1", budget=FULL, roles=ROLES, allowance=PLENTY, **more):
     more.setdefault("cores", lambda: 1)
+    more.setdefault("supervisor", machine)
     return run_trial(book, trial_id, budget, roles, allowance, machine.step, meter=machine.meter, clock=machine.clock, **more)
 
 
@@ -162,7 +200,7 @@ def test_the_hands_of_the_budget_are_all_the_permits_there_are(book):
 
 
 def test_a_step_that_does_not_ask_before_each_hand_is_a_failure_charged_all_it_used_and_no_less_than_the_budget(book):
-    machine = Machine(own=2.0, deaf=True)
+    machine = Machine(own=2.0, deaf=True, hard=False)  # and a supervisor that lets it run on
     assert go(book, machine, chunk=1000) == Outcome("failed", "step_overran", 0, 2_000_000)  # 2000 seconds were measured
     assert book.charged() == (2_000_000, 1000) and len(machine.calls) == 1
     small = Machine(own=0.5, deaf=True)
@@ -170,29 +208,208 @@ def test_a_step_that_does_not_ask_before_each_hand_is_a_failure_charged_all_it_u
 
 
 def test_asked_for_one_and_claiming_two_after_two_thousand_seconds_is_charged_two_thousand(book):
-    machine = Machine(own=2000.0, claim=2)
+    machine = Machine(own=2000.0, claim=2, hard=False)
     assert go(book, machine) == Outcome("failed", "step_overran", 0, 2_000_000)
     assert book.trials() == [("T1", "failed", "step_overran", 1800, 1000, 1000, 2_000_000)]
 
 
 def test_a_last_call_that_trains_nothing_and_leaves_the_trial_over_its_time_is_not_a_completed_trial(book):
-    machine = Machine(own=1.0, stop_after=3, burn=1997.0)
+    machine = Machine(own=1.0, stop_after=3, burn=1997.0, hard=False)
     found = go(book, machine)
     assert found == Outcome("failed", "cpu_overrun", 3, 2_000_000) and book.charged() == (2_000_000, 3)
-    slow = Machine(own=0.0, wall=0.0, stop_after=0)
+    slow = Machine(own=0.0, wall=0.0, stop_after=0, hard=False)
     slow.spend = lambda own, child=0.0, wall=None: setattr(slow, "now", slow.now + 2000.0)
     assert go(book, slow, "T2") == Outcome("failed", "wall_overrun", 0, 0)
 
 
 def test_a_hand_dearer_than_any_before_it_that_takes_the_trial_over_is_a_failure_booked_as_measured(book):
-    machine = Machine(own=1.0, dear={900: 1000.0})
-    assert go(book, machine, chunk=1000) == Outcome("failed", "cpu_overrun", 900, 1_899_000)  # 899 at 1 and one at 1000
+    machine = Machine(own=1.0, dear={900: 1000.0}, hard=False)  # nobody stops it: 899 at 1 and one at 1000
+    assert go(book, machine, chunk=1000) == Outcome("failed", "cpu_overrun", 900, 1_899_000)
     assert book.charged() == (1_899_000, 900)
 
 
 def test_after_a_dear_hand_the_guard_stops_as_soon_as_another_like_it_would_not_fit(book):
     machine = Machine(own=1.0, dear={2: 1000.0})
     assert go(book, machine, chunk=1000) == Outcome("stopped", "cpu_limit", 2, 1_001_000)  # 1001 + 1000 would be over
+
+
+# --------------------------- review 8128712270: the hard stop is the supervisor's, and it ends the trial
+
+
+def test_a_first_hand_dearer_than_the_whole_budget_is_stopped_at_the_limit_and_not_trained(book):
+    machine = Machine(own=1801.0)
+    assert go(book, machine) == Outcome("stopped", "cpu_limit", 0, 1_800_000)
+    assert machine.trained == 0 and len(machine.calls) == 1 and machine.limits == [(1_800_000_000, 1_800_000_000)]
+    assert book.trials() == [("T1", "stopped", "cpu_limit", 1800, 1000, 1000, 1_800_000)]  # its hands booked in full
+
+
+def test_a_hand_that_surges_in_the_middle_of_a_run_is_stopped_at_the_limit(book):
+    machine = Machine(own=1.0, dear={900: 1000.0})
+    assert go(book, machine) == Outcome("stopped", "cpu_limit", 899, 1_800_000)
+    assert machine.trained == 899 and len(machine.calls) == 900  # stopped in the 900th, and no 901st call
+    assert machine.limits[-1] == (901_000_000, 901_000_000)  # what was left of each when that call began
+    whole = Machine(own=1.0, dear={900: 1000.0})
+    assert go(book, whole, "T2", chunk=1000) == Outcome("stopped", "cpu_limit", 0, 1_800_000) and whole.trained == 899
+
+
+def test_a_step_that_stops_asking_and_runs_on_is_stopped_at_the_limit(book):
+    machine = Machine(own=2.0, deaf=True)
+    assert go(book, machine, chunk=1000) == Outcome("stopped", "cpu_limit", 0, 1_800_000)
+    assert machine.trained == 900 and len(machine.calls) == 1 and book.charged() == (1_800_000, 1000)  # stopped in the 901st
+    idle = Machine(own=1.0, stop_after=3, burn=1997.0)  # trains three hands, then burns without asking
+    assert go(book, idle, "T2", allowance=Allowance(3600, 2000)) == Outcome("stopped", "cpu_limit", 3, 1_800_000)
+
+
+def test_the_wall_clock_s_hard_stop_ends_the_trial_as_well(book):
+    machine = Machine(own=0.001, wall=1801.0)
+    assert go(book, machine) == Outcome("stopped", "wall_limit", 0, 1_800_000) and machine.trained == 0
+
+
+def test_after_a_stop_nothing_more_is_asked_and_the_trial_is_not_completed(book):
+    machine = Machine(own=1801.0)
+    found = go(book, machine)
+    assert found.status == "stopped" and len(machine.calls) == 1 and all(permit() is False for permit in machine.permits)
+
+
+def test_a_group_not_known_to_have_exited_fails_the_trial_and_stops_the_book(book):
+    machine = Machine(own=1801.0, gone=False)  # stopped, but a child may still be running
+    assert go(book, machine) == Outcome("failed", "group_not_stopped", 0, 1_800_000)
+    assert book.trials() == [("T1", "unknown", "group_not_stopped", 1800, 1000, 1000, 1_800_000)] and book.charged() is None
+    quiet = Machine(own=1.0, stop_after=2, gone=False)  # the call returned, and left something behind
+    late = Machine()
+    for n, next_one in enumerate((quiet, late)):
+        assert go(book, next_one, f"N{n}") == Outcome("refused", "quota_unknown") and next_one.calls == []
+    assert len(book.trials()) == 1
+
+
+def test_a_step_that_returns_with_its_group_still_there_is_not_a_completed_trial(book):
+    machine = Machine(own=1.0, stop_after=2, gone=False)
+    assert go(book, machine) == Outcome("failed", "group_not_stopped", 0, 1_800_000) and len(machine.calls) == 1
+
+
+@pytest.mark.parametrize("supervisor", [None, object(), Machine(is_ready=False), Machine(is_ready=1), Machine(is_ready=None),
+                                        Machine(is_ready=lambda: 1 // 0)], ids=["none", "no call", "not ready", "one", "nothing", "fails"])
+def test_without_a_supervisor_that_says_it_is_ready_no_trial_is_opened(book, supervisor):
+    machine = Machine()
+    assert go(book, machine, supervisor=supervisor) == Outcome("refused", "supervisor_missing")
+    assert machine.calls == [] and book.trials() == []
+
+
+@pytest.mark.parametrize("answer", [
+    lambda value: None, lambda value: ("returned", value, True), lambda value: Supervised("finished", value, True),
+    lambda value: Supervised("returned", value, 1), lambda value: Supervised("returned", value, None), lambda value: 1 // 0,
+], ids=["nothing", "a tuple", "an ending of its own", "gone as 1", "gone as nothing", "fails"])
+def test_a_supervisor_whose_answer_is_not_one_fails_the_trial_and_stops_the_book(book, answer):
+    machine = Machine(answer=answer)
+    found = go(book, machine)
+    if getattr(found, "code", None) == "group_not_stopped":  # `gone` given as nothing: not known to be gone
+        assert found == Outcome("failed", "group_not_stopped", 0, 1_800_000)
+    else:
+        assert found == Outcome("failed", "supervisor_failed", 0, 1_800_000)
+    assert len(machine.calls) == 1 and book.charged() is None and go(book, Machine(), "T2") == Outcome("refused", "quota_unknown")
+
+
+def test_a_stop_at_no_limit_is_a_failure_charged_in_full(book):
+    machine = Machine(answer=lambda value: Supervised("stopped", None, True))
+    assert go(book, machine) == Outcome("failed", "supervisor_stopped", 0, 1_800_000) and book.charged() == (1_800_000, 1000)
+
+
+def test_the_permit_of_one_call_is_refused_in_the_next(book):
+    machine, kept, said = Machine(), [], []
+
+    def keeping(request, seeds, opponents, permit):
+        kept.append(permit)
+        if len(kept) == 2:
+            said.append(kept[0]())  # the first call's permit, used in the second call
+        said.append(permit())
+        machine.spend(1.0)
+        return 1
+
+    found = run_trial(book, "T1", Budget(1800, 2), ROLES, PLENTY, keeping, meter=machine.meter, clock=machine.clock,
+                      cores=lambda: 1, supervisor=machine)
+    assert said == [True, False, True] and found == Outcome("stopped", "hand_limit", 2, 2_000)
+    assert [permit() for permit in kept] == [False, False]
+
+
+# ------------------------------------ review 8128712270: what a book already holds is not handed back
+
+
+def test_a_book_kept_by_the_first_version_still_charges_its_unmeasured_failure_in_full(tmp_path):
+    path = str(tmp_path / "old.db")
+    book = TrialBook(path)
+    book._db.execute("INSERT INTO trial VALUES ('old', 'failed', 'step_overran', 1800, 1000, 0, -1)")  # as c6b6694 wrote it
+    book.close()
+    book = TrialBook(path)
+    before = book.trials()
+    assert book.charged() == (1_800_000, 1000)
+    machine = Machine()
+    assert go(book, machine, "new", allowance=Allowance(1800, 1000)) == Outcome("refused", "allowance_exhausted")
+    assert machine.calls == [] and book.trials() == before
+    assert go(book, Machine(stop_after=1), "next", allowance=Allowance(3600, 2000)).status == "completed"
+    book.close()
+
+
+@pytest.mark.parametrize("row", [("x", "failed", "bad_step", 1800, 1000, -5, 10), ("x", "failed", "bad_step", 1800, 1000, 0, 1.5),
+                                 ("x", "stopped", "cpu_limit", 1800, 1000, None, 5)], ids=["hands below zero", "a float", "no hands"])
+def test_a_row_whose_use_is_no_whole_number_counts_for_its_whole_budget(book, row):
+    book._db.execute("DROP TABLE trial")
+    book._db.execute("CREATE TABLE trial (trial_id, state, code, budget_cpu_seconds, budget_hands, hands, cpu_ms)")
+    book._db.execute("INSERT INTO trial VALUES (?, ?, ?, ?, ?, ?, ?)", row)
+    cpu, hands = book.charged()
+    assert cpu >= 1_800_000 and hands >= 1000
+
+
+# ------------------------------- review 8128712270: a reading that half fails, or is too large to book
+
+
+def test_a_clock_that_fails_does_not_lose_what_the_meter_had_just_shown(book):
+    machine, state = Machine(own=0.0, wall=0.0, stop_after=0, hard=False), {"n": 0}
+
+    def step(request, seeds, opponents, permit):
+        machine.own_used += 2000.0
+        state["n"] = 1
+        return 0
+
+    def clock():
+        return None if state["n"] else machine.now
+
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, step, meter=machine.meter, clock=clock, cores=lambda: 1,
+                      supervisor=machine)
+    assert found == Outcome("failed", "meter_failed", 0, 2_000_000) and book.charged() == (2_000_000, 1000)
+
+
+def test_a_meter_that_fails_does_not_lose_the_wall_clock_either_and_the_budget_is_the_least_charged(book):
+    machine, state = Machine(own=0.0, wall=0.0, stop_after=0, hard=False), {"n": 0}
+
+    def step(request, seeds, opponents, permit):
+        machine.own_used += 5.0
+        state["n"] = 1
+        return 0
+
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, step, meter=lambda: None if state["n"] else machine.meter(),
+                      clock=machine.clock, cores=lambda: 1, supervisor=machine)
+    assert found == Outcome("failed", "meter_failed", 0, 1_800_000)
+
+
+@pytest.mark.parametrize("which", ["own", "children", "clock"])
+def test_a_reading_too_large_to_be_a_trial_s_is_no_overflow_and_leaves_the_book_closed_to_new_trials(book, which):
+    machine = Machine(own=0.0, wall=0.0, stop_after=0, hard=False)
+
+    def step(request, seeds, opponents, permit):
+        if which == "own":
+            machine.own_used = 1e308
+        elif which == "children":
+            machine.child_used = 1e300
+        else:
+            machine.now = 1e308
+        return 0
+
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, step, meter=machine.meter, clock=machine.clock, cores=lambda: 1,
+                      supervisor=machine)
+    assert found == Outcome("failed", "usage_unknown", 0, 1_800_000)
+    assert book.trials() == [("T1", "unknown", "usage_unknown", 1800, 1000, 1000, 1_800_000)] and book.charged() is None
+    later = Machine()
+    assert go(book, later, "T2") == Outcome("refused", "quota_unknown") and later.calls == [] and len(book.trials()) == 1
 
 
 def test_a_permit_is_good_for_the_call_it_was_given_in_and_for_no_more_hands_than_were_asked(book):
@@ -206,7 +423,7 @@ def test_a_permit_is_good_for_the_call_it_was_given_in_and_for_no_more_hands_tha
         return request if len(extra) == 1 else 0
 
     assert run_trial(book, "T2", Budget(1800, 4), ROLES, PLENTY, greedy, meter=machine.meter, clock=machine.clock, chunk=2,
-                     cores=lambda: 1) == Outcome("failed", "bad_step", 2, 1_800_000)
+                     cores=lambda: 1, supervisor=machine) == Outcome("failed", "bad_step", 2, 1_800_000)
     assert extra == [[True, True, False, False, False], [True, True, False, False, False]]
 
 
@@ -216,7 +433,7 @@ def test_a_step_that_trains_fewer_hands_than_it_took_permits_for_is_charged_in_f
         return 0
 
     machine = Machine()
-    found = run_trial(book, "T1", FULL, ROLES, PLENTY, shy, meter=machine.meter, clock=machine.clock, cores=lambda: 1)
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, shy, meter=machine.meter, clock=machine.clock, cores=lambda: 1, supervisor=machine)
     assert found == Outcome("failed", "bad_step", 0, 1_800_000) and book.charged() == (1_800_000, 1000)
 
 
@@ -228,7 +445,7 @@ def test_either_number_of_the_meter_going_down_is_no_measure_even_if_the_sum_doe
         reads.append(1)
         return machine.meter() if len(reads) < 3 else later
 
-    found = run_trial(book, "T1", FULL, ROLES, PLENTY, machine.step, meter=meter, clock=machine.clock, cores=lambda: 1)
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, machine.step, meter=meter, clock=machine.clock, cores=lambda: 1, supervisor=machine)
     assert found == Outcome("failed", "meter_failed", 0, 1_800_000) and machine.trained == 0
     assert book.charged() == (1_800_000, 1000)
 
@@ -237,7 +454,7 @@ def test_a_clock_that_steps_back_from_its_last_reading_fails_the_trial_though_it
     machine = Machine()
     ticks = iter([100.0, 101.0, 100.5])
     found = run_trial(book, "T1", FULL, ROLES, PLENTY, machine.step, meter=machine.meter, clock=lambda: next(ticks),
-                      cores=lambda: 1)
+                      cores=lambda: 1, supervisor=machine)
     assert found == Outcome("failed", "meter_failed", 0, 1_800_000) and machine.trained == 0
 
 
@@ -279,7 +496,7 @@ def test_a_callback_that_claims_more_than_it_was_asked_for_is_a_failure_charged_
                                      (True, 0), (1e308, 1e308)], ids=range(9))
 def test_a_meter_that_gives_no_measure_refuses_the_trial_before_it_is_opened(book, reading):
     machine = Machine()
-    found = run_trial(book, "T1", FULL, ROLES, PLENTY, machine.step, meter=lambda: reading, clock=machine.clock, cores=lambda: 1)
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, machine.step, meter=lambda: reading, clock=machine.clock, cores=lambda: 1, supervisor=machine)
     assert found == Outcome("refused", "quota_unknown") and machine.calls == [] and book.trials() == []
 
 
@@ -295,18 +512,18 @@ def test_a_meter_that_fails_or_runs_backwards_during_the_trial_closes_it_as_fail
                 raise OSError("MARK")
             return None if fault == "none" else (0.0, 0.0)
 
-        found = run_trial(book, f"T{n}", FULL, ROLES, PLENTY, machine.step, meter=meter, clock=machine.clock, cores=lambda: 1)
+        found = run_trial(book, f"T{n}", FULL, ROLES, PLENTY, machine.step, meter=meter, clock=machine.clock, cores=lambda: 1, supervisor=machine)
         assert found == Outcome("failed", "meter_failed", 2, 1_800_000) and len(machine.calls) == 2
     assert book.charged() == (3 * 1_800_000, 3 * 1000)
 
 
 def test_a_clock_that_gives_no_time_refuses_and_one_that_runs_backwards_fails_the_trial(book):
     machine = Machine()
-    assert run_trial(book, "T1", FULL, ROLES, PLENTY, machine.step, meter=machine.meter, clock=lambda: None, cores=lambda: 1) \
+    assert run_trial(book, "T1", FULL, ROLES, PLENTY, machine.step, meter=machine.meter, clock=lambda: None, cores=lambda: 1, supervisor=machine) \
         == Outcome("refused", "quota_unknown")
     ticks = iter([1000.0, 1000.0, 999.0])
     found = run_trial(book, "T1", FULL, ROLES, PLENTY, machine.step, meter=machine.meter, clock=lambda: next(ticks),
-                      cores=lambda: 1)
+                      cores=lambda: 1, supervisor=machine)
     assert found == Outcome("failed", "meter_failed", 0, 1_800_000) and machine.trained == 0  # refused at the permit
 
 
@@ -333,7 +550,7 @@ def test_the_trial_is_in_the_book_before_the_callback_is_first_called_and_a_cras
 
     machine = Machine()
     with pytest.raises(KeyboardInterrupt):
-        run_trial(book, "T1", FULL, ROLES, PLENTY, crashing, meter=machine.meter, clock=machine.clock, cores=lambda: 1)
+        run_trial(book, "T1", FULL, ROLES, PLENTY, crashing, meter=machine.meter, clock=machine.clock, cores=lambda: 1, supervisor=machine)
     book.close()
     assert seen == [[("T1", "open")]]
     book = TrialBook(path)  # the next process
@@ -407,7 +624,7 @@ def test_a_trial_needs_a_name(book, trial_id):
 def test_what_is_not_a_callback_or_a_chunk_is_refused_and_opens_nothing(book):
     machine = Machine()
     assert run_trial(book, "T1", FULL, ROLES, PLENTY, None, meter=machine.meter, clock=machine.clock,
-                     cores=lambda: 1) == Outcome("refused", "bad_step")
+                     cores=lambda: 1, supervisor=machine) == Outcome("refused", "bad_step")
     for chunk in (0, -1, 1.5, True):
         assert go(book, machine, chunk=chunk) == Outcome("refused", "bad_chunk")
     assert book.trials() == []
