@@ -230,8 +230,11 @@ def test_funding_in_lists_settles_as_funding_in_tuples(files_of, journal, settle
 
 @JOURNALS
 @pytest.mark.parametrize("said", [("rejected", "as_kd", "hands[0].deck[0]"), ("rejected", "accepted", ""),
-                                  ("rejected", "hand_number_gap", "hands[2].hand_no"), ("rejected", "hand_number_gap", "hands[1].hand_no")],
-                         ids=["a code of no kind", "accepted as a refusal", "a hand past the batch", "a refusal it can give"])
+                                  ("rejected", "hand_number_gap", "hands[2].hand_no"), ("rejected", "deck_mismatch", "hands[0].deck[52]"),
+                                  ("rejected", "result_mismatch", "hands[0].seats[9].won"),
+                                  ("rejected", "hand_number_gap", "hands[1].hand_no")],
+                         ids=["a code of no kind", "accepted as a refusal", "a hand past the batch", "a card past the deck",
+                              "a seat past the table", "a refusal it can give"])
 def test_a_batch_answer_the_store_cannot_give_books_nothing_and_gives_no_figure(files_of, journal, monkeypatch, said):
     """Review 8129000724: the batch entry passed any short text on as a code."""
     pytest.importorskip("database.cash_rebuy_batch", reason="the batch entries of CASH-01e are not in this checkout")

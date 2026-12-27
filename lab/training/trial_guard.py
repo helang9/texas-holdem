@@ -274,6 +274,10 @@ class Supervised:
     ended: str  # returned | raised | stopped
     value: object = None  # what the step returned, if it returned
     group_gone: bool = False  # every process the call started is known to have exited
+    # Processor time, in microseconds, of everything the call started outside this process, as the
+    # supervisor read it last. The guard's own meter may not show it (a child not waited for, a group
+    # read elsewhere); the trial is charged whichever of the two is more, never both.
+    cpu_us: int = 0
 
 
 class _Watch:
@@ -290,26 +294,39 @@ class _Watch:
         self.ok = self.started = self._pair is not None and self._now is not None
         self.known = True
         if self.ok:
-            self._cpu0, self._wall0 = self._pair[0] + self._pair[1], self._now
+            self._own0, self._kids0, self._wall0 = self._pair[0], self._pair[1], self._now
+        self.group = 0  # what supervisors said their groups used, summed over the calls
         self.cpu = self.wall = 0  # microseconds since the start, as last read
         self.worst_cpu = self.worst_wall = 0  # the most one stretch between two readings has cost
 
-    def read(self):
+    def read(self, group=0):
         """Read both again and keep whichever answered. False when either did not - now or at any earlier reading.
 
         A reading that failed is not forgotten, and it does not stop the other from being read: on
-        the way out the trial is charged what the meter shows then, not what it showed before.
+        the way out the trial is charged what the meter shows then, not what it showed before. The
+        meter's two counts are kept apart in the same way: one that went down does not take the
+        other's rise with it. What went down cannot be told any more (`known` is False); what rose
+        stays as the least the trial has used.
+
+        `group`: what a supervisor says the call just ended used outside this process. It is in the
+        children's count if they were waited for and missing from it if not, so the trial's time is
+        this process's own plus the larger of the two.
         """
         if not self.started:
             return False
-        pair, now = _reading(self._meter, self._pair), _tick(self._clock, self._now)
+        self.group += group
+        pair, now = _reading(self._meter), _tick(self._clock, self._now)
         if pair is not None:
-            cpu = (pair[0] + pair[1] - self._cpu0) * 1_000_000
-            if not cpu <= _MOST:
-                self.known = False
-            else:
-                cpu = round(cpu)
-                self.worst_cpu, self.cpu, self._pair = max(self.worst_cpu, cpu - self.cpu), cpu, pair
+            back = pair[0] < self._pair[0] or pair[1] < self._pair[1]
+            self._pair = (max(pair[0], self._pair[0]), max(pair[1], self._pair[1]))
+            if back:
+                self.known, pair = False, None
+        cpu = ((self._pair[0] - self._own0) + max(self._pair[1] - self._kids0, self.group / 1_000_000)) * 1_000_000
+        if not cpu <= _MOST:
+            self.known = False
+        else:
+            cpu = round(cpu)
+            self.worst_cpu, self.cpu = max(self.worst_cpu, cpu - self.cpu), cpu
         if now is not None:
             wall = (now - self._wall0) * 1_000_000
             if not wall <= _MOST:
@@ -406,11 +423,11 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
         try:  # the hard limits are the supervisor's: what is left of each, in microseconds
             said = supervisor.call(step, args, cpu_limit - watch.cpu, cpu_limit - watch.wall)
             told = (type(said) is Supervised and said.ended in ("returned", "raised", "stopped")
-                    and type(said.group_gone) is bool)
+                    and type(said.group_gone) is bool and _whole(said.cpu_us))
         except Exception:  # noqa: BLE001 - its text may quote hands and is not passed on
             told = False
         call.update(left=0, live=None)  # no permit of this call is good any longer
-        measured = watch.read()
+        measured = watch.read(said.cpu_us if told else 0)
         if not told:  # whether the step ran, runs still or was stopped is not known
             return closed(FAILED, "supervisor_failed", whole=True)
         if not said.group_gone:  # something it started may still be using the processor

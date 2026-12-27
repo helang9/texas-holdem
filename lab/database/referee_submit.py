@@ -58,14 +58,25 @@ _SHAPES = {status: {code: re.compile(shape) for code, shape in codes.items()} fo
 # Two hands that both check out have at most nine seats, 52 cards, five board cards and eleven forced
 # posts, so the first place two of them differ at is no further than this; steps have no such limit.
 _LAST = {"stacks": 8, "seats": 8, "deck": 51, "board": 4, "forced": 10}
+_OPEN_ENDED = ("actions", "forced", "board")
 _PLACE = re.compile(r"([a-z_]+)(?:\[([0-9]+)\])?(?:\.([a-z_]+))?")
 
 
 def _possible(code, path, record):
     """Whether this record can be pointed at there: by the length of its lists and the type of its fields."""
-    if code not in ("hand_conflict", "out_of_range") or not path:
+    if code == "session_blocked" or not path:  # a place in the session, not in this record
         return True
     name, index, field = _PLACE.fullmatch(path).groups()
+    if code not in ("hand_conflict", "out_of_range"):
+        # Any other code points into the record that was sent (review 8129333948: `deck[52]` of 52 cards,
+        # `seats[6]` of six seats were passed on). Only where something is missing at the end of a list -
+        # a step not taken, a post not made, a board card not dealt - may the place be one past it.
+        if index is None:
+            return True
+        row = record.get(name) if type(record) is dict else None
+        if type(row) is not list:
+            return False
+        return int(index) <= min(len(row) - (name not in _OPEN_ENDED), _LAST.get(name, len(row)))
     if code == "hand_conflict":  # the first difference from a stored hand: not past the end of the shorter list
         return index is None or int(index) <= min(len(record[name]), _LAST.get(name, len(record[name])))
     value = record[name]  # out_of_range: a whole number that is in this record

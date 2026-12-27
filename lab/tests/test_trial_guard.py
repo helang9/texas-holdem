@@ -421,6 +421,61 @@ def test_a_supervisor_that_says_stopped_past_the_limit_has_not_kept_it(book, own
     assert found == wanted and book.charged() == (wanted.cpu_ms, 1000)
 
 
+# ------------------------------- review 8129333948: what the group used, and a count that goes down
+
+
+def test_a_children_count_that_goes_down_on_the_way_out_keeps_the_rise_of_the_other_and_stops_the_book(tmp_path):
+    path = str(tmp_path / "trials.db")
+    book = TrialBook(path)
+    machine, state = Machine(stop_after=0, burn=2000, hard=False), {"out": False}
+
+    def step(request, seeds, opponents, permit):
+        found = machine.step(request, seeds, opponents, permit)
+        state["out"] = True
+        return found
+
+    def meter():
+        return (machine.own_used, 1.0) if state["out"] else machine.meter()  # children: 2 -> 1; own: 5 -> 2005
+
+    found = run_trial(book, "A", FULL, ROLES, Allowance(3600, 2000), step, meter=meter, clock=machine.clock, cores=lambda: 1,
+                      supervisor=machine)
+    assert found == Outcome("failed", "usage_unknown", 0, 2_000_000)
+    assert book.trials() == [("A", "unknown", "usage_unknown", 1800, 1000, 1000, 2_000_000)] and book.charged() is None
+    book.close()
+    book = TrialBook(path)
+    late = Machine()
+    assert go(book, late, "B", allowance=Allowance(3600, 2000)) == Outcome("refused", "quota_unknown") and late.calls == []
+    book.close()
+
+
+@pytest.mark.parametrize("seen, group_us, cpu_ms", [(0.0, 500_000, 500), (0.5, 500_000, 500), (0.2, 500_000, 500),
+                                                    (0.9, 500_000, 900), (0.0, 0, 0)],
+                         ids=["not in the meter", "all in the meter", "partly", "meter shows more", "nothing used"])
+def test_what_the_supervisor_says_the_group_used_is_charged_once(book, seen, group_us, cpu_ms):
+    machine = Machine(own=0.0, stop_after=0, answer=lambda value: Supervised("returned", value, True, group_us))
+
+    def step(request, seeds, opponents, permit):
+        machine.child_used += seen  # what of the group the guard's own meter shows
+        return 0
+
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, step, meter=machine.meter, clock=machine.clock, cores=lambda: 1,
+                      supervisor=machine)
+    assert found == Outcome("completed", "completed", 0, cpu_ms) and book.charged() == (cpu_ms, 0)
+
+
+@pytest.mark.parametrize("cpu_us", [None, -1, 1.5, True, "1", 2**63])
+def test_a_supervisor_that_does_not_say_what_the_group_used_has_said_nothing(book, cpu_us):
+    machine = Machine(answer=lambda value: Supervised("returned", value, True, cpu_us))
+    assert go(book, machine) == Outcome("failed", "supervisor_failed", 0, 1_800_000) and book.charged() is None
+
+
+def test_a_group_over_the_limit_by_the_supervisor_s_count_alone_is_a_failure(book):
+    machine = Machine(own=0.0, stop_after=0, answer=lambda value: Supervised("returned", value, True, 1_800_000_001))
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, lambda *a: 0, meter=machine.meter, clock=machine.clock, cores=lambda: 1,
+                      supervisor=machine)
+    assert found == Outcome("failed", "cpu_overrun", 0, 1_800_001)
+
+
 # ------------------------------- review 8128712270: a reading that half fails, or is too large to book
 
 
@@ -508,8 +563,9 @@ def test_either_number_of_the_meter_going_down_is_no_measure_even_if_the_sum_doe
         return machine.meter() if len(reads) < 3 else later
 
     found = run_trial(book, "T1", FULL, ROLES, PLENTY, machine.step, meter=meter, clock=machine.clock, cores=lambda: 1, supervisor=machine)
-    assert found == Outcome("failed", "meter_failed", 0, 1_800_000) and machine.trained == 0
-    assert book.charged() == (1_800_000, 1000)
+    # what a count that went down has lost cannot be told (review 8129333948): the book is stopped
+    assert found == Outcome("failed", "usage_unknown", 0, 1_800_000) and machine.trained == 0
+    assert book.charged() is None and go(book, Machine(), "T2") == Outcome("refused", "quota_unknown")
 
 
 def test_a_clock_that_steps_back_from_its_last_reading_fails_the_trial_though_it_is_past_the_start(book):
@@ -563,7 +619,7 @@ def test_a_meter_that_gives_no_measure_refuses_the_trial_before_it_is_opened(boo
 
 
 def test_a_meter_that_fails_or_runs_backwards_during_the_trial_closes_it_as_failed_and_charged_in_full(book):
-    for n, fault in enumerate(("raise", "backwards", "none")):
+    for n, fault in enumerate(("raise", "none", "backwards")):  # a count gone down last: it stops the book
         machine, reads = Machine(), []
 
         def meter(machine=machine, reads=reads, fault=fault):
@@ -575,8 +631,11 @@ def test_a_meter_that_fails_or_runs_backwards_during_the_trial_closes_it_as_fail
             return None if fault == "none" else (0.0, 0.0)
 
         found = run_trial(book, f"T{n}", FULL, ROLES, PLENTY, machine.step, meter=meter, clock=machine.clock, cores=lambda: 1, supervisor=machine)
-        assert found == Outcome("failed", "meter_failed", 2, 1_800_000) and len(machine.calls) == 2
-    assert book.charged() == (3 * 1_800_000, 3 * 1000)
+        code = "usage_unknown" if fault == "backwards" else "meter_failed"
+        assert found == Outcome("failed", code, 2, 1_800_000) and len(machine.calls) == 2
+        assert book.charged() == (None if fault == "backwards" else ((n + 1) * 1_800_000, (n + 1) * 1000))
+    late = Machine()
+    assert go(book, late, "T9") == Outcome("refused", "quota_unknown") and late.calls == []
 
 
 def test_a_clock_that_gives_no_time_refuses_and_one_that_runs_backwards_fails_the_trial(book):

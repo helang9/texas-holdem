@@ -191,7 +191,8 @@ def test_a_store_with_an_entry_for_a_run_is_handed_the_missing_hands_once():
 @pytest.mark.parametrize("said, hand_no", [
     (("rejected", "hand_number_gap", "hands[1].hand_no"), 2), (("rejected", "hand_number_gap", "hands[0].hand_no"), 1),
     (("rejected", "table_mismatch", "hands[1].table"), 2), (("rejected", "result_mismatch", "hands[0].seats[2].won"), 1),
-    (("rejected", "bad_type", "hands[1]"), 2), (("rejected", "session_blocked", "hand[1].actions[0]"), None),
+    (("rejected", "bad_type", "hands[1]"), 2), (("rejected", "result_mismatch", "hands[0].seats[5].won"), 1),
+    (("rejected", "deck_mismatch", "hands[1].deck[51]"), 2), (("rejected", "session_blocked", "hand[1].actions[0]"), None),
     (("rejected", "source_unverifiable", "source"), None), (("rejected", "source_unverifiable", "transaction"), None),
 ])
 def test_a_refusal_the_store_can_give_is_passed_on_with_the_hand_it_names(said, hand_no):
@@ -207,11 +208,12 @@ def test_a_refusal_the_store_can_give_is_passed_on_with_the_hand_it_names(said, 
     ("rejected", "hand_number_gap", ""), ("rejected", "hand_number_gap", "hand_no"), ("rejected", "deck_mismatch", "hands[0].deck[52]x"),
     ("rejected", "session_blocked", "hands[0]"), ("rejected", "source_unverifiable", "hands[0].source"),
     ("rejected", "bad_session", ""), ("rejected", "bad_batch", ""), ("rejected", "As Kd", "hands[0]"),
-    ("rejected", "out_of_range", "hands[0].seats[9].won"), ("rejected", "out_of_range", "hands[0].table"),
+    ("rejected", "out_of_range", "hands[0].seats[9].won"), ("rejected", "deck_mismatch", "hands[0].deck[52]"),
+    ("rejected", "result_mismatch", "hands[0].seats[6].won"), ("rejected", "not_finished", "hands[1].actions[9999]"), ("rejected", "out_of_range", "hands[0].table"),
     ("accepted", "accepted", "hands[0]"), ("accepted", "hand_number_gap", ""), ("duplicate_ignored", "duplicate_ignored", ""),
     ("conflict", "hand_conflict", "hands[0].seed"), ("rejected", 7, ""), ("rejected", "hand_number_gap", None), (None, None, None),
     RuntimeError("MARK-7 As Kd"),
-], ids=range(27))
+], ids=range(30))
 def test_an_answer_the_store_cannot_give_tells_nothing_and_none_of_it_is_passed_on(said):
     store = Many(said)
     found = store_run(RUN, FUNDING, store, "S")

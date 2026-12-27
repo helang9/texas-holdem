@@ -88,12 +88,15 @@ class GroupSupervisor:
         permit = args[-1]
         began = self._clock()
         group = self.system.spawn(step, tuple(args[:-1]))
-        ended, value, used, spent = "stopped", None, None, None
+        # From here on there is a group, and every way out goes through `_end`: it is killed unless it
+        # is known to be gone already, it is asked whether it is gone, and the call leaves its line.
+        ended, value, used = "stopped", None, 0
         try:
             while True:
-                used, spent = group.cpu_us(), self._clock() - began
-                if not _whole(used) or not _whole(spent):
+                last, spent = group.cpu_us(), self._clock() - began
+                if not _whole(last) or last < used or not _whole(spent):
                     raise Unsupervisable("group_unmeasured")
+                used = last
                 if used >= cpu_left or spent >= wall_left:
                     break
                 event = group.poll(min(cpu_left - used, wall_left - spent, self.tick_us))
@@ -109,13 +112,14 @@ class GroupSupervisor:
                     break
                 else:
                     raise Unsupervisable("bad_event")
+            clean = ended != "stopped" and group.gone() is True
         except BaseException:
-            self._end(group, "unknown", used, began, kill=True)
+            self._end(group, "unknown", used, began, kill=True, failing=True)
             raise
-        clean = ended != "stopped" and group.gone() is True
         if not clean and ended == "returned":  # it came back and left something running: not a return to build on
             ended, value = "raised", None
-        return Supervised(ended, value, self._end(group, ended, used, began, kill=not clean))
+        gone, used = self._end(group, ended, used, began, kill=not clean)
+        return Supervised(ended, value, gone, used)
 
     def _clock(self):
         now = self.system.clock_us()
@@ -123,18 +127,35 @@ class GroupSupervisor:
             raise Unsupervisable("clock_unread")
         return now
 
-    def _end(self, group, ended, used, began, kill):
-        """Kill if asked, ask whether the group is gone, read what it used once more, and write the line of this call."""
-        gone, spent = False, None
+    def _end(self, group, ended, used, began, kill, failing=False):
+        """Kill this call's group if asked, ask whether it is gone, read what it used once more, write the call's line.
+
+        Each of the three is tried whatever became of the one before. A group that cannot be asked
+        is not gone. A last reading that gives nothing, or less than an earlier one, is no measure:
+        the line says so and the call fails (`group_unmeasured`) - unless it is failing already.
+        """
+        gone, last, spent, killed = False, None, None, not kill
         try:
-            if kill:
-                group.kill()
-            gone = group.gone() is True
-            last = group.cpu_us()
-            used = last if _whole(last) else used
-            now = self.system.clock_us()
-            spent = now - began if _whole(now) and now >= began else None
+            try:
+                if kill:
+                    group.kill()
+                    killed = True
+            finally:
+                try:
+                    gone = killed and group.gone() is True
+                finally:
+                    try:
+                        last = group.cpu_us()
+                    finally:
+                        now = self.system.clock_us()
+                        spent = now - began if _whole(now) and now >= began else None
+        except Exception:  # noqa: BLE001, S110 - what the system said is not passed on; the line below tells what is known
+            pass
         finally:
-            self.records.append({"task": self.task, "version": self.version, "run_id": self.run_id, "ended": ended,
-                                 "cpu_us": used if _whole(used) else None, "wall_us": spent, "group_gone": gone})
-        return gone
+            measured = _whole(last) and last >= used
+            self.records.append({"task": self.task, "version": self.version, "run_id": self.run_id,
+                                 "ended": ended if measured or failing else "unknown",
+                                 "cpu_us": last if measured else None, "least_cpu_us": used, "wall_us": spent, "group_gone": gone})
+        if not measured and not failing:
+            raise Unsupervisable("group_unmeasured")
+        return gone, last
