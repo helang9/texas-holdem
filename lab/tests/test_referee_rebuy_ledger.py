@@ -112,6 +112,26 @@ NOT_THIS_RUN = [
     ("a hand with a key more", replace(RUN, hands=_hand_two(bank=1)), "bad_type", 2),
     ("a plain run", deal_session("T", [20000] * 6, 5, RULES, (60,), Referee(SCRIPT)), "bad_type", None),
     ("nothing", None, "bad_type", None),
+    # review 8127794620: figures that compare equal to the right ones and are not whole numbers of their own type
+    ("a rebuy's seat as False", replace(RUN, rebuys=(replace(RUN.rebuys[0], seat=False), *RUN.rebuys[1:])), "bad_type", None),
+    ("a rebuy's amount as a float", replace(RUN, rebuys=(replace(RUN.rebuys[0], amount_cents=20000.0), *RUN.rebuys[1:])), "bad_type", None),
+    ("a rebuy's hand as a float", replace(RUN, rebuys=(replace(RUN.rebuys[0], hand_no=2.0), *RUN.rebuys[1:])), "bad_type", None),
+    ("a rebuy as a plain tuple", replace(RUN, rebuys=((2, 0, 20000, 480000, 460000), *RUN.rebuys[1:])), "bad_type", None),
+    ("rebuys in a list", replace(RUN, rebuys=list(RUN.rebuys)), "bad_type", None),
+    ("the rake as a float", replace(RUN, rake_cents=1200.0), "bad_type", None),
+    ("the rake as nothing", replace(RUN, rake_cents=None), "bad_type", None),
+    ("the first seat's chips as False", replace(RUN, table_cents=(False, *RUN.table_cents[1:])), "bad_type", None),
+    ("the chips in a list", replace(RUN, table_cents=list(RUN.table_cents)), "bad_type", None),
+    ("a balance as a float", replace(RUN, bank_cents=(460000.0, *RUN.bank_cents[1:])), "bad_type", None),
+    ("the balances as nothing", replace(RUN, bank_cents=None), "bad_type", None),
+    ("the first hand's stacks as nothing", replace(RUN, hands=({**RUN.hands[0], "stacks": None}, RUN.hands[1])), "bad_type", 1),
+    ("the first hand's stacks in a tuple", replace(RUN, hands=({**RUN.hands[0], "stacks": (20000,) * 6}, RUN.hands[1])), "bad_type", 1),
+    ("a stack as a float", replace(RUN, hands=_hand_two(stacks=[20000.0, 119400, 20000, 20000, 20000, 20000])), "bad_type", 2),
+    ("a hand number as True", replace(RUN, hands=({**RUN.hands[0], "hand_no": True}, RUN.hands[1])), "bad_type", 1),
+    ("a button as a float", replace(RUN, hands=_hand_two(button=0.0)), "bad_type", 2),
+    ("rules as a dict", replace(RUN, hands=_hand_two(rules={"sb": 100, "bb": 200, "ante": 0, "rake_bps": 500, "cap": 600})), "bad_type", 2),
+    ("a table that is not text", replace(RUN, hands=({**RUN.hands[0], "table": 7}, RUN.hands[1])), "bad_type", 1),
+    ("a status that is not text", replace(RUN, status=True), "bad_type", None),
 ]
 WRONG = pytest.mark.parametrize("dealt, code, number", [case[1:] for case in NOT_THIS_RUN], ids=[case[0] for case in NOT_THIS_RUN])
 
@@ -150,6 +170,12 @@ def test_funding_that_is_not_what_the_run_was_dealt_from_is_refused(funding):
     found = _run_error(RUN, funding)
     assert found is not None and found[0] in ("bad_funding", "bad_type", "run_differs")
     assert advance_rebuy_session(RUN, funding, NoStore(), "S").status == "rejected"
+
+
+def test_funding_in_lists_is_the_funding_in_tuples():
+    for funding in (list(FUNDING), [list(pair) for pair in FUNDING], tuple(list(pair) for pair in FUNDING)):
+        assert _run_error(RUN, funding) is None
+        assert dealt_of(funding)[0] == RUN
 
 
 def test_a_refusal_shows_no_seed_no_card_and_no_amount():
