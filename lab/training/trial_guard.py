@@ -236,6 +236,8 @@ class TrialBook:
             "CREATE TABLE IF NOT EXISTS once ("
             " name TEXT PRIMARY KEY, trial_id TEXT NOT NULL, task TEXT NOT NULL, version TEXT NOT NULL,"
             " run_id TEXT NOT NULL) STRICT")
+        # Trials whose closing was committed and has not yet been found in the file by a second connection.
+        self._db.execute("CREATE TABLE IF NOT EXISTS unconfirmed (trial_id TEXT PRIMARY KEY) STRICT")
 
     def close(self):
         self._db.close()
@@ -265,6 +267,18 @@ class TrialBook:
         if any(len(row) != 5 or any(type(x) is not str for x in row) for row in once):
             return None
         return trials, once
+
+    def unconfirmed(self, db=None):
+        """The trials whose closing is still to be confirmed, or None when that cannot be read."""
+        db = db or self._db
+        try:
+            rows = db.execute("SELECT trial_id FROM unconfirmed ORDER BY rowid").fetchall()
+            count = db.execute("SELECT count(*), count(DISTINCT trial_id) FROM unconfirmed").fetchall()
+        except sqlite3.Error:
+            return None
+        if count != [(len(rows), len(rows))] or any(type(row[0]) is not str for row in rows):
+            return None
+        return [row[0] for row in rows]
 
     def charged(self, trials=None):
         """(processor milliseconds, hands) taken off the allowance so far, or None when that is not known.
@@ -332,6 +346,8 @@ class TrialBook:
             trials, marks = read
             if mark is not None and any(kept[0] == mark[0] for kept in marks):
                 return back("started_before")
+            if self.unconfirmed() != []:  # a closing that was never confirmed, or a list of them that cannot be read
+                return back("settle_unconfirmed")
             if any(kept[0] == trial_id for kept in trials):
                 return back("trial_exists")
             if any(kept[1] == _OPEN for kept in trials):
@@ -377,11 +393,18 @@ class TrialBook:
     def settle(self, trial_id, state, code, hands, cpu_ms):
         """Close the open trial with what it used. True only when the closed row is known to be in the file.
 
-        Review 8131790934: a row count of one says a row was touched, not what was written. The row is
-        read back inside the transaction, column for column, and after the commit a second connection
-        must find it so. Short of that the writing is rolled back and the trial stays open - which
-        charges its whole budget and lets no other trial start - and False is returned. It is not
-        tried again: the trial's record, its mark and what is known of its use stay for a person to see.
+        Reviews 8131790934, 8131947869. A row count of one says a row was touched, not what was
+        written. The row is read back inside the transaction, column for column. In that same
+        transaction the trial is put on the list of closings not yet confirmed; after the commit a
+        second connection must find the closed row, and only then is the trial taken off the list
+        again. So:
+
+          not committed      rolled back; the trial stays open - charged in whole, nothing else starts
+          committed, not     the closed row keeps what the trial used, and the list keeps the trial:
+          confirmed          nothing starts through either entry until a person has looked
+          confirmed          off the list; the book goes on
+
+        False is returned for the first two. Nothing is tried again.
         """
         db = self._db
         try:
@@ -391,13 +414,17 @@ class TrialBook:
             if not db.in_transaction:
                 return False
             before = db.execute("SELECT * FROM trial WHERE trial_id = ?", (trial_id,)).fetchall()
-            if len(before) != 1 or before[0][:3] != (trial_id, _OPEN, _OPEN):
+            listed = self.unconfirmed()
+            if len(before) != 1 or before[0][:3] != (trial_id, _OPEN, _OPEN) or listed is None or trial_id in listed:
                 return self._undo()
             wanted = (trial_id, state, code, *before[0][3:5], hands, cpu_ms)
             done = db.execute("UPDATE trial SET state = ?, code = ?, hands = ?, cpu_ms = ? WHERE trial_id = ? AND state = ?",
-                              (state, code, hands, cpu_ms, trial_id, _OPEN))
+                              (state, code, hands, cpu_ms, trial_id, _OPEN)).rowcount
+            noted = db.execute("INSERT INTO unconfirmed VALUES (?)", (trial_id,)).rowcount
             after = db.execute("SELECT * FROM trial WHERE trial_id = ?", (trial_id,)).fetchall()
-            if done.rowcount != 1 or after != [wanted] or [tuple(map(type, row)) for row in after] != [tuple(map(type, wanted))]:
+            if (done, noted) != (1, 1) or after != [wanted] or [tuple(map(type, row)) for row in after] != [tuple(map(type, wanted))]:
+                return self._undo()
+            if self.unconfirmed() != [*listed, trial_id]:
                 return self._undo()
             db.execute("COMMIT")
         except sqlite3.Error:
@@ -407,8 +434,28 @@ class TrialBook:
             raise
         if db.in_transaction:
             return self._undo()
-        found = self._elsewhere()
-        return found is not None and wanted in found[0]
+        # Committed. From here on nothing can be taken back: the trial is on the list until it is confirmed.
+        try:
+            other = sqlite3.connect(self._path, isolation_level=None)
+        except sqlite3.Error:
+            return False
+        try:
+            found = self._history(other)
+            if found is None or wanted not in found[0] or self.unconfirmed(other) != [*listed, trial_id]:
+                return False
+        finally:
+            other.close()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.in_transaction:
+                return False
+            gone = db.execute("DELETE FROM unconfirmed WHERE trial_id = ?", (trial_id,)).rowcount
+            if gone != 1 or self.unconfirmed() != listed:
+                return self._undo()
+            db.execute("COMMIT")
+        except sqlite3.Error:
+            return self._undo()
+        return not db.in_transaction or self._undo()
 
     def _undo(self):
         try:

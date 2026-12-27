@@ -273,6 +273,59 @@ def test_a_closing_that_is_in_the_file_counts_as_it_was_measured(tmp_path, journ
     book.close()
 
 
+@JOURNALS
+@pytest.mark.parametrize("how", ["another file", "the reading fails"])
+@pytest.mark.parametrize("order", ["ordinary then first", "first then ordinary", "ordinary then ordinary", "first then first"])
+def test_a_closing_that_was_committed_and_not_confirmed_is_known_after_reopening_and_lets_nothing_start(tmp_path, journal, how, order):
+    """Review 8131947869: the closed row alone looked like any other, and B was started before anyone had looked."""
+    path = str(tmp_path / "trials.db")
+    one, two = ((ordinary if name == "ordinary" else firstly) for name in order.split(" then "))
+    book = made(path, journal)
+    real, read = book.settle, book._history
+
+    def settle(*args):  # the fault starts with the closing: the opening was confirmed as it should be
+        if how == "another file":
+            book._path = str(tmp_path / "elsewhere.db")
+        else:
+            book._history = lambda db=None: read(db) if db is None else None
+        return real(*args)
+
+    book.settle = settle
+    assert one(book, Sim(FAILING), "A", Allowance(40, 20)) == Outcome("failed", "settle_unconfirmed", 1, 500)
+    book.close()
+    book = made(path, journal)  # a new process, nothing wrong with it
+    marks = book.started_once()
+    kept = [("A", "failed", "step_failed", 2, 1, 1, 500)]
+    assert book.trials() == kept and book.unconfirmed() == ["A"] and len(marks) == (one is firstly)  # what A used is kept
+    late = Sim(hand(1.75))
+    found = two(book, late, "B", Allowance(40, 20))
+    wanted = "started_before" if (one is firstly and two is firstly) else "settle_unconfirmed"
+    assert found == Outcome("refused", wanted) and late.groups == []  # no group, so no permit
+    assert book.trials() == kept and book.unconfirmed() == ["A"] and book.started_once() == marks
+    book.close()
+
+
+@JOURNALS
+def test_a_list_of_unconfirmed_closings_that_cannot_be_read_lets_nothing_start(tmp_path, journal):
+    path = str(tmp_path / "trials.db")
+    book = made(path, journal)
+    assert ordinary(book, Sim(FAILING), "A", Allowance(40, 20)) == Outcome("failed", "step_failed", 1, 500)
+    assert book.unconfirmed() == []  # confirmed, and taken off the list
+    db = sqlite3.connect(path)
+    db.execute("INSERT INTO unconfirmed VALUES ('A')")
+    db.commit()
+    db.close()
+    for wanted in (lambda action, one, two: action == sqlite3.SQLITE_READ and one == "unconfirmed",
+                   lambda action, one, two: False):
+        book.close()
+        book = made(path, journal)
+        ignoring(book, wanted)
+        late = Sim(hand(0.5))
+        found = ordinary(book, late, "B", Allowance(40, 20))
+        assert found.status == "refused" and found.code in ("settle_unconfirmed", "book_unverifiable") and late.groups == []
+    book.close()
+
+
 def test_a_closing_another_connection_cannot_find_is_not_taken_as_done(tmp_path):
     path = str(tmp_path / "trials.db")
     book = TrialBook(path)
