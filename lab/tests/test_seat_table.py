@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-from agents.seat_policy import PRESSURE, STATION, SeatAgent, load_snapshot
+from agents.seat_policy import PRESSURE, STATION, BadView, SeatAgent, load_snapshot
 from agents.seat_table import PolicyReferee, read_reply, view_of
 from database.referee_deal import deal_session
 from database.referee_rebuy_deal import deal_rebuy_session
@@ -316,3 +316,53 @@ def test_six_agents_of_one_snapshot_each_an_object_of_its_own_play_on():
     assert len({agent.snapshot.id for agent in referee.agents}) == 1
     for seat, agent in enumerate(referee.agents):
         assert seat not in agent.memory() and agent.memory()
+
+
+# ------------------------------------------- review 8128229048: an agent stays at the seat it has played
+
+
+def _state(agent):
+    return agent.seat, agent.memory(), agent.raise_opportunities, agent.raises, agent._stream.getstate(), agent._seen
+
+
+def test_agents_that_change_seats_between_hands_are_refused_before_any_view():
+    referee = table()
+    assert deal_session("T", [20000] * 6, 5, RULES, (60,), referee).status == "complete"
+    assert [agent.seat for agent in referee.agents] == list(range(6))
+    referee.agents[0], referee.agents[1] = referee.agents[1], referee.agents[0]
+    before, calls = [_state(agent) for agent in referee.agents], len(referee.calls)
+    found = deal_session("T", [20000] * 6, 5, RULES, (61,), referee)
+    assert (found.status, found.code, found.hand_no, found.hands) == ("rejected", "deal_failed", 1, ())
+    assert [_state(agent) for agent in referee.agents] == before and len(referee.calls) == calls
+    with pytest.raises(ValueError, match="moved_agent"):
+        PolicyReferee(referee.agents)  # nor at a table made anew
+
+
+def test_an_agent_shown_another_seat_s_view_refuses_it_and_keeps_its_state():
+    agent = SeatAgent(PRESSURE, 101)
+    hand = Hand([20000] * 6, 5, 60, RULES)
+    agent.act(json.dumps(view_of(hand, 2)))
+    hand.act(2, "fold")
+    before = _state(agent)
+    with pytest.raises(BadView, match="seat_changed"):
+        agent.act(json.dumps(view_of(hand, 3)))
+    assert _state(agent) == before and agent.seat == 2
+
+
+def test_the_same_seats_over_a_session_keep_what_they_have_learnt():
+    _, referee, _ = run(seeds=SEEDS[:6])
+    for seat, agent in enumerate(referee.agents):
+        assert agent.seat == seat and agent.memory() and seat not in agent.memory()
+
+
+def test_changed_seats_built_anew_play_as_a_table_that_never_sat_otherwise():
+    swapped = (LINEUP[1], LINEUP[0], *LINEUP[2:])
+    streams = (102, 101, 103, 104, 105, 106)
+    first = table()
+    assert deal_session("T", [20000] * 6, 5, RULES, (60,), first).status == "complete"
+    rebuilt = PolicyReferee([SeatAgent(agent.snapshot, stream) for agent, stream in zip(
+        (first.agents[1], first.agents[0], *first.agents[2:]), streams, strict=True)])
+    control = table(swapped, streams)
+    one = deal_session("T", [20000] * 6, 5, RULES, (61,), rebuilt)
+    two = deal_session("T", [20000] * 6, 5, RULES, (61,), control)
+    assert one.status == "complete" and one == two and rebuilt.talk == control.talk

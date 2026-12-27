@@ -12,7 +12,9 @@ blinds are rows of it - as the referee of D01 counts it (review 8127794620).
 An answer is read as that referee reads it: at most 512 bytes, each key once,
 seat and turn whole numbers equal to those asked. An answer for another seat
 or turn, an unknown action or an illegal one raises, and so does a table at
-which one agent object would sit at two seats; a caller such as
+which one agent object would sit at two seats or at a seat other than the one
+it has already played (review 8128229048: to change seats, build new agents
+from the snapshots, each with a stream of its own); a caller such as
 `deal_session` turns that into its fixed refusal.
 """
 
@@ -80,6 +82,9 @@ def _own(agents):
     agents = list(agents)
     if len({id(agent) for agent in agents}) != len(agents):
         raise ValueError("shared_agent")
+    for seat, agent in enumerate(agents):  # an agent that has sat elsewhere brings that seat's memory and stream
+        if getattr(agent, "seat", None) not in (None, seat):
+            raise ValueError("moved_agent")
     return agents
 
 

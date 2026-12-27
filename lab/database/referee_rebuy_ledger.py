@@ -164,6 +164,8 @@ def _plan_error(dealt, plan, funding, chain):
         return "bad_plan"
     if found := input_error(plan, funding):
         return found[0]
+    if plan.first_hand_seq != 2:  # the rebuy chain books a session from its second sequence only (review 8128229048)
+        return "bad_plan"
     first = dealt.hands[0]
     if plan.table_id != first["table"]:
         return "table_mismatch"
