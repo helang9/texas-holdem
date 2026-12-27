@@ -44,17 +44,21 @@ names of what it depends on and is given. `run_t0` then
 Every call returns a `Record`: the plan, how it ended, what it used and what
 is left of the kind's share - for a refusal too.
 
+The checks before the trial are measured with it: the trial's meter and clock
+start from readings taken when the entry is entered. What is done after the
+trial is closed - reading the end back and clearing the run - is not.
+
 What the real thing still lacks (none of it is here): a host for
 `CgroupSystem` (fork into the group, empty environment, no network, one
 core, the channel); proof on the machine of those four; removal of a group's
-directory; a reading of this module's own time before the trial is opened
-(the checks above run before the meter starts).
+directory; a measure of the clearing after the trial is closed.
 """
 
 import json
 import os
 import re
 import sqlite3
+import time
 from dataclasses import dataclass
 
 from .trial_guard import (
@@ -63,6 +67,7 @@ from .trial_guard import (
     Allowance,
     Budget,
     Outcome,
+    process_meter,
     run_first_trial,
     run_trial,
 )
@@ -236,9 +241,28 @@ def _used(book, kind):
     return None if own is None or every is None else (own[0], every[0], every[1])
 
 
+def _from_here(read):
+    """`read`, read once now; the reading is given out at the first call and every later call reads afresh."""
+    try:
+        early = [read()]
+    except Exception:  # noqa: BLE001 - the guard will ask again and judge the answer itself
+        return read
+
+    def reader():
+        return early.pop() if early else read()
+
+    return reader
+
+
 def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) -> Record:
     """One measured run of `plan`, booked as `<kind>:<name>` in `book`. See the module."""
     trial_id = f"{getattr(plan, 'kind', '')}:{name}"
+    # The checks below are part of the run: the trial's meter and clock start from readings taken here, before
+    # any of them, so that what this process spends on them is charged with the rest. A reading that cannot be
+    # taken is left to the guard, which refuses to start on a meter that does not answer.
+    more = dict(more)
+    for key, default in (("meter", process_meter), ("clock", time.monotonic)):
+        more[key] = _from_here(more.get(key, default))
 
     def refused(code, halted=False, left=None):
         return Record(plan, trial_id, Outcome(REFUSED, code), halted, left)
