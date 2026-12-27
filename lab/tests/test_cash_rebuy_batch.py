@@ -332,6 +332,55 @@ def test_an_entry_written_otherwise_than_it_was_sent_is_not_built_on(tmp_path):
     assert found == BatchBooked(False, "step_unconfirmed", "seats[0].buyin", 3) and len(calls) == 3
 
 
+@JOURNALS
+@pytest.mark.parametrize("how", ["batch", "steps"])
+@pytest.mark.parametrize("off", [0, 1])
+def test_the_same_books_with_a_row_elsewhere_in_the_file_go_on_and_a_cent_off_does_not(tmp_path, journal, how, off):
+    """Review 8129333948: A's SEED balance moved from rowid 1 to 5 is the same ledger; the entry check read it as another."""
+    session = Session(tmp_path)
+    run = Run(session, wrap=lying(3), journal=journal)  # leaves the table and A's OPEN
+    assert run.book().sent == 3
+    run.close()
+    db = sqlite3.connect(session.dst)
+    assert db.execute("SELECT rowid FROM balances WHERE trajectory_id = 'A' AND account = 'SEED'").fetchall() == [(1,)]
+    db.execute("UPDATE balances SET rowid = 5, cents = cents + ? WHERE trajectory_id = 'A' AND account = 'SEED'", (off,))
+    db.commit()
+    db.close()
+    if off:
+        found, calls, _ = one(session)
+        assert (found.ok, found.scores, calls) == (False, (), []) and found.code == "value_mismatch"
+        return
+    if how == "batch":
+        found, calls, _ = one(session)
+        assert found.ok and found.sent == len(calls) == 8
+        assert [s.net_cents for s in found.scores] == [280, -300] and found.rake_cents == 20
+    else:
+        scores, rake, _ = finish(session, how)
+        assert [s.net_cents for s in scores] == [280, -300] and rake == 20
+    assert by_key(session.dst) == by_key_of_everyone(session)
+
+
+def by_key(path):
+    db = sqlite3.connect(path)
+    try:
+        return {name: sorted(map(repr, db.execute(f"SELECT * FROM {name}")))
+                for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")}
+    finally:
+        db.close()
+
+
+def by_key_of_everyone(session):
+    path = str(session.dir / "whole.db")
+    ledger = cl.CashLedger(path)
+    store = HandStore(session.src)
+    try:
+        assert book_all(store, ledger, session.plan, session.funding, cl).ok
+    finally:
+        store.close()
+        ledger.close()
+    return by_key(path)
+
+
 class Down(BaseException):
     """The process is going down: not an error of the entry."""
 

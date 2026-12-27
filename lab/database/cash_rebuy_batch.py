@@ -86,6 +86,7 @@ class BatchBooked:
 
 
 _COLUMNS = {table: keys + values for table, keys, values in _TABLES}
+_KEYED = {table: len(keys) for table, keys, _ in _TABLES}  # how many leading columns are the row's own key
 _BY_EVENT = ("events", "postings", "equity_samples")  # rows of one event: trajectory and sequence number
 _BY_OWNER = ("trajectories", "balances")  # rows of one trajectory, changed by each of its events
 
@@ -106,7 +107,12 @@ def _keys(entry):
 
 
 def _rows(db, keys):
-    """The rows under these keys in the file itself, as stored. A query that was not run answers nothing."""
+    """The rows under these keys in the file itself, each under its own full key, as stored.
+
+    Where a row lies in the file is no part of the books (comment 8016351692): rows are held
+    against each other by key, value for value and type for type, never by the order they come in.
+    A query that was not run answers nothing.
+    """
     out = []
     for table, columns, key in keys:
         names = _COLUMNS[table]
@@ -114,7 +120,13 @@ def _rows(db, keys):
         cursor = db.execute(_fresh(f"SELECT {', '.join(names)} FROM main.{table} WHERE {where} ORDER BY rowid"), key)
         if cursor.description is None or tuple(d[0] for d in cursor.description) != names:
             raise _Unanswered
-        out.append([_kinds(row) for row in cursor.fetchall()])
+        found, n = {}, _KEYED[table]
+        for row in cursor.fetchall():
+            key = _kinds(row[:n])
+            if key in found:  # two rows under one key: not a ledger's table
+                raise _Unanswered
+            found[key] = _kinds(row[n:])
+        out.append(found)
     return out
 
 
