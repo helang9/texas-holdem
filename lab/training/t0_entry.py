@@ -13,7 +13,9 @@ names of what it depends on and is given. `run_t0` then
     the plan's book, the supervisor was made for another task, version or
     run, a run of this run id was registered before - under any name, kind or
     flag - an earlier run is not cleared, or the kind's share is used up;
-  registers the run in the book before it starts: task, version, run id,
+  registers the run in the book before it starts, in the one write
+    transaction in which the book was last looked at and the remainder
+    worked out, so that no other connection can change what it rests on: task, version, run id,
     kind, first, what it depends on and is given, its trial - state
     "pending". A registration a second connection cannot find starts nothing;
   measures everything from there to the end as one trial of `run_trial` (or
@@ -234,16 +236,6 @@ def _used(book, kind):
     return None if own is None or every is None else (own[0], every[0], every[1])
 
 
-def _settled(book, trial_id, outcome):
-    """Whether the book says of the trial what the outcome says, with nothing left to confirm."""
-    if outcome.code in _HALTING or book.unconfirmed() != []:
-        return False
-    rows = [row for row in (book._history() or [[]])[0] if row[0] == trial_id]
-    if outcome.status == REFUSED:
-        return rows == []  # refused before anything was opened: there is nothing of it in the book
-    return len(rows) == 1 and (rows[0][1], rows[0][2], rows[0][6]) == (outcome.status, outcome.code, outcome.cpu_ms)
-
-
 def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) -> Record:
     """One measured run of `plan`, booked as `<kind>:<name>` in `book`. See the module."""
     trial_id = f"{getattr(plan, 'kind', '')}:{name}"
@@ -262,32 +254,54 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) ->
     if type(budget) is not Budget or any(type(x) is not int or x < 1 for x in (budget.cpu_seconds, budget.hands)):
         return refused("bad_budget")
     db = book._db
+
+    def back(code, halted=False, left=None):
+        try:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        except sqlite3.Error:
+            halted = True
+        return refused(code, halted, left)
+
+    # The last look at the book, the search for an earlier run or trial of these names, the kind's remainder and
+    # the registration are one write transaction: what the registration rests on cannot change under it
+    # (review 8133289675 - another connection that gets in first is seen here, whole).
     try:
         db.execute(_RUN)
+        if db.in_transaction:
+            return refused("book_unverifiable", True)
+        db.execute("BEGIN IMMEDIATE")
+        if not db.in_transaction:
+            return refused("book_unverifiable", True)
+        runs = _runs(db)
+        if runs is None:
+            return back("book_unverifiable", True)
+        if any(row[8] != _CLEARED for row in runs):
+            return back("halted", True)
+        if code := _contradiction(book, runs):
+            return back(code, True)  # not a balance to start anything on
+        if any(row[0] == plan.run_id for row in runs):
+            return back("run_started_before")  # whatever its name, kind or flag: a run is started once
+        if any(row[7] == trial_id for row in runs):
+            return back("trial_exists")  # known before anything is registered or opened; other runs are not touched
+        used = _used(book, plan.kind)
+        if used is None:
+            return back("quota_unknown", True)
+        own, every_ms, every_hands = used
+        share = SHARES[plan.kind] * 1000
+        if own + budget.cpu_seconds * 1000 > share:
+            return back("share_exhausted", False, share - own)
+        row = (plan.run_id, plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on),
+               json.dumps(plan.inputs), trial_id, _PENDING, "")
+        if db.execute("INSERT INTO run VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row).rowcount != 1 or row not in (_runs(db) or []):
+            return back("run_unregistered", True)
+        db.execute("COMMIT")
     except sqlite3.Error:
-        return refused("book_unverifiable", True)
-    runs = _runs(db)
-    if runs is None:
-        return refused("book_unverifiable", True)
-    if any(row[8] != _CLEARED for row in runs):
-        return refused("halted", True)
-    if code := _contradiction(book, runs):
-        return refused(code, True)  # not a balance to start anything on
-    if any(row[0] == plan.run_id for row in runs):
-        return refused("run_started_before")  # whatever its name, kind or flag: a run is started once
-    if any(row[7] == trial_id for row in runs):
-        return refused("trial_exists")  # known before anything is registered or opened; other runs are not touched
-    used = _used(book, plan.kind)
-    if used is None:
-        return refused("quota_unknown", True)
-    own, every_ms, every_hands = used
-    share = SHARES[plan.kind] * 1000
-    if own + budget.cpu_seconds * 1000 > share:
-        return refused("share_exhausted", False, share - own)
-    row = (plan.run_id, plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on), json.dumps(plan.inputs),
-           trial_id, _PENDING, "")
-    if not _write(book, "INSERT INTO run VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row, row):
-        return refused("run_unregistered", True)  # nothing starts; if the row is there after all, it stops what follows
+        return back("run_unregistered", True)  # nothing starts; if the row is there after all, it stops what follows
+    if db.in_transaction:
+        return back("run_unregistered", True)
+    if row not in (_elsewhere(book)[0] or []):
+        return refused("run_unregistered", True)
     # `run_trial` holds the sum of all trials against one allowance: given what the other kinds have
     # used plus this kind's share, that is this kind's trials against this kind's share - no more, and
     # nothing of another's.
@@ -295,13 +309,21 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) ->
     entry = run_first_trial if plan.first else run_trial
     outcome = entry(book, trial_id, budget, roles, allowance, step, supervisor=supervisor, **more)  # an exception leaves it pending
     after = _used(book, plan.kind)
-    booked = [line[5] for line in (book._history() or [[]])[0] if line[0] == trial_id]
-    ended = json.dumps([outcome.status, outcome.code, outcome.hands, outcome.cpu_ms, booked[0] if len(booked) == 1 else 0])
+    read = book._history()  # one reading: the trial's row, and the hands booked, are taken from it or from nothing
+    rows = None if read is None else [line for line in read[0] if line[0] == trial_id]
+    if rows is None:
+        known = False
+    elif outcome.status == REFUSED:
+        known = rows == []  # refused before anything was opened: there is nothing of it in the book
+    else:
+        known = len(rows) == 1 and (rows[0][1], rows[0][2], rows[0][6]) == (outcome.status, outcome.code, outcome.cpu_ms)
+    if not known or after is None or outcome.code in _HALTING or book.unconfirmed() != []:
+        return Record(plan, trial_id, outcome, True, None)  # pending as it is: nothing is written that was not read
+    ended = json.dumps([outcome.status, outcome.code, outcome.hands, outcome.cpu_ms, rows[0][5] if rows else 0])
     # First the end is written and read back by a second connection, with the trials as they are here.
     # Only then is the run cleared. A clearing whose answer is lost clears a run that was read back whole.
-    cleared = (after is not None and _settled(book, trial_id, outcome)
-               and _write(book, "UPDATE run SET state = ?, ended = ? WHERE run_id = ? AND state = ?",
-                          (_ENDED, ended, plan.run_id, _PENDING), (*row[:8], _ENDED, ended))
+    cleared = (_write(book, "UPDATE run SET state = ?, ended = ? WHERE run_id = ? AND state = ?",
+                      (_ENDED, ended, plan.run_id, _PENDING), (*row[:8], _ENDED, ended))
                and _write(book, "UPDATE run SET state = ? WHERE run_id = ? AND state = ?",
                           (_CLEARED, plan.run_id, _ENDED), (*row[:8], _CLEARED, ended), confirm=False))
     return Record(plan, trial_id, outcome, not cleared, share - after[0] if cleared else None)
