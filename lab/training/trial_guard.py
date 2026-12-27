@@ -167,8 +167,16 @@ def _parts(meter):
         return None
     if type(pair) is not tuple or len(pair) != 2:
         return None
-    parts = tuple(x if type(x) in (int, float) and math.isfinite(x) and x >= 0 else None for x in pair)
+    parts = tuple(x if _seconds(x) else None for x in pair)
     return None if parts == (None, None) else parts
+
+
+def _seconds(x):
+    """A finite number of seconds that is not negative. A whole number too large to be one is none."""
+    try:
+        return type(x) in (int, float) and math.isfinite(x) and 0 <= x <= _INT64
+    except OverflowError:
+        return False
 
 
 def _tick(clock, last=None):
@@ -329,7 +337,9 @@ class _Watch:
         self.group += group
         parts, now = _parts(self._meter), _tick(self._clock, self._now)
         pair = None
-        if parts is not None:
+        if parts is None:  # no count at all, once the trial is open: what it used is not known (review 8130388448)
+            self.known = False
+        else:
             # Each count for itself: one that is there and has not gone down is kept though the other
             # is missing or lower. With either missing or lower, how much the trial used is not known.
             kept = tuple(old if new is None else max(old, new) for old, new in zip(self._pair, parts))
@@ -441,10 +451,12 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
             said = supervisor.call(step, args, cpu_limit - watch.cpu, cpu_limit - watch.wall)
             told = (type(said) is Supervised and said.ended in ("returned", "raised", "stopped")
                     and type(said.group_gone) is bool and _whole(said.cpu_us))
-        except Exception:  # noqa: BLE001 - its text may quote hands and is not passed on
-            told = False
+            least = said.cpu_us if told else 0
+        except Exception as failed:  # noqa: BLE001 - its text may quote hands and is not passed on
+            told, least = False, getattr(failed, "least_cpu_us", 0)  # what its group is known to have used, at least
+            least = least if _whole(least) else 0
         call.update(left=0, live=None)  # no permit of this call is good any longer
-        measured = watch.read(said.cpu_us if told else 0)
+        measured = watch.read(least)
         if not told:  # whether the step ran, runs still or was stopped is not known
             return closed(FAILED, "supervisor_failed", whole=True)
         if not said.group_gone:  # something it started may still be using the processor

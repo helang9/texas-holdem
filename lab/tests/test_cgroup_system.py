@@ -248,3 +248,58 @@ def test_a_system_that_starts_nothing_at_all_still_leaves_a_line():
         watcher.call(None, (1, lambda: True), S, S)
     assert watcher.records == [{"task": "t", "version": "v", "run_id": "run-1", "ended": "not_started", "cpu_us": None,
                                 "least_cpu_us": 0, "wall_us": None, "group_gone": None}]
+
+
+# ----------------------------------------------------------------- review 8130388448
+
+
+@pytest.mark.parametrize("how", ["a member", "unreadable"])
+def test_a_new_group_that_has_a_member_before_the_start_is_not_ours_to_kill(tmp_path, how):
+    host = Host()
+    made_dir = host.mkdir
+
+    def mkdir(path):
+        made_dir(path)
+        host.members[path] = 1  # there before anything was started: whose it is is not known
+
+    host.mkdir = mkdir
+    if how == "unreadable":
+        real = host.read
+
+        def read(path):
+            if path.endswith("run-1-1/cgroup.procs"):
+                host.calls.append(("read", path))
+                raise OSError("MARK-7")
+            return real(path)
+
+        host.read = read
+    made = system(host)
+    watcher = GroupSupervisor(made, "CASH-01 guard test", "0" * 40, "run-1")
+    book = TrialBook(str(tmp_path / "trials.db"))
+    found = run_trial(book, "T1", Budget(1800, 1000), ROLES, Allowance(18000, 10000), lambda *a: 0, supervisor=watcher,
+                      meter=lambda: (5.0, 2.0), clock=lambda: host.now / S, cores=lambda: 1)
+    assert found == Outcome("failed", "supervisor_failed", 0, 1_800_000) and book.charged() is None
+    assert host.started() == [("mkdir", ROOT + "/run-1-1")]  # no start, no kill
+    assert [(line["ended"], line["group_gone"]) for line in watcher.records] == [("not_started", False)]
+    assert watcher.ready() is False and "process_groups" in made.missing()
+    with pytest.raises(NotStarted):
+        made.spawn(None, ())
+    assert host.started() == [("mkdir", ROOT + "/run-1-1")]
+    book.close()
+
+
+def test_a_kill_that_raises_after_the_start_does_not_stop_the_group_from_being_asked_and_read():
+    host = Host([("spend", 9000 * S)])
+
+    def write(path, text):
+        host.calls.append(("write", path, text))
+        raise OSError("MARK-8")
+
+    host.write = write
+    watcher = GroupSupervisor(system(host), "t", "v", "run-1")
+    found = watcher.call(None, (1, lambda: True), S, S)
+    one = ROOT + "/run-1-1"
+    after = host.calls[host.calls.index(("write", one + "/cgroup.kill", "1")) + 1:]
+    assert ("read", one + "/cgroup.events") in after and ("read", one + "/cpu.stat") in after  # each tried for itself
+    assert (found.ended, found.group_gone, found.cpu_us) == ("stopped", False, 9000 * S)
+    assert watcher.records[0]["group_gone"] is False and watcher.records[0]["cpu_us"] == 9000 * S

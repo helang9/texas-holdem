@@ -53,6 +53,13 @@ def _label(value):
     return type(value) is str and 0 < len(value) <= 200 and value.isprintable()
 
 
+def _note(failed, least):
+    try:
+        failed.least_cpu_us = least
+    except Exception:  # noqa: BLE001, S110 - a failure that takes no note
+        pass
+
+
 class Unsupervisable(Exception):
     """The group could not be measured or understood; it was killed. Carries a fixed code only."""
 
@@ -95,7 +102,9 @@ class GroupSupervisor:
             # to kill, to ask and to read; with or without one, the call leaves its line.
             made = getattr(failed, "group", None)
             if made is not None:
-                self._end(made, "not_started", 0, began, kill=True, failing=True)
+                # killed only if the start was tried: members that were there before it are not known to be ours
+                _, least = self._end(made, "not_started", 0, began, kill=getattr(failed, "started", False) is True, failing=True)
+                _note(failed, least)
             else:
                 self.records.append({"task": self.task, "version": self.version, "run_id": self.run_id, "ended": "not_started",
                                      "cpu_us": None, "least_cpu_us": 0, "wall_us": None, "group_gone": None})
@@ -125,8 +134,9 @@ class GroupSupervisor:
                 else:
                     raise Unsupervisable("bad_event")
             clean = ended != "stopped" and group.gone() is True
-        except BaseException:
-            self._end(group, "unknown", used, began, kill=True, failing=True)
+        except BaseException as failed:
+            _, least = self._end(group, "unknown", used, began, kill=True, failing=True)
+            _note(failed, least)  # the least the group is known to have used goes with the failure, for the trial's account
             raise
         if not clean and ended == "returned":  # it came back and left something running: not a return to build on
             ended, value = "raised", None
@@ -148,15 +158,14 @@ class GroupSupervisor:
         is not gone. A last reading that gives nothing, or less than an earlier one, is no measure:
         the line says so and the call fails (`group_unmeasured`) - unless it is failing already.
         """
-        gone, last, spent, killed = False, None, None, not kill
+        gone, last, spent = False, None, None
         try:
             try:
                 if kill:
                     group.kill()
-                    killed = True
             finally:
-                try:
-                    gone = killed and group.gone() is True
+                try:  # asked whatever became of the kill: what the group says of itself is what counts
+                    gone = group.gone() is True
                 finally:
                     try:
                         last = group.cpu_us()
@@ -166,10 +175,14 @@ class GroupSupervisor:
         except Exception:  # noqa: BLE001, S110 - what the system said is not passed on; the line below tells what is known
             pass
         finally:
-            measured = _whole(last) and last >= used and spent is not None  # how long it ran is part of the measure
+            read = _whole(last) and last >= used  # the group's time, kept though the clock may have failed
+            least = last if read else used
+            measured = read and spent is not None  # how long it ran is part of the measure
             self.records.append({"task": self.task, "version": self.version, "run_id": self.run_id,
                                  "ended": ended if measured or failing else "unknown",
-                                 "cpu_us": last if measured else None, "least_cpu_us": used, "wall_us": spent, "group_gone": gone})
+                                 "cpu_us": last if read else None, "least_cpu_us": least, "wall_us": spent, "group_gone": gone})
         if not measured and not failing:
-            raise Unsupervisable("group_unmeasured")
-        return gone, last
+            failed = Unsupervisable("group_unmeasured")
+            failed.least_cpu_us = least
+            raise failed
+        return gone, least

@@ -530,7 +530,7 @@ def test_a_meter_that_fails_does_not_lose_the_wall_clock_either_and_the_budget_i
 
     found = run_trial(book, "T1", FULL, ROLES, PLENTY, step, meter=lambda: None if state["n"] else machine.meter(),
                       clock=machine.clock, cores=lambda: 1, supervisor=machine)
-    assert found == Outcome("failed", "meter_failed", 0, 1_800_000)
+    assert found == Outcome("failed", "usage_unknown", 0, 1_800_000) and book.charged() is None
 
 
 @pytest.mark.parametrize("which", ["own", "children", "clock"])
@@ -643,24 +643,70 @@ def test_a_meter_that_gives_no_measure_refuses_the_trial_before_it_is_opened(boo
     assert found == Outcome("refused", "quota_unknown") and machine.calls == [] and book.trials() == []
 
 
-def test_a_meter_that_fails_or_runs_backwards_during_the_trial_closes_it_as_failed_and_charged_in_full(book):
-    for n, fault in enumerate(("raise", "none", "backwards")):  # a count gone down last: it stops the book
-        machine, reads = Machine(), []
+@pytest.mark.parametrize("fault", ["raise", "none", "backwards", "both none", "shape", "lost then back"])
+def test_a_meter_that_fails_or_runs_backwards_once_the_trial_is_open_stops_the_book(book, fault):
+    """Review 8130388448: with no count at all the trial was closed at its budget and another could open beside what it used."""
+    machine, reads = Machine(), []
 
-        def meter(machine=machine, reads=reads, fault=fault):
-            reads.append(1)
-            if len(reads) < 8:  # the start, then three readings a hand: before the call, at the permit, after the call
-                return machine.meter()
-            if fault == "raise":
-                raise OSError("MARK")
-            return None if fault == "none" else (0.0, 0.0)
+    def meter():
+        reads.append(1)
+        if len(reads) < 8 or (fault == "lost then back" and len(reads) > 8):
+            return machine.meter()  # the start, then three readings a hand: before the call, at the permit, after the call
+        if fault == "raise":
+            raise OSError("MARK")
+        return {"none": None, "lost then back": None, "backwards": (0.0, 0.0), "both none": (None, None), "shape": (1.0, 2.0, 3.0)}[fault]
 
-        found = run_trial(book, f"T{n}", FULL, ROLES, PLENTY, machine.step, meter=meter, clock=machine.clock, cores=lambda: 1, supervisor=machine)
-        code = "usage_unknown" if fault == "backwards" else "meter_failed"
-        assert found == Outcome("failed", code, 2, 1_800_000) and len(machine.calls) == 2
-        assert book.charged() == (None if fault == "backwards" else ((n + 1) * 1_800_000, (n + 1) * 1000))
+    found = run_trial(book, "T0", FULL, ROLES, PLENTY, machine.step, meter=meter, clock=machine.clock, cores=lambda: 1, supervisor=machine)
+    assert found == Outcome("failed", "usage_unknown", 2, 1_800_000) and len(machine.calls) == 2
+    assert book.trials() == [("T0", "unknown", "usage_unknown", 1800, 1000, 1000, 1_800_000)] and book.charged() is None
     late = Machine()
     assert go(book, late, "T9") == Outcome("refused", "quota_unknown") and late.calls == []
+
+
+@pytest.mark.parametrize("out, least", [
+    ((None, None), 1_800_000), (None, 1_800_000), ((1.0,), 1_800_000), ("raise", 1_800_000),
+    ((2005.0, 10**309), 2_000_000), ((10**309, 2002.0), 2_000_000), ((10**309, 10**309), 1_800_000), ((2005.0, 2**63), 2_000_000),
+], ids=["both none", "none", "shape", "raises", "children huge", "own huge", "both huge", "children past int64"])
+def test_no_count_at_all_on_the_way_out_stops_the_book_and_a_number_too_large_is_no_error(tmp_path, out, least):
+    path = str(tmp_path / "trials.db")
+    book = TrialBook(path)
+    machine, state = Machine(stop_after=0, burn=2000, hard=False), {"out": False}
+
+    def step(request, seeds, opponents, permit):
+        found = machine.step(request, seeds, opponents, permit)
+        state["out"] = True
+        return found
+
+    def meter():
+        if not state["out"]:
+            return machine.meter()
+        if out == "raise":
+            raise OSError("MARK")
+        return out
+
+    found = run_trial(book, "A", FULL, ROLES, Allowance(3600, 2000), step, meter=meter, clock=machine.clock, cores=lambda: 1,
+                      supervisor=machine)
+    assert found == Outcome("failed", "usage_unknown", 0, least)
+    assert book.trials() == [("A", "unknown", "usage_unknown", 1800, 1000, 1000, least)]
+    book.close()
+    book = TrialBook(path)
+    late = Machine()
+    assert book.charged() is None
+    assert go(book, late, "B", allowance=Allowance(3600, 2000)) == Outcome("refused", "quota_unknown") and late.calls == []
+    book.close()
+
+
+def test_a_clock_that_fails_alone_with_the_meter_whole_is_still_a_failure_that_leaves_the_book_open(book):
+    machine, state = Machine(own=0.0, wall=0.0, stop_after=0, hard=False), {"n": 0}
+
+    def step(request, seeds, opponents, permit):
+        machine.own_used += 5.0
+        state["n"] = 1
+        return 0
+
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, step, meter=machine.meter, clock=lambda: None if state["n"] else machine.now,
+                      cores=lambda: 1, supervisor=machine)
+    assert found == Outcome("failed", "meter_failed", 0, 1_800_000) and book.charged() == (1_800_000, 1000)
 
 
 def test_a_clock_that_gives_no_time_refuses_and_one_that_runs_backwards_fails_the_trial(book):

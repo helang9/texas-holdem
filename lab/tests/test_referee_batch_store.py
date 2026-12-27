@@ -228,25 +228,28 @@ def test_funding_in_lists_settles_as_funding_in_tuples(files_of, journal, settle
     assert found == settled[2]
 
 
+GIVEN = {  # what the store may say of the run's first hand, which has ten steps: its code, or None
+    ("rejected", "as_kd", "hands[0].deck[0]"): None, ("rejected", "accepted", ""): None,
+    ("rejected", "hand_number_gap", "hands[2].hand_no"): None, ("rejected", "deck_mismatch", "hands[0].deck[52]"): None,
+    ("rejected", "result_mismatch", "hands[0].seats[9].won"): None, ("rejected", "wrong_actor", "hands[0].actions[999].seat"): None,
+    ("rejected", "wrong_actor", "hands[0].actions[10].seat"): None, ("rejected", "not_finished", "hands[0].actions[9]"): None,
+    ("rejected", "wrong_actor", "hands[0].actions[9].seat"): 1, ("rejected", "not_finished", "hands[0].actions[10]"): 1,
+    ("rejected", "hand_number_gap", "hands[1].hand_no"): 2,
+}
+
+
 @JOURNALS
-@pytest.mark.parametrize("said", [("rejected", "as_kd", "hands[0].deck[0]"), ("rejected", "accepted", ""),
-                                  ("rejected", "hand_number_gap", "hands[2].hand_no"), ("rejected", "deck_mismatch", "hands[0].deck[52]"),
-                                  ("rejected", "result_mismatch", "hands[0].seats[9].won"),
-                                  ("rejected", "wrong_actor", "hands[0].actions[999].seat"),
-                                  ("rejected", "hand_number_gap", "hands[1].hand_no")],
-                         ids=["a code of no kind", "accepted as a refusal", "a hand past the batch", "a card past the deck",
-                              "a seat past the table", "a step past the hand",
-                              "a refusal it can give"])
+@pytest.mark.parametrize("said", list(GIVEN), ids=[f"{code} {path}" for _, code, path in GIVEN])
 def test_a_batch_answer_the_store_cannot_give_books_nothing_and_gives_no_figure(files_of, journal, monkeypatch, said):
-    """Review 8129000724: the batch entry passed any short text on as a code."""
+    """Reviews 8129000724 to 8130388448: only what the store can say of the record it was sent is passed on."""
     pytest.importorskip("database.cash_rebuy_batch", reason="the batch entries of CASH-01e are not in this checkout")
     src, dst = files_of(journal)
     before, source = books(dst), rows(src)
     monkeypatch.setattr(hand_store.HandStore, "submit_many", lambda self, session_id, records: hand_store.Result(*said))
     found = batch(src, dst)
-    lawful = said == ("rejected", "hand_number_gap", "hands[1].hand_no")
-    assert found == Settled(False, "hand_number_gap" if lawful else "outcome_unknown", "source", 2 if lawful else None)
-    assert "as_kd" not in repr(found) and books(dst) == before and rows(src) == source
+    hand_no = GIVEN[said]
+    assert found == Settled(False, said[1] if hand_no else "outcome_unknown", "source", hand_no)
+    assert "as_kd" not in repr(found) and found.scores == () and books(dst) == before and rows(src) == source
     monkeypatch.undo()
     assert batch(src, dst).ok
 

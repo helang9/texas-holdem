@@ -143,7 +143,7 @@ def test_a_worker_that_returns_is_reported_with_its_answer_and_its_permits_are_a
     assert bare(found) == Supervised("returned", 2, True) and asked == [1000.0, 1001.0] and sim.groups[0].answers == [True, True]
     assert sim.groups[0].kills == 0
     assert watcher.records == [{"task": "CASH-01 guard test", "version": "0" * 40, "run_id": "run-1", "ended": "returned",
-                                "cpu_us": 2 * S, "least_cpu_us": 1 * S, "wall_us": 2 * S, "group_gone": True}]
+                                "cpu_us": 2 * S, "least_cpu_us": 2 * S, "wall_us": 2 * S, "group_gone": True}]
 
 
 def test_a_refused_permit_is_sent_back_as_refused_and_anything_but_true_is_a_refusal():
@@ -463,3 +463,18 @@ def test_a_group_that_runs_exactly_to_the_wall_limit_is_a_stop_at_the_limit(book
     sim = Sim([("spend", 0.0, 5.0), ("return", 0)])
     found, watcher = trial(book, sim, budget=Budget(2, 1000))
     assert found == Outcome("stopped", "wall_limit", 0, 2_000) and sim.now == 1002.0 and watcher.records[0]["wall_us"] == 2 * S
+
+
+# ----------------------------------------------------------------- review 8130388448
+
+
+@pytest.mark.parametrize("spend, cpu_ms", [(0.5, 1_800_000), (2000.0, 2_000_000)], ids=["within the budget", "past the budget"])
+def test_a_last_clock_reading_that_fails_keeps_the_group_s_time_that_was_read(book, spend, cpu_ms):
+    sim = Clocked([("spend", spend, 0.5), ("return", 0)], [1000 * S, 1000 * S, None])
+    watcher = supervisor(sim)
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, lambda *args: 0, supervisor=watcher, meter=lambda: (5.0, 2.0),
+                      clock=sim.clock, cores=lambda: 1)
+    line = watcher.records[0]
+    assert (line["ended"], line["wall_us"], line["cpu_us"], line["least_cpu_us"]) == ("unknown", None, round(spend * S),
+                                                                                    round(spend * S))
+    assert found == Outcome("failed", "supervisor_failed", 0, cpu_ms) and book.charged() is None  # not less than it used

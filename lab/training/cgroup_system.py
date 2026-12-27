@@ -119,20 +119,25 @@ class CgroupSystem:
         self._host.mkdir(path)
         group = _Group(self._host, path, None)
         self._groups.append(group)  # from here on it is this run's: nothing more is started while it has a member
+        started = False
         try:
             if self._host.read(path + "/cgroup.procs").strip() != "":
                 raise NotStarted("group_not_empty")
+            started = True
             group._channel = self._host.start(path, step, args)
         except BaseException as failed:
-            # Whatever was started before the failure is a member of this group and of no other: it is
-            # killed here, and the group goes with the failure to the supervisor, which kills again,
-            # asks whether it is gone, reads what it used and writes the line.
+            # Once the start was tried, whatever it started is a member of this group and of no other: it
+            # is killed here, and the group goes with the failure to the supervisor, which kills again, asks
+            # whether it is gone, reads what it used and writes the line. Before the start, a member that is
+            # there - or a group that cannot be read - is not known to be ours: nothing is started and
+            # nothing is killed; the group still goes with the failure, to be asked, read and written down.
+            if started:
+                try:
+                    group.kill()
+                except Exception:  # noqa: BLE001, S110 - the failure that is raised is the first one
+                    pass
             try:
-                group.kill()
-            except Exception:  # noqa: BLE001, S110 - the failure that is raised is the first one
-                pass
-            try:
-                failed.group = group
+                failed.group, failed.started = group, started
             except Exception:  # noqa: BLE001, S110 - a failure that takes no note
                 pass
             raise
