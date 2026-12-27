@@ -77,7 +77,7 @@ import json
 import re
 from fractions import Fraction
 
-from agents.seat_policy import PRESSURE, STATION, snapshot
+from agents.seat_policy import PRESSURE, STATION, SeatAgent, snapshot
 
 PURPOSES = ("training", "screening", "evaluation", "sealed")
 ARMS = ("initial", "incumbent", "candidate")
@@ -118,6 +118,17 @@ def sources(root: int, purpose: str, lineup: str, group: int, seat: int) -> dict
     return {"deal_source": source(root, purpose, lineup, group, "deal"),
             "tested_stream": source(root, purpose, lineup, group, "tested", seat),
             "opponent_streams": [source(root, purpose, lineup, group, "opponent", seat, n) for n in range(5)]}
+
+
+def opponents(root: int, purpose: str, lineup: str, group: int, seat: int) -> list:
+    """Five new opponents for one run: the lineup's frozen snapshots, each an instance of its own on its own stream.
+
+    Nothing is kept or handed out twice. Every run of every partition, group and starting seat gets agents no
+    other run has, so that what one of them has seen of a table cannot reach another - which is what a reset
+    of memory means here: there is no memory to reset, because the agents are made anew.
+    """
+    streams = sources(root, purpose, lineup, group, seat)["opponent_streams"]
+    return [SeatAgent(frozen, stream) for frozen, stream in zip(LINEUPS[lineup], streams, strict=True)]
 
 
 def _whole(value, low=0, high=_LIMIT):

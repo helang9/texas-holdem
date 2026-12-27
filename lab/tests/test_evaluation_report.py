@@ -468,3 +468,56 @@ def test_five_streams_in_their_places(change):
     rows = runs(LEVEL)
     the_run(rows)["opponent_streams"] = tuple(the_run(rows)["opponent_streams"])
     assert report(manifest(), rows)["reason"] == "source_not_evaluation"
+
+
+# -------------------------------------------- the opponents a run is given: made, not declared
+
+
+def a_view(seat):
+    """What seat `seat` of the fixture hand is shown first, with one raise by another seat already in its history."""
+    import json
+
+    from agents.seat_table import view_of
+    from engine.game_engine import Hand
+
+    from .test_referee_record import RULES
+
+    hand = Hand([20000] * 6, 5, 60, RULES)
+    while hand.actor != seat:
+        legal = hand.legal()
+        hand.act(hand.actor, "raise_to", legal.minimum) if legal.minimum is not None else hand.act(hand.actor, "call")
+    return json.dumps(view_of(hand, seat), separators=(",", ":"))
+
+
+def test_every_run_of_every_partition_is_given_opponents_no_other_run_has_and_one_s_memory_reaches_no_other():
+    from training.evaluation_report import opponents
+
+    made = {(purpose, lineup, group, seat): opponents(ROOT, purpose, lineup, group, seat)
+            for purpose in PURPOSES for lineup in LINEUPS for group in range(2) for seat in range(6)}
+    agents = [agent for five in made.values() for agent in five]
+    assert len(agents) == 4 * 5 * 2 * 6 * 5 == len({id(agent) for agent in agents})  # 1200 instances, none handed out twice
+    assert all(agent.memory() == {} and agent.seat is None for agent in agents)
+    for key, five in made.items():  # the frozen snapshots of the lineup, in their places
+        assert [agent.snapshot for agent in five] == list(LINEUPS[key[1]])
+    one = made["evaluation", "strong_baseline", 0, 3][0]
+    one.act(a_view(4))  # one of them is shown a table
+    assert one.memory() != {} and one.seat == 4
+    assert all(agent.memory() == {} and agent.seat is None for agent in agents if agent is not one)  # and no other knows of it
+    again = opponents(ROOT, "evaluation", "strong_baseline", 0, 3)[0]
+    assert again is not one and again.memory() == {}  # asked again, a run is given new ones: nothing was kept
+
+
+def test_the_opponents_made_for_a_run_draw_from_the_streams_the_run_s_record_must_carry():
+    from agents.seat_policy import SeatAgent
+    from training.evaluation_report import opponents
+
+    for purpose in PURPOSES:
+        five = opponents(ROOT, purpose, "loose_aggressive", 1, 2)
+        streams = sources(ROOT, purpose, "loose_aggressive", 1, 2)["opponent_streams"]
+        view = a_view(3)
+        for agent, stream in zip(five, streams, strict=True):
+            assert agent.act(view) == SeatAgent(agent.snapshot, stream).act(view)  # the same stream: the same answer
+    given = [opponents(ROOT, purpose, "loose_aggressive", 1, 2)[0]._stream.random() for purpose in PURPOSES]
+    assert len(set(given)) == 4  # and each partition's first opponent draws something else
+    with pytest.raises((ValueError, KeyError)):
+        opponents(ROOT, "testing", "loose_aggressive", 1, 2)
