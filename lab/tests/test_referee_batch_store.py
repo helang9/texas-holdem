@@ -95,6 +95,61 @@ def test_the_batch_is_checked_against_the_source_twice_however_many_steps_the_bo
     assert seen["rebuys"] >= 2  # ours twice; the chain's own entries call it besides
 
 
+def test_the_real_store_and_ledger_are_read_a_fixed_number_of_times_and_the_rows_grow_with_the_hands(tmp_path, monkeypatch):
+    """Review 8128229048: counted where the reading is done - the store's own walk and hand numbers, the trial ledgers."""
+    pytest.importorskip("database.cash_rebuy_batch", reason="the batch entries of CASH-01e are not in this checkout")
+    store_type = hand_store.HandStore
+    walk, numbers = store_type._walk, store_type._hand_numbers
+    seen = {}
+
+    class Api:
+        def __getattr__(self, name):
+            return getattr(cl, name)
+
+        def CashLedger(self, path):
+            ledger = cl.CashLedger(path)
+            count["trials"] += 1
+            for name in ("register_table", "submit", "submit_hand"):
+                honest = getattr(ledger, name)
+
+                def entry(step, _honest=honest):
+                    count["replayed"] += 1
+                    return _honest(step)
+
+                setattr(ledger, name, entry)
+            return ledger
+
+    def walking(self, session_id):
+        count["walks"] += 1
+        for item in walk(self, session_id):
+            count["hands"] += 1
+            yield item
+
+    def numbered(self, session_id):
+        found = numbers(self, session_id)
+        count["scans"] += 1
+        count["numbers"] += len(found)
+        return found
+
+    monkeypatch.setattr(store_type, "_walk", walking)
+    monkeypatch.setattr(store_type, "_hand_numbers", numbered)
+    for hands, dealt in RUNS.items():
+        count = seen[hands] = dict.fromkeys(("walks", "hands", "scans", "numbers", "trials", "replayed"), 0)
+        folder = tmp_path / str(hands)
+        folder.mkdir()
+        src, dst = fresh(folder, "DELETE")
+        store, ledger = opened(src), cl.CashLedger(dst)
+        found = settle_run(dealt, plan_of(6, hands), FUNDING, store, ledger, Api())
+        store.close()
+        ledger.close()
+        assert found.ok and found.stored == hands
+    for name in ("walks", "scans", "trials"):  # the same for 4, 8 and 16 hands
+        assert seen[4][name] == seen[8][name] == seen[16][name] > 0, name
+    assert [seen[n]["scans"] for n in RUNS] == [1, 1, 1] and [seen[n]["numbers"] for n in RUNS] == [0, 0, 0]
+    assert seen[16]["hands"] - seen[8]["hands"] == 2 * (seen[8]["hands"] - seen[4]["hands"]) > 0  # so much a hand
+    assert seen[8]["hands"] == 2 * seen[4]["hands"] and seen[16]["hands"] == 4 * seen[4]["hands"]
+
+
 @pytest.fixture
 def files_of(tmp_path):
     return lambda journal: fresh(tmp_path, journal)
@@ -170,16 +225,16 @@ def _fail_ledger(at, seam):
 
 
 def _fail_store(at, hook):
+    """The store fails at the first commit seam reached once its hand `at` is being written - a hand's or the run's."""
     def arm(store, ledger):
-        sent, honest = [], store.submit
+        seen = []
 
-        def counted(*args):
-            sent.append(1)
-            if len(sent) == at:
+        def writing():
+            seen.append(1)
+            if len(seen) == at:
                 store.hooks[hook] = boom
-            return honest(*args)
 
-        store.submit = counted
+        store.hooks["partial"] = writing
     return arm
 
 
