@@ -415,3 +415,56 @@ def test_records_that_are_not_what_they_must_be_give_no_score(how):
 
 def test_the_six_seats_of_a_group_are_one_sample():
     assert report(manifest(groups=2), runs(LEVEL, groups=2))["samples"] == 10
+
+
+# ------------------------------------------------------------------------ review 8133289675
+
+
+def the_run(rows, arm="candidate", lineup="calling_too_much", group=0, seat=4):
+    return next(row for row in rows if (row["arm"], row["lineup"], row["group"], row["start_seat"]) == (arm, lineup, group, seat))
+
+
+@pytest.mark.parametrize("place", range(5))
+@pytest.mark.parametrize("as_what", [float, str, lambda n: [n], lambda n: n + 1, lambda n: bool(n)],
+                         ids=["float", "text", "list", "another number", "bool"])
+def test_every_opponent_stream_is_the_whole_number_it_must_be(place, as_what):
+    rows = runs(LEVEL)
+    assert report(manifest(), rows)["scored"] is True  # as whole numbers they score
+    streams = the_run(rows)["opponent_streams"]
+    streams[place] = as_what(streams[place])
+    found = report(manifest(), rows)
+    assert found["scored"] is False and found["reason"] == "source_not_evaluation"
+
+
+def test_the_float_of_the_first_opponent_stream_is_refused_though_it_compares_equal():
+    rows = runs(LEVEL)
+    streams = the_run(rows)["opponent_streams"]
+    assert streams[0] == 2133190312308522240 == float(streams[0])  # root 20261227: the case of the review
+    streams[0] = float(streams[0])
+    assert report(manifest(), rows)["reason"] == "source_not_evaluation"
+
+
+@pytest.mark.parametrize("key", ["deal_source", "tested_stream"])
+def test_the_other_sources_are_whole_numbers_too(key):
+    rows = runs(LEVEL)
+    the_run(rows)[key] = float(the_run(rows)[key])
+    assert report(manifest(), rows)["reason"] == "source_not_evaluation"
+
+
+@pytest.mark.parametrize("purpose", ["training", "screening", "sealed"])
+@pytest.mark.parametrize("place", range(5))
+def test_one_opponent_stream_of_another_partition_gives_no_score(purpose, place):
+    rows = runs(LEVEL)
+    the_run(rows)["opponent_streams"][place] = sources(ROOT, purpose, "calling_too_much", 0, 4)["opponent_streams"][place]
+    assert report(manifest(), rows)["reason"] == "source_not_evaluation"
+
+
+@pytest.mark.parametrize("change", [lambda streams: streams.pop(), lambda streams: streams.append(streams[0]),
+                                    lambda streams: streams.reverse()])
+def test_five_streams_in_their_places(change):
+    rows = runs(LEVEL)
+    change(the_run(rows)["opponent_streams"])
+    assert report(manifest(), rows)["reason"] == "source_not_evaluation"
+    rows = runs(LEVEL)
+    the_run(rows)["opponent_streams"] = tuple(the_run(rows)["opponent_streams"])
+    assert report(manifest(), rows)["reason"] == "source_not_evaluation"

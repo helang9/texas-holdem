@@ -164,8 +164,10 @@ def _run_error(run, manifest):
     if run["principal"] != manifest["principal"]:
         return "principal_not_fixed"  # the stake is fixed beforehand: another one makes another drawdown of the same hands
     wanted = sources(manifest["root"], "evaluation", lineup, run["group"], run["start_seat"])
-    if any(run[key] != value or type(run[key]) is not type(value) for key, value in wanted.items()):
-        return "source_not_evaluation"
+    for key, value in wanted.items():  # whole numbers, each of them: a float of the same value is not a seed an agent takes
+        given = run[key]
+        if type(given) is not type(value) or given != value or (type(value) is list and any(type(x) is not int for x in given)):
+            return "source_not_evaluation"
     if run["status"] in ("refused", "truncated"):
         return "run_" + run["status"]
     planned, buy_in = manifest["planned_hands"], manifest["buy_in"]

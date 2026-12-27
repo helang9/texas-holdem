@@ -529,3 +529,114 @@ def test_hands_done_and_hands_booked_are_two_numbers_and_a_trial_stopped_before_
     book = TrialBook(path)
     assert run(plan(path, run_id="run-2"), book, Sim(hand(0.5)), name="b").outcome == Outcome("stopped", "hand_limit", 1, 500)
     book.close()
+
+
+# ------------------------------------------------------------------------ review 8133289675
+
+
+def interleaved(path, b_run, a_kwargs):
+    """A passes its checks of the plan; before its first BEGIN IMMEDIATE another connection goes through the entry whole."""
+    book = TrialBook(path)
+    seen = {}
+
+    def trace(statement):
+        if statement.startswith("BEGIN IMMEDIATE") and not seen:
+            seen["b"] = None  # once
+            other = TrialBook(path)
+            try:
+                seen["b"] = b_run(other)
+            finally:
+                other.close()
+
+    book._db.set_trace_callback(trace)
+    sim = Sim(hand(1.75))
+    found = run(plan(path, run_id="run-a"), book, sim, **a_kwargs)
+    book._db.set_trace_callback(None)
+    return book, found, sim, seen["b"]
+
+
+@JOURNALS
+def test_a_run_that_another_connection_got_in_before_is_judged_on_the_book_as_that_one_left_it(path, journal):
+    journal_of(path, journal)
+    book = TrialBook(path)
+    earlier(book, "cash:old", 43_198_000)  # two seconds of cash are left
+    book.close()
+    book, found, sim, b = interleaved(path, lambda other: run(plan(path, run_id="run-b"), other, Sim(hand(0.5)), name="b"),
+                                      {"name": "a"})
+    assert b.outcome == Outcome("stopped", "hand_limit", 1, 500) and b.kind_left_ms == 1500
+    assert found.outcome == Outcome("refused", "share_exhausted") and found.kind_left_ms == 1500 and sim.groups == []  # not -500
+    assert [row[0] for row in book._db.execute("SELECT * FROM run")] == ["old-cash:old", "run-b"]
+    book.close()
+
+
+@JOURNALS
+def test_a_run_another_connection_left_uncleared_stops_the_one_that_was_already_past_its_checks(path, journal):
+    journal_of(path, journal)
+
+    def lost(other):  # B's closing is in the file; its answer is not
+        real = other.settle
+        other.settle = lambda *args: (real(*args), False)[1]
+        return run(plan(path, run_id="run-b"), other, Sim(hand(0.5)), name="b")
+
+    book, found, sim, b = interleaved(path, lost, {"name": "a"})
+    assert b.outcome.code == "settle_unconfirmed" and b.halted
+    assert found.outcome == Outcome("refused", "halted") and found.halted and sim.groups == []
+    assert [(row[0], row[8]) for row in book._db.execute("SELECT * FROM run")] == [("run-b", "pending")]
+    book.close()
+
+
+@JOURNALS
+def test_a_name_another_connection_took_first_is_refused_and_leaves_no_registration(path, journal):
+    journal_of(path, journal)
+    book, found, sim, b = interleaved(path, lambda other: run(plan(path, run_id="run-b"), other, Sim(hand(0.5)), name="a"),
+                                      {"name": "a"})
+    assert b.halted is False and found.outcome == Outcome("refused", "trial_exists") and found.halted is False and sim.groups == []
+    assert [(row[0], row[8]) for row in book._db.execute("SELECT * FROM run")] == [("run-b", "cleared")]  # no second, pending row
+    book.close()
+    book = TrialBook(path)  # and after reopening the book goes on
+    assert run(plan(path, run_id="run-a"), book, Sim(hand(0.5)), name="c").outcome == Outcome("stopped", "hand_limit", 1, 500)
+    book.close()
+
+
+@JOURNALS
+def test_with_room_left_and_the_other_run_cleared_both_runs_go_through(path, journal):
+    journal_of(path, journal)
+    book, found, sim, b = interleaved(path, lambda other: run(plan(path, run_id="run-b"), other, Sim(hand(0.5)), name="b"),
+                                      {"name": "a"})
+    assert b.kind_left_ms == 43_200_000 - 500 and (found.outcome.status, found.outcome.hands, found.outcome.cpu_ms) == ("stopped", 1, 1750) and len(sim.groups) == 1
+    assert found.halted is False and found.kind_left_ms == 43_200_000 - 2250 and len(book.started_once()) == 0
+    book.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("nth", [1, 2, 3, 4])
+def test_one_failed_reading_of_the_book_after_the_trial_never_clears_a_run_on_a_number_it_did_not_read(path, journal, first, nth):
+    journal_of(path, journal)
+    book = TrialBook(path)
+    real, count = book._history, []
+
+    def history(db=None):
+        if db is None and book.trials() and book.trials()[-1][1] != "open":  # this connection's readings, once the trial is closed
+            count.append(1)
+            if len(count) == nth:
+                return None
+        return real(db)
+
+    book._history = history
+    found = run(plan(path, first=first), book, Sim(hand(0.5)))
+    assert found.outcome == Outcome("stopped", "hand_limit", 1, 500)
+    book._history = real
+    state, ended = book._db.execute("SELECT state, ended FROM run").fetchone()
+    if found.halted:
+        assert found.kind_left_ms is None and state != "cleared"
+    else:  # the reading that failed was not one the clearing rests on: then what was written is what the trial's row says
+        assert state == "cleared" and json.loads(ended) == ["stopped", "hand_limit", 1, 500, 1]
+    assert len(count) >= nth or not found.halted
+    book.close()
+    book = TrialBook(path)
+    assert book.trials() == [("cash:a", "stopped", "hand_limit", 2, 1, 1, 500)]
+    late = Sim(hand(0.5))
+    again = run(plan(path, run_id="run-2"), book, late, name="b")
+    assert (again.outcome == Outcome("refused", "halted") and late.groups == []) if found.halted else again.halted is False
+    book.close()
