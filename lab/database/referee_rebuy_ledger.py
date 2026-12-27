@@ -14,6 +14,11 @@ having bought in again for its full buy-in out of what it had away from the
 table. The rebuys, the money away from the table, the stacks and the rake
 that follow must be the ones the run carries, to the cent. A run that is
 refused, empty, cut short, a rebuy short or a cent off goes no further.
+Before any of that every container and number of the run must be of its own
+exact type: a seat given as False or an amount as 20000.0 compares equal to
+the right figure and is refused as `bad_type` all the same (review 8127794620).
+The funding may be lists or tuples, as `deal_rebuy_session` takes it; once
+checked it is handed on as tuples, which is what the chain takes.
 
 `advance_rebuy_session`   writes the first hand the source lacks through
                           `advance_session` (D02-04E): at most one write.
@@ -24,7 +29,11 @@ refused, empty, cut short, a rebuy short or a cent off goes no further.
                              source alone, finds the same rebuys and balances,
                           and then `resume_one` once. Its figures are given
                           only when each seat's net is what the run says.
-`settle_rebuy_session`    calls the two above, one step at a time, until the
+`settle_rebuy_session`    first holds the plan against the run - its form, the
+                          table, the rules, the seats and the funding, as the
+                          chain will ask - so that nothing is written under a
+                          plan that cannot be booked; then
+                          calls the two above, one step at a time, until the
                           last call only reads and gives the figures, or
                           until the first answer that is not progress. After
                           an interruption the same call goes on from the files.
@@ -34,6 +43,8 @@ that sent anything. No card, seed, record or error text is returned or printed.
 """
 
 from dataclasses import astuple, dataclass
+
+from engine.game_engine import Rules
 
 from .referee_deal import COMPLETE
 from .referee_ledger import Booked
@@ -62,19 +73,51 @@ class Settled:
     rake_cents: int | None = None
 
 
+_RULES = ("sb", "bb", "ante", "rake_bps", "cap")
+
+
 def _chain():
     try:
-        from .cash_rebuy import check_rebuys
+        from .cash_feed import FeedPlan
+        from .cash_rebuy import _input_error, check_rebuys
         from .cash_rebuy_resume import resume_one
     except ImportError:
         return None
-    return check_rebuys, resume_one
+    return check_rebuys, resume_one, _input_error, FeedPlan
+
+
+def _ints(value, kind):
+    return type(value) is kind and all(type(x) is int for x in value)
+
+
+def _as_tuples(funding):
+    """The funding as the cash-game chain takes it - tuples only - once it is known to be a funding; else as given."""
+    return tuple(tuple(pair) for pair in funding) if _funding_error(funding) is None else funding
+
+
+def _shape_error(dealt):
+    """Where the run is not made of what a run is made of - exact types, no bool or float for a number: hand number or 0."""
+    if (type(dealt) is not RebuyDealt or type(dealt.hands) is not tuple or type(dealt.rebuys) is not tuple
+            or type(dealt.status) is not str or type(dealt.code) is not str):
+        return 0
+    if dealt.status != COMPLETE or dealt.code != COMPLETE:
+        return None  # a refusal carries nothing that is read
+    if (not _ints(dealt.bank_cents, tuple) or not _ints(dealt.table_cents, tuple) or type(dealt.rake_cents) is not int
+            or any(type(rebuy) is not Rebuy or not _ints(astuple(rebuy), tuple) for rebuy in dealt.rebuys)):
+        return 0
+    for number, hand in enumerate(dealt.hands, 1):
+        if (type(hand) is not dict or any(type(key) is not str for key in hand) or set(hand) != _KEYS
+                or type(hand["table"]) is not str or type(hand["hand_no"]) is not int or not _ints(hand["stacks"], list)
+                or type(hand["button"]) is not int or type(hand["rules"]) is not Rules):
+            return number
+    return None
 
 
 def _run_error(dealt, funding):
     """Why this run is not the one these seats' money gives: (code, hand number), or None."""
-    if type(dealt) is not RebuyDealt or type(dealt.hands) is not tuple or type(dealt.rebuys) is not tuple:
-        return "bad_type", None
+    shape = _shape_error(dealt)
+    if shape is not None:
+        return "bad_type", shape or None
     if dealt.status != COMPLETE or dealt.code != COMPLETE:
         return "batch_rejected", dealt.hand_no if type(dealt.hand_no) is int else None
     if not dealt.hands:
@@ -82,22 +125,19 @@ def _run_error(dealt, funding):
     if _funding_error(funding) is not None:
         return "bad_funding", None
     first = dealt.hands[0]
-    if type(first) is not dict or set(first) != _KEYS or len(funding) != len(first["stacks"]):
-        return "bad_type", 1
+    if len(funding) != len(first["stacks"]):
+        return "bad_funding", None
     buyin, bank = [pair[1] for pair in funding], [pair[0] - pair[1] for pair in funding]
     table, rules, button = first["table"], first["rules"], first["button"]
     stacks, rake, rebuys = list(buyin), 0, []
     for number, hand in enumerate(dealt.hands, 1):
-        if type(hand) is not dict or set(hand) != _KEYS:
-            return "bad_type", number
         for seat, chips in enumerate(stacks):
             if chips == 0:
                 if bank[seat] < buyin[seat]:
                     return "run_differs", number
                 rebuys.append(Rebuy(number, seat, buyin[seat], bank[seat], bank[seat] - buyin[seat]))
                 bank[seat], stacks[seat] = bank[seat] - buyin[seat], buyin[seat]
-        opening = (hand["table"], hand["hand_no"], hand["stacks"], hand["button"], hand["rules"])
-        if type(hand["hand_no"]) is not int or type(hand["stacks"]) is not list or opening != (table, number, stacks, button, rules):
+        if (hand["table"], hand["hand_no"], hand["stacks"], hand["button"], hand["rules"]) != (table, number, stacks, button, rules):
             return "run_differs", number
         found = audit_record(**hand)
         if not found.ok:
@@ -106,7 +146,7 @@ def _run_error(dealt, funding):
         rake += found.record["rake"]
         button = (button + 1) % len(stacks)
     if (dealt.rebuys, dealt.bank_cents, dealt.table_cents, dealt.rake_cents) != (tuple(rebuys), tuple(bank), tuple(stacks), rake):
-        return "run_differs", None
+        return "run_differs", None  # every figure on either side is a whole number of its own type by now
     return None
 
 
@@ -117,11 +157,19 @@ def advance_rebuy_session(dealt, funding, store, session_id) -> Step:
     return advance_session(store, session_id, list(dealt.hands))
 
 
-def _plan_error(dealt, plan):
-    planned = getattr(plan, "planned_hands", None)
-    if type(planned) is not int or planned < 1:
+def _plan_error(dealt, plan, funding, chain):
+    """Why this plan is not the plan of this run - asked before anything is written: a fixed code, or None."""
+    _, _, input_error, plan_type = chain
+    if type(plan) is not plan_type:
         return "bad_plan"
-    return None if planned == len(dealt.hands) else "hands_not_planned"
+    if found := input_error(plan, funding):
+        return found[0]
+    first = dealt.hands[0]
+    if plan.table_id != first["table"]:
+        return "table_mismatch"
+    if plan.rules != tuple((name, getattr(first["rules"], name)) for name in _RULES):
+        return "rules_mismatch"
+    return None if plan.planned_hands == len(dealt.hands) else "hands_not_planned"
 
 
 def resume_rebuy_checked(dealt, plan, funding, store, ledger, api) -> Booked:
@@ -129,12 +177,13 @@ def resume_rebuy_checked(dealt, plan, funding, store, ledger, api) -> Booked:
     chain = _chain()
     if chain is None:
         return Booked(False, "checks_unavailable")
-    check_rebuys, resume_one = chain
+    check_rebuys, resume_one = chain[:2]
+    funding = _as_tuples(funding)
     if found := _run_error(dealt, funding):
         return Booked(False, found[0], "batch", found[1])
-    if code := _plan_error(dealt, plan):
+    if code := _plan_error(dealt, plan, funding, chain):
         return Booked(False, code, "batch")
-    read = check_session(store, getattr(plan, "session_id", None), list(dealt.hands))
+    read = check_session(store, plan.session_id, list(dealt.hands))
     if read.status != MATCHED:
         return Booked(False, read.code, "source", read.hand_no)
     seen = check_rebuys(store, plan, funding)
@@ -153,15 +202,17 @@ def resume_rebuy_checked(dealt, plan, funding, store, ledger, api) -> Booked:
 
 def settle_rebuy_session(dealt, plan, funding, store, ledger, api) -> Settled:
     """Store what is missing, then book what is missing, a step at a call; figures only from a last call that reads."""
-    if _chain() is None:
+    chain = _chain()
+    if chain is None:
         return Settled(False, "checks_unavailable")
+    funding = _as_tuples(funding)
     if found := _run_error(dealt, funding):
         return Settled(False, found[0], "batch", found[1])
-    if code := _plan_error(dealt, plan):
+    if code := _plan_error(dealt, plan, funding, chain):  # before the first write: a hand stored under a wrong plan stays
         return Settled(False, code, "batch")
     stored = booked = 0
     for _ in range(len(dealt.hands) + 1):
-        step = advance_rebuy_session(dealt, funding, store, getattr(plan, "session_id", None))
+        step = advance_rebuy_session(dealt, funding, store, plan.session_id)
         if step.status != ADVANCED:
             break
         stored += 1
