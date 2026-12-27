@@ -643,24 +643,78 @@ def test_a_meter_that_gives_no_measure_refuses_the_trial_before_it_is_opened(boo
     assert found == Outcome("refused", "quota_unknown") and machine.calls == [] and book.trials() == []
 
 
-@pytest.mark.parametrize("fault", ["raise", "none", "backwards", "both none", "shape", "lost then back"])
+@pytest.mark.parametrize("fault", ["raise", "none", "backwards", "both none", "shape"])
 def test_a_meter_that_fails_or_runs_backwards_once_the_trial_is_open_stops_the_book(book, fault):
     """Review 8130388448: with no count at all the trial was closed at its budget and another could open beside what it used."""
     machine, reads = Machine(), []
 
     def meter():
         reads.append(1)
-        if len(reads) < 8 or (fault == "lost then back" and len(reads) > 8):
+        if len(reads) < 8:
             return machine.meter()  # the start, then three readings a hand: before the call, at the permit, after the call
         if fault == "raise":
             raise OSError("MARK")
-        return {"none": None, "lost then back": None, "backwards": (0.0, 0.0), "both none": (None, None), "shape": (1.0, 2.0, 3.0)}[fault]
+        return {"none": None, "backwards": (0.0, 0.0), "both none": (None, None), "shape": (1.0, 2.0, 3.0)}[fault]
 
     found = run_trial(book, "T0", FULL, ROLES, PLENTY, machine.step, meter=meter, clock=machine.clock, cores=lambda: 1, supervisor=machine)
     assert found == Outcome("failed", "usage_unknown", 2, 1_800_000) and len(machine.calls) == 2
     assert book.trials() == [("T0", "unknown", "usage_unknown", 1800, 1000, 1000, 1_800_000)] and book.charged() is None
     late = Machine()
     assert go(book, late, "T9") == Outcome("refused", "quota_unknown") and late.calls == []
+
+
+def test_a_meter_lost_at_the_permit_and_back_on_the_way_out_trains_nothing_and_still_stops_the_book(tmp_path):
+    """Review 8130576141: the reading that comes back is really read, and does not make the trial known again."""
+    path = str(tmp_path / "trials.db")
+    book = TrialBook(path)
+    machine, reads, asked = Machine(hard=False), [], []
+
+    def meter():
+        reads.append(None if len(reads) == 2 else machine.meter())  # the start, before the call, then the first permit
+        return reads[-1]
+
+    def step(request, seeds, opponents, permit):
+        asked.append(permit())
+        machine.own_used += 2000.0
+        return 0
+
+    found = run_trial(book, "A", FULL, ROLES, Allowance(3600, 2000), step, meter=meter, clock=machine.clock, cores=lambda: 1,
+                      supervisor=machine)
+    assert asked == [False] and reads == [(5.0, 2.0), (5.0, 2.0), None, (2005.0, 2.0)]  # refused; then read again, and whole
+    assert found == Outcome("failed", "usage_unknown", 0, 2_000_000)
+    assert book.trials() == [("A", "unknown", "usage_unknown", 1800, 1000, 1000, 2_000_000)]
+    book.close()
+    book = TrialBook(path)
+    late = Machine()
+    assert book.charged() is None
+    assert go(book, late, "B", allowance=Allowance(3600, 2000)) == Outcome("refused", "quota_unknown") and late.calls == []
+    book.close()
+
+
+@pytest.mark.parametrize("out, group_us, least", [
+    ((2005.0, 1_000_000_003.0), 0, 2_000_000), ((1_000_000_006.0, 2002.0), 0, 2_000_000),
+    ((2005.0, 1_000_000_003.0), 500_000, 2_000_000), ((2005.0, 2.0), 10**15 + 1, 2_000_000), ((5.0, 1_000_000_003.0), 3_000_000, 1_800_000),
+    ((1_000_000_006.0, 1_000_000_003.0), 0, 1_800_000),
+], ids=["children past all bounds", "own past all bounds", "with a group inside the children", "group past all bounds",
+        "nothing sound but the group", "both past all bounds"])
+def test_a_sum_too_large_to_be_a_trial_s_keeps_the_count_that_is_sound(tmp_path, out, group_us, least):
+    path = str(tmp_path / "trials.db")
+    book = TrialBook(path)
+    machine, state = Machine(stop_after=0, hard=False, answer=lambda value: Supervised("returned", value, True, group_us)), {"out": False}
+
+    def step(request, seeds, opponents, permit):
+        state["out"] = True
+        return 0
+
+    found = run_trial(book, "A", FULL, ROLES, Allowance(3600, 2000), step, meter=lambda: out if state["out"] else machine.meter(),
+                      clock=machine.clock, cores=lambda: 1, supervisor=machine)
+    assert found == Outcome("failed", "usage_unknown", 0, least)
+    book.close()
+    book = TrialBook(path)
+    late = Machine()
+    assert book.charged() is None
+    assert go(book, late, "B", allowance=Allowance(3600, 2000)) == Outcome("refused", "quota_unknown") and late.calls == []
+    book.close()
 
 
 @pytest.mark.parametrize("out, least", [

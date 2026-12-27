@@ -303,3 +303,34 @@ def test_a_kill_that_raises_after_the_start_does_not_stop_the_group_from_being_a
     assert ("read", one + "/cgroup.events") in after and ("read", one + "/cpu.stat") in after  # each tried for itself
     assert (found.ended, found.group_gone, found.cpu_us) == ("stopped", False, 9000 * S)
     assert watcher.records[0]["group_gone"] is False and watcher.records[0]["cpu_us"] == 9000 * S
+
+
+# ----------------------------------------------------------------- review 8130576141
+
+
+@pytest.mark.parametrize("started, cpu_ms", [(False, 2_000), (True, 3_000)], ids=["a stranger's time", "this call's own"])
+def test_what_a_group_used_counts_for_the_trial_only_if_the_start_was_tried(tmp_path, started, cpu_ms):
+    host = Host()
+    made_dir = host.mkdir
+
+    def mkdir(path):
+        made_dir(path)
+        if not started:
+            host.members[path], host.used[path] = 1, 3 * S  # someone was in it, and had used three seconds
+
+    host.mkdir = mkdir
+    if started:
+        def start(path, step, args):
+            host.calls.append(("start", path))
+            host.members[path], host.used[path] = 1, 3 * S  # the worker ran three seconds before the start failed
+            raise OSError("MARK-7")
+
+        host.start = start
+    watcher = GroupSupervisor(system(host), "CASH-01 guard test", "0" * 40, "run-1")
+    book = TrialBook(str(tmp_path / "trials.db"))
+    found = run_trial(book, "T1", Budget(2, 1000), ROLES, Allowance(18000, 10000), lambda *a: 0, supervisor=watcher,
+                      meter=lambda: (5.0, 2.0), clock=lambda: host.now / S, cores=lambda: 1)
+    assert found == Outcome("failed", "supervisor_failed", 0, cpu_ms) and book.charged() is None
+    kills = [call for call in host.calls if call[0] == "write"]
+    assert len(kills) == (2 if started else 0) and [call for call in host.calls if call[0] == "start"] == [("start", ROOT + "/run-1-1")] * started
+    assert watcher.records[0]["ended"] == "not_started" and watcher.records[0]["cpu_us"] == 3 * S  # what was read is written down

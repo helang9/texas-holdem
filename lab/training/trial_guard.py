@@ -348,12 +348,17 @@ class _Watch:
             else:
                 pair = kept
             self._pair = kept
-        cpu = ((self._pair[0] - self._own0) + max(self._pair[1] - self._kids0, self.group / 1_000_000)) * 1_000_000
-        if not cpu <= _MOST:
-            self.known = False
-        else:
-            cpu = round(cpu)
+        # This process's own time, and what it started: the larger of the children's count and the groups'.
+        own, started = (self._pair[0] - self._own0) * 1_000_000, max((self._pair[1] - self._kids0) * 1_000_000, self.group)
+        if own + started <= _MOST:
+            cpu = round(own + started)
             self.worst_cpu, self.cpu = max(self.worst_cpu, cpu - self.cpu), cpu
+        else:
+            # Too large to be a trial's: not known. What can be told for itself is still the least it used
+            # (review 8130576141: a children's count past all bounds took the own count's 2000 s with it).
+            self.known = False
+            sound = [round(part) for part in (own, started) if part <= _MOST]
+            self.cpu = max([self.cpu, sum(sound) if sum(sound) <= _MOST else max(sound)] if sound else [self.cpu])
         if now is not None:
             wall = (now - self._wall0) * 1_000_000
             if not wall <= _MOST:

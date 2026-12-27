@@ -103,8 +103,10 @@ class GroupSupervisor:
             made = getattr(failed, "group", None)
             if made is not None:
                 # killed only if the start was tried: members that were there before it are not known to be ours
-                _, least = self._end(made, "not_started", 0, began, kill=getattr(failed, "started", False) is True, failing=True)
-                _note(failed, least)
+                tried = getattr(failed, "started", False) is True
+                _, least = self._end(made, "not_started", 0, began, kill=tried, failing=True)
+                if tried:  # what a group used that held someone before anything was started is not this trial's
+                    _note(failed, least)
             else:
                 self.records.append({"task": self.task, "version": self.version, "run_id": self.run_id, "ended": "not_started",
                                      "cpu_us": None, "least_cpu_us": 0, "wall_us": None, "group_gone": None})
