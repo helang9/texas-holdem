@@ -1,0 +1,320 @@
+"""CASH-01 step 4: the supervisor's decisions, on made-up process groups and a made-up clock.
+
+Issue #1, comments 8128712270 and 8129000724. Nothing is forked, nothing is
+trained and no trial of any real kind is opened: a `Group` is a list of things
+a worker would do, played out as the supervisor waits for it.
+"""
+
+import pytest
+
+from training.group_supervisor import REQUIRED, GroupSupervisor, Unsupervisable
+from training.trial_guard import (
+    Allowance,
+    Budget,
+    Outcome,
+    Roles,
+    Supervised,
+    TrialBook,
+    run_trial,
+)
+
+FULL, PLENTY = Budget(1800, 1000), Allowance(18000, 10000)
+ROLES = Roles((1, 2, 3), (101, 102), ("station-a",), ("station-b",))
+S = 1_000_000
+
+
+class Group:
+    """A worker's script: ("ask",), ("spend", cpu seconds, wall seconds), ("child", stubborn), ("return", n), ("raise",),
+    ("vanish",), ("odd",). A script that runs out hangs, using nothing."""
+
+    def __init__(self, sim, script):
+        self.sim, self.script = sim, list(script)
+        self.cpu, self.alive, self.children, self.stubborn = 0.0, True, 0, False
+        self.answers, self.kills, self.waits = [], 0, []
+
+    def poll(self, timeout_us):
+        self.waits.append(timeout_us)
+        left = timeout_us / S
+        while self.script and self.alive:
+            act = self.script[0]
+            if act[0] == "spend":
+                cpu, wall = act[1], act[2]
+                if wall > left:
+                    part = left / wall
+                    self.cpu, self.sim.now = self.cpu + cpu * part, self.sim.now + left
+                    self.script[0] = ("spend", cpu * (1 - part), wall - left)
+                    return ("idle",)
+                self.cpu, self.sim.now, left = self.cpu + cpu, self.sim.now + wall, left - wall
+                self.script.pop(0)
+                continue
+            self.script.pop(0)
+            if act[0] == "ask":
+                return ("ask",)
+            if act[0] == "child":
+                self.children, self.stubborn = self.children + 1, act[1]
+            elif act[0] == "return":
+                self.alive = False
+                return ("done", "returned", act[1])
+            elif act[0] == "raise":
+                self.alive = False
+                return ("done", "raised", None)
+            elif act[0] == "vanish":
+                self.alive = False
+                return ("lost",)
+            else:
+                return ("done", "finished", 7)
+        self.sim.now += left
+        return ("idle",)
+
+    def answer(self, yes):
+        self.answers.append(yes)
+
+    def cpu_us(self):
+        return None if self.sim.blind else round(self.cpu * S)
+
+    def kill(self):
+        self.kills += 1
+        self.alive = False
+        if not self.stubborn:
+            self.children = 0
+
+    def gone(self):
+        return not self.alive and self.children == 0
+
+
+class Sim:
+    """The system: a clock, and one scripted group for each call. Also the guard's meter and clock."""
+
+    def __init__(self, *scripts, lacking=(), blind=False):
+        self.now, self.scripts, self.groups, self.lacking, self.blind = 1000.0, list(scripts), [], lacking, blind
+
+    def missing(self):
+        return self.lacking() if callable(self.lacking) else self.lacking
+
+    def clock_us(self):
+        return round(self.now * S)
+
+    def spawn(self, step, args):
+        self.groups.append(Group(self, self.scripts.pop(0) if self.scripts else [("return", 0)]))
+        return self.groups[-1]
+
+    def meter(self):  # the guard's: its own time, and that of groups that are gone
+        return 5.0, 2.0 + sum(group.cpu for group in self.groups if group.gone())
+
+    def clock(self):
+        return self.now
+
+
+def supervisor(sim, **more):
+    return GroupSupervisor(sim, **{"task": "CASH-01 guard test", "version": "0" * 40, "run_id": "run-1", **more})
+
+
+def hand(cpu=1.0, wall=None):
+    return [("ask",), ("spend", cpu, cpu if wall is None else wall), ("return", 1)]
+
+
+def yes():
+    return True
+
+
+def call(sim, cpu_left=1800 * S, wall_left=1800 * S, permit=yes, **more):
+    watcher = supervisor(sim, **more)
+    return watcher.call(None, (1, (1,), ("a",), permit), cpu_left, wall_left), watcher
+
+
+# ------------------------------------------------------------------------------ one call
+
+
+def test_a_worker_that_returns_is_reported_with_its_answer_and_its_permits_are_asked_in_this_process():
+    sim, asked = Sim([("ask",), ("spend", 1.0, 1.0), ("ask",), ("spend", 1.0, 1.0), ("return", 2)]), []
+
+    def permit():
+        asked.append(sim.now)
+        return True
+
+    found, watcher = call(sim, permit=permit)
+    assert found == Supervised("returned", 2, True) and asked == [1000.0, 1001.0] and sim.groups[0].answers == [True, True]
+    assert sim.groups[0].kills == 0
+    assert watcher.records == [{"task": "CASH-01 guard test", "version": "0" * 40, "run_id": "run-1", "ended": "returned",
+                                "cpu_us": 2 * S, "wall_us": 2 * S, "group_gone": True}]
+
+
+def test_a_refused_permit_is_sent_back_as_refused_and_anything_but_true_is_a_refusal():
+    for said in (False, None, 1, "yes"):
+        sim = Sim([("ask",), ("return", 0)])
+        found, _ = call(sim, permit=lambda said=said: said)
+        assert found == Supervised("returned", 0, True) and sim.groups[0].answers == [False]
+
+
+@pytest.mark.parametrize("script, used, waited", [
+    ([("ask",), ("spend", 1801.0, 1801.0), ("return", 1)], 1800, 1800),  # the first hand is dearer than all there is
+    ([("spend", 5000.0, 5000.0)], 1800, 1800),  # never asks, runs on
+    ([("ask",), ("spend", 0.5, 0.5), ("ask",), ("spend", 9999.0, 9999.0), ("return", 2)], 1800, 1800),  # a surge in the second hand
+    ([("spend", 1.0, 5000.0)], 0.36, 1800),  # hardly any processor: the wall clock
+    ([], 0, 1800),  # hangs
+], ids=["first hand", "no permit", "surge", "wall", "hang"])
+def test_a_group_at_either_limit_is_killed_there_and_reported_stopped(script, used, waited):
+    sim = Sim(script)
+    found, watcher = call(sim)
+    group = sim.groups[0]
+    assert found == Supervised("stopped", None, True) and group.kills == 1 and not group.alive
+    assert watcher.records[0]["ended"] == "stopped" and watcher.records[0]["wall_us"] == waited * S
+    assert group.cpu_us() == round(used * S) and sim.now == 1000.0 + waited  # not a microsecond later
+    assert max(group.waits) <= 1_000_000  # never a wait longer than the tick
+
+
+def test_what_is_left_is_what_the_guard_says_not_a_budget_of_the_supervisor_s_own():
+    sim = Sim([("spend", 100.0, 100.0)])
+    found, _ = call(sim, cpu_left=7 * S, wall_left=1800 * S)
+    assert found.ended == "stopped" and sim.groups[0].cpu_us() == 7 * S
+    sim = Sim([("spend", 1.0, 100.0)])
+    found, _ = call(sim, cpu_left=1800 * S, wall_left=3 * S + 1)
+    assert found.ended == "stopped" and sim.now == pytest.approx(1003.000001)
+    sim = Sim(hand())
+    found, _ = call(sim, cpu_left=0, wall_left=1800 * S)
+    assert found == Supervised("stopped", None, True) and sim.groups[0].waits == [] and sim.groups[0].answers == []
+
+
+def test_a_group_that_uses_processor_faster_than_the_clock_is_stopped_at_the_next_reading_and_shown_as_it_is():
+    sim = Sim([("spend", 3600.0, 1800.0)])  # two cores' worth: the binding to one was not kept
+    found, watcher = call(sim, tick_us=7 * S)
+    assert found == Supervised("stopped", None, True) and watcher.records[0]["cpu_us"] > 1800 * S  # for the guard to fail
+
+
+def test_a_child_that_outlives_the_kill_is_reported_as_not_gone():
+    sim = Sim([("child", True), ("spend", 5000.0, 5000.0)])
+    found, watcher = call(sim)
+    assert found == Supervised("stopped", None, False) and sim.groups[0].kills == 1 and watcher.records[0]["group_gone"] is False
+
+
+def test_a_worker_that_returns_and_leaves_a_child_is_not_a_return_and_the_child_is_killed():
+    sim = Sim([("ask",), ("child", False), ("spend", 1.0, 1.0), ("return", 1)])
+    found, _ = call(sim)
+    assert found == Supervised("raised", None, True) and sim.groups[0].kills == 1
+    sim = Sim([("ask",), ("child", True), ("return", 1)])
+    assert call(sim)[0] == Supervised("raised", None, False)
+
+
+def test_a_worker_that_raises_or_disappears_is_raised():
+    for script in ([("ask",), ("raise",)], [("ask",), ("spend", 1.0, 1.0), ("vanish",)]):
+        sim = Sim(script)
+        found, watcher = call(sim)
+        assert found == Supervised("raised", None, True) and watcher.records[0]["ended"] == "raised"
+
+
+@pytest.mark.parametrize("how", ["blind", "odd event", "permit fails", "clock"])
+def test_what_cannot_be_measured_or_understood_kills_the_group_and_is_not_dressed_up_as_an_answer(how):
+    sim = Sim([("ask",), ("odd",)] if how == "odd event" else hand(), blind=how == "blind")
+    watcher = supervisor(sim)
+
+    def permit():
+        if how == "permit fails":
+            raise RuntimeError("MARK")
+        if how == "clock":
+            sim.now = float("nan")
+        return True
+
+    with pytest.raises((Unsupervisable, RuntimeError, ValueError)):
+        watcher.call(None, (1, (1,), ("a",), permit), 1800 * S, 1800 * S)
+    assert sim.groups[0].kills == 1 and watcher.records[0]["ended"] == "unknown"
+
+
+@pytest.mark.parametrize("args, cpu_left, wall_left", [((), S, S), ((1, 2, 3, None), S, S), ((1, yes), -1, S), ((1, yes), S, 1.5),
+                                                       ((1, yes), True, S)])
+def test_a_call_that_is_not_one_starts_no_group(args, cpu_left, wall_left):
+    sim = Sim(hand())
+    with pytest.raises(Unsupervisable):
+        supervisor(sim).call(None, args, cpu_left, wall_left)
+    assert sim.groups == []
+
+
+# ------------------------------------------------------------------------------- ready
+
+
+def test_a_supervisor_is_ready_only_when_its_system_lacks_nothing():
+    assert supervisor(Sim()).ready() is True and supervisor(Sim()).missing() == ()
+    assert supervisor(None).missing() == ("system",) and supervisor(None).ready() is False
+    for name in REQUIRED:
+        watcher = supervisor(Sim(lacking=(name,)))
+        assert watcher.missing() == (name,) and watcher.ready() is False
+    for said in ([], None, ("gpu",), "one_core", lambda: 1 // 0):
+        assert supervisor(Sim(lacking=said)).missing() == REQUIRED
+    assert supervisor(Sim(), task="").missing() == ("labels",) and supervisor(Sim(), run_id=None).missing() == ("labels",)
+    assert supervisor(Sim(), version="a\nb").ready() is False
+    assert supervisor(Sim(), tick_us=0).missing() == ("tick",) and supervisor(Sim(), tick_us=1.5).ready() is False
+
+
+# -------------------------------------------------------------- with the guard, end to end
+
+
+@pytest.fixture
+def book(tmp_path):
+    made = TrialBook(str(tmp_path / "trials.db"))
+    yield made
+    made.close()
+
+
+def trial(book, sim, trial_id="T1", budget=FULL, allowance=PLENTY, **more):
+    watcher = supervisor(sim, **more)
+    found = run_trial(book, trial_id, budget, ROLES, allowance, lambda *args: 0, supervisor=watcher, meter=sim.meter,
+                      clock=sim.clock, cores=lambda: 1)
+    return found, watcher
+
+
+def test_three_hands_and_done_under_the_supervisor(book):
+    sim = Sim(hand(), hand(), hand(), [("ask",), ("return", 0)])
+    found, watcher = trial(book, sim, budget=Budget(1800, 3))
+    assert [line["ended"] for line in watcher.records] == ["returned"] * 3
+    assert found == Outcome("stopped", "hand_limit", 3, 3_000) and len(sim.groups) == 3
+    sim = Sim(hand(), hand(), [("return", 0)])
+    assert trial(book, sim, "T2")[0] == Outcome("completed", "completed", 2, 2_000)
+
+
+def test_a_first_hand_over_the_budget_is_killed_at_the_limit_and_the_trial_stopped(book):
+    sim = Sim([("ask",), ("spend", 1801.0, 1801.0), ("return", 1)])
+    found, watcher = trial(book, sim)
+    assert watcher.records[0]["ended"] == "stopped" and watcher.records[0]["cpu_us"] == 1800 * S
+    assert found == Outcome("stopped", "cpu_limit", 0, 1_800_000) and len(sim.groups) == 1 and sim.groups[0].kills == 1
+    assert book.trials() == [("T1", "stopped", "cpu_limit", 1800, 1000, 1000, 1_800_000)]
+
+
+def test_a_surge_in_a_later_hand_and_a_step_that_stops_asking_end_the_same_way(book):
+    sim = Sim(hand(), hand(), [("ask",), ("spend", 5000.0, 5000.0), ("return", 1)])
+    assert trial(book, sim)[0] == Outcome("stopped", "cpu_limit", 2, 1_800_000) and len(sim.groups) == 3
+    sim = Sim(hand(), [("spend", 5000.0, 5000.0)])
+    assert trial(book, sim, "T2")[0] == Outcome("stopped", "cpu_limit", 1, 1_800_000) and len(sim.groups) == 2
+
+
+def test_a_hang_is_ended_by_the_wall_clock(book):
+    sim = Sim(hand(), [])
+    assert trial(book, sim)[0] == Outcome("stopped", "wall_limit", 1, 1_800_000)
+
+
+def test_a_child_that_does_not_exit_fails_the_trial_and_closes_the_book(book):
+    sim = Sim([("ask",), ("child", True), ("spend", 5000.0, 5000.0)])
+    assert trial(book, sim)[0] == Outcome("failed", "group_not_stopped", 0, 1_800_000) and book.charged() is None
+    late = Sim(hand())
+    assert trial(book, late, "T2")[0] == Outcome("refused", "quota_unknown") and late.groups == []
+
+
+def test_a_group_that_cannot_be_measured_fails_the_trial_and_closes_the_book(book):
+    sim = Sim(hand(), blind=True)
+    assert trial(book, sim)[0] == Outcome("failed", "supervisor_failed", 0, 1_800_000) and sim.groups[0].kills == 1
+    assert book.charged() is None
+
+
+def test_a_group_that_ran_on_two_cores_is_a_failure_charged_what_it_used(book):
+    sim = Sim([("ask",), ("spend", 3600.0, 1800.0), ("return", 1)])
+    found, _ = trial(book, sim, tick_us=7 * S)
+    assert found.status == "failed" and found.code == "cpu_overrun" and found.cpu_ms >= 1_800_000
+    assert book.charged()[0] == found.cpu_ms > 1_800_000
+
+
+def test_a_supervisor_that_lacks_anything_opens_no_trial(book):
+    for lacking in (("one_core",), ("confirmed_kill",), ("no_network",), REQUIRED):
+        sim = Sim(hand(), lacking=lacking)
+        assert trial(book, sim)[0] == Outcome("refused", "supervisor_missing") and sim.groups == []
+    watcher = supervisor(None)
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, lambda *args: 0, supervisor=watcher, meter=Sim().meter, clock=Sim().clock,
+                      cores=lambda: 1)
+    assert found == Outcome("refused", "supervisor_missing") and book.trials() == []
