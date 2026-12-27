@@ -22,7 +22,7 @@ from database.hand_store import HandStore
 from .test_cash_feed import cl
 from .test_cash_rebuy import after, dealt, plan
 from .test_cash_rebuy_leave import booked, everyone
-from .test_cash_rebuy_progress import ONE, Session, six
+from .test_cash_rebuy_progress import ONE, Session, rows, six
 from .test_cash_rebuy_step import WRITES
 from .test_cash_reconcile import dump
 
@@ -252,27 +252,84 @@ def test_the_first_entry_that_is_not_accepted_stops_the_call_and_both_paths_go_o
     assert again.ok and again.sent == len(calls) == 10 - at and dump(session.dst) == everyone(session)
 
 
-def test_an_accepted_receipt_for_an_entry_that_is_not_in_the_file_gives_no_figure(tmp_path):
+def lying(at):
+    """An entry that answers `accepted` twice over for the `at`-th thing sent, and writes nothing."""
+    def wrap(honest, step, number):
+        return Receipt("accepted", "accepted") if number == at else honest(step)
+
+    return wrap
+
+
+def finish(session, how):
+    """A new process goes on, by the batch entry or step by step; the ten tables it ends with."""
+    if how == "batch":
+        found, _, _ = one(session)
+        assert found.ok
+        return found.scores, found.rake_cents, dump(session.dst)
+    store, ledger = HandStore(session.src), cl.CashLedger(session.dst)
+    try:
+        for _ in range(400):
+            found = resume_one(store, ledger, session.plan, session.funding, cl)
+            assert found.ok, found
+            if found.code == "complete":
+                return found.scores, found.rake_cents, dump(session.dst)
+    finally:
+        store.close()
+        ledger.close()
+    raise AssertionError("did not finish")
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", ["batch", "steps"])
+@pytest.mark.parametrize("at", range(1, 11))
+def test_an_accepted_entry_that_is_not_in_the_file_stops_the_call_there_and_either_path_goes_on(tmp_path, journal, how, at):
+    """Review 8129000724: a buy-in answered `accepted` and not written was built on, and the books could not go on."""
+    session = Session(tmp_path)
+    run = Run(session, wrap=lying(at), journal=journal)
+    found = run.book()
+    kept = run.calls
+    run.close()
+    assert found == BatchBooked(False, "step_unconfirmed", PLACES[at - 1], at) and len(kept) == at  # nothing after it
+    assert rows(session.dst, "events") == sum(1 for kind in kept[:at - 1] if kind != "table") + (at > 6) + (at > 8)
+    scores, rake, tables = finish(session, how)
+    assert [s.net_cents for s in scores] == [280, -300] and rake == 20 and tables == everyone(session)
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", ["batch", "steps"])
+@pytest.mark.parametrize("at", [3, 14, 17, 20, 23])
+def test_the_same_at_six_seats_with_five_rebuys(tmp_path, journal, how, at):
+    session = six(tmp_path)
+    run = Run(session, wrap=lying(at), journal=journal)
+    found = run.book()
+    kept = run.calls
+    run.close()
+    assert (found.ok, found.code, found.sent, found.scores) == (False, "step_unconfirmed", at, ()) and len(kept) == at
+    _, _, tables = finish(session, how)
+    assert tables == everyone(session)
+
+
+def test_a_first_buyin_not_written_keeps_what_was_booked_before_it(tmp_path):
+    session = Session(tmp_path)
+    found, calls, _ = one(session, wrap=lying(3))
+    assert found == BatchBooked(False, "step_unconfirmed", "seats[0].buyin", 3) and calls == ["table", "OPEN", "BUYIN"]
+    assert (rows(session.dst, "tables"), rows(session.dst, "events")) == (1, 1)  # the table and A's OPEN stay
+
+
+def test_an_entry_written_otherwise_than_it_was_sent_is_not_built_on(tmp_path):
     session = Session(tmp_path)
 
-    def lying(honest, step, number):
-        return Receipt("accepted", "accepted") if number == 10 else honest(step)
+    def altering(honest, step, number):
+        answer = honest(step)
+        if number == 3:
+            db = sqlite3.connect(session.dst)
+            db.execute("UPDATE balances SET cents = cents + 1 WHERE trajectory_id = 'A' AND account = 'TABLE'")
+            db.commit()
+            db.close()
+        return answer
 
-    found, calls, _ = one(session, wrap=lying)
-    assert found == BatchBooked(False, "batch_unconfirmed", "seats[1].close", 10) and len(calls) == 10
-    again, calls, _ = one(session)
-    assert again.ok and calls == ["CLOSE"] and dump(session.dst) == everyone(session)
-
-
-def test_an_entry_lied_about_in_the_middle_is_caught_by_the_ledger_or_by_the_last_reading(tmp_path):
-    session = Session(tmp_path)
-
-    def lying(honest, step, number):
-        return Receipt("accepted", "accepted") if number == 6 else honest(step)
-
-    found, _, _ = one(session, wrap=lying)
-    assert not found.ok and found.scores == () and found.rake_cents is None
-    assert found.code in ("step_not_accepted", "step_outcome_unknown", "batch_unconfirmed")
+    found, calls, _ = one(session, wrap=altering)
+    assert found == BatchBooked(False, "step_unconfirmed", "seats[0].buyin", 3) and len(calls) == 3
 
 
 class Down(BaseException):
@@ -361,8 +418,9 @@ def counted(session, call, monkeypatch):
         ledger.close()
         monkeypatch.setattr(HandStore, "_walk", walk)
     assert read is cash_rebuy_batch._read_target
-    seen.update(trials=api.ledgers, replayed=api.entries, sent=sent[0],
-                target=sum(1 for s in statements if s.startswith("BEGIN") and "IMMEDIATE" not in s))
+    whole = [s for s in statements if s.startswith("SELECT") and "FROM main.balances ORDER BY rowid" in s]
+    keyed = [s for s in statements if s.startswith("SELECT") and "FROM main.balances WHERE" in s]
+    seen.update(trials=api.ledgers, replayed=api.entries, sent=sent[0], target=len(whole), keyed=len(keyed))
     return found, seen
 
 
@@ -389,7 +447,8 @@ def test_the_source_is_walked_and_the_ledger_replayed_a_fixed_number_of_times_wh
     # however long the session: the same number of walks of the source, readings of the target and trial ledgers
     for name in ("walks", "target", "trials"):
         assert seen[4][name] == seen[8][name] == seen[16][name], name
-    assert seen[4]["target"] == 2
+    assert seen[4]["target"] == 2  # all ten tables: before the first entry and after the last
+    assert [seen[n]["keyed"] for n in (4, 8, 16)] == [2 + 2 + 2 * 4 + 2, 2 + 2 + 2 * 8 + 2, 2 + 2 + 2 * 16 + 2]  # by key, per seat
     # and what is walked and replayed grows by the same amount for every hand more
     for name in ("hands", "replayed"):
         assert seen[16][name] - seen[8][name] == 2 * (seen[8][name] - seen[4][name]) > 0, name
