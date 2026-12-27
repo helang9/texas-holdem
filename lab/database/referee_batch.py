@@ -48,9 +48,11 @@ from .referee_session import (
     UNCONFIRMED,
     check_session,
 )
-from .referee_submit import submit_hand
+from .referee_submit import _SHAPES, _answer, submit_hand
 
-_PLACE = re.compile(r"hands\[(0|[1-9][0-9]{0,8})\]")
+_PLACE = re.compile(r"hands\[(0|[1-9][0-9]{0,8})\](?:\.(.+))?", re.DOTALL)
+_OF_SESSION = ("session_blocked", "source_unverifiable")  # what `submit_many` says of the session as a whole
+_OF_HAND = frozenset(_SHAPES[REJECTED]) - {"bad_session", "session_blocked", "source_unverifiable"}
 
 
 @dataclass(frozen=True)
@@ -94,11 +96,20 @@ def _write_all(store, session_id, hands, first):
         return Stored(UNCONFIRMED, "outcome_unknown")
     if (status, code, path) == ("accepted", "accepted", ""):
         return Stored(MATCHED, MATCHED, None, len(records))
-    if status != REJECTED or type(code) is not str or type(path) is not str or not re.fullmatch(r"[a-z_]{1,40}", code):
+    # A refusal is held to what the store can say, as the one-hand entry holds it: a code of the store's
+    # or of the replay check's, at a place that code can have, inside the hand it names. Anything else -
+    # a code of no kind, `accepted` as a refusal, a hand past the batch, a place with a tail - says nothing.
+    if status != REJECTED or type(code) is not str or type(path) is not str:
         return Stored(UNCONFIRMED, "outcome_unknown")
-    place = _PLACE.match(path)
-    at = int(place.group(1)) if place else None
-    return Stored(REJECTED, code, first + at if at is not None and at < len(records) else None)
+    place = _PLACE.fullmatch(path)
+    if place is None:  # about the session, not about a hand of the batch
+        if code not in _OF_SESSION or _answer(status, code, path, records[0]) is None:
+            return Stored(UNCONFIRMED, "outcome_unknown")
+        return Stored(REJECTED, code)
+    at, inside = int(place.group(1)), place.group(2) or ""
+    if at >= len(records) or code not in _OF_HAND or _answer(status, code, inside, records[at]) is None:
+        return Stored(UNCONFIRMED, "outcome_unknown")
+    return Stored(REJECTED, code, first + at)
 
 
 def store_run(dealt, funding, store, session_id) -> Stored:

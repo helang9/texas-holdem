@@ -155,3 +155,70 @@ def test_a_source_that_cannot_be_read_is_not_written_to():
     store = Ledger(reads={1: RuntimeError("MARK-7 987654")})
     found = store_run(RUNS[4], FUNDING, store, "S")
     assert found == Stored("unconfirmed", "outcome_unknown") and store.sent == []
+
+
+# ----------------------------------- review 8129000724: what a store with a batch entry may answer
+
+
+class Many(Ledger):
+    """The list-keeping store with an entry for a run: it stores all or nothing and answers what it was told to."""
+
+    def __init__(self, said=None, keep=True):
+        super().__init__(keep=keep)
+        self.said, self.batches = said, []
+
+    def submit_many(self, session_id, records):
+        self.batches.append(len(records))
+        if isinstance(self.said, BaseException):
+            raise self.said
+        if self.said is None or self.said == ("accepted", "accepted", ""):
+            if self.keep:
+                self.hands.extend(records)
+            return Answer("accepted", "accepted")
+        return self.said if not isinstance(self.said, tuple) else Answer(*self.said)
+
+
+def test_a_store_with_an_entry_for_a_run_is_handed_the_missing_hands_once():
+    store = Many()
+    assert store_run(RUNS[4], FUNDING, store, "S") == Stored(MATCHED, MATCHED, None, 4)
+    assert store.batches == [4] and store.sent == [] and store.read == 2
+    assert store_run(RUNS[8], FUNDING, store, "S") == Stored(MATCHED, MATCHED, None, 4) and store.batches == [4, 4]
+    fresh = Ledger()
+    store_run(RUNS[8], FUNDING, fresh, "S")
+    assert store.hands == fresh.hands
+
+
+@pytest.mark.parametrize("said, hand_no", [
+    (("rejected", "hand_number_gap", "hands[1].hand_no"), 2), (("rejected", "hand_number_gap", "hands[0].hand_no"), 1),
+    (("rejected", "table_mismatch", "hands[1].table"), 2), (("rejected", "result_mismatch", "hands[0].seats[2].won"), 1),
+    (("rejected", "bad_type", "hands[1]"), 2), (("rejected", "session_blocked", "hand[1].actions[0]"), None),
+    (("rejected", "source_unverifiable", "source"), None), (("rejected", "source_unverifiable", "transaction"), None),
+])
+def test_a_refusal_the_store_can_give_is_passed_on_with_the_hand_it_names(said, hand_no):
+    store = Many(said)
+    assert store_run(RUN, FUNDING, store, "S") == Stored("rejected", said[1], hand_no, 0) and store.hands == []
+
+
+@pytest.mark.parametrize("said", [
+    ("rejected", "as_kd", "hands[0].deck[0]"), ("rejected", "accepted", ""), ("rejected", "accepted", "hands[0]"),
+    ("rejected", "hand_number_gap", "hands[2].hand_no"), ("rejected", "hand_number_gap", "hands[1].hand_no.x"),
+    ("rejected", "hand_number_gap", "hands[1].hand_no\n"), ("rejected", "hand_number_gap", "hands[01].hand_no"),
+    ("rejected", "hand_number_gap", "hands[-1].hand_no"), ("rejected", "hand_number_gap", "hands[1].table"),
+    ("rejected", "hand_number_gap", ""), ("rejected", "hand_number_gap", "hand_no"), ("rejected", "deck_mismatch", "hands[0].deck[52]x"),
+    ("rejected", "session_blocked", "hands[0]"), ("rejected", "source_unverifiable", "hands[0].source"),
+    ("rejected", "bad_session", ""), ("rejected", "bad_batch", ""), ("rejected", "As Kd", "hands[0]"),
+    ("rejected", "out_of_range", "hands[0].seats[9].won"), ("rejected", "out_of_range", "hands[0].table"),
+    ("accepted", "accepted", "hands[0]"), ("accepted", "hand_number_gap", ""), ("duplicate_ignored", "duplicate_ignored", ""),
+    ("conflict", "hand_conflict", "hands[0].seed"), ("rejected", 7, ""), ("rejected", "hand_number_gap", None), (None, None, None),
+    RuntimeError("MARK-7 As Kd"),
+], ids=range(27))
+def test_an_answer_the_store_cannot_give_tells_nothing_and_none_of_it_is_passed_on(said):
+    store = Many(said)
+    found = store_run(RUN, FUNDING, store, "S")
+    assert found == Stored("unconfirmed", "outcome_unknown") and store.batches == [2]
+    assert "as_kd" not in repr(found) and "MARK" not in repr(found)
+
+
+def test_an_accepted_batch_that_was_not_kept_is_not_believed():
+    store = Many(keep=False)
+    assert store_run(RUN, FUNDING, store, "S") == Stored("unconfirmed", "outcome_unknown", None, 2)

@@ -228,6 +228,24 @@ def test_funding_in_lists_settles_as_funding_in_tuples(files_of, journal, settle
     assert found == settled[2]
 
 
+@JOURNALS
+@pytest.mark.parametrize("said", [("rejected", "as_kd", "hands[0].deck[0]"), ("rejected", "accepted", ""),
+                                  ("rejected", "hand_number_gap", "hands[2].hand_no"), ("rejected", "hand_number_gap", "hands[1].hand_no")],
+                         ids=["a code of no kind", "accepted as a refusal", "a hand past the batch", "a refusal it can give"])
+def test_a_batch_answer_the_store_cannot_give_books_nothing_and_gives_no_figure(files_of, journal, monkeypatch, said):
+    """Review 8129000724: the batch entry passed any short text on as a code."""
+    pytest.importorskip("database.cash_rebuy_batch", reason="the batch entries of CASH-01e are not in this checkout")
+    src, dst = files_of(journal)
+    before, source = books(dst), rows(src)
+    monkeypatch.setattr(hand_store.HandStore, "submit_many", lambda self, session_id, records: hand_store.Result(*said))
+    found = batch(src, dst)
+    lawful = said == ("rejected", "hand_number_gap", "hands[1].hand_no")
+    assert found == Settled(False, "hand_number_gap" if lawful else "outcome_unknown", "source", 2 if lawful else None)
+    assert "as_kd" not in repr(found) and books(dst) == before and rows(src) == source
+    monkeypatch.undo()
+    assert batch(src, dst).ok
+
+
 # -------------------------------------------------------------------------- interruptions
 
 

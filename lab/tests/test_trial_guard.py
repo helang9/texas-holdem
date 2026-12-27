@@ -359,6 +359,68 @@ def test_a_row_whose_use_is_no_whole_number_counts_for_its_whole_budget(book, ro
     assert cpu >= 1_800_000 and hands >= 1000
 
 
+# ---------------------------- review 8129000724: an open trial, and what is read on the way out
+
+
+def test_a_trial_left_open_by_a_crash_lets_no_other_start_however_large_the_allowance(tmp_path):
+    path = str(tmp_path / "trials.db")
+    book, machine = TrialBook(path), Machine()
+
+    def crashing(request, seeds, opponents, permit):
+        assert permit() is True
+        raise KeyboardInterrupt  # the process goes down with a hand in progress
+
+    with pytest.raises(KeyboardInterrupt):
+        run_trial(book, "A", FULL, ROLES, Allowance(3600, 2000), crashing, meter=machine.meter, clock=machine.clock,
+                  cores=lambda: 1, supervisor=machine)
+    book.close()
+    book = TrialBook(path)  # the next process: whether A's processes are gone is not known
+    before = book.trials()
+    assert before == [("A", "open", "open", 1800, 1000, 0, 0)] and book.charged() == (1_800_000, 1000)
+    for trial_id, code in (("B", "trial_open"), ("A", "trial_exists")):
+        for allowance in (Allowance(3600, 2000), Allowance(10**9, 10**9)):
+            late = Machine(stop_after=1)
+            assert go(book, late, trial_id, allowance=allowance) == Outcome("refused", code) and late.calls == []
+    assert book.trials() == before
+    book.close()
+
+
+def test_a_reading_that_failed_at_the_permit_does_not_hide_what_the_step_used_after_it(book):
+    machine, state = Machine(hard=False), {"asked": False}
+
+    def step(request, seeds, opponents, permit):
+        state["asked"] = True
+        assert permit() is False  # the clock gave nothing: refused
+        state["asked"] = False
+        machine.own_used += 2000.0
+        return 0
+
+    def clock():
+        return None if state["asked"] else machine.now
+
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, step, meter=machine.meter, clock=clock, cores=lambda: 1,
+                      supervisor=machine)
+    assert found == Outcome("failed", "meter_failed", 0, 2_000_000) and book.charged() == (2_000_000, 1000)
+
+
+@pytest.mark.parametrize("own, wall, wanted", [
+    (1801.0, 0.0, Outcome("failed", "cpu_overrun", 0, 1_801_000)), (0.0, 1801.0, Outcome("failed", "wall_overrun", 0, 1_800_000)),
+    (1800.0, 0.0, Outcome("stopped", "cpu_limit", 0, 1_800_000)), (0.0, 1800.0, Outcome("stopped", "wall_limit", 0, 1_800_000)),
+    (1800.000001, 0.0, Outcome("failed", "cpu_overrun", 0, 1_800_001)),
+], ids=["cpu 1801", "wall 1801", "cpu 1800", "wall 1800", "cpu a microsecond over"])
+def test_a_supervisor_that_says_stopped_past_the_limit_has_not_kept_it(book, own, wall, wanted):
+    machine = Machine(hard=False, answer=lambda value: Supervised("stopped", None, True))
+
+    def step(request, seeds, opponents, permit):
+        machine.own_used += own
+        machine.now += wall
+        return 0
+
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, step, meter=machine.meter, clock=machine.clock, cores=lambda: 1,
+                      supervisor=machine)
+    assert found == wanted and book.charged() == (wanted.cpu_ms, 1000)
+
+
 # ------------------------------- review 8128712270: a reading that half fails, or is too large to book
 
 

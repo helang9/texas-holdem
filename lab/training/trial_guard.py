@@ -61,7 +61,9 @@ may ask for less, never for more.
               of the first, so a result cannot be picked from several tries.
               The opening is committed before the callback is first called.
               A trial left open by a crash stays open and is charged its
-              whole budget.
+              whole budget; while it is open no other trial is opened in
+              this book (`trial_open`), whatever the allowance: whether its
+              processes have stopped is not known.
   allowance   the processor seconds and hands this book may spend in all,
               given by the caller. None, or anything that is not two whole
               numbers, is refused (`quota_unknown`). What every trial used -
@@ -236,6 +238,11 @@ class TrialBook:
             if self._db.execute("SELECT 1 FROM trial WHERE trial_id = ?", (trial_id,)).fetchone():
                 self._db.execute("ROLLBACK")
                 return "trial_exists"
+            if any(row[1] == _OPEN for row in self.trials()):
+                # a trial that was never closed: whether its processes have stopped is not known, and no
+                # other may start beside it (review 8129000724)
+                self._db.execute("ROLLBACK")
+                return "trial_open"
             used = self.charged()
             if used is None:  # what is left is not known: nothing starts
                 self._db.execute("ROLLBACK")
@@ -280,7 +287,7 @@ class _Watch:
     def __init__(self, meter, clock):
         self._meter, self._clock = meter, clock
         self._pair, self._now = _reading(meter), _tick(clock)
-        self.ok = self._pair is not None and self._now is not None
+        self.ok = self.started = self._pair is not None and self._now is not None
         self.known = True
         if self.ok:
             self._cpu0, self._wall0 = self._pair[0] + self._pair[1], self._now
@@ -288,8 +295,12 @@ class _Watch:
         self.worst_cpu = self.worst_wall = 0  # the most one stretch between two readings has cost
 
     def read(self):
-        """Read both again and keep whichever answered. False when either did not."""
-        if not self.ok:
+        """Read both again and keep whichever answered. False when either did not - now or at any earlier reading.
+
+        A reading that failed is not forgotten, and it does not stop the other from being read: on
+        the way out the trial is charged what the meter shows then, not what it showed before.
+        """
+        if not self.started:
             return False
         pair, now = _reading(self._meter, self._pair), _tick(self._clock, self._now)
         if pair is not None:
@@ -306,7 +317,7 @@ class _Watch:
             else:
                 wall = round(wall)
                 self.worst_wall, self.wall, self._now = max(self.worst_wall, wall - self.wall), wall, now
-        self.ok = pair is not None and now is not None and self.known
+        self.ok = self.ok and pair is not None and now is not None and self.known
         return self.ok
 
 
@@ -407,6 +418,8 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
         if not measured:
             return closed(FAILED, "meter_failed", whole=True)
         if said.ended == "stopped":  # at a hard limit: nothing more is asked of the step, and nothing is completed
+            if code := over():  # stopped, but late: past the limit is a failure, whoever says it was a stop
+                return closed(FAILED, code, whole=True)
             code = "cpu_limit" if watch.cpu >= cpu_limit else "wall_limit" if watch.wall >= cpu_limit else None
             return closed(STOPPED, code, whole=True) if code else closed(FAILED, "supervisor_stopped", whole=True)
         trained = said.value
