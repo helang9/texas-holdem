@@ -23,11 +23,15 @@ names of what it depends on and is given. `run_t0` then
     700 ms, also when the run fails;
   books the run under its kind. The 24 core-hours are three shares that do
     not lend to each other: speed tests 2, cash 12, MTT 10;
-  clears the run - state "cleared", with how it ended - only when the end,
-    the use and what is left are all known: the outcome is none that leaves
-    something not known, the book's row of the trial says what the outcome
-    says, no closing is unconfirmed, the shares can be read, and the
-    clearing itself is found by a second connection. Short of that the run
+  clears the run only when the end, the use and what is left are all known:
+    the outcome is none that leaves something not known, the book's row of
+    the trial says what the outcome says, no closing is unconfirmed, the
+    shares can be read, and the end - state "ended", with how it ended - has
+    been found in the file by a second connection that also finds the trials
+    as they are here. Only after that is the state set to "cleared". Before
+    anything, the runs and the trials must tell one story: a trial without
+    its run, a run whose end is not its trial's row, or a halt left by the
+    first version of this entry stops every kind. Short of that the run
     stays pending, and a pending run stops every kind, across reopening:
     also when the entry was left by an exception, when the last answer of a
     sound closing was lost, or when the last reading failed. Nothing is
@@ -101,7 +105,7 @@ def _plan_error(plan):
 _RUN = ("CREATE TABLE IF NOT EXISTS run (run_id TEXT PRIMARY KEY, task TEXT NOT NULL, version TEXT NOT NULL, kind TEXT NOT NULL,"
         " first INTEGER NOT NULL, depends_on TEXT NOT NULL, inputs TEXT NOT NULL, trial_id TEXT NOT NULL, state TEXT NOT NULL,"
         " ended TEXT NOT NULL) STRICT")
-_PENDING, _CLEARED = "pending", "cleared"
+_PENDING, _ENDED, _CLEARED = "pending", "ended", "cleared"
 
 
 def _runs(db):
@@ -116,25 +120,26 @@ def _runs(db):
     for row in rows:
         if len(row) != 10 or type(row[4]) is not int or any(type(x) is not str for x in (*row[:4], *row[5:])):
             return None
-        if row[8] not in (_PENDING, _CLEARED):
+        if row[8] not in (_PENDING, _ENDED, _CLEARED):
             return None
     return rows
 
 
-def _elsewhere(path):
-    """The runs as a connection of its own finds them in the file, or None."""
+def _elsewhere(book):
+    """(runs, trials and marks) as a connection of its own finds them in the file; either is None when it cannot be read."""
     try:
-        other = sqlite3.connect(path, isolation_level=None)
+        other = sqlite3.connect(book._path, isolation_level=None)
     except sqlite3.Error:
-        return None
+        return None, None
     try:
-        return _runs(other)
+        return _runs(other), book._history(other)
     finally:
         other.close()
 
 
-def _write(book, sql, args, wanted):
-    """One change of the run table, taken as made only when this connection and another both find `wanted`."""
+def _write(book, sql, args, wanted, confirm=True):
+    """One change of the run table. With `confirm`, it is taken as made only when a second connection finds `wanted`
+    and finds the trials as this connection has them."""
     db = book._db
     try:
         if db.in_transaction:
@@ -153,7 +158,47 @@ def _write(book, sql, args, wanted):
         except sqlite3.Error:
             pass
         return False
-    return not db.in_transaction and wanted in (_elsewhere(book._path) or [])
+    if db.in_transaction:
+        return False
+    if not confirm:
+        return True
+    runs, history = _elsewhere(book)
+    return runs is not None and wanted in runs and history is not None and history == book._history()
+
+
+def _contradiction(book, runs):
+    """Why the runs and the trials of the book do not tell one story, or None when they do.
+
+    Every trial is the trial of exactly one cleared run that ended as the trial's row says, a run that
+    was refused has no trial, and a halt left by the first version of this entry still stands.
+    """
+    db = book._db
+    try:
+        there = db.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'halt'").fetchall() != [(0,)]
+        if there and db.execute("SELECT count(*) FROM halt").fetchall() != [(0,)]:
+            return "halted"
+    except sqlite3.Error:
+        return "book_unverifiable"
+    read = book._history()
+    if read is None:
+        return "book_unverifiable"
+    trials = {row[0]: row for row in read[0]}
+    owned = set()
+    for run in runs:
+        try:
+            ended = json.loads(run[9])
+        except ValueError:
+            return "book_inconsistent"
+        if type(ended) is not list or len(ended) != 4 or run[7] in owned:
+            return "book_inconsistent"
+        owned.add(run[7])
+        row = trials.get(run[7])
+        if ended[0] == REFUSED:
+            if row is not None:
+                return "book_inconsistent"
+        elif row is None or [row[1], row[2], row[6]] != [ended[0], ended[1], ended[3]]:
+            return "book_inconsistent"
+    return None if set(trials) <= owned else "book_inconsistent"
 
 
 def _used(book, kind):
@@ -205,8 +250,12 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) ->
         return refused("book_unverifiable", True)
     if any(row[8] != _CLEARED for row in runs):
         return refused("halted", True)
+    if code := _contradiction(book, runs):
+        return refused(code, True)  # not a balance to start anything on
     if any(row[0] == plan.run_id for row in runs):
         return refused("run_started_before")  # whatever its name, kind or flag: a run is started once
+    if any(row[7] == trial_id for row in runs):
+        return refused("trial_exists")  # known before anything is registered or opened; other runs are not touched
     used = _used(book, plan.kind)
     if used is None:
         return refused("quota_unknown", True)
@@ -226,7 +275,11 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) ->
     outcome = entry(book, trial_id, budget, roles, allowance, step, supervisor=supervisor, **more)  # an exception leaves it pending
     after = _used(book, plan.kind)
     ended = json.dumps([outcome.status, outcome.code, outcome.hands, outcome.cpu_ms])
+    # First the end is written and read back by a second connection, with the trials as they are here.
+    # Only then is the run cleared. A clearing whose answer is lost clears a run that was read back whole.
     cleared = (after is not None and _settled(book, trial_id, outcome)
                and _write(book, "UPDATE run SET state = ?, ended = ? WHERE run_id = ? AND state = ?",
-                          (_CLEARED, ended, plan.run_id, _PENDING), (*row[:8], _CLEARED, ended)))
+                          (_ENDED, ended, plan.run_id, _PENDING), (*row[:8], _ENDED, ended))
+               and _write(book, "UPDATE run SET state = ? WHERE run_id = ? AND state = ?",
+                          (_CLEARED, plan.run_id, _ENDED), (*row[:8], _CLEARED, ended), confirm=False))
     return Record(plan, trial_id, outcome, not cleared, share - after[0] if cleared else None)
