@@ -29,9 +29,11 @@ names of what it depends on and is given. `run_t0` then
     shares can be read, and the end - state "ended", with how it ended - has
     been found in the file by a second connection that also finds the trials
     as they are here. Only after that is the state set to "cleared". Before
-    anything, the runs and the trials must tell one story: a trial without
-    its run, a run whose end is not its trial's row, or a halt left by the
-    first version of this entry stops every kind. Short of that the run
+    anything, the runs, the trials and the mark of the first small trial must
+    tell one story: a trial without its run, a run whose end, kind or hands
+    are not its trial's, a first run without the mark or a mark without its
+    first run, or a halt left by the first version of this entry stops every
+    kind. Short of that the run
     stays pending, and a pending run stops every kind, across reopening:
     also when the entry was left by an exception, when the last answer of a
     sound closing was lost, or when the last reading failed. Nothing is
@@ -53,7 +55,15 @@ import re
 import sqlite3
 from dataclasses import dataclass
 
-from .trial_guard import REFUSED, Allowance, Budget, Outcome, run_first_trial, run_trial
+from .trial_guard import (
+    FIRST_TRIAL,
+    REFUSED,
+    Allowance,
+    Budget,
+    Outcome,
+    run_first_trial,
+    run_trial,
+)
 
 SHARES = {"speed": 2 * 3600, "cash": 12 * 3600, "mtt": 10 * 3600}  # processor seconds of one core; 24 hours in all
 _HALTING = ("usage_unknown", "supervisor_failed", "group_not_stopped", "settle_unconfirmed", "open_unconfirmed",
@@ -183,22 +193,33 @@ def _contradiction(book, runs):
     if read is None:
         return "book_unverifiable"
     trials = {row[0]: row for row in read[0]}
-    owned = set()
+    owned, firsts = set(), []
     for run in runs:
         try:
             ended = json.loads(run[9])
         except ValueError:
             return "book_inconsistent"
-        if type(ended) is not list or len(ended) != 4 or run[7] in owned:
-            return "book_inconsistent"
+        if type(ended) is not list or len(ended) != 5 or run[7] in owned or run[7].split(":", 1)[0] != run[3] or run[4] not in (0, 1):
+            return "book_inconsistent"  # also a run of one kind whose trial is booked under another
         owned.add(run[7])
         row = trials.get(run[7])
         if ended[0] == REFUSED:
-            if row is not None:
+            if row is not None or ended[2:] != [0, 0, 0]:
                 return "book_inconsistent"
-        elif row is None or [row[1], row[2], row[6]] != [ended[0], ended[1], ended[3]]:
+            continue  # refused with no trial: it took nothing, and not the first start either
+        # state, reason and use as the trial's row has them; the hands booked as the row has them; the hands done
+        # no more than those booked (a trial stopped before its first hand is booked its budget: 0 done, 3 booked)
+        # and, for a trial stopped at its hand limit, exactly its budget of hands.
+        if row is None or [row[1], row[2], row[6], row[5]] != [ended[0], ended[1], ended[3], ended[4]]:
             return "book_inconsistent"
-    return None if set(trials) <= owned else "book_inconsistent"
+        if type(ended[2]) is not int or not 0 <= ended[2] <= row[5] or (ended[1] == "hand_limit" and ended[2] != row[4]):
+            return "book_inconsistent"
+        if run[4]:
+            firsts.append((FIRST_TRIAL, run[7], run[1], run[2], run[0]))
+    if set(trials) - owned:
+        return "book_inconsistent"
+    # The first small trial, both ways: every first run that was opened has the one mark, and the mark is of such a run.
+    return None if len(firsts) <= 1 and [tuple(mark) for mark in read[1]] == firsts else "book_inconsistent"
 
 
 def _used(book, kind):
@@ -274,7 +295,8 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) ->
     entry = run_first_trial if plan.first else run_trial
     outcome = entry(book, trial_id, budget, roles, allowance, step, supervisor=supervisor, **more)  # an exception leaves it pending
     after = _used(book, plan.kind)
-    ended = json.dumps([outcome.status, outcome.code, outcome.hands, outcome.cpu_ms])
+    booked = [line[5] for line in (book._history() or [[]])[0] if line[0] == trial_id]
+    ended = json.dumps([outcome.status, outcome.code, outcome.hands, outcome.cpu_ms, booked[0] if len(booked) == 1 else 0])
     # First the end is written and read back by a second connection, with the trials as they are here.
     # Only then is the run cleared. A clearing whose answer is lost clears a run that was read back whole.
     cleared = (after is not None and _settled(book, trial_id, outcome)

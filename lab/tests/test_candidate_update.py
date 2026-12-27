@@ -305,3 +305,43 @@ def test_no_training_records_no_update(better, partitions):
 def test_a_trial_that_is_no_single_change_is_refused(better, name, value):
     with pytest.raises(Refused, match="bad_trial"):
         update(PRESSURE, name, value, SCHEDULE, checked_of(better), {"training": better})
+
+
+# ------------------------------------------------------------------- review 8132980594
+
+
+@pytest.mark.parametrize("key, value", [("seat", 2.0), ("stream_seed", 7061.0), ("seat", True), ("deal", 61), ("stream_seed", "7061")])
+def test_a_checked_row_of_another_type_refuses_the_update_as_a_training_row_of_that_type_does(better, key, value):
+    checked = checked_of(better)
+    row = next(row for row in checked if (row["arm"], row["schedule"]) == ("trial", "hand-61"))
+    row[key] = value
+    with pytest.raises(Refused, match="checked_incomplete|schedule_mismatch"):
+        tried(better, checked=checked)
+
+
+def zero_stream():
+    """The fixture again with stream 0 at seat 2 for hand 61: a lawful seed that False would pass for."""
+    schedule = copy.deepcopy(SCHEDULE)
+    schedule[1]["stream_seed"] = 0
+    rows = []
+    for arm, nets in (("parent", BASE), ("trial", (-200, 300, -100, 1))):
+        for seed, net in zip(SEEDS, nets, strict=True):
+            row = record(arm, seed, net)
+            if seed == 61:
+                frozen = PRESSURE if arm == "parent" else TRIAL
+                row.update(stream_seed=0, decisions=played(frozen, SEAT, 61, 0))
+            rows.append(row)
+    return schedule, rows
+
+
+def test_a_stream_of_zero_is_a_stream_and_false_is_not():
+    schedule, rows = zero_stream()
+    assert tried(rows, schedule=schedule).kept is True  # the whole number 0
+    for where in ("checked", "schedule", "record"):
+        schedule, rows = zero_stream()
+        checked = checked_of(rows)
+        target = {"checked": next(r for r in checked if (r["arm"], r["schedule"]) == ("trial", "hand-61")), "schedule": schedule[1],
+                  "record": rows[at(rows, "trial", 61)]}[where]
+        target["stream_seed"] = False
+        with pytest.raises(Refused):
+            tried(rows, schedule=schedule, checked=checked)

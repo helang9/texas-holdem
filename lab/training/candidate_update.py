@@ -132,6 +132,7 @@ def _table(schedule, checked, records, arms):
     for row in checked:
         if (type(row) is not dict or set(row) != set(CHECKED_KEYS) or type(row["schedule"]) is not str or type(row["arm"]) is not str
                 or (row["schedule"], row["arm"]) in proof or not _whole(row["decisions"], 1) or type(row["digest"]) is not str
+                or not _name(row["deal"]) or not _whole(row["seat"], 0, 8) or type(row["stream_seed"]) is not int
                 or not _HEX.fullmatch(row["digest"]) or not _whole(row["net"], -NET_LIMIT, NET_LIMIT)):
             raise Refused("checked_incomplete")
         proof[row["schedule"], row["arm"]] = row
@@ -153,8 +154,8 @@ def _table(schedule, checked, records, arms):
                 or not _whole(record["net"], -NET_LIMIT, NET_LIMIT)):
             raise Refused("record_incomplete")
         plan, seen = fixed[name], proof[name, arm]
-        if any(record[key] != plan[key] or seen[key] != plan[key] or type(record[key]) is not type(plan[key])
-               for key in ("deal", "seat", "stream_seed")):
+        if any(row[key] != plan[key] or type(row[key]) is not type(plan[key])  # 2.0 is not seat 2 and False is not stream 0
+               for row in (record, seen) for key in ("deal", "seat", "stream_seed")):
             raise Refused("schedule_mismatch")
         if (len(decisions), digest(decisions), record["net"]) != (seen["decisions"], seen["digest"], seen["net"]):
             raise Refused("checked_mismatch")
