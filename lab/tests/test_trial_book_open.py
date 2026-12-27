@@ -188,3 +188,100 @@ def test_a_trial_that_another_connection_cannot_find_is_not_started(tmp_path):
     late = Sim(hand(0.5))
     assert first(book, late, "B", path)[0] == Outcome("refused", "started_before") and late.groups == []
     book.close()
+
+
+# ----------------------------------------------------- review 8131790934: closing a trial
+
+
+def ordinary(book, sim, trial_id, allowance):
+    return run_trial(book, trial_id, SMALL, ROLES, allowance, lambda *args: 0, supervisor=supervisor(sim), meter=sim.meter,
+                     clock=sim.clock, cores=lambda: 1)
+
+
+def firstly(book, sim, trial_id, allowance):
+    return run_first_trial(book, trial_id, SMALL, ROLES, allowance, lambda *args: 0, supervisor=supervisor(sim, version=SHA),
+                           meter=sim.meter, clock=sim.clock, cores=lambda: 1)
+
+
+ENDS = {  # how A ends: its script, and its outcome when the book takes the closing
+    "failed": (FAILING, Outcome("failed", "step_failed", 1, 500)),
+    "stopped": (hand(0.5), Outcome("stopped", "hand_limit", 1, 500)),
+    "use not known": ([("ask",), ("child", True), ("spend", 9.0, 9.0)], Outcome("failed", "group_not_stopped", 0, 2000)),
+}
+CLOSING = {
+    **{column: (lambda action, one, two, column=column: action == sqlite3.SQLITE_UPDATE and (one, two) == ("trial", column))
+       for column in ("cpu_ms", "hands", "state", "code")},
+    "commit": lambda action, one, two: action == sqlite3.SQLITE_TRANSACTION and one == "COMMIT",
+    "begin": lambda action, one, two: action == sqlite3.SQLITE_TRANSACTION and one == "BEGIN",
+}
+
+
+@JOURNALS
+@pytest.mark.parametrize("order", ["ordinary then first", "first then ordinary"])
+@pytest.mark.parametrize("end", list(ENDS))
+@pytest.mark.parametrize("fault", list(CLOSING))
+@pytest.mark.parametrize("allowance", [Allowance(2, 2), Allowance(4, 1), Allowance(40, 20)], ids=["2 s 2 hands", "4 s 1 hand", "plenty"])
+def test_a_closing_that_is_not_all_in_the_file_leaves_the_trial_open_and_lets_nothing_start(tmp_path, journal, order, end, fault,
+                                                                                         allowance):
+    path = str(tmp_path / "trials.db")
+    one, two = (ordinary, firstly) if order == "ordinary then first" else (firstly, ordinary)
+    script, _ = ENDS[end]
+    book = made(path, journal)
+    sim = Sim(script)
+    real = book.settle
+
+    def settle(*args):
+        hit.extend(ignoring(book, CLOSING[fault]) for _ in [0])  # the fault starts with the closing, not before
+        return real(*args)
+
+    hit = []
+    book.settle = settle
+    found = one(book, sim, "A", Allowance(40, 20))
+    assert hit and hit[0], "the fault was not reached"
+    assert found.status == "failed" and found.code == "settle_unconfirmed"  # said plainly; the measure is still given
+    assert (found.hands, found.cpu_ms) in ((1, 500), (0, 2000))
+    book.close()
+    book = made(path, journal)  # a new process
+    marks = book.started_once()
+    assert book.trials() == [("A", "open", "open", 2, 1, 0, 0)] and len(marks) == (one is firstly)  # as opened, whole
+    assert book.charged() == (2000, 1)  # not a part of a closing taken for what is left
+    late = Sim(hand(1.75))
+    found = two(book, late, "B", allowance)
+    assert found.status == "refused" and found.code in ("trial_open", "started_before") and late.groups == []
+    assert book.trials() == [("A", "open", "open", 2, 1, 0, 0)] and book.started_once() == marks
+    book.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("order", ["ordinary then first", "first then ordinary"])
+@pytest.mark.parametrize("allowance, code", [(Allowance(2, 2), "allowance_exhausted"), (Allowance(4, 1), "allowance_exhausted"),
+                                             (Allowance(4, 2), None)], ids=["2 s 2 hands", "4 s 1 hand", "room for both"])
+def test_a_closing_that_is_in_the_file_counts_as_it_was_measured(tmp_path, journal, order, allowance, code):
+    path = str(tmp_path / "trials.db")
+    one, two = (ordinary, firstly) if order == "ordinary then first" else (firstly, ordinary)
+    book = made(path, journal)
+    assert one(book, Sim(FAILING), "A", Allowance(40, 20)) == Outcome("failed", "step_failed", 1, 500)
+    book.close()
+    book = made(path, journal)
+    assert book.charged() == (500, 1)
+    late = Sim(hand(1.75))
+    found = two(book, late, "B", allowance)
+    if code:
+        assert found == Outcome("refused", code) and late.groups == []
+    else:
+        assert (found.status, found.hands, found.cpu_ms) == ("stopped", 1, 1750) and book.charged() == (2250, 2)
+    book.close()
+
+
+def test_a_closing_another_connection_cannot_find_is_not_taken_as_done(tmp_path):
+    path = str(tmp_path / "trials.db")
+    book = TrialBook(path)
+    real = book.settle
+
+    def settle(*args):
+        book._path = str(tmp_path / "elsewhere.db")
+        return real(*args)
+
+    book.settle = settle
+    assert ordinary(book, Sim(FAILING), "A", Allowance(40, 20)) == Outcome("failed", "settle_unconfirmed", 1, 500)
+    book.close()

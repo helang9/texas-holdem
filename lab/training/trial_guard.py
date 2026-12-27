@@ -375,10 +375,48 @@ class TrialBook:
             other.close()
 
     def settle(self, trial_id, state, code, hands, cpu_ms):
-        done = self._db.execute("UPDATE trial SET state = ?, code = ?, hands = ?, cpu_ms = ? WHERE trial_id = ? AND state = ?",
-                                (state, code, hands, cpu_ms, trial_id, _OPEN))
-        if done.rowcount != 1:
-            raise RuntimeError("trial not open")
+        """Close the open trial with what it used. True only when the closed row is known to be in the file.
+
+        Review 8131790934: a row count of one says a row was touched, not what was written. The row is
+        read back inside the transaction, column for column, and after the commit a second connection
+        must find it so. Short of that the writing is rolled back and the trial stays open - which
+        charges its whole budget and lets no other trial start - and False is returned. It is not
+        tried again: the trial's record, its mark and what is known of its use stay for a person to see.
+        """
+        db = self._db
+        try:
+            if db.in_transaction:
+                return False
+            db.execute("BEGIN IMMEDIATE")
+            if not db.in_transaction:
+                return False
+            before = db.execute("SELECT * FROM trial WHERE trial_id = ?", (trial_id,)).fetchall()
+            if len(before) != 1 or before[0][:3] != (trial_id, _OPEN, _OPEN):
+                return self._undo()
+            wanted = (trial_id, state, code, *before[0][3:5], hands, cpu_ms)
+            done = db.execute("UPDATE trial SET state = ?, code = ?, hands = ?, cpu_ms = ? WHERE trial_id = ? AND state = ?",
+                              (state, code, hands, cpu_ms, trial_id, _OPEN))
+            after = db.execute("SELECT * FROM trial WHERE trial_id = ?", (trial_id,)).fetchall()
+            if done.rowcount != 1 or after != [wanted] or [tuple(map(type, row)) for row in after] != [tuple(map(type, wanted))]:
+                return self._undo()
+            db.execute("COMMIT")
+        except sqlite3.Error:
+            return self._undo()
+        except BaseException:
+            self._undo()
+            raise
+        if db.in_transaction:
+            return self._undo()
+        found = self._elsewhere()
+        return found is not None and wanted in found[0]
+
+    def _undo(self):
+        try:
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        return False
 
 
 @dataclass(frozen=True)
@@ -533,7 +571,10 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
             cpu_ms, booked = max(cpu_ms, budget.cpu_seconds * 1000), max(booked, budget.hands)
         if not watch.known:
             state, code = FAILED, "usage_unknown"
-        book.settle(trial_id, _UNKNOWN if code in _UNTOLD else state, code, booked, cpu_ms)
+        if not book.settle(trial_id, _UNKNOWN if code in _UNTOLD else state, code, booked, cpu_ms):
+            # The book does not say how this trial ended. What is returned is what was measured; what the
+            # book holds may be the trial still open. Either way nothing is to start before it is looked at.
+            return Outcome(FAILED, "settle_unconfirmed", hands, cpu_ms)
         return Outcome(state, code, hands, cpu_ms)
 
     def limit():
