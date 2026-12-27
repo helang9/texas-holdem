@@ -3,6 +3,8 @@
 Issue #1, comment 8132134110.
 """
 
+import json
+import sqlite3
 from dataclasses import replace
 
 import pytest
@@ -85,14 +87,14 @@ def test_the_three_shares_are_two_twelve_and_ten_hours_and_none_lends_to_another
     full = Budget(1800, 1000)
     for n in range(4):  # four half hours of speed tests: the two hours are gone
         sim = Sim([("spend", 5000.0, 5000.0)])
-        found = run(plan(path, kind="speed"), book, sim, name=f"s{n}", budget=full)
+        found = run(plan(path, kind="speed", run_id=f"run-s{n}"), book, sim, name=f"s{n}", budget=full)
         assert found.outcome == Outcome("stopped", "cpu_limit", 0, 1_800_000) and found.kind_left_ms == (3 - n) * 1_800_000
     sim = Sim(hand(0.5))
-    found = run(plan(path, kind="speed"), book, sim, name="s4", budget=SMALL)
+    found = run(plan(path, kind="speed", run_id="run-s4"), book, sim, name="s4", budget=SMALL)
     assert found.outcome == Outcome("refused", "share_exhausted") and found.kind_left_ms == 0 and sim.groups == []  # not from cash
     for kind in ("cash", "mtt"):  # and the others have all of theirs
         sim = Sim(hand(0.5))
-        found = run(plan(path, kind=kind), book, sim, name="x")
+        found = run(plan(path, kind=kind, run_id="run-" + kind), book, sim, name="x")
         assert found.outcome.status == "stopped" and found.kind_left_ms == SHARES[kind] * 1000 - 500
     book.close()
 
@@ -129,8 +131,6 @@ UNKNOWN = {
 @pytest.mark.parametrize("how", [*UNKNOWN, "closing not confirmed", "the last answer of a sound closing lost"])
 @pytest.mark.parametrize("next_kind", ["cash", "speed", "mtt"])
 def test_a_run_that_leaves_anything_not_known_halts_the_book_for_every_kind_across_reopening(path, journal, how, next_kind):
-    import sqlite3
-
     db = sqlite3.connect(path)
     db.execute(f"PRAGMA journal_mode={journal}")
     db.close()
@@ -168,5 +168,165 @@ def test_the_first_small_trial_goes_through_the_start_once_entry(path):
     late = Sim(hand(0.5))
     again = run(plan(path, first=True, run_id="run-2"), book, late, name="b")
     assert again.outcome == Outcome("refused", "started_before") and late.groups == [] and len(book.trials()) == 1
-    assert run(plan(path, run_id="run-2"), book, late, name="c").outcome == Outcome("stopped", "hand_limit", 1, 500)  # another, ordinary run
+    assert run(plan(path, run_id="run-3"), book, late, name="c").outcome == Outcome("stopped", "hand_limit", 1, 500)  # another, ordinary run
+    book.close()
+
+
+# ------------------------------------------------------------------------ review 8132536056
+
+
+def journal_of(path, journal):
+    db = sqlite3.connect(path)
+    db.execute(f"PRAGMA journal_mode={journal}")
+    db.close()
+
+
+def spent_cash(path):
+    book = TrialBook(path)
+    for n in range(24):
+        book._db.execute("INSERT INTO trial VALUES (?, 'stopped', 'cpu_limit', 1800, 1000, 0, 1800000)", (f"cash:old{n}",))
+    book.close()
+
+
+@pytest.mark.parametrize("kind", ["speed", "mtt"])
+@pytest.mark.parametrize("before", ["an empty book", "cash used up"])
+def test_the_first_small_trial_is_a_cash_run_and_no_other_kind_can_take_it(path, kind, before):
+    if before == "cash used up":
+        spent_cash(path)
+    book = TrialBook(path)
+    kept = book.trials()
+    sim = Sim(hand(0.5))
+    found = run(plan(path, kind=kind, first=True), book, sim)
+    assert found.outcome == Outcome("refused", "first_not_cash") and sim.groups == []
+    assert book.trials() == kept and book.started_once() == []  # no charge and no mark
+    again = run(plan(path, first=True), book, sim)  # the cash first trial is still to be had, when cash has room for it
+    if before == "cash used up":
+        assert again.outcome == Outcome("refused", "share_exhausted") and sim.groups == [] and book.started_once() == []
+    else:
+        assert again.outcome == Outcome("stopped", "hand_limit", 1, 500) and len(book.started_once()) == 1
+    book.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("first", [True, False])
+def test_a_run_that_was_started_is_not_started_again_under_another_name_flag_or_kind(path, journal, first):
+    journal_of(path, journal)
+    book = TrialBook(path)
+    failed = run(plan(path, first=first), book, Sim([("ask",), ("spend", 0.5, 0.5), ("raise",)]))
+    assert failed.outcome == Outcome("failed", "step_failed", 1, 500) and failed.halted is False
+    kept = book.trials()
+    book.close()
+    book = TrialBook(path)
+    for more, name in (({}, "b"), ({"first": not first}, "b"), ({"first": False}, "c"), ({"kind": "speed", "first": False}, "d"),
+                       ({"kind": "mtt", "first": False}, "a"), ({"inputs": ("other",), "first": False}, "e"),
+                       ({"depends_on": (), "first": False}, "f")):
+        sim = Sim(hand(0.5))
+        found = run(plan(path, **{"first": first, **more}), book, sim, name=name)
+        assert found.outcome == Outcome("refused", "run_started_before") and sim.groups == [] and book.trials() == kept
+    sim = Sim(hand(0.5))  # an independent ordinary run has a run id of its own
+    assert run(plan(path, run_id="run-2"), book, sim, name="b").outcome == Outcome("stopped", "hand_limit", 1, 500)
+    assert book.trials() == [*kept, ("cash:b", "stopped", "hand_limit", 2, 1, 1, 500)]  # the failed run is still on record
+    book.close()
+
+
+def test_the_registered_run_holds_the_task_version_run_kind_flag_dependencies_inputs_and_how_it_ended(path):
+    book = TrialBook(path)
+    run(plan(path, first=True), book, Sim(hand(0.5)))
+    assert book._db.execute("SELECT * FROM run").fetchall() == [
+        ("run-1", "CASH-02 T0", SHA, "cash", 1, json.dumps([OTHER]), json.dumps(["fixture-60-61"]), "cash:a", "cleared",
+         json.dumps(["stopped", "hand_limit", 1, 500]))]
+    book.close()
+
+
+def _no_halt_row(book):
+    book._db.set_authorizer(lambda action, one, two, *rest: sqlite3.SQLITE_IGNORE if (action, one) == (sqlite3.SQLITE_UPDATE, "run")
+                            else sqlite3.SQLITE_OK)
+
+
+def _interrupted(book):
+    real = book.settle
+
+    def settle(*args):
+        real(*args)
+        raise InterruptedError
+
+    book.settle = settle
+
+
+def _last_reading_fails(book):
+    real, count = book._history, []
+
+    def history(db=None):
+        count.append(1)
+        return real(db) if not book.trials() or book.trials()[-1][1] == "open" else None
+
+    book._history = history
+
+
+UNCLEARED = {"the clearing is not written": _no_halt_row, "left by an exception after the closing": _interrupted,
+             "the last reading of what is left fails": _last_reading_fails}
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", list(UNCLEARED))
+@pytest.mark.parametrize("next_kind", ["cash", "speed", "mtt"])
+def test_a_run_that_is_not_cleared_stays_pending_and_stops_every_kind_after_reopening(path, journal, how, next_kind):
+    journal_of(path, journal)
+    book = TrialBook(path)
+    UNCLEARED[how](book)
+    sim = Sim(hand(0.5))
+    try:
+        found = run(plan(path), book, sim)
+    except InterruptedError:
+        found = None
+    assert found is None or (found.halted is True and found.kind_left_ms is None)
+    book.close()
+    book = TrialBook(path)  # a new process
+    kept = book.trials()
+    assert kept == [("cash:a", "stopped", "hand_limit", 2, 1, 1, 500)]  # A's own record is whole
+    assert [row[8] for row in book._db.execute("SELECT * FROM run")] == ["pending"]
+    late = Sim(hand(0.5))
+    again = run(plan(path, kind=next_kind, run_id="run-2"), book, late, name="b")
+    assert again.outcome == Outcome("refused", "halted") and again.halted and late.groups == [] and book.trials() == kept
+    book.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("fault", ["insert ignored", "commit ignored", "another file"])
+def test_a_registration_that_is_not_confirmed_starts_nothing(path, tmp_path, journal, fault):
+    journal_of(path, journal)
+    book = TrialBook(path)
+    run(plan(path, run_id="run-0"), book, Sim(hand(0.5)), name="z")  # the table is there, and one cleared run
+    if fault == "another file":
+        book._path = str(tmp_path / "elsewhere.db")
+        wanted = plan(str(tmp_path / "elsewhere.db"))
+        open(wanted.book_path, "w").close()
+    else:
+        wanted = plan(path)
+        hit = (sqlite3.SQLITE_INSERT, "run") if fault == "insert ignored" else (sqlite3.SQLITE_TRANSACTION, "COMMIT")
+        book._db.set_authorizer(lambda action, one, two, *rest: sqlite3.SQLITE_IGNORE if (action, one) == hit else sqlite3.SQLITE_OK)
+    sim = Sim(hand(0.5))
+    found = run(wanted, book, sim)
+    assert found.outcome == Outcome("refused", "run_unregistered") and found.halted and sim.groups == []
+    assert len(book.trials()) == 1
+    book.close()
+
+
+@pytest.mark.parametrize("change", [{"inputs": None}, {"depends_on": None}, {"kind": []}, {"kind": None}, {"task": None},
+                                    {"version": None}, {"run_id": 7}, {"book_path": None}, {"first": None}, {"first": 1}])
+def test_a_plan_of_the_wrong_types_is_refused_and_nothing_is_raised(path, change):
+    book = TrialBook(path)
+    sim = Sim(hand(0.5))
+    found = run(plan(path, **change), book, sim) if "run_id" not in change and "task" not in change and "version" not in change \
+        else run_t0(plan(path, **change), book, "a", SMALL, ROLES, None)
+    assert found.outcome == Outcome("refused", "bad_plan") and sim.groups == [] and book.trials() == []
+    book.close()
+
+
+@pytest.mark.parametrize("budget", [Budget(None, 1), Budget(1, None), Budget(0, 1), Budget(1.5, 1), Budget(True, 1), None, (2, 1)])
+def test_a_budget_of_the_wrong_types_is_refused_and_nothing_is_raised(path, budget):
+    book = TrialBook(path)
+    sim = Sim(hand(0.5))
+    found = run(plan(path), book, sim, budget=budget)
+    assert found.outcome == Outcome("refused", "bad_budget") and sim.groups == [] and book.trials() == []
     book.close()
