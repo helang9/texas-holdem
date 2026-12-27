@@ -334,11 +334,16 @@ def test_no_code_points_past_the_lists_of_the_record_that_was_sent():
     for code, path in (("deck_mismatch", "deck[52]"), ("deck_mismatch", "deck[99]"), ("result_mismatch", f"seats[{seats}].won"),
                        ("result_mismatch", f"board[{board + 1}]"), ("not_finished", f"actions[{steps + 1}]"),
                        ("wrong_actor", f"actions[{steps + 1}].seat"), ("forced_mismatch", f"forced[{forced + 1}]"),
-                       ("bad_value", f"stacks[{seats}]"), ("illegal_action", "actions[987654]")):
+                       ("bad_value", f"stacks[{seats}]"), ("illegal_action", "actions[987654]"),
+                       ("wrong_actor", f"actions[{steps}].seat"), ("wrong_street", f"actions[{steps}].street"),
+                       ("illegal_action", f"actions[{steps}]"), ("action_after_end", f"actions[{steps}]"),
+                       ("history_mismatch", f"actions[{steps}].pot"), ("not_finished", f"actions[{steps - 1}]"),
+                       ("forced_mismatch", f"forced[{forced}].seat"), ("bad_value", f"actions[{steps}]")):
         store = Counting(Answer("rejected", code, path))
         assert send(store) == Submission("unconfirmed", "outcome_unknown", "store", True), (code, path)
     for code, path in (("deck_mismatch", "deck[51]"), ("result_mismatch", f"seats[{seats - 1}].won"),
                        ("not_finished", f"actions[{steps}]"), ("result_mismatch", f"board[{board}]"),
-                       ("forced_mismatch", f"forced[{forced}]"), ("session_blocked", "hand[7].actions[3]")):
+                       ("forced_mismatch", f"forced[{forced}]"), ("session_blocked", "hand[7].actions[3]"),
+                       ("wrong_actor", f"actions[{steps - 1}].seat"), ("illegal_action", f"actions[{steps - 1}]")):
         store = Counting(Answer("rejected", code, path))
         assert send(store) == Submission("rejected", code, path, True), (code, path)

@@ -188,3 +188,63 @@ def test_a_usage_file_that_does_not_say_fails_the_call_and_kills_the_group():
     with pytest.raises(Exception, match="group_unmeasured"):
         watcher.call(None, (1, lambda: True), 1800 * S, 1800 * S)
     assert ("write", ROOT + "/run-1-1/cgroup.kill", "1") in host.calls and watcher.records[0]["ended"] == "unknown"
+
+
+# ----------------------------------------------------------------- review 8129850690
+
+
+@pytest.mark.parametrize("cores", [(None,), (True,), (-1,), (0.0,), ("0",), (4096,), (0, None)])
+def test_a_core_that_is_no_core_is_not_one_core(cores):
+    host = Host(cores=cores)
+    assert system(host).missing() == ("one_core",)
+
+
+@pytest.mark.parametrize("how", ["plain", "stubborn", "cleanup fails"])
+def test_a_start_that_fails_after_the_group_was_made_is_cleaned_up_asked_read_and_written_down(tmp_path, how):
+    host = Host(stubborn=how == "stubborn")
+    host.fail = OSError("MARK-7")
+    old = ROOT + "/other-9"
+    host.used[old], host.members[old] = 77, 3  # someone else's group: not to be touched
+    if how == "cleanup fails":
+        real = host.write
+
+        def write(path, text):
+            real(path, text)
+            host.members[ROOT + "/run-1-1"] = 1  # the kill was asked for and did nothing
+            raise OSError("MARK-8")
+
+        host.write = write
+    made = system(host)
+    watcher = GroupSupervisor(made, "CASH-01 guard test", "0" * 40, "run-1")
+    book = TrialBook(str(tmp_path / "trials.db"))
+    found = run_trial(book, "T1", Budget(1800, 1000), ROLES, Allowance(18000, 10000), lambda *a: 0, supervisor=watcher,
+                      meter=lambda: (5.0, 2.0), clock=lambda: host.now / S, cores=lambda: 1)
+    gone = how == "plain"
+    assert found == Outcome("failed", "supervisor_failed", 0, 1_800_000) and book.charged() is None
+    assert watcher.records == [{"task": "CASH-01 guard test", "version": "0" * 40, "run_id": "run-1", "ended": "not_started",
+                                "cpu_us": 0, "least_cpu_us": 0, "wall_us": 0, "group_gone": gone}]
+    assert "MARK" not in repr(watcher.records) and (host.used[old], host.members[old]) == (77, 3)
+    assert not any(old in str(call) for call in host.calls)
+    # a group of this run that still has a member: nothing more is started, by this supervisor or through the system
+    assert made.missing() == (() if gone else ("process_groups",)) and watcher.ready() is gone
+    starts = len(host.started())
+    if not gone:
+        with pytest.raises(NotStarted):
+            made.spawn(None, ())
+        assert len(host.started()) == starts
+    late = Host()
+    again = run_trial(book, "T2", Budget(1800, 1000), ROLES, Allowance(18000, 10000), lambda *a: 0,
+                      supervisor=GroupSupervisor(system(late), "t", "v", "run-1"), meter=lambda: (5.0, 2.0),
+                      clock=lambda: late.now / S, cores=lambda: 1)
+    assert again == Outcome("refused", "quota_unknown") and late.started() == []
+    book.close()
+
+
+def test_a_system_that_starts_nothing_at_all_still_leaves_a_line():
+    host = Host()
+    host.used[ROOT + "/run-1-1"], host.members[ROOT + "/run-1-1"] = 0, 1
+    watcher = GroupSupervisor(system(host), "t", "v", "run-1")
+    with pytest.raises(NotStarted):
+        watcher.call(None, (1, lambda: True), S, S)
+    assert watcher.records == [{"task": "t", "version": "v", "run_id": "run-1", "ended": "not_started", "cpu_us": None,
+                                "least_cpu_us": 0, "wall_us": None, "group_gone": None}]

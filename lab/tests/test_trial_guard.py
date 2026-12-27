@@ -448,6 +448,31 @@ def test_a_children_count_that_goes_down_on_the_way_out_keeps_the_rise_of_the_ot
     book.close()
 
 
+@pytest.mark.parametrize("out, least", [
+    ((2005.0, None), 2_000_000), ((None, 2002.0), 2_000_000), ((2005.0, float("nan")), 2_000_000),
+    ((float("inf"), 2002.0), 2_000_000), ((2005.0, -1.0), 2_000_000), ((2005.0, "2"), 2_000_000), ((None, 3.0), 1_800_000),
+], ids=["no children", "no own", "children nan", "own inf", "children negative", "children text", "little known"])
+def test_a_meter_with_one_count_missing_on_the_way_out_keeps_the_other_and_stops_the_book(tmp_path, out, least):
+    """Review 8129850690: (5, 2) -> (2005, None) was dropped whole, 1800 s charged, and B could open."""
+    path = str(tmp_path / "trials.db")
+    book = TrialBook(path)
+    machine, state = Machine(stop_after=0, burn=2000, hard=False), {"out": False}
+
+    def step(request, seeds, opponents, permit):
+        found = machine.step(request, seeds, opponents, permit)
+        state["out"] = True
+        return found
+
+    found = run_trial(book, "A", FULL, ROLES, Allowance(3600, 2000), step, meter=lambda: out if state["out"] else machine.meter(),
+                      clock=machine.clock, cores=lambda: 1, supervisor=machine)
+    assert found == Outcome("failed", "usage_unknown", 0, least) and book.charged() is None
+    book.close()
+    book = TrialBook(path)
+    late = Machine()
+    assert go(book, late, "B", allowance=Allowance(3600, 2000)) == Outcome("refused", "quota_unknown") and late.calls == []
+    book.close()
+
+
 @pytest.mark.parametrize("seen, group_us, cpu_ms", [(0.0, 500_000, 500), (0.5, 500_000, 500), (0.2, 500_000, 500),
                                                     (0.9, 500_000, 900), (0.0, 0, 0)],
                          ids=["not in the meter", "all in the meter", "partly", "meter shows more", "nothing used"])

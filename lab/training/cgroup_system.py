@@ -76,7 +76,7 @@ class _Group:
 
 class CgroupSystem:
     def __init__(self, host, root, run_id, enabled=False):
-        self._host, self._root, self._run, self._enabled, self._made = host, root, run_id, enabled, 0
+        self._host, self._root, self._run, self._enabled, self._made, self._groups = host, root, run_id, enabled, 0, []
 
     def missing(self):
         if self._enabled is not True or self._host is None or type(self._root) is not str or not self._root.startswith("/"):
@@ -85,11 +85,13 @@ class CgroupSystem:
             return REQUIRED
         host, root, lacking = self._host, self._root, []
         checks = (
+            # and no group this run made earlier is still there with a member in it
             ("process_groups", lambda: "cpu" in host.read(root + "/cgroup.subtree_control").split()
-             and host.read(root + "/cgroup.procs").strip() == ""),
+             and host.read(root + "/cgroup.procs").strip() == "" and all(group.gone() is True for group in self._groups)),
             ("group_cpu", lambda: len(_USAGE.findall(host.read(root + "/cpu.stat"))) == 1),
             ("confirmed_kill", lambda: host.exists(root + "/cgroup.kill") is True and host.exists(root + "/cgroup.events") is True),
-            ("one_core", lambda: type(cores := host.affinity()) is tuple and len(cores) == 1),
+            ("one_core", lambda: type(cores := host.affinity()) is tuple and len(cores) == 1
+             and type(cores[0]) is int and 0 <= cores[0] < 4096),
             ("no_network", lambda: host.network() is False),
             ("no_credentials", lambda: type(names := host.environ()) is tuple
              and not any(type(name) is not str or _SECRET.search(name) for name in names)),
@@ -115,15 +117,23 @@ class CgroupSystem:
         if self._host.exists(path) is not False:  # never a group that is there already: it may hold another's processes
             raise NotStarted("group_exists")
         self._host.mkdir(path)
-        if self._host.read(path + "/cgroup.procs").strip() != "":
-            raise NotStarted("group_not_empty")
         group = _Group(self._host, path, None)
+        self._groups.append(group)  # from here on it is this run's: nothing more is started while it has a member
         try:
+            if self._host.read(path + "/cgroup.procs").strip() != "":
+                raise NotStarted("group_not_empty")
             group._channel = self._host.start(path, step, args)
-        except BaseException:
+        except BaseException as failed:
+            # Whatever was started before the failure is a member of this group and of no other: it is
+            # killed here, and the group goes with the failure to the supervisor, which kills again,
+            # asks whether it is gone, reads what it used and writes the line.
             try:
-                group.kill()  # whatever was started before the failure is a member of this group and of no other
+                group.kill()
             except Exception:  # noqa: BLE001, S110 - the failure that is raised is the first one
+                pass
+            try:
+                failed.group = group
+            except Exception:  # noqa: BLE001, S110 - a failure that takes no note
                 pass
             raise
         return group

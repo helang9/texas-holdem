@@ -60,7 +60,7 @@ class Unsupervisable(Exception):
 class GroupSupervisor:
     def __init__(self, system, task, version, run_id, tick_us=1_000_000):
         self.system, self.task, self.version, self.run_id, self.tick_us = system, task, version, run_id, tick_us
-        self.records = []
+        self.records, self._last = [], None
 
     def missing(self):
         """What stands in the way of supervising, by fixed names; empty when nothing does."""
@@ -86,8 +86,20 @@ class GroupSupervisor:
         if not (_whole(cpu_left) and _whole(wall_left)) or len(args) < 1 or not callable(args[-1]):
             raise Unsupervisable("bad_call")
         permit = args[-1]
+        self._last = None
         began = self._clock()
-        group = self.system.spawn(step, tuple(args[:-1]))
+        try:
+            group = self.system.spawn(step, tuple(args[:-1]))
+        except BaseException as failed:
+            # Nothing runs the step. A group that was made before the start failed is still this call's
+            # to kill, to ask and to read; with or without one, the call leaves its line.
+            made = getattr(failed, "group", None)
+            if made is not None:
+                self._end(made, "not_started", 0, began, kill=True, failing=True)
+            else:
+                self.records.append({"task": self.task, "version": self.version, "run_id": self.run_id, "ended": "not_started",
+                                     "cpu_us": None, "least_cpu_us": 0, "wall_us": None, "group_gone": None})
+            raise
         # From here on there is a group, and every way out goes through `_end`: it is killed unless it
         # is known to be gone already, it is asked whether it is gone, and the call leaves its line.
         ended, value, used = "stopped", None, 0
@@ -122,9 +134,11 @@ class GroupSupervisor:
         return Supervised(ended, value, gone, used)
 
     def _clock(self):
+        """The system's clock, which only goes forward: one that gives nothing or steps back is not waited on."""
         now = self.system.clock_us()
-        if not _whole(now):
+        if not _whole(now) or (self._last is not None and now < self._last):
             raise Unsupervisable("clock_unread")
+        self._last = now
         return now
 
     def _end(self, group, ended, used, began, kill, failing=False):
@@ -148,11 +162,11 @@ class GroupSupervisor:
                         last = group.cpu_us()
                     finally:
                         now = self.system.clock_us()
-                        spent = now - began if _whole(now) and now >= began else None
+                        spent = now - began if _whole(now) and now >= (self._last or began) else None
         except Exception:  # noqa: BLE001, S110 - what the system said is not passed on; the line below tells what is known
             pass
         finally:
-            measured = _whole(last) and last >= used
+            measured = _whole(last) and last >= used and spent is not None  # how long it ran is part of the measure
             self.records.append({"task": self.task, "version": self.version, "run_id": self.run_id,
                                  "ended": ended if measured or failing else "unknown",
                                  "cpu_us": last if measured else None, "least_cpu_us": used, "wall_us": spent, "group_gone": gone})

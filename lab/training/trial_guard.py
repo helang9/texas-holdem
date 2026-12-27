@@ -159,6 +159,18 @@ def _reading(meter, last=None):
         return None
 
 
+def _parts(meter):
+    """(own, children) with None for a count that is no finite number of seconds; None if the meter gave no pair at all."""
+    try:
+        pair = meter()
+    except Exception:  # noqa: BLE001 - a meter that fails measures nothing
+        return None
+    if type(pair) is not tuple or len(pair) != 2:
+        return None
+    parts = tuple(x if type(x) in (int, float) and math.isfinite(x) and x >= 0 else None for x in pair)
+    return None if parts == (None, None) else parts
+
+
 def _tick(clock, last=None):
     try:
         now = clock()
@@ -315,12 +327,17 @@ class _Watch:
         if not self.started:
             return False
         self.group += group
-        pair, now = _reading(self._meter), _tick(self._clock, self._now)
-        if pair is not None:
-            back = pair[0] < self._pair[0] or pair[1] < self._pair[1]
-            self._pair = (max(pair[0], self._pair[0]), max(pair[1], self._pair[1]))
-            if back:
-                self.known, pair = False, None
+        parts, now = _parts(self._meter), _tick(self._clock, self._now)
+        pair = None
+        if parts is not None:
+            # Each count for itself: one that is there and has not gone down is kept though the other
+            # is missing or lower. With either missing or lower, how much the trial used is not known.
+            kept = tuple(old if new is None else max(old, new) for old, new in zip(self._pair, parts))
+            if any(new is None or new < old for old, new in zip(self._pair, parts)):
+                self.known = False
+            else:
+                pair = kept
+            self._pair = kept
         cpu = ((self._pair[0] - self._own0) + max(self._pair[1] - self._kids0, self.group / 1_000_000)) * 1_000_000
         if not cpu <= _MOST:
             self.known = False

@@ -420,3 +420,46 @@ def test_a_reading_in_the_middle_that_goes_down_kills_the_group():
     with pytest.raises(Unsupervisable):
         watcher.call(None, (1, (1,), ("a",), yes), 1800 * S, 1800 * S)
     assert sim.groups[0].kills == 1 and watcher.records[0]["ended"] == "unknown" and watcher.records[0]["least_cpu_us"] == 1 * S
+
+
+# ----------------------------------------------------------------- review 8129850690
+
+
+class Clocked(Sim):
+    """A system whose clock reads what it is told to, one after the other; the guard's clock is the real one."""
+
+    def __init__(self, script, ticks):
+        super().__init__(script)
+        self.ticks = list(ticks)
+
+    def clock_us(self):
+        return self.ticks.pop(0) if self.ticks else round(self.now * S)
+
+
+def test_a_supervisor_s_clock_that_steps_back_is_not_waited_on_again(book):
+    sim = Clocked([("spend", 0.0, 3.0), ("return", 0)], [1000 * S, 1000 * S, 1001 * S, 1000 * S, 1003 * S])
+    watcher = supervisor(sim)
+    found = run_trial(book, "T1", Budget(2, 1000), ROLES, PLENTY, lambda *args: 0, supervisor=watcher, meter=sim.meter,
+                      clock=sim.clock, cores=lambda: 1)
+    group = sim.groups[0]
+    assert len(group.waits) == 2 and group.kills == 1 and sim.now == 1002.0  # two waits, then the clock went back: no third
+    assert found == Outcome("failed", "supervisor_failed", 0, 2_000) and book.charged() is None
+    assert watcher.records[0]["ended"] == "unknown" and watcher.records[0]["group_gone"] is True
+    late = Sim(hand())
+    assert trial(book, late, "T2")[0] == Outcome("refused", "quota_unknown") and late.groups == []
+
+
+@pytest.mark.parametrize("last", [None, 999 * S, -1, 1.5], ids=["nothing", "before the start", "negative", "a fraction"])
+def test_a_last_clock_reading_that_is_none_is_not_a_completed_call(book, last):
+    sim = Clocked([("return", 0)], [1000 * S, 1000 * S, last])
+    watcher = supervisor(sim)
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, lambda *args: 0, supervisor=watcher, meter=sim.meter, clock=sim.clock,
+                      cores=lambda: 1)
+    assert found == Outcome("failed", "supervisor_failed", 0, 1_800_000) and book.charged() is None
+    assert watcher.records[0]["wall_us"] is None and watcher.records[0]["ended"] == "unknown"
+
+
+def test_a_group_that_runs_exactly_to_the_wall_limit_is_a_stop_at_the_limit(book):
+    sim = Sim([("spend", 0.0, 5.0), ("return", 0)])
+    found, watcher = trial(book, sim, budget=Budget(2, 1000))
+    assert found == Outcome("stopped", "wall_limit", 0, 2_000) and sim.now == 1002.0 and watcher.records[0]["wall_us"] == 2 * S
