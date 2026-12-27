@@ -1,0 +1,120 @@
+"""CASH-01 step 4: a whole run written and booked in one call, each check made once for the batch.
+
+Issue #1, comments 8097726141 and 8126962273. The step entries
+(`advance_rebuy_session`, `resume_rebuy_checked`) repeat every check at every
+call, as they must when a call may be the first after an interruption: a run
+of N hands written through them has each hand converted about 2N times over.
+That stays the way to go on after a fault. This is the path for a call that
+goes through, with the same refusals and, hand for hand and row for row, the
+same result:
+
+`store_run`    1. the run is played again from the funding, once (`_run_error`);
+               2. `check_session` reads the source once: nothing may differ,
+                  and what is stored already is not written again;
+               3. every missing hand is submitted once, in order, through
+                  `submit_hand`, which converts that hand alone;
+               4. `check_session` reads once more and must find every hand.
+               A submission that is not accepted stops the call there.
+
+`settle_run`   `store_run`; then, once, the rebuy check of the cash-game chain
+               on the source, compared with the run; then `resume_one` call
+               after call - each of them checks the books itself - until one
+               sends nothing and gives the figures; then the source and its
+               rebuys are read and compared once more before a figure is
+               handed on. A step that fails stops the call; calling again,
+               or the step entries, go on from the files.
+
+One writer, input unchanged during the call, virtual cents. No card, seed,
+record or error text is returned or printed.
+"""
+
+from dataclasses import astuple, dataclass
+
+from .referee_deal import COMPLETE
+from .referee_rebuy_ledger import Settled, _chain, _plan_error, _run_error
+from .referee_session import (
+    MATCHED,
+    MISSING,
+    REJECTED,
+    UNCONFIRMED,
+    check_session,
+)
+from .referee_submit import submit_hand
+
+
+@dataclass(frozen=True)
+class Stored:
+    """`written` hands were newly stored by this call; `hand_no` is the hand a refusal is about."""
+
+    status: str  # matched | rejected | conflict | extra | unconfirmed | a submission's own status
+    code: str
+    hand_no: int | None = None
+    written: int = 0
+
+
+def store_run(dealt, funding, store, session_id) -> Stored:
+    """Write every hand of the run the source lacks; two reads of the source, one conversion a hand at each stage."""
+    if found := _run_error(dealt, funding):
+        return Stored(REJECTED, *found)
+    hands = list(dealt.hands)
+    first = check_session(store, session_id, hands)
+    if first.status == MATCHED:
+        return Stored(MATCHED, MATCHED)
+    if first.status != MISSING:
+        return Stored(first.status, first.code, first.hand_no)
+    written = 0
+    for hand in hands[first.hand_no - 1:]:
+        sent = submit_hand(store, session_id, **hand)
+        if sent.status != "accepted":
+            return Stored(sent.status, sent.code, hand["hand_no"], written)
+        written += 1
+    if check_session(store, session_id, hands).status != MATCHED:  # said to be stored, and not all found so
+        return Stored(UNCONFIRMED, "outcome_unknown", None, written)
+    return Stored(MATCHED, MATCHED, None, written)
+
+
+def _source_error(dealt, plan, funding, store, check_rebuys):
+    """Why the source is not this run with these rebuys: (code, path, hand number), or None. Read only."""
+    read = check_session(store, getattr(plan, "session_id", None), list(dealt.hands))
+    if read.status != MATCHED:
+        return read.code, "source", read.hand_no
+    seen = check_rebuys(store, plan, funding)
+    if not seen.ok:
+        return seen.code, seen.path or "source", None
+    if ((seen.hands, tuple(map(astuple, seen.rebuys)), seen.bank_cents, seen.table_cents, seen.rake_cents)
+            != (len(dealt.hands), tuple(map(astuple, dealt.rebuys)), dealt.bank_cents, dealt.table_cents, dealt.rake_cents)):
+        return "rebuys_differ", "source", None
+    return None
+
+
+def settle_run(dealt, plan, funding, store, ledger, api) -> Settled:
+    """Store the run, book it and give its figures, checking the batch once before the books and once after."""
+    chain = _chain()
+    if chain is None:
+        return Settled(False, "checks_unavailable")
+    check_rebuys, resume_one = chain
+    if found := _run_error(dealt, funding):
+        return Settled(False, found[0], "batch", found[1])
+    if code := _plan_error(dealt, plan):
+        return Settled(False, code, "batch")
+    kept = store_run(dealt, funding, store, getattr(plan, "session_id", None))
+    if kept.status != MATCHED:
+        return Settled(False, kept.code, "source", kept.hand_no, kept.written)
+    if found := _source_error(dealt, plan, funding, store, check_rebuys):
+        return Settled(False, found[0], found[1], found[2], kept.written)
+    booked = 0
+    for _ in range(8 + 4 * (len(funding) + len(dealt.hands) + len(dealt.rebuys))):  # more calls than the books can need
+        did = resume_one(store, ledger, plan, funding, api)
+        if not did.ok:
+            return Settled(False, did.code, did.path, None, kept.written, booked + did.sent)
+        if did.code == COMPLETE:
+            break
+        booked += 1
+    else:
+        return Settled(False, "not_settled", "target", None, kept.written, booked)
+    if found := _source_error(dealt, plan, funding, store, check_rebuys):  # the source as it is now, not as it was
+        return Settled(False, found[0], found[1], found[2], kept.written, booked)
+    net = tuple(away + table - pair[0] for away, table, pair in zip(dealt.bank_cents, dealt.table_cents, funding, strict=True))
+    if tuple(score.net_cents for score in did.scores) != net or did.rake_cents != dealt.rake_cents:
+        return Settled(False, "scores_differ", "target", None, kept.written, booked)
+    return Settled(True, COMPLETE, "", None, kept.written, booked, did.scores, did.rake_cents)
