@@ -31,12 +31,15 @@ BLINDS = [[0, 1, "sb", 100, 100, 100], [0, 2, "bb", 200, 200, 300]]
 
 
 def view(seat=0, hole=("As", "Ad"), board=(), stacks=(20000,) * 6, bets=(0, 100, 200, 0, 0, 0), live=None, history=BLINDS,
-         call=200, minimum=400, maximum=None, street=0, turn=0, paid=None, **more):
-    """Six seats, button 0, blinds posted, seat to act; nothing in it but what a seat is shown."""
+         call=200, minimum=400, maximum=None, street=0, paid=None, **more):
+    """Six seats, button 0, blinds posted, seat to act; nothing in it but what a seat is shown.
+
+    `turn` is the length of the history, as the referee counts it.
+    """
     stacks, bets = list(stacks), list(bets)
     paid = list(paid) if paid else list(bets)
     full = bets[seat] + stacks[seat]
-    made = {"seat": seat, "turn": turn, "button": 0, "street": street, "hole": list(hole), "board": list(board),
+    made = {"seat": seat, "turn": len(history), "button": 0, "street": street, "hole": list(hole), "board": list(board),
             "stacks": stacks, "live": list(live) if live else list(range(len(stacks))), "paid": paid, "bets": bets,
             "history": copy.deepcopy(history), "rules": dict(RULES),
             "legal": {"call": call, "minimum": minimum, "maximum": (maximum or full) if minimum else None}, **more}
@@ -62,6 +65,7 @@ def bluffing():
 
 BOTH = pytest.mark.parametrize("frozen", [PRESSURE, STATION], ids=["pressure", "station"])
 RAISED = [*BLINDS, [0, 3, "raise_to", 600, 600, 900]]
+RAISED_TWICE = [*BLINDS, [0, 4, "call", 200, 200, 500], [0, 5, "fold", 0, 0, 500], [0, 0, "fold", 0, 0, 500]]
 
 
 # ------------------------------------------------------------------- the view and the answer
@@ -70,8 +74,8 @@ RAISED = [*BLINDS, [0, 3, "raise_to", 600, 600, 900]]
 @BOTH
 def test_the_answer_names_the_seat_the_turn_an_action_and_a_target_only_for_a_raise(frozen):
     agent = SeatAgent(frozen, quiet())
-    action, target = answer(agent, view(seat=3, turn=7))
-    assert action == "raise_to" and 400 <= target <= 20000  # aces, unraised
+    action, target = answer(agent, view(seat=3, history=RAISED_TWICE))
+    assert action == "raise_to" and 400 <= target <= 20000 and json.loads(view(history=RAISED_TWICE))["turn"] == 5  # aces
     assert answer(agent, view(seat=3, hole=("7c", "2d"), call=0, minimum=None))[0] == "check"
 
 
@@ -95,13 +99,13 @@ def test_a_view_with_a_key_missing_is_refused(key):
 
 
 @pytest.mark.parametrize("change", [
-    {"seat": 6}, {"seat": True}, {"turn": -1}, {"street": 4}, {"hole": ["As"]}, {"hole": ["As", "As"]}, {"hole": ["As", "1d"]},
+    {"seat": 6}, {"seat": True}, {"turn": -1}, {"turn": 0}, {"turn": 3}, {"turn": 2.0}, {"street": 4}, {"hole": ["As"]}, {"hole": ["As", "As"]}, {"hole": ["As", "1d"]},
     {"board": ["2c"]}, {"board": ["As", "2c", "3c"]}, {"stacks": [20000] * 5}, {"stacks": [20000.0] * 6}, {"live": [1, 2]},
     {"live": [0, 0, 1]}, {"rules": {**RULES, "bb": 0}}, {"rules": {**RULES, "seed": 1}}, {"legal": {"call": 200}},
     {"legal": {"call": 200, "minimum": 400, "maximum": None}}, {"legal": {"call": 200, "minimum": 400, "maximum": 300}},
     {"legal": {"call": 200, "minimum": 400, "maximum": 800, "deck": 1}}, {"history": [[0, 1, "sb", 100, 100]]},
     {"history": [[0, 9, "sb", 100, 100, 100]]}, {"history": "none"},
-], ids=lambda c: next(iter(c)))
+], ids=lambda c: f"{next(iter(c))}")
 def test_a_view_that_is_not_one_seat_s_view_is_refused(change):
     with pytest.raises(BadView):
         parse_view(json.dumps({**json.loads(view()), **change}))
@@ -229,7 +233,7 @@ def test_the_control_uses_no_draw_and_no_memory_and_the_two_rules_share_no_param
 
 
 def test_the_same_snapshot_the_same_stream_and_the_same_views_give_the_same_answers():
-    views = [view(hole=h, turn=n) for n, h in enumerate([("7c", "2d"), ("Ks", "Qs"), ("9c", "8c"), ("As", "Ad")] * 10)]
+    views = [view(hole=h) for h in [("7c", "2d"), ("Ks", "Qs"), ("9c", "8c"), ("As", "Ad")] * 10]
     a, b, other = SeatAgent(PRESSURE, 11), SeatAgent(PRESSURE, 11), SeatAgent(PRESSURE, 12)
     said = [a.act(v) for v in views]
     assert said == [b.act(v) for v in views] and said != [other.act(v) for v in views]
@@ -257,7 +261,7 @@ def test_a_hand_shown_in_pieces_is_counted_once_and_a_new_hand_is_counted_anew()
     agent = SeatAgent(PRESSURE, quiet())
     more = [*RAISED, [0, 4, "call", 600, 600, 1500], [0, 5, "fold", 0, 0, 1500]]
     agent.act(view(history=RAISED, call=0, minimum=None, hole=("7c", "2d")))
-    agent.act(view(history=more, call=0, minimum=None, hole=("7c", "2d"), turn=1))
+    agent.act(view(history=more, call=0, minimum=None, hole=("7c", "2d")))
     assert agent.memory() == {3: (1, 1), 4: (1, 0), 5: (1, 0)}  # blinds are not voluntary and are not counted
     agent.act(view(history=RAISED, call=0, minimum=None, hole=("7c", "2d")))
     assert agent.memory() == {3: (2, 2), 4: (1, 0), 5: (1, 0)}
@@ -270,8 +274,8 @@ def test_a_hand_shown_in_pieces_is_counted_once_and_a_new_hand_is_counted_anew()
 def test_a_snapshot_written_and_loaded_is_the_same_and_decides_the_same(frozen):
     loaded = load_snapshot(frozen.text())
     assert loaded == frozen and loaded.id == frozen.id and len(frozen.id) == 64 and loaded is not frozen
-    views = [view(hole=h, call=c, turn=n) for n, (h, c) in enumerate(
-        (h, c) for h in (("7c", "2d"), ("Ks", "Qs"), ("9c", "8c"), ("As", "Ad"), ("Jd", "8d")) for c in (100, 200, 2000))]
+    views = [view(hole=h, call=c) for h in (("7c", "2d"), ("Ks", "Qs"), ("9c", "8c"), ("As", "Ad"), ("Jd", "8d"))
+             for c in (100, 200, 2000)]
     assert [SeatAgent(frozen, 4).act(v) for v in views] == [SeatAgent(loaded, 4).act(v) for v in views]
 
 
@@ -333,7 +337,7 @@ def test_the_bluff_and_the_reading_of_a_raiser_are_parameters_too():
     for frozen, wanted in ((PRESSURE, "call"), (PRESSURE.changed("versus_raiser_bps", 0), "raise_to")):
         agent = SeatAgent(frozen, quiet())
         for _ in range(6):
-            agent.act(seen)  # each a hand of its own: the turn does not go on
+            agent.act(seen)  # each a hand of its own: the history does not go on
         assert answer(agent, facing)[0] == wanted
 
 

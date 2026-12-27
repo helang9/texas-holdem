@@ -6,6 +6,9 @@ JSON text for each decision - the view the referee gives that seat:
     seat, turn, button, street, hole, board, stacks, live, paid, bets,
     history, rules, legal            (legal: call, minimum, maximum)
 
+`turn` is the number of rows in `history`, antes and blinds included; a view
+whose turn is anything else is refused.
+
 and answers one JSON text: seat, turn, action, target. `raise_to` carries the
 total for this street as its target; fold, check and call carry null. A view
 with any other key - a deck, a seed, another seat's cards - is refused, so
@@ -153,7 +156,7 @@ def parse_view(text: str) -> dict:
             and type(rules) is dict and set(rules) == set(RULE_KEYS) and all(_whole(v) for v in rules.values())
             and rules["bb"] > 0
             and type(legal) is dict and set(legal) == set(LEGAL_KEYS) and _whole(legal["call"])
-            and type(view["history"]) is list):
+            and type(view["history"]) is list and view["turn"] == len(view["history"])):
         raise BadView("bad_view")
     low, high = legal["minimum"], legal["maximum"]
     if (low is None) != (high is None) or (low is not None and not (_whole(low, 1) and _whole(high, low))):
@@ -222,7 +225,6 @@ class SeatAgent:
         self.snapshot = frozen
         self._stream = Random(stream_seed)
         self._seen = ()  # the history of the hand in progress, as far as this agent has been shown it
-        self._turn = -1  # the turn of the last view; a view that is not later in the same history begins a new hand
         self._acts = {}  # seat -> [voluntary actions seen, raises seen], other seats only
         self.raise_opportunities = 0
         self.raises = 0
@@ -236,14 +238,14 @@ class SeatAgent:
 
     def _remember(self, view):
         history = tuple(tuple(row) for row in view["history"])
-        same_hand = view["turn"] > self._turn and history[:len(self._seen)] == self._seen
-        fresh = history[len(self._seen):] if same_hand else history
+        same_hand = len(history) > len(self._seen) and history[:len(self._seen)] == self._seen
+        fresh = history[len(self._seen):] if same_hand else history  # a history that does not go on is a new hand
         for _, seat, action, *_ in fresh:
             if seat != view["seat"] and action in ("fold", "check", "call", "raise_to"):
                 pair = self._acts.setdefault(seat, [0, 0])
                 pair[0] += 1
                 pair[1] += action == "raise_to"
-        self._seen, self._turn = history, view["turn"]
+        self._seen = history
 
     def act(self, text: str) -> str:
         view = parse_view(text)

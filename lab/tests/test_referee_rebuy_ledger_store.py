@@ -16,8 +16,11 @@ hand_store = pytest.importorskip("database.hand_store", reason="database/hand_st
 chain = pytest.importorskip("database.cash_rebuy_resume", reason="the cash-game chain of #20 is not in this branch")
 cl = pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py of #4 is not in this branch")
 
+from database.cash_feed import FeedPlan
+
 from database.referee_cash import advance_cash_session
 from database.referee_ledger import resume_checked
+from database.referee_rebuy_deal import deal_rebuy_session
 from database.referee_rebuy_ledger import (
     Settled,
     advance_rebuy_session,
@@ -25,6 +28,7 @@ from database.referee_rebuy_ledger import (
     settle_rebuy_session,
 )
 
+from .test_referee_deal import Referee
 from .test_referee_ledger_store import books, ledger_of, plan_of
 from .test_referee_rebuy_ledger import (
     FUNDING,
@@ -35,6 +39,7 @@ from .test_referee_rebuy_ledger import (
     dealt_of,
     with_bank,
 )
+from .test_referee_record import RULES
 from .test_referee_submit_store import JOURNALS, journal_of, opened, rows
 
 PLAN = plan_of(6)
@@ -260,6 +265,98 @@ def test_a_source_holding_one_hand_is_filled_and_one_holding_a_third_is_refused(
     store.close()
     before = books(dst)
     assert settle(more, dst) == Settled(False, "hand_extra", "source", 3) and books(dst) == before
+
+
+# ------------------------------------------ review 8127794620: nothing written under a plan that cannot be booked
+
+
+def other_table(table="U"):
+    return deal_rebuy_session(table, FUNDING, 5, RULES, (60, 61), Referee(SCRIPT))
+
+
+CAP_601 = FeedPlan("S", "T", 2, (("sb", 100), ("bb", 200), ("ante", 0), ("rake_bps", 500), ("cap", 601)), PLAN.seats, 2)
+WRONG_PLANS = pytest.mark.parametrize("dealt, plan, code", [
+    (other_table(), PLAN, "table_mismatch"),
+    (RUN, replace(PLAN, table_id="U"), "table_mismatch"),
+    (RUN, CAP_601, "rules_mismatch"),
+    (RUN, replace(PLAN, rules=PLAN.rules[:4]), "bad_plan"),
+    (RUN, replace(PLAN, seats=PLAN.seats[:5]), "bad_funding"),
+    (RUN, replace(PLAN, seats=tuple((i, "P0") for i in range(6))), "bad_plan"),
+    (RUN, replace(PLAN, session_id=""), "bad_plan"),
+    (RUN, replace(PLAN, first_hand_seq=1), "bad_plan"),
+    (RUN, replace(PLAN, planned_hands=True), "bad_plan"),
+    (RUN, None, "bad_plan"),
+    (RUN, ("S", "T", 2, PLAN.rules, PLAN.seats, 2), "bad_plan"),
+], ids=["run at U", "plan at U", "cap 601", "a rule short", "a seat short", "one owner for all", "no session", "sequence 1",
+        "hands True", "no plan", "a tuple"])
+
+
+@JOURNALS
+@WRONG_PLANS
+def test_a_plan_that_is_not_the_run_s_writes_nothing_and_the_right_run_then_settles_in_the_same_files(files, dealt, plan, code):
+    src, dst = files
+    empty, nothing = books(dst), rows(src)
+    found = settle(src, dst, dealt, plan)
+    assert found == Settled(False, code, "batch") and books(dst) == empty and rows(src) == nothing
+    store, ledger = opened(src), cl.CashLedger(dst)
+    step = resume_rebuy_checked(dealt, plan, FUNDING, store, ledger, cl)
+    store.close()
+    ledger.close()
+    assert (step.ok, step.code, step.path, step.sent, step.scores) == (False, code, "batch", False, ())
+    assert books(dst) == empty and rows(src) == nothing
+    done = settle(src, dst)  # session S was not spoilt: no clearing, no other file
+    assert done.ok and (done.stored, done.booked) == (2, 26) and [s.net_cents for s in done.scores] == list(NET)
+
+
+@WRONG_PLANS
+def test_such_a_plan_gets_no_figure_from_books_already_settled(settled, dealt, plan, code):
+    src, dst, _ = settled
+    before, source = books(dst), rows(src)
+    assert settle(src, dst, dealt, plan) == Settled(False, code, "batch") and books(dst) == before and rows(src) == source
+
+
+@JOURNALS
+@pytest.mark.parametrize("funding", [list(FUNDING), [list(pair) for pair in FUNDING], tuple(list(pair) for pair in FUNDING)],
+                         ids=["a list", "lists in a list", "lists in a tuple"])
+def test_funding_in_lists_settles_as_funding_in_tuples(files, settled, funding):
+    src, dst = files
+    found = settle(src, dst, funding=funding)
+    assert found == settled[2] and settle(settled[0], settled[1], funding=funding) == replace(found, stored=0, booked=0)
+
+
+MALFORMED = pytest.mark.parametrize("dealt, number", [
+    (replace(RUN, rebuys=(replace(RUN.rebuys[0], seat=False), *RUN.rebuys[1:])), None),
+    (replace(RUN, rebuys=(replace(RUN.rebuys[0], amount_cents=20000.0), *RUN.rebuys[1:])), None),
+    (replace(RUN, rake_cents=1200.0), None),
+    (replace(RUN, table_cents=(False, *RUN.table_cents[1:])), None),
+    (replace(RUN, bank_cents=list(RUN.bank_cents)), None),
+    (replace(RUN, hands=({**RUN.hands[0], "stacks": None}, RUN.hands[1])), 1),
+    (replace(RUN, hands=(RUN.hands[0], {**RUN.hands[1], "button": 0.0})), 2),
+], ids=["seat False", "amount a float", "rake a float", "chips False", "balances in a list", "stacks None", "button a float"])
+
+
+@JOURNALS
+@MALFORMED
+def test_a_run_of_figures_that_only_compare_equal_is_refused_by_every_entry_on_empty_files(files, dealt, number):
+    src, dst = files
+    empty, nothing = books(dst), rows(src)
+    store, ledger = opened(src), cl.CashLedger(dst)
+    step = advance_rebuy_session(dealt, FUNDING, store, "S")
+    booked = resume_rebuy_checked(dealt, PLAN, FUNDING, store, ledger, cl)
+    store.close()
+    ledger.close()
+    assert (step.status, step.code, step.hand_no, step.submitted) == ("rejected", "bad_type", number, False)
+    assert (booked.ok, booked.code, booked.path, booked.hand_no, booked.sent, booked.scores) == (False, "bad_type", "batch", number, False, ())
+    assert settle(src, dst, dealt) == Settled(False, "bad_type", "batch", number)
+    assert books(dst) == empty and rows(src) == nothing
+
+
+@MALFORMED
+def test_such_a_run_gets_no_figure_from_books_already_settled_either(settled, dealt, number):
+    src, dst, _ = settled
+    before, source = books(dst), rows(src)
+    assert settle(src, dst, dealt) == Settled(False, "bad_type", "batch", number)
+    assert books(dst) == before and rows(src) == source
 
 
 # --------------------------------------------------------------------- interruptions
