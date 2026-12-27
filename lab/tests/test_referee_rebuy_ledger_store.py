@@ -284,10 +284,13 @@ WRONG_PLANS = pytest.mark.parametrize("dealt, plan, code", [
     (RUN, replace(PLAN, seats=tuple((i, "P0") for i in range(6))), "bad_plan"),
     (RUN, replace(PLAN, session_id=""), "bad_plan"),
     (RUN, replace(PLAN, first_hand_seq=1), "bad_plan"),
+    (RUN, replace(PLAN, first_hand_seq=3), "bad_plan"),
+    (OTHER, replace(PLAN, first_hand_seq=3), "bad_plan"),
     (RUN, replace(PLAN, planned_hands=True), "bad_plan"),
     (RUN, None, "bad_plan"),
     (RUN, ("S", "T", 2, PLAN.rules, PLAN.seats, 2), "bad_plan"),
 ], ids=["run at U", "plan at U", "cap 601", "a rule short", "a seat short", "one owner for all", "no session", "sequence 1",
+        "sequence 3", "another run at sequence 3",
         "hands True", "no plan", "a tuple"])
 
 
