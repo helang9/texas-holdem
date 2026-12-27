@@ -342,7 +342,6 @@ class HandStore:
         return not self._db.in_transaction
 
     def _submit(self, session_id, record, text, hand_no) -> Result:
-        db = self._db
         # 0. the committed last number must agree with the hand rows that exist
         # Both tables are read whole, every column under its own name, and the session's rows are
         # picked out here: that a key is absent is never concluded from a condition inside a statement.
@@ -385,8 +384,18 @@ class HandStore:
             return Result(REJECTED, "hand_number_gap", "hand_no")
         if place := _out_of_range(record):
             return Result(REJECTED, "out_of_range", place)
-        # 3. one transaction for the whole hand, with the new last number; every write names the
-        #    file itself, as the reads do
+        # 3. one transaction for the whole hand, with the new last number
+        self._store(session_id, record, text, hand_no, bool(bound))
+        # 4. the hand is accepted only if the file now holds it: read back, it must be this text again
+        #    under the new last number. Otherwise the caller rolls the whole hand back.
+        if self._written(session_id, hand_no) != ((record["table"], hand_no), text):
+            raise SourceUnanswered
+        return Result(ACCEPTED, ACCEPTED)
+
+    def _store(self, session_id, record, text, hand_no, bound: bool) -> None:
+        """Write one hand's rows and the new last number; every write names the file itself, as the reads do."""
+        db = self._db
+
         def write(sql, rows):
             # One statement per row, and each must change exactly one row of the file. A statement
             # the connection left unrun changes none; it is not an error of the driver's to pass on.
@@ -401,7 +410,7 @@ class HandStore:
                 if db.total_changes - before != 1:
                     raise SourceUnanswered
 
-        if bound:
+        if bound:  # the session row is there, from an earlier hand or from this batch
             write("UPDATE main.sessions SET last_hand_no = ? WHERE session_id = ?", [(hand_no, session_id)])
         else:
             write("INSERT INTO main.sessions VALUES (?, ?, ?)", [(session_id, record["table"], hand_no)])
@@ -423,10 +432,119 @@ class HandStore:
         write("INSERT INTO main.hand_seats VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
               [(*key, row["seat"], stack, *(row[k] for k in _SEAT))
                for row, stack in zip(record["seats"], record["stacks"])])
-        # 4. the hand is accepted only if the file now holds it: read back, it must be this text again
-        #    under the new last number. Otherwise the caller rolls the whole hand back.
-        if self._written(session_id, hand_no) != ((record["table"], hand_no), text):
+
+    # ------------------------------------------------------------ write: a run
+
+    def submit_many(self, session_id: str, records) -> Result:
+        """Store the session's next hands, in order, in one transaction: all of them, or none.
+
+        For the one writer that has a whole run in hand (CASH-01 step 4, Issue #1 comment 8128229048).
+        `submit` reads the session's hand numbers again for every hand, which over a run of N hands is
+        N(N-1)/2 numbers read. Here the session row and the numbers are read once before the first
+        hand, and the session's rows once after the last. In between each hand is checked exactly as
+        `submit` checks a new one - it must replay, belong to the session's table, carry the next
+        number and fit the columns - and is written by the same statements, row by row.
+
+        Then every hand written must be read back as the text that was handed in, under a session
+        row that names the last of them; only then is the transaction committed. A hand that fails a
+        check, or a read or write that was not made, leaves nothing of the batch behind. A place
+        is `hands[i]`, counted from 0 in what was handed in, followed by the place inside the hand.
+
+        This entry stores new hands only. A hand whose number is already stored is a gap here
+        (`hand_number_gap`): what a session already holds is `submit`'s to answer, hand by hand.
+        """
+        if type(session_id) is not str or not session_id:
+            return Result(REJECTED, "bad_session")
+        if session_id in self._blocked:
+            return Result(REJECTED, "session_blocked", self._blocked[session_id].path)
+        if type(records) not in (list, tuple) or not records:
+            return Result(REJECTED, "bad_batch")
+        hands = []
+        for i, record in enumerate(records):
+            if type(record) is str:
+                try:
+                    record = loads(record)
+                except ValueError:
+                    return Result(REJECTED, "bad_text", f"hands[{i}]")
+            if type(record) is not dict:
+                return Result(REJECTED, "bad_type", f"hands[{i}]")
+            try:
+                text = dumps(record)
+            except (TypeError, ValueError):
+                text = None
+            hand_no = record.get("hand_no")
+            if type(hand_no) is int and abs(hand_no) > _INT64:
+                return Result(REJECTED, "out_of_range", f"hands[{i}].hand_no")
+            hands.append((record, text, hand_no))
+
+        db = self._db
+        if db.in_transaction:  # as in `submit`: the caller's transaction is not taken over
+            return Result(REJECTED, "source_unverifiable", "transaction")
+        db.execute(f"BEGIN IMMEDIATE /* {next(_CALL)} */")
+        if not db.in_transaction:
+            return Result(REJECTED, "source_unverifiable", "source")
+        try:
+            result = self._submit_many(session_id, hands)
+            if result.status == ACCEPTED:
+                self._hook("before_commit")
+                db.execute(f"COMMIT /* {next(_CALL)} */")
+                if db.in_transaction:  # not committed: no hand is stored, whatever was written
+                    raise SourceUnanswered
+            elif not self._undone():  # a refused batch may have written its first hands: they go
+                return Result(REJECTED, "source_unverifiable", "transaction")
+        except SourceUnanswered:
+            return Result(REJECTED, "source_unverifiable", "source" if self._undone() else "transaction")
+        except BaseException:
+            self._undone()
+            raise
+        if result.status == ACCEPTED:
+            self._hook("after_commit")
+        elif result.code == "session_blocked" and session_id not in self._blocked:
+            self.audit(session_id)  # as in `submit`: the quick check saw damage, the full one must confirm it
+            if session_id not in self._blocked:
+                return Result(REJECTED, "source_unverifiable", "source")
+            result = Result(REJECTED, "session_blocked", self._blocked[session_id].path)
+        return result
+
+    def _submit_many(self, session_id, hands) -> Result:
+        # 0. once: the committed last number must agree with the hand rows that exist
+        sessions = self._table("sessions", session_id)
+        bound = sessions[0] if sessions else None
+        last = bound[1] if bound else 0
+        numbers = self._hand_numbers(session_id)
+        in_range = sum(1 for n in numbers if type(n) is int and type(last) is int and 1 <= n <= last)
+        if type(last) is not int or len(numbers) != last or in_range != last:
+            return Result(REJECTED, "session_blocked")
+        table_id = bound[0] if bound else None
+        # 1. hand by hand: the checks of a new hand, then its rows
+        for i, (record, text, hand_no) in enumerate(hands):
+            def refused(code, path, i=i):
+                return Result(REJECTED, code, f"hands[{i}]" + ("." + path if path else ""))
+
+            verdict = verify(record)
+            if not verdict.ok:
+                return refused(verdict.code, verdict.path)
+            if not record["table"]:
+                return refused("bad_table", "table")
+            if table_id is not None and table_id != record["table"]:
+                return refused("table_mismatch", "table")
+            if hand_no != last + 1 + i:
+                return refused("hand_number_gap", "hand_no")
+            if place := _out_of_range(record):
+                return refused("out_of_range", place)
+            self._store(session_id, record, text, hand_no, table_id is not None)
+            table_id = record["table"]
+        # 2. once: the file must now hold every one of them, as the text handed in, under the new last number
+        rows = self._session(session_id)
+        if rows["sessions"] != [(table_id, last + len(hands))]:
             raise SourceUnanswered
+        for record, text, hand_no in hands:
+            try:
+                stored = self._check(rows, hand_no, table_id)
+            except _Bad:
+                raise SourceUnanswered from None
+            if _text(stored) != text or len(rows["hands"].get(hand_no, [])) != 1:
+                raise SourceUnanswered
         return Result(ACCEPTED, ACCEPTED)
 
     # ------------------------------------------------------------------- read
