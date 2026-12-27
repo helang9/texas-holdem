@@ -29,7 +29,7 @@ group of its own and stays outside it:
 
 `ready()` is True only if the system says it lacks nothing: process groups
 of its own, a reading of a whole group's processor time, a kill that can be
-confirmed, one core, no network. `missing()` names what is lacking.
+confirmed, one core, no network, no credentials in reach. `missing()` names what is lacking.
 
 What is NOT here: a `system` for real processes. `system` is an object with
 `missing()`, `clock_us()` and `spawn(step, args) -> group`; a group has
@@ -42,7 +42,7 @@ system `ready()` is False and `run_trial` refuses every trial
 from .trial_guard import Supervised
 
 _INT64 = 2**63 - 1
-REQUIRED = ("process_groups", "group_cpu", "confirmed_kill", "one_core", "no_network")
+REQUIRED = ("process_groups", "group_cpu", "confirmed_kill", "one_core", "no_network", "no_credentials")
 
 
 def _whole(value):
