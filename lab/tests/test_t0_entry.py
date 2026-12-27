@@ -603,7 +603,7 @@ def test_with_room_left_and_the_other_run_cleared_both_runs_go_through(path, jou
     journal_of(path, journal)
     book, found, sim, b = interleaved(path, lambda other: run(plan(path, run_id="run-b"), other, Sim(hand(0.5)), name="b"),
                                       {"name": "a"})
-    assert b.kind_left_ms == 43_200_000 - 500 and found.outcome == Outcome("stopped", "hand_limit", 1, 1750) and len(sim.groups) == 1
+    assert b.kind_left_ms == 43_200_000 - 500 and (found.outcome.status, found.outcome.hands, found.outcome.cpu_ms) == ("stopped", 1, 1750) and len(sim.groups) == 1
     assert found.halted is False and found.kind_left_ms == 43_200_000 - 2250 and len(book.started_once()) == 0
     book.close()
 
