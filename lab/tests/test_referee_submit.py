@@ -256,8 +256,8 @@ KEPT = [
     Answer("rejected", "out_of_range", "seats[1].won"), Answer("rejected", "out_of_range", "rules.cap"),
     Answer("rejected", "session_blocked", "hand[1]"), Answer("rejected", "session_blocked", "hand[1].seed"),
     Answer("rejected", "session_blocked", "hand[3].seats[2].won"), Answer("rejected", "session_blocked", "hand[2].rules.sb"),
-    Answer("rejected", "wrong_actor", "actions[4].seat"), Answer("rejected", "history_mismatch", "actions[4].pot"),
-    Answer("rejected", "result_mismatch", "board[4]"), Answer("rejected", "result_mismatch", "rake"),
+    Answer("rejected", "wrong_actor", "actions[1].seat"), Answer("rejected", "history_mismatch", "actions[1].pot"),
+    Answer("rejected", "result_mismatch", "board[0]"), Answer("rejected", "result_mismatch", "rake"),
     Answer("rejected", "invalid_table", ""), Answer("rejected", "invalid_table", "stacks[1]"),
     Answer("rejected", "unknown_field", ""), Answer("rejected", "bad_value", "deck[51]"),
     Answer("rejected", "forced_mismatch", "forced[2]"), Answer("rejected", "unsupported_engine", "evaluator"),
@@ -321,3 +321,29 @@ def test_the_store_is_given_nothing_but_the_one_call():
     store = Bare()
     assert send(store).submitted and store.calls == 1
     assert not send(store, seed=None).submitted and store.calls == 1
+
+
+# ------------------------------- review 8129333948: a place past the record that was sent
+
+
+def test_no_code_points_past_the_lists_of_the_record_that_was_sent():
+    store = Counting()
+    send(store)
+    record = store.calls[0][1] if type(store.calls[0]) is tuple else store.calls[0]
+    seats, steps, board, forced = len(record["seats"]), len(record["actions"]), len(record["board"]), len(record["forced"])
+    for code, path in (("deck_mismatch", "deck[52]"), ("deck_mismatch", "deck[99]"), ("result_mismatch", f"seats[{seats}].won"),
+                       ("result_mismatch", f"board[{board + 1}]"), ("not_finished", f"actions[{steps + 1}]"),
+                       ("wrong_actor", f"actions[{steps + 1}].seat"), ("forced_mismatch", f"forced[{forced + 1}]"),
+                       ("bad_value", f"stacks[{seats}]"), ("illegal_action", "actions[987654]"),
+                       ("wrong_actor", f"actions[{steps}].seat"), ("wrong_street", f"actions[{steps}].street"),
+                       ("illegal_action", f"actions[{steps}]"), ("action_after_end", f"actions[{steps}]"),
+                       ("history_mismatch", f"actions[{steps}].pot"), ("not_finished", f"actions[{steps - 1}]"),
+                       ("forced_mismatch", f"forced[{forced}].seat"), ("bad_value", f"actions[{steps}]")):
+        store = Counting(Answer("rejected", code, path))
+        assert send(store) == Submission("unconfirmed", "outcome_unknown", "store", True), (code, path)
+    for code, path in (("deck_mismatch", "deck[51]"), ("result_mismatch", f"seats[{seats - 1}].won"),
+                       ("not_finished", f"actions[{steps}]"), ("result_mismatch", f"board[{board}]"),
+                       ("forced_mismatch", f"forced[{forced}]"), ("session_blocked", "hand[7].actions[3]"),
+                       ("wrong_actor", f"actions[{steps - 1}].seat"), ("illegal_action", f"actions[{steps - 1}]")):
+        store = Counting(Answer("rejected", code, path))
+        assert send(store) == Submission("rejected", code, path, True), (code, path)

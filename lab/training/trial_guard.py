@@ -1,0 +1,696 @@
+"""CASH-01 step 4: what stands between a training step and the processor - limits, a book of trials, separate roles.
+
+Issue #1, comment 8126962273. Nothing here trains. `run_trial` is given a
+callback that would train a few hands and calls it under these rules; in the
+tests the callback does nothing and the clocks are made up. No trial is
+started by this module on its own, and none has been.
+
+A trial is one core for at most 1800 seconds or 1000 training hands,
+whichever comes first (`CPU_LIMIT_SECONDS`, `HAND_LIMIT`, one core). A budget
+may ask for less, never for more.
+
+  one core    `cores()` must say this process is bound to one core, or the
+              trial is refused (`cores_unbound`). Children inherit the
+              binding, so the whole process tree cannot use more processor
+              time than the wall clock shows - which is how children still
+              running, whose time the meter does not show, are held too.
+  supervisor  the hard stop is not this process's to give: it cannot stop
+              itself in the middle of a hand, and `os.times()` does not show
+              children that still run. `run_trial` hands every call of the
+              step to `supervisor.call(step, args, cpu_left, wall_left)`
+              (microseconds), which must stop the step and every process it
+              started when either runs out, and say so: a `Supervised` with
+              how the call ended (returned, raised, stopped), what it
+              returned, and whether the whole group is known to have exited.
+              No supervisor, or one whose `ready()` is not True, and the
+              trial is refused before it is opened (`supervisor_missing`).
+              A call that was stopped ends the trial: no further hand is
+              asked for and it is not completed. An answer that is not one,
+              or a group not known to be gone, fails the trial, charges its
+              whole budget and closes it as `unknown`, after which this book
+              opens no trial at all (`quota_unknown`) - as it does when what
+              a trial used cannot be written as a number (`usage_unknown`).
+              No supervisor of real processes is part of this module yet:
+              until there is one, nothing can be started through it.
+  processor   `meter()` gives (this process, its finished children) in
+              seconds; the two are added. The wall clock `clock()` is held
+              to the same number of seconds. A reading that is not a pair of
+              finite, non-negative numbers with a finite sum is not a
+              measure, nor is one in which either number, or the clock, is
+              lower than the reading before: before the start the trial is
+              refused (`quota_unknown`); after it the trial is closed as
+              failed and charged its whole budget - or what it is known to
+              have used, if that is more. The meter and the clock are kept
+              apart, so that a clock that fails does not lose what the meter
+              had just shown.
+  hands       the callback is asked for at most `chunk` hands at a time and
+              never for more than are left, and is handed `permit`. It must
+              call `permit()` before every hand. Each call reads the meter
+              and the clock and answers False once a limit is reached, or
+              would be passed if the next hand cost what the dearest one so
+              far did - so a large chunk is stopped inside the call, not
+              after it (review 8128229048). A permit is good for the call
+              it was issued for and no other. The callback answers how many
+              hands it trained, which must be the permits it was given: 0
+              for "done"; more is a failure charged in full, and so is less.
+  over        every way out reads both again. A trial found over its
+              processor or wall time is closed as failed (`cpu_overrun`,
+              `wall_overrun`) and charged what it used, never as completed.
+  the book    `TrialBook` (one SQLite file) holds every trial ever opened. An
+              id is opened once: a second start is refused whatever became
+              of the first, so a result cannot be picked from several tries.
+              The opening is committed before the callback is first called.
+              A trial left open by a crash stays open and is charged its
+              whole budget; while it is open no other trial is opened in
+              this book (`trial_open`), whatever the allowance: whether its
+              processes have stopped is not known.
+  allowance   the processor seconds and hands this book may spend in all,
+              given by the caller. None, or anything that is not two whole
+              numbers, is refused (`quota_unknown`). What every trial used -
+              failed ones included, open ones in full - is taken off first;
+              a budget larger than the rest is refused (`allowance_exhausted`)
+              and not opened.
+  roles       deal seeds and opponents for training and for the independent
+              evaluation. Each of the four lists must be non-empty and
+              without repeats, and no seed and no opponent may be in both a
+              training and an evaluation list. Only the training lists are
+              handed to the callback.
+
+The answer is a status, a fixed code and what was used. An error of the
+callback is not passed on: its text may quote hands.
+"""
+
+import math
+import os
+import re
+import sqlite3
+import time
+from dataclasses import dataclass
+
+CPU_LIMIT_SECONDS = 1800
+HAND_LIMIT = 1000
+CORES = 1
+
+REFUSED, COMPLETED, STOPPED, FAILED = "refused", "completed", "stopped", "failed"
+_OPEN = "open"
+_UNKNOWN = "unknown"  # closed, and what it used is not a number that can be booked
+_STATES = (_OPEN, _UNKNOWN, COMPLETED, STOPPED, FAILED)
+_UNTOLD = ("usage_unknown", "supervisor_failed", "group_not_stopped")  # after these the book takes no new trial
+_MOST = 10**15  # microseconds: some thirty years; a reading past this is no measure of a trial
+_INT64 = 2**63 - 1
+
+
+@dataclass(frozen=True)
+class Budget:
+    cpu_seconds: int
+    hands: int
+    cores: int = 1
+
+
+@dataclass(frozen=True)
+class Allowance:
+    cpu_seconds: int
+    hands: int
+
+
+@dataclass(frozen=True)
+class Roles:
+    train_seeds: tuple[int, ...]
+    eval_seeds: tuple[int, ...]
+    train_opponents: tuple[str, ...]
+    eval_opponents: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """`hands` trained and `cpu_ms` used by this trial; both 0 in a refusal, which opened nothing."""
+
+    status: str  # refused | completed | stopped | failed
+    code: str
+    hands: int = 0
+    cpu_ms: int = 0
+
+
+def process_meter():
+    """Processor seconds of this process and of its children that have finished and been waited for."""
+    t = os.times()
+    return t.user + t.system, t.children_user + t.children_system
+
+
+def bound_cores():
+    """How many cores this process may run on."""
+    return len(os.sched_getaffinity(0))
+
+
+def _whole(value, low=0, high=_INT64):
+    return type(value) is int and low <= value <= high
+
+
+def _reading(meter, last=None):
+    """(own, children) in processor seconds, or None: no pair of finite numbers with a finite sum, or one gone down."""
+    try:
+        pair = meter()
+        if type(pair) is not tuple or len(pair) != 2:
+            return None
+        if any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in pair) or not math.isfinite(pair[0] + pair[1]):
+            return None
+        if last is not None and (pair[0] < last[0] or pair[1] < last[1]):  # each for itself: (5,2) -> (4,4) is no measure
+            return None
+        return pair
+    except Exception:  # noqa: BLE001 - a meter that fails measures nothing
+        return None
+
+
+def _parts(meter):
+    """(own, children) with None for a count that is no finite number of seconds; None if the meter gave no pair at all."""
+    try:
+        pair = meter()
+    except Exception:  # noqa: BLE001 - a meter that fails measures nothing
+        return None
+    if type(pair) is not tuple or len(pair) != 2:
+        return None
+    parts = tuple(x if _seconds(x) else None for x in pair)
+    return None if parts == (None, None) else parts
+
+
+def _seconds(x):
+    """A finite number of seconds that is not negative. A whole number too large to be one is none."""
+    try:
+        return type(x) in (int, float) and math.isfinite(x) and 0 <= x <= _INT64
+    except OverflowError:
+        return False
+
+
+def _tick(clock, last=None):
+    try:
+        now = clock()
+        if type(now) not in (int, float) or not math.isfinite(now) or (last is not None and now < last):
+            return None
+        return now
+    except Exception:  # noqa: BLE001 - as above
+        return None
+
+
+def _names(value, kind):
+    if type(value) is not tuple or not value:
+        return False
+    if not all(_whole(x) if kind is int else (type(x) is str and x != "") for x in value):
+        return False  # asked before the set is made: a list in there cannot be hashed
+    return len(set(value)) == len(value)
+
+
+def _input_error(trial_id, budget, roles, allowance, chunk):
+    if type(trial_id) is not str or not trial_id or len(trial_id) > 200 or not trial_id.isprintable():
+        return "bad_trial_id"
+    if type(allowance) is not Allowance or not (_whole(allowance.cpu_seconds) and _whole(allowance.hands)):
+        return "quota_unknown"
+    if type(budget) is not Budget or not (_whole(budget.cpu_seconds, 1) and _whole(budget.hands, 1) and _whole(budget.cores, 1)):
+        return "quota_unknown"
+    if budget.cpu_seconds > CPU_LIMIT_SECONDS or budget.hands > HAND_LIMIT or budget.cores != CORES:
+        return "over_limit"
+    if not _whole(chunk, 1):
+        return "bad_chunk"
+    if type(roles) is not Roles or not (_names(roles.train_seeds, int) and _names(roles.eval_seeds, int)
+                                        and _names(roles.train_opponents, str) and _names(roles.eval_opponents, str)):
+        return "bad_roles"
+    if set(roles.train_seeds) & set(roles.eval_seeds):
+        return "seeds_shared"
+    if set(roles.train_opponents) & set(roles.eval_opponents):
+        return "opponents_shared"
+    return None
+
+
+class TrialBook:
+    """Every trial ever opened, in one SQLite file. One writer."""
+
+    def __init__(self, path):
+        self._path = path
+        self._db = sqlite3.connect(path, isolation_level=None)
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS trial ("
+            " trial_id TEXT PRIMARY KEY, state TEXT NOT NULL, code TEXT NOT NULL,"
+            " budget_cpu_seconds INTEGER NOT NULL, budget_hands INTEGER NOT NULL,"
+            " hands INTEGER NOT NULL, cpu_ms INTEGER NOT NULL) STRICT")
+        # What may be started once only, ever: its fixed name, and what it was started as.
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS once ("
+            " name TEXT PRIMARY KEY, trial_id TEXT NOT NULL, task TEXT NOT NULL, version TEXT NOT NULL,"
+            " run_id TEXT NOT NULL) STRICT")
+        # Trials whose closing was committed and has not yet been found in the file by a second connection.
+        self._db.execute("CREATE TABLE IF NOT EXISTS unconfirmed (trial_id TEXT PRIMARY KEY) STRICT")
+
+    def close(self):
+        self._db.close()
+
+    def trials(self):
+        return self._db.execute("SELECT * FROM trial ORDER BY rowid").fetchall()
+
+    def _history(self, db=None):
+        """(trial rows, once rows) if every row is there and can be read as what this book writes, else None.
+
+        A row is counted apart from being read, so a reading that comes back short - or empty - is
+        seen; a state, a code or a number that is not there is not taken for a trial that is closed.
+        """
+        db = db or self._db
+        try:
+            trials = db.execute("SELECT * FROM trial ORDER BY rowid").fetchall()
+            once = db.execute("SELECT * FROM once ORDER BY rowid").fetchall()
+            counts = [db.execute(f"SELECT count(*), count(DISTINCT {key}) FROM {table}").fetchall()
+                      for table, key in (("trial", "trial_id"), ("once", "name"))]
+        except sqlite3.Error:
+            return None
+        if counts != [[(len(trials), len(trials))], [(len(once), len(once))]]:
+            return None
+        for row in trials:
+            if len(row) != 7 or type(row[0]) is not str or row[1] not in _STATES or type(row[2]) is not str:
+                return None
+        if any(len(row) != 5 or any(type(x) is not str for x in row) for row in once):
+            return None
+        return trials, once
+
+    def unconfirmed(self, db=None):
+        """The trials whose closing is still to be confirmed, or None when that cannot be read."""
+        db = db or self._db
+        try:
+            rows = db.execute("SELECT trial_id FROM unconfirmed ORDER BY rowid").fetchall()
+            count = db.execute("SELECT count(*), count(DISTINCT trial_id) FROM unconfirmed").fetchall()
+        except sqlite3.Error:
+            return None
+        if count != [(len(rows), len(rows))] or any(type(row[0]) is not str for row in rows):
+            return None
+        return [row[0] for row in rows]
+
+    def charged(self, trials=None):
+        """(processor milliseconds, hands) taken off the allowance so far, or None when that is not known.
+
+        An open trial counts for its whole budget, and so does a closed one booked without a measure
+        (a negative number, as this book was first kept). A trial closed as `unknown` - its use could
+        not be written as a number, or its processes are not known to have stopped - leaves no sum.
+        Nor does a book whose rows cannot all be read.
+        """
+        if trials is None:
+            read = self._history()
+            if read is None:
+                return None
+            trials = read[0]
+        cpu = hands = 0
+        for _, state, _, budget_cpu, budget_hands, used_hands, used_ms in trials:
+            if state == _UNKNOWN or not all(_whole(x) for x in (budget_cpu, budget_hands)):
+                return None
+            whole = state == _OPEN or not _whole(used_ms) or not _whole(used_hands)
+            cpu += max(budget_cpu * 1000, used_ms if _whole(used_ms) else 0) if whole else used_ms
+            hands += max(budget_hands, used_hands if _whole(used_hands) else 0) if whole else used_hands
+        return cpu, hands
+
+    def started_once(self):
+        return self._db.execute("SELECT * FROM once ORDER BY rowid").fetchall()
+
+    def open(self, trial_id, budget, allowance, once=None):
+        """Open the trial if its id is new and its budget fits what is left; the code of the refusal otherwise.
+
+        `once`: (name, task, version, run_id) of a start that may happen a single time. The name is
+        written with the trial, in the one transaction: if it is there already nothing is opened,
+        whatever the trial is called now and whatever it is started as.
+
+        None is returned only when the trial - and the name - are known to be in the file (review
+        8131422690): the transaction was seen to begin; every earlier row was there and readable;
+        each row written was read back as written, alone under its key; the transaction was seen
+        to end; and a second connection, opened for nothing else, finds the same rows. Short of
+        that nothing may be started. Where nothing can have been committed the transaction is
+        rolled back and the book is as it was (`book_unverifiable`). Where the commit was asked
+        for and its outcome cannot be told (`open_unconfirmed`) the book is left for a person to
+        look at; it is not tried again here.
+        """
+        db = self._db
+        row = (trial_id, _OPEN, _OPEN, budget.cpu_seconds, budget.hands, 0, 0)
+        mark = None if once is None else (once[0], trial_id, *once[1:])
+
+        def back(code):
+            """Nothing of this call stays: rolled back, and seen to be."""
+            try:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+            except sqlite3.Error:
+                return "open_unconfirmed"
+            return "open_unconfirmed" if db.in_transaction else code
+
+        try:
+            if db.in_transaction:  # someone else's: not ours to end
+                return "book_unverifiable"
+            db.execute("BEGIN IMMEDIATE")
+            if not db.in_transaction:  # nothing began: a write now would stand on its own
+                return "book_unverifiable"
+            read = self._history()
+            if read is None:
+                return back("book_unverifiable")
+            trials, marks = read
+            if mark is not None and any(kept[0] == mark[0] for kept in marks):
+                return back("started_before")
+            if self.unconfirmed() != []:  # a closing that was never confirmed, or a list of them that cannot be read
+                return back("settle_unconfirmed")
+            if any(kept[0] == trial_id for kept in trials):
+                return back("trial_exists")
+            if any(kept[1] == _OPEN for kept in trials):
+                # a trial that was never closed: whether its processes have stopped is not known, and no
+                # other may start beside it (review 8129000724)
+                return back("trial_open")
+            used = self.charged(trials)
+            if used is None:  # what is left is not known: nothing starts
+                return back("quota_unknown")
+            cpu, hands = used
+            if cpu + budget.cpu_seconds * 1000 > allowance.cpu_seconds * 1000 or hands + budget.hands > allowance.hands:
+                return back("allowance_exhausted")
+            done = [db.execute("INSERT INTO trial VALUES (?, ?, ?, ?, ?, ?, ?)", row).rowcount]
+            if mark is not None:
+                done.append(db.execute("INSERT INTO once VALUES (?, ?, ?, ?, ?)", mark).rowcount)
+            wanted = (trials + [row], marks + ([mark] if mark else []))
+            if any(n != 1 for n in done) or self._history() != wanted or not db.in_transaction:
+                return back("book_unverifiable")
+        except sqlite3.Error:
+            return back("book_unverifiable")
+        except BaseException:
+            back(None)
+            raise
+        try:
+            db.execute("COMMIT")
+        except sqlite3.Error:
+            return back("book_unverifiable") if db.in_transaction else "open_unconfirmed"
+        if db.in_transaction:  # the command came back and nothing ended: not committed
+            return back("book_unverifiable")
+        return None if self._elsewhere() == wanted else "open_unconfirmed"
+
+    def _elsewhere(self):
+        """The rows as a connection of its own finds them in the file, or None."""
+        try:
+            other = sqlite3.connect(self._path, isolation_level=None)
+        except sqlite3.Error:
+            return None
+        try:
+            return self._history(other) if other is not self._db else None
+        finally:
+            other.close()
+
+    def settle(self, trial_id, state, code, hands, cpu_ms):
+        """Close the open trial with what it used. True only when the closed row is known to be in the file.
+
+        Reviews 8131790934, 8131947869. A row count of one says a row was touched, not what was
+        written. The row is read back inside the transaction, column for column. In that same
+        transaction the trial is put on the list of closings not yet confirmed; after the commit a
+        second connection must find the closed row, and only then is the trial taken off the list
+        again. So:
+
+          not committed      rolled back; the trial stays open - charged in whole, nothing else starts
+          committed, not     the closed row keeps what the trial used, and the list keeps the trial:
+          confirmed          nothing starts through either entry until a person has looked
+          confirmed          off the list; the book goes on
+
+        False is returned for the first two. Nothing is tried again.
+        """
+        db = self._db
+        try:
+            if db.in_transaction:
+                return False
+            db.execute("BEGIN IMMEDIATE")
+            if not db.in_transaction:
+                return False
+            before = db.execute("SELECT * FROM trial WHERE trial_id = ?", (trial_id,)).fetchall()
+            listed = self.unconfirmed()
+            if len(before) != 1 or before[0][:3] != (trial_id, _OPEN, _OPEN) or listed is None or trial_id in listed:
+                return self._undo()
+            wanted = (trial_id, state, code, *before[0][3:5], hands, cpu_ms)
+            done = db.execute("UPDATE trial SET state = ?, code = ?, hands = ?, cpu_ms = ? WHERE trial_id = ? AND state = ?",
+                              (state, code, hands, cpu_ms, trial_id, _OPEN)).rowcount
+            noted = db.execute("INSERT INTO unconfirmed VALUES (?)", (trial_id,)).rowcount
+            after = db.execute("SELECT * FROM trial WHERE trial_id = ?", (trial_id,)).fetchall()
+            if (done, noted) != (1, 1) or after != [wanted] or [tuple(map(type, row)) for row in after] != [tuple(map(type, wanted))]:
+                return self._undo()
+            if self.unconfirmed() != [*listed, trial_id]:
+                return self._undo()
+            db.execute("COMMIT")
+        except sqlite3.Error:
+            return self._undo()
+        except BaseException:
+            self._undo()
+            raise
+        if db.in_transaction:
+            return self._undo()
+        # Committed. From here on nothing can be taken back: the trial is on the list until it is confirmed.
+        try:
+            other = sqlite3.connect(self._path, isolation_level=None)
+        except sqlite3.Error:
+            return False
+        try:
+            found = self._history(other)
+            if found is None or wanted not in found[0] or self.unconfirmed(other) != [*listed, trial_id]:
+                return False
+        finally:
+            other.close()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.in_transaction:
+                return False
+            gone = db.execute("DELETE FROM unconfirmed WHERE trial_id = ?", (trial_id,)).rowcount
+            if gone != 1 or self.unconfirmed() != listed:
+                return self._undo()
+            db.execute("COMMIT")
+        except sqlite3.Error:
+            return self._undo()
+        return not db.in_transaction or self._undo()
+
+    def _undo(self):
+        try:
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        return False
+
+
+@dataclass(frozen=True)
+class Supervised:
+    """What a supervisor says of one call of the step."""
+
+    ended: str  # returned | raised | stopped
+    value: object = None  # what the step returned, if it returned
+    group_gone: bool = False  # every process the call started is known to have exited
+    # Processor time, in microseconds, of everything the call started outside this process, as the
+    # supervisor read it last. The guard's own meter may not show it (a child not waited for, a group
+    # read elsewhere); the trial is charged whichever of the two is more, never both.
+    cpu_us: int = 0
+
+
+class _Watch:
+    """The meter and the clock of one trial, each reading held against the one before.
+
+    The two are kept apart: a clock that fails does not take a good reading of the meter with it.
+    `ok` is False - for good - once either gave no measure or went backwards; `known` is False once
+    a reading was a number too large to be a trial's.
+    """
+
+    def __init__(self, meter, clock):
+        self._meter, self._clock = meter, clock
+        self._pair, self._now = _reading(meter), _tick(clock)
+        self.ok = self.started = self._pair is not None and self._now is not None
+        self.known = True
+        if self.ok:
+            self._own0, self._kids0, self._wall0 = self._pair[0], self._pair[1], self._now
+        self.group = 0  # what supervisors said their groups used, summed over the calls
+        self.cpu = self.wall = 0  # microseconds since the start, as last read
+        self.worst_cpu = self.worst_wall = 0  # the most one stretch between two readings has cost
+
+    def read(self, group=0):
+        """Read both again and keep whichever answered. False when either did not - now or at any earlier reading.
+
+        A reading that failed is not forgotten, and it does not stop the other from being read: on
+        the way out the trial is charged what the meter shows then, not what it showed before. The
+        meter's two counts are kept apart in the same way: one that went down does not take the
+        other's rise with it. What went down cannot be told any more (`known` is False); what rose
+        stays as the least the trial has used.
+
+        `group`: what a supervisor says the call just ended used outside this process. It is in the
+        children's count if they were waited for and missing from it if not, so the trial's time is
+        this process's own plus the larger of the two.
+        """
+        if not self.started:
+            return False
+        self.group += group
+        parts, now = _parts(self._meter), _tick(self._clock, self._now)
+        pair = None
+        if parts is None:  # no count at all, once the trial is open: what it used is not known (review 8130388448)
+            self.known = False
+        else:
+            # Each count for itself: one that is there and has not gone down is kept though the other
+            # is missing or lower. With either missing or lower, how much the trial used is not known.
+            kept = tuple(old if new is None else max(old, new) for old, new in zip(self._pair, parts))
+            if any(new is None or new < old for old, new in zip(self._pair, parts)):
+                self.known = False
+            else:
+                pair = kept
+            self._pair = kept
+        # Three counts, each judged for itself: this process's own time, the children's count, and what the
+        # supervisors said their groups used. The last two overlap - a group that was waited for is in the
+        # children's count too - so of those that are sound only the larger is taken, and the own time is
+        # added to it. One too large to be a trial's makes the whole not known, and takes none of the
+        # others with it (reviews 8130576141, 8130765399).
+        own, kids = (self._pair[0] - self._own0) * 1_000_000, (self._pair[1] - self._kids0) * 1_000_000
+        sound = [part for part in (kids, self.group) if part <= _MOST]
+        least = (own if own <= _MOST else 0) + max(sound, default=0)
+        if own > _MOST or len(sound) < 2 or least > _MOST:
+            self.known = False
+            least = min(least, _MOST)
+            self.cpu = max(self.cpu, round(least))
+        else:
+            cpu = round(least)
+            self.worst_cpu, self.cpu = max(self.worst_cpu, cpu - self.cpu), cpu
+        if now is not None:
+            wall = (now - self._wall0) * 1_000_000
+            if not wall <= _MOST:
+                self.known = False
+            else:
+                wall = round(wall)
+                self.worst_wall, self.wall, self._now = max(self.worst_wall, wall - self.wall), wall, now
+        self.ok = self.ok and pair is not None and now is not None and self.known
+        return self.ok
+
+
+FIRST_TRIAL = "CASH-01 first small trial"  # the one name it is written under, whatever it is called or started as
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def run_first_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None, **more) -> Outcome:
+    """`run_trial`, for the first small trial: it is started once, and the book remembers across reopening.
+
+    Issue #1, comment 8131011964. Before the first callback, and in the transaction that opens the
+    trial, `FIRST_TRIAL` is written with the task, the full version and the run the supervisor was
+    made for. Once it is there this entry opens nothing - not under another trial id, not for another
+    run, not at another version, not after a crash - and what the first start used stays as booked.
+    A start that is refused before anything is opened (no supervisor, cores, quota, allowance) writes
+    nothing and may be tried again. Other trials go through `run_trial` as before.
+
+    The memory is the book's: this holds for one book file, which is why a trial has one.
+    """
+    labels = tuple(getattr(supervisor, name, None) for name in ("task", "version", "run_id"))
+    if not all(type(x) is str and 0 < len(x) <= 200 and x.isprintable() for x in labels) or not _SHA.fullmatch(labels[1]):
+        return Outcome(REFUSED, "unlabelled")
+    return run_trial(book, trial_id, budget, roles, allowance, step, supervisor=supervisor, once=(FIRST_TRIAL, *labels), **more)
+
+
+def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None, meter=process_meter, clock=time.monotonic,
+              chunk=1, cores=bound_cores, once=None) -> Outcome:
+    """Have `supervisor` call `step(request, train_seeds, train_opponents, permit)` until a limit, the end, or a failure.
+
+    The step must call `permit()` before every hand and train that hand only
+    if it answers True. It returns how many hands it trained, which must be
+    the number of permits it was given. Every trial is booked.
+    """
+    if code := _input_error(trial_id, budget, roles, allowance, chunk):
+        return Outcome(REFUSED, code)
+    if not callable(step):
+        return Outcome(REFUSED, "bad_step")
+    try:  # a hard stop cannot be promised from inside the process that is to be stopped
+        able = supervisor is not None and callable(supervisor.call) and supervisor.ready() is True
+    except Exception:  # noqa: BLE001 - not known to be able is not able
+        able = False
+    if not able:
+        return Outcome(REFUSED, "supervisor_missing")
+    try:
+        bound = cores()
+    except Exception:  # noqa: BLE001 - not known is not one
+        bound = None
+    if not _whole(bound, 1, CORES):
+        return Outcome(REFUSED, "cores_unbound")
+    watch = _Watch(meter, clock)
+    if not watch.ok:
+        return Outcome(REFUSED, "quota_unknown")
+    if code := book.open(trial_id, budget, allowance, once):
+        return Outcome(REFUSED, code)
+
+    cpu_limit, hands = budget.cpu_seconds * 1_000_000, 0
+    call = {"granted": 0, "left": 0, "live": None}  # the call in progress; `live` is the one permit that counts
+
+    def closed(state, code, whole=False):
+        """Book what is known to be used, rounded up to a millisecond - or, `whole`, the budget if that is more.
+
+        If what was used cannot be told at all the trial is closed as `unknown`, which stops the book.
+        """
+        cpu_ms, booked = -(-watch.cpu // 1000), hands + call["granted"]
+        if whole or not watch.known:
+            cpu_ms, booked = max(cpu_ms, budget.cpu_seconds * 1000), max(booked, budget.hands)
+        if not watch.known:
+            state, code = FAILED, "usage_unknown"
+        if not book.settle(trial_id, _UNKNOWN if code in _UNTOLD else state, code, booked, cpu_ms):
+            # The book does not say how this trial ended. What is returned is what was measured; what the
+            # book holds may be the trial still open. Either way nothing is to start before it is looked at.
+            return Outcome(FAILED, "settle_unconfirmed", hands, cpu_ms)
+        return Outcome(state, code, hands, cpu_ms)
+
+    def limit():
+        """The code of the limit that is reached, or that the dearest stretch seen so far would take the trial over."""
+        if watch.cpu >= cpu_limit or watch.cpu + watch.worst_cpu > cpu_limit:
+            return "cpu_limit"
+        if watch.wall >= cpu_limit or watch.wall + watch.worst_wall > cpu_limit:
+            return "wall_limit"
+        return "hand_limit" if hands + call["granted"] >= budget.hands else None
+
+    def over():
+        if watch.cpu > cpu_limit:
+            return "cpu_overrun"
+        return "wall_overrun" if watch.wall > cpu_limit else None
+
+    def issue():
+        """A permit for one call. It answers for that call alone: kept, it is worth nothing in the next."""
+        def permit():
+            if call["live"] is not permit or call["left"] <= 0 or not watch.read() or limit():
+                if call["live"] is permit:
+                    call["left"] = 0  # once refused, refused for the rest of the call
+                return False
+            call["granted"], call["left"] = call["granted"] + 1, call["left"] - 1
+            return True
+
+        call["live"] = permit
+        return permit
+
+    while True:
+        if not watch.read():
+            return closed(FAILED, "meter_failed", whole=True)
+        if code := over():
+            return closed(FAILED, code)
+        if code := limit():
+            return closed(STOPPED, code)
+        request = min(chunk, budget.hands - hands)
+        call.update(granted=0, left=request)
+        args = (request, roles.train_seeds, roles.train_opponents, issue())
+        try:  # the hard limits are the supervisor's: what is left of each, in microseconds
+            said = supervisor.call(step, args, cpu_limit - watch.cpu, cpu_limit - watch.wall)
+            told = (type(said) is Supervised and said.ended in ("returned", "raised", "stopped")
+                    and type(said.group_gone) is bool and _whole(said.cpu_us))
+            least = said.cpu_us if told else 0
+        except Exception as failed:  # noqa: BLE001 - its text may quote hands and is not passed on
+            told, least = False, getattr(failed, "least_cpu_us", 0)  # what its group is known to have used, at least
+            least = least if _whole(least) else 0
+        call.update(left=0, live=None)  # no permit of this call is good any longer
+        measured = watch.read(least)
+        if not told:  # whether the step ran, runs still or was stopped is not known
+            return closed(FAILED, "supervisor_failed", whole=True)
+        if not said.group_gone:  # something it started may still be using the processor
+            return closed(FAILED, "group_not_stopped", whole=True)
+        if not measured:
+            return closed(FAILED, "meter_failed", whole=True)
+        if said.ended == "stopped":  # at a hard limit: nothing more is asked of the step, and nothing is completed
+            if code := over():  # stopped, but late: past the limit is a failure, whoever says it was a stop
+                return closed(FAILED, code, whole=True)
+            code = "cpu_limit" if watch.cpu >= cpu_limit else "wall_limit" if watch.wall >= cpu_limit else None
+            return closed(STOPPED, code, whole=True) if code else closed(FAILED, "supervisor_stopped", whole=True)
+        trained = said.value
+        if said.ended == "returned" and (type(trained) is not int or trained != call["granted"]):
+            return closed(FAILED, "step_overran" if _whole(trained, call["granted"] + 1) else "bad_step", whole=True)
+        done = call["granted"] == 0
+        hands += call["granted"]
+        call["granted"] = 0
+        if code := over():  # on every way out: a trial that is over its time has not succeeded
+            return closed(FAILED, code)
+        if said.ended == "raised":
+            return closed(FAILED, "step_failed")
+        if done:
+            code = limit()
+            return closed(STOPPED, code) if code else closed(COMPLETED, COMPLETED)

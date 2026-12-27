@@ -58,14 +58,30 @@ _SHAPES = {status: {code: re.compile(shape) for code, shape in codes.items()} fo
 # Two hands that both check out have at most nine seats, 52 cards, five board cards and eleven forced
 # posts, so the first place two of them differ at is no further than this; steps have no such limit.
 _LAST = {"stacks": 8, "seats": 8, "deck": 51, "board": 4, "forced": 10}
+_AT_THE_END = (("forced_mismatch", "forced"), ("result_mismatch", "board"))
 _PLACE = re.compile(r"([a-z_]+)(?:\[([0-9]+)\])?(?:\.([a-z_]+))?")
 
 
 def _possible(code, path, record):
     """Whether this record can be pointed at there: by the length of its lists and the type of its fields."""
-    if code not in ("hand_conflict", "out_of_range") or not path:
+    if code == "session_blocked" or not path:  # a place in the session, not in this record
         return True
     name, index, field = _PLACE.fullmatch(path).groups()
+    if code not in ("hand_conflict", "out_of_range"):
+        # Any other code points into the record that was sent (review 8129333948: `deck[52]` of 52 cards,
+        # `seats[6]` of six seats were passed on). One past the end of a list is a place only for the three
+        # things the replay check says there (review 8129850690): a hand not finished - which is said
+        # nowhere else -, a forced post that is missing, a board card that is missing. A step that is not
+        # in the record has no actor, no street and no field to be wrong.
+        if index is None:
+            return True
+        row = record.get(name) if type(record) is dict else None
+        if type(row) is not list:
+            return False
+        at, end = int(index), min(len(row), _LAST.get(name, len(row)) + 1)
+        if code == "not_finished":
+            return at == len(row)
+        return at < end or (at == len(row) and at <= end and field is None and (code, name) in _AT_THE_END)
     if code == "hand_conflict":  # the first difference from a stored hand: not past the end of the shorter list
         return index is None or int(index) <= min(len(record[name]), _LAST.get(name, len(record[name])))
     value = record[name]  # out_of_range: a whole number that is in this record
