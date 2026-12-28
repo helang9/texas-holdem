@@ -49,6 +49,8 @@ error text.
 One writer, virtual cents, the stand-in table. Nothing here starts a process.
 """
 
+import copy
+
 from agents.seat_policy import SeatAgent, Snapshot
 from agents.seat_table import PolicyReferee
 from database.referee_batch import settle_run
@@ -89,7 +91,7 @@ class FullFlow:
         self._books = (plan, store, ledger, api)
         self._run_id, self._trial_id, self._live = run_id, trial_id, live
         self._deal, self._hands, self._at = None, [], None  # the referee, the hands dealt, and where the session stands
-        self._permits = []
+        self._permits, self._talks = [], []
         self.result = None
         self.state = "open"  # then "short", "failed" or "settled": none of them is left again
 
@@ -97,6 +99,11 @@ class FullFlow:
     def permits(self):
         """The number of the hand each permit was used for, in order: a copy - the flow's own record is not reachable."""
         return tuple(self._permits)
+
+    @property
+    def evidence(self):
+        """(the hands dealt and checked so far, the talk of each): copies. `hand_evidence.rebuild_run` plays them again."""
+        return copy.deepcopy((tuple(self._hands), tuple(self._talks)))
 
     @property
     def run_id(self):
@@ -168,6 +175,7 @@ class FullFlow:
         if sum(at["bank"]) + sum(at["stacks"]) + at["rake"] != at["total"]:
             return "deal_failed"
         self._hands.append(hand)
+        self._talks.append(tuple(self._deal.talk))  # what each seat was shown and answered in this hand (CASH-03A)
         at["button"] = (at["button"] + 1) % len(at["stacks"])
         return None
 

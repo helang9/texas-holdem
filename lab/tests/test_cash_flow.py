@@ -80,6 +80,12 @@ class Asked:
 COUNT = {"made": [], "dealt": [], "boom": None}
 
 
+class Counted(PolicyReferee):
+    def __call__(self, hand_no, *args, **more):
+        COUNT["dealt"].append(hand_no)
+        return super().__call__(hand_no, *args, **more)
+
+
 @pytest.fixture(autouse=True)
 def counting_referee(monkeypatch):
     """The module's own referee, counted: the flow takes none from outside (review 8141363693)."""
@@ -88,14 +94,8 @@ def counting_referee(monkeypatch):
     def referee(agents):
         if COUNT["boom"]:
             raise COUNT["boom"]
-        honest = PolicyReferee(agents)
         COUNT["made"].append(1)
-
-        def deal(hand_no, *args, **more):
-            COUNT["dealt"].append(hand_no)
-            return honest(hand_no, *args, **more)
-
-        return deal
+        return Counted(agents)
 
     monkeypatch.setattr(cash_flow, "PolicyReferee", referee)
 
@@ -424,4 +424,4 @@ def test_a_flow_is_not_a_step_to_hand_to_an_entry_with_roles_of_one_s_own():
 
     made = flow()[0].made
     assert not callable(made) and "roles" not in inspect.signature(FullFlow.run).parameters
-    assert [name for name in vars(FullFlow) if not name.startswith("_")] == ["permits", "run_id", "trial_id", "seeds", "opponents", "run"]
+    assert [name for name in vars(FullFlow) if not name.startswith("_")] == ["permits", "evidence", "run_id", "trial_id", "seeds", "opponents", "run"]
