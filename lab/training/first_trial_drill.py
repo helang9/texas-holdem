@@ -53,6 +53,7 @@ trial's mark, the run ids and the uncleared runs are all in the book.
 """
 
 import copy
+import time
 from dataclasses import dataclass, replace
 
 from agents.seat_policy import SeatAgent, Snapshot
@@ -60,7 +61,15 @@ from agents.seat_policy import SeatAgent, Snapshot
 from .candidate_update import Refused, update
 from .evaluation_report import LINEUPS, PURPOSES, opponents, report, source, sources
 from .t0_entry import AT_FIRST_READING, Plan, Record, precheck, run_t0, taken
-from .trial_guard import COMPLETED, STOPPED, Allowance, Budget, Roles, _input_error
+from .trial_guard import (
+    COMPLETED,
+    STOPPED,
+    Allowance,
+    Budget,
+    Roles,
+    _input_error,
+    process_meter,
+)
 
 FIRST_BUDGET = Budget(1800, 1000)  # one core: 1800 processor-seconds or 1000 training hands, whichever comes first
 
@@ -193,6 +202,14 @@ def _played(evaluation):
         return None
 
 
+def _first(read):
+    """What `read` gives, or None when it raises: the entry judges it."""
+    try:
+        return read()
+    except Exception:  # noqa: BLE001 - a reader that fails has read nothing
+        return None
+
+
 def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checked, partitions, manifest, evaluation_plan,
           evaluation_budget, evaluation, training_supervisor=None, evaluation_supervisor=None, training=None,
           evaluating=None, step=empty_training, evaluation_step=empty_training, make_opponents=opponents) -> Drill:
@@ -205,13 +222,22 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
         return Drill(False, "evaluation:bad_plan")  # its cost is cash too, in the same book, and a run of its own
     if (evaluation_plan.task, evaluation_plan.version, evaluation_plan.depends_on) != (plan.task, plan.version, plan.depends_on):
         return Drill(False, "evaluation:another_version")  # one task, one commit, one set of dependencies for both runs
-    # Each run is charged from before its entry looks at the book (review 8139405389): a phase that brings its own
-    # meter brings the outer one of the same source with it. Without it - or told to count from the first reading -
-    # the rehearsal does not begin: it is not measured short.
+    # How each run is measured is settled before anything else (reviews 8139405389, 8139980842): a phase either
+    # leaves meter and outer meter to the entry's own - this process's - or brings both, of one source. A meter
+    # without its outer one, one that is no reader, or the wish to be charged from the first reading under the
+    # lock: the rehearsal does not begin, and the first start is not taken.
+    measures = []
     for phase, given in (("training", training), ("evaluation", evaluating)):
-        if given is not None and (not isinstance(given, dict) or ("meter" in given and (
-                not callable(given.get("outer_meter")) or given.get("outer_meter") is AT_FIRST_READING))):
+        given = {} if given is None else given
+        if not isinstance(given, dict):
+            return Drill(False, f"{phase}:bad_measure")
+        if any(key in given and not callable(given[key]) for key in ("meter", "clock", "cores", "outer_clock")) or "outer_start" in given:
+            return Drill(False, f"{phase}:bad_measure")
+        if ("meter" in given) != ("outer_meter" in given) or (
+                "outer_meter" in given and (not callable(given["outer_meter"]) or given["outer_meter"] is AT_FIRST_READING)):
             return Drill(False, f"{phase}:outer_start_missing")
+        measures.append(dict(given))
+    training, evaluating = measures
     fixed = _fixed(schedule, checked, partitions, manifest, evaluation)
     if fixed is None or type(roles) is not Roles:
         return Drill(False, "freeze:bad_input")
@@ -238,6 +264,11 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     # Both runs are put to the entry's own static checks now - plans, names, the book, the supervisors' labels and
     # the budgets as asked and after the reserve - so that the first start is not taken for a rehearsal whose
     # second half is known not to run.
+    # The training is charged and timed from here: what was given is fixed, and this rehearsal has not yet
+    # looked at the book. The two readings
+    # are this process's own - not the book's ordered meter - and are handed to the entry, which takes none again.
+    training["outer_start"] = (_first(training.get("outer_meter", process_meter)),
+                               _first(training.get("outer_clock", training.get("clock", time.monotonic))))
     budgets = Budget(FIRST_BUDGET.cpu_seconds, wanted), Budget(evaluation_budget.cpu_seconds, played)
     if code := precheck(plan, book, name, budgets[0], training_supervisor):
         return Drill(False, f"training:{code}")
@@ -258,7 +289,7 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     # registers the training: whoever took one of them since the look above is seen there, before anything starts.
     later = ((evaluation_plan.run_id, f"{evaluation_plan.kind}:{name}-evaluation"),)
     trained = run_t0(plan, book, name, budgets[0], roles, step, supervisor=training_supervisor, with_free=later,
-                     **(training or {}))
+                     **training)
     if trained.outcome.code in ("later_run_started_before", "later_trial_exists"):
         return Drill(False, "evaluation:" + trained.outcome.code[len("later_"):])  # nothing was started: no record to keep
     if not _whole(trained):
@@ -285,7 +316,7 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     apart = Roles(roles.eval_seeds, roles.train_seeds, roles.eval_opponents, roles.train_opponents)
     # The budget as given, with its hands drawn in to the evidence's: never more than was given (checked above).
     judged = run_t0(evaluation_plan, book, name + "-evaluation", budgets[1], apart, evaluation_step,
-                    supervisor=evaluation_supervisor, **(evaluating or {}))
+                    supervisor=evaluation_supervisor, **evaluating)
     # Its permits end with the hands the evidence shows, so it may end at that count - and at no other limit: an
     # evaluation stopped by the processor or the clock was cut short.
     if not _whole(judged) or (judged.outcome.status == STOPPED and judged.outcome.code != "hand_limit"):

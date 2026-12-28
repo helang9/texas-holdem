@@ -1294,3 +1294,68 @@ def test_an_evaluation_whose_clock_was_ahead_under_the_lock_and_then_shows_less_
                            evaluating={"meter": judge.meter, "clock": clock, "cores": lambda: 1})
     assert found.valid is valid and (found.report is not None) is valid and len(judge.groups) == (180 if valid else 0)
     book.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("where", ["the rehearsal's first look", "the entry's look under its lock"])
+@pytest.mark.parametrize("gain", ["300 ms of processor and clock", "1800.1 s of clock"])
+def test_the_training_is_charged_and_timed_from_before_the_rehearsal_first_looks_at_the_book(path, fixture, journal, where, gain):
+    """Review 8139980842: the rehearsal asks the book whether its runs can be before the entry does."""
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    seen = {"own": 0.0, "wall": 0.0}
+
+    def traced(sql):
+        if sql.startswith("BEGIN IMMEDIATE"):
+            seen["locked"] = True
+        elif sql.startswith("SELECT * FROM run ORDER BY rowid") and "done" not in seen and (
+                where == "the rehearsal's first look" or seen.get("locked")):
+            seen["done"], seen["unlocked"] = True, "locked" not in seen
+            seen.update({"own": 0.3, "wall": 0.3} if gain.startswith("300") else {"wall": 1800.1})
+
+    def of(sim):
+        return {"meter": lambda: (sim.meter()[0] + seen["own"], sim.meter()[1]), "clock": lambda: sim.clock() + seen["wall"],
+                "cores": lambda: 1}
+
+    book._db.set_trace_callback(traced)
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, training=of(train), evaluating=of(judge))
+    book._db.set_trace_callback(None)
+    assert seen.get("done") and seen["unlocked"] is (where == "the rehearsal's first look")
+    if gain.startswith("300"):
+        assert found.valid and found.training.outcome.cpu_ms == 2300 and found.evaluation.outcome.cpu_ms == 1800
+    else:
+        assert not found.valid and found.reason == "training:wall_overrun" and found.candidate is None and found.report is None
+        assert train.groups == [] and judge.groups == []
+    book.close()
+
+
+BAD_MEASURES = {
+    "outer meter None, no meter": ({"outer_meter": None}, "outer_start_missing"),
+    "from the first reading, no meter": ({"outer_meter": "AT_FIRST"}, "outer_start_missing"),
+    "an outer meter, no meter": ({"outer_meter": lambda: (0.0, 0.0)}, "outer_start_missing"),
+    "meter None with an outer meter": ({"meter": None, "outer_meter": lambda: (0.0, 0.0)}, "bad_measure"),
+    "clock None": ({"clock": None}, "bad_measure"),
+    "cores None": ({"cores": None}, "bad_measure"),
+    "a start handed in": ({"outer_start": ((0.0, 0.0), 0.0)}, "bad_measure"),
+    "not keywords": ([("meter", None)], "bad_measure"),
+}
+
+
+@pytest.mark.parametrize("phase", ["training", "evaluating"])
+@pytest.mark.parametrize("how", list(BAD_MEASURES))
+def test_a_phase_whose_measuring_is_not_valid_is_refused_before_the_first_start_is_taken(path, fixture, phase, how):
+    """Review 8139980842: also where the phase gives no meter of its own. And the same book then takes a valid rehearsal."""
+    from training.t0_entry import AT_FIRST_READING
+
+    given, code = BAD_MEASURES[how]
+    if type(given) is dict:
+        given = Raw({key: AT_FIRST_READING if value == "AT_FIRST" else value for key, value in given.items()})
+    book = TrialBook(path)
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, **{phase: given})
+    assert not found.valid and found.reason == ("training" if phase == "training" else "evaluation") + ":" + code
+    assert found.candidate is None and found.report is None and train.groups == [] and judge.groups == [] and book.started_once() == []
+    again, _, _ = rehearse(path, fixture, book)
+    assert again.valid and again.report is not None and len(book.started_once()) == 1
+    book.close()
