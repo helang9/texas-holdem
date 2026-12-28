@@ -8,12 +8,21 @@ import pytest
 
 from training.cgroup_system import CgroupSystem
 from training.group_supervisor import REQUIRED, GroupSupervisor
-from training.t0_entry import Plan, run_t0
+from training.t0_entry import AT_FIRST_READING, Plan
+from training.t0_entry import run_t0 as entry_t0
 from training.trial_guard import Budget, Outcome, TrialBook
 
 from .test_cgroup_system import ROLES, ROOT, Host, S
 from .test_group_supervisor import Sim, supervisor
 from .test_t0_entry import continued
+
+
+def run_t0(*args, **more):
+    """`run_t0` as these tests ask it: a meter of their own without an outer one is charged from its first reading, by name."""
+    if "meter" in more:
+        more.setdefault("outer_meter", AT_FIRST_READING)
+    return entry_t0(*args, **more)
+
 
 SHA = "d" * 40
 
@@ -897,10 +906,12 @@ def test_a_settling_told_as_a_stop_is_a_stop_in_the_book_too(path, read, monkeyp
     assert again.outcome == Outcome("refused", "halted") and late.started() == []
 
 
-def direct(path, readings, run_id="run-2", name="b", kind="cash", budget=None):
+def direct(path, readings, run_id="run-2", name="b", kind="cash", budget=None, wait=True):
     """B, asked straight with a meter that shows `readings` in turn (the last one from then on): no helper in between."""
     late, shown = Host(ONE, [("return", 0)]), []
     book = TrialBook(path)
+    if not wait:
+        book._db.execute("PRAGMA busy_timeout = 0")
     wanted = Plan(kind, "CASH-02 host", SHA, run_id, path, enabled=True)
     watcher = GroupSupervisor(CgroupSystem(late, root=ROOT, run_id=run_id, enabled=True), wanted.task, SHA, run_id)
 
@@ -1005,7 +1016,7 @@ def test_an_entry_that_cannot_make_the_note_does_not_read_under_the_lock_and_sta
     found = run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=lambda: late.now / S,
                    cores=lambda: 1)
     assert found.outcome == Outcome("refused", "book_unverifiable") and found.halted is True and late.started() == []
-    assert len(shown) == 1 and book._db.in_transaction is False  # the meter was not read again: no step back was seen
+    assert shown == [] and book._db.in_transaction is False  # the claim is not in the book: the meter was not read at all
     book.close()
     assert book_of(path) == ([(1000, 0, 2)], [("ended",)])
 
@@ -1694,7 +1705,8 @@ def test_a_stop_or_a_reading_this_connection_cannot_write_is_in_the_book_all_the
     if "behind" in case:
         assert odd == [("run-2", 2.0, 0.5)] and found.stopped is True and found.halted is True  # said, and so
     else:
-        assert top == [(3.001, 0.5)] and odd == []
+        # the reading is the book's highest and the note is out - or, where that could not be written, the note stands
+        assert (top == [(3.001, 0.5)] and odd == []) or (found.halted is True and [row[0] for row in odd] == ["run-2"])
     c, host, trials = direct(path, [(2.0, 0.5)] * 5 + [(2.0, 1.0)], run_id="run-3", name="c", kind=kind)  # reopened, caught up
     assert c.halted is True and host.started() == [] and host.channels == [] and len(trials) == 2
     assert book_of(path) == ([(1000, 0, 2)], [("ended",)]) and len(the_book(path)[1]) == 1  # A and its mark, as they were
@@ -1729,7 +1741,10 @@ def test_what_the_checks_and_the_claim_cost_is_this_run_s_by_processor_and_by_cl
     run_id = "run-2" if before else "run-1"
     wanted = Plan("mtt" if before == "mtt" else "cash", "CASH-02 host", SHA, run_id, path, enabled=True, first=not before)
     watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id=run_id, enabled=True), wanted.task, SHA, run_id)
-    found = run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: (spent["own"], 0.5 if before else 0.0),
+    def reading():
+        return spent["own"], 0.5 if before else 0.0
+
+    found = run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=reading, outer_meter=reading,
                    clock=lambda: host.now / S + spent["wall"], cores=lambda: 1)
     book._db.set_authorizer(None)
     trials = book.trials()
@@ -1909,3 +1924,170 @@ def test_the_largest_lawful_budget_gives_the_trial_1799_seconds(path):
     host = Host([("ask",), ("spend", 1799 * S), ("return", 1)], [("return", 0)])
     found, trials, _ = entry(path, host, budget=Budget(1800, 3), first=True)
     assert trials[0][3] == 1799 and trials[0][6] == 1_799_000 and found.over is False
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("kind", ["cash", "mtt"])
+@pytest.mark.parametrize("fault", list(LOST_WRITES))
+@pytest.mark.parametrize("first", [(1.999, 0.5), (3.001, 0.5)])
+def test_whoever_comes_while_an_entry_is_still_putting_down_what_it_read_gets_nothing(path, journal, kind, fault, first):
+    """Review 8139405389: A left (2, 0.5). B reads behind - or ahead, and its clock fails - and its connection will
+    not write what follows. At B's very next statement C comes in on a connection of its own: B's claim is in the
+    book since before B read anything, so C reads nothing and starts nothing - then, and after B has returned."""
+    import sqlite3
+
+    spent = {"own": 1.0}
+    settled_run(path, spent, used=0, journal=journal)
+    late, seen, armed = Host(ONE, [("return", 0)]), {}, []
+    book = TrialBook(path)
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-2", path, enabled=True)
+    watcher = GroupSupervisor(CgroupSystem(late, root=ROOT, run_id="run-2", enabled=True), wanted.task, SHA, "run-2")
+
+    def meter():
+        if not armed:
+            armed.append(1)
+            book._db.set_authorizer(LOST_WRITES[fault](sqlite3))
+            book._db.set_trace_callback(between)
+        return first
+
+    def between(sql):
+        if "c" not in seen:
+            seen["c"] = None
+            seen["c"] = direct(path, [(2.0, 0.5)] * 5 + [(2.0, 1.0)], run_id="run-3", name="c", kind=kind, wait=False)
+
+    def clock():
+        if first[0] > 2.0:
+            raise OSError
+        return late.now / S
+
+    found = run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=clock,
+                   outer_clock=lambda: 0.0, cores=lambda: 1)
+    book._db.set_trace_callback(None)
+    book._db.set_authorizer(None)
+    assert book._db.in_transaction is False and late.started() == []
+    book.close()
+    c, host, trials = seen["c"]
+    assert c.outcome.status == "refused" and c.halted is True and host.started() == [] and host.channels == [] and len(trials) == 2
+    assert found.halted is True or the_anomalies(path) == []  # B: stopped - or all of it is in the book and the note out
+    again, host, trials = direct(path, [(2.0, 0.5)] * 5 + [(2.0, 1.0)], run_id="run-4", name="d", kind=kind)
+    assert host.started() == [] and len(trials) == 2 and again.outcome.status == "refused"  # 2.0 is behind 3.001, or the note stands
+    assert book_of(path) == ([(1000, 0, 2)], [("ended",)]) and len(the_book(path)[1]) == 1
+
+
+def the_anomalies(path):
+    import sqlite3
+
+    check = sqlite3.connect(path)
+    try:
+        return check.execute("SELECT run_id FROM anomaly").fetchall()
+    finally:
+        check.close()
+
+
+@pytest.mark.parametrize("when", ["before the claim", "after the claim"])
+def test_a_reader_that_holds_the_book_keeps_the_claim_out_or_leaves_it_standing(path, when):
+    """Review 8139405389, a rollback journal: another connection holds a read transaction, and B does not wait.
+    Held before B's claim, B's claim cannot be committed: B reads nothing and nothing is said to have gone back.
+    Held from B's first reading on, the claim is in the book and stays there: C is stopped when the reader has gone."""
+    import sqlite3
+
+    spent, shown, held = {"own": 1.0}, [], []
+    settled_run(path, spent, used=0, journal="delete")
+
+    def hold():
+        reader = sqlite3.connect(path, isolation_level=None)
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM run").fetchall()
+        held.append(reader)
+
+    late = Host(ONE, [("return", 0)])
+    book = TrialBook(path)
+    book._db.execute("PRAGMA busy_timeout = 0")
+    for table in ("anomaly (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, own REAL NOT NULL, children REAL NOT NULL)",
+                  "highest (one INTEGER PRIMARY KEY CHECK (one = 1), own REAL NOT NULL, children REAL NOT NULL) STRICT"):
+        book._db.execute(f"CREATE TABLE IF NOT EXISTS {table}")
+    if when == "before the claim":
+        hold()
+
+    def meter():
+        shown.append((1.999, 0.5))
+        if when == "after the claim" and not held:
+            hold()
+        return shown[-1]
+
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-2", path, enabled=True)
+    watcher = GroupSupervisor(CgroupSystem(late, root=ROOT, run_id="run-2", enabled=True), wanted.task, SHA, "run-2")
+    found = run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=lambda: late.now / S,
+                   cores=lambda: 1)
+    assert book._db.in_transaction is False and late.started() == [] and found.halted is True
+    book.close()
+    held[0].close()
+    c, host, _ = direct(path, [(2.0, 0.5)] * 5 + [(2.0, 1.0)], run_id="run-3", name="c")
+    if when == "before the claim":
+        assert shown == [] and found.outcome == Outcome("refused", "book_unverifiable") and the_anomalies(path) == []
+        assert c.outcome.hands == 1  # nothing was read, nothing went back: the book is as A left it
+    else:
+        assert shown == [(1.999, 0.5)] and found.outcome == Outcome("refused", "meter_went_back")
+        assert the_anomalies(path) == [("run-2",)] and c.outcome == Outcome("refused", "halted") and host.started() == []
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("at", ["the first reading", "the clock"])
+def test_an_entry_interrupted_after_its_claim_leaves_the_claim_or_what_it_read(path, journal, at):
+    spent = {"own": 1.0}
+    settled_run(path, spent, used=0, journal=journal)
+    late = Host(ONE, [("return", 0)])
+    book = TrialBook(path)
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-2", path, enabled=True)
+    watcher = GroupSupervisor(CgroupSystem(late, root=ROOT, run_id="run-2", enabled=True), wanted.task, SHA, "run-2")
+
+    def meter():
+        if at == "the first reading":
+            raise KeyboardInterrupt
+        return (3.001, 0.5)
+
+    def clock():
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=clock, outer_clock=lambda: 0.0,
+               cores=lambda: 1)
+    assert book._db.in_transaction is False and late.started() == []
+    book.close()
+    c, host, _ = direct(path, [(2.0, 0.5)] * 5 + [(2.0, 1.0)], run_id="run-3", name="c")
+    assert host.started() == [] and c.outcome.status == "refused"
+    if at == "the first reading":
+        assert the_anomalies(path) == [("run-2",)] and c.outcome.code == "halted"  # the claim stands
+    else:
+        assert the_anomalies(path) == [("run-3",)] and c.outcome.code == "meter_went_back"  # 3.001 was kept, and C is behind it
+
+
+CLOCKS = {  # outer start 1000.0; then what the clock shows under the lock, and after
+    "late for good": ([1003.1], 1003.1, False),
+    "late once, then back": ([1003.1], 1000.0, False),
+    "in time, then back": ([1000.5], 1000.2, False),
+    "in time and on": ([1000.5], 1000.5, True),
+}
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("how", list(CLOCKS))
+def test_a_clock_that_was_late_or_goes_back_after_the_lock_starts_no_group(path, journal, how):
+    """Review 8139405389: a run of two seconds. The start of its time and the latest its clock has shown are two things."""
+    script, on_from, runs = CLOCKS[how]
+    spent, ticks = {"own": 1.0}, []
+    settled_run(path, spent, used=0, journal=journal)
+    late = Host(ONE, [("return", 0)])
+    book = TrialBook(path)
+
+    def clock():
+        ticks.append(script[len(ticks)] if len(ticks) < len(script) else on_from + (len(ticks) - len(script)) * 0.001)
+        return ticks[-1]
+
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-2", path, enabled=True)
+    watcher = GroupSupervisor(CgroupSystem(late, root=ROOT, run_id="run-2", enabled=True), wanted.task, SHA, "run-2")
+    found = run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: (2.0, 0.5), clock=clock,
+                   outer_clock=lambda: 1000.0, cores=lambda: 1)
+    book.close()
+    assert (late.started() != []) is runs and found.outcome.hands == 0 and found.halted is ("back" in how)  # gone back: stopped
+    # (the control's group is started; this clock is not the host's, so the hand itself is not finished here)
