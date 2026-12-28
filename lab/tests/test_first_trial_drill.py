@@ -26,6 +26,7 @@ from .test_candidate_update import SEAT, TRIAL
 from .test_evaluation_report import ROOT, H, manifest, runs
 from .test_group_supervisor import Sim, hand, supervisor
 from .test_referee_record import RULES
+from .test_t0_entry import continued
 
 SHA = "c" * 40
 ROLES = Roles((1, 2, 3), (ROOT, 102), ("station-a",), ("station-b",))  # training's, the evaluation's, and never the same
@@ -112,6 +113,9 @@ def rehearse(path, fixture, book, *, train=None, judge=None, name="a", run="run-
              "evaluation_supervisor": supervisor(judge, task=after.task, version=after.version, run_id=after.run_id),
              "training": {"meter": train.meter, "clock": train.clock, "cores": lambda: 1},
              "evaluating": {"meter": judge.meter, "clock": judge.clock, "cores": lambda: 1}, **more}
+    for half in ("training", "evaluating"):  # the two sims are stretches of the one meter the book is measured by
+        if type(given[half]) is dict and "meter" in given[half]:
+            given[half] = {**given[half], "meter": continued(path, given[half]["meter"])}
     return drill(first, book, name, roles, **given), train, judge
 
 
@@ -415,6 +419,59 @@ def test_a_training_that_went_over_its_1800_seconds_after_the_trial_updates_noth
     book.close()
 
 
+def at_the_end(monkeypatch, stage, run_id, then):
+    """Calls `then()` once the given step at the end of the run `run_id` has been committed."""
+    import training.t0_entry as module
+
+    from .test_t0_host import stage_of
+
+    real = module._change
+
+    def change(book, *statements):
+        done = real(book, *statements)
+        if stage_of(statements) == stage and run_id in statements[0][1]:
+            then()
+        return done
+
+    monkeypatch.setattr(module, "_change", change)
+
+
+@pytest.mark.parametrize("wall_s, over", [(1.0, False), (1.001, True)])
+def test_time_that_goes_by_while_the_training_writes_its_measure_is_the_training_s(path, fixture, monkeypatch, wall_s, over):
+    """Review 8135500423: eight hands of 224.875 s are 1799 s; `wall_s` more of the clock, before the last reading."""
+    late = {"s": 0.0}
+    book = TrialBook(path)
+    train = Seen(*[hand(224.875)] * 8)
+    at_the_end(monkeypatch, "hold", "run-1", lambda: late.update(s=wall_s))
+    found, _, judge = rehearse(path, fixture, book, train=train,
+                               training={"meter": train.meter, "clock": lambda: train.clock() + late["s"], "cores": lambda: 1})
+    assert found.training.over is over and len(book.started_once()) == 1 and book.trials()[0][6] == 1_799_000  # mark and cost kept
+    if over:
+        assert (found.valid, found.reason, found.update_text, found.report) == (False, "training:over_limit", None, None)
+        assert judge.groups == [] and len(book.trials()) == 1
+    else:
+        assert found.valid and len(judge.groups) == 180
+    book.close()
+
+
+def test_what_the_training_spent_after_its_last_reading_is_in_the_evaluation_s_measure(path, fixture, monkeypatch):
+    late = {"s": 0.0}
+    book = TrialBook(path)
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    at_the_end(monkeypatch, "settle", "run-1", lambda: late.update(s=0.007))  # marking itself settled cost 7 ms
+
+    def one_meter(sim):
+        return lambda: (sim.meter()[0] + late["s"], sim.meter()[1])
+
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge,
+                           training={"meter": one_meter(train), "clock": train.clock, "cores": lambda: 1},
+                           evaluating={"meter": one_meter(judge), "clock": judge.clock, "cores": lambda: 1})
+    assert found.valid and found.training.outside_ms == 0
+    assert [row[6] for row in book.trials()] == [2000, 1807]  # the 7 ms are the evaluation's, once
+    assert book._db.execute("SELECT run_id, ms, held FROM tail ORDER BY run_id").fetchall() == [("run-1", 0, 0), ("run-1-evaluation", 0, 2)]
+    book.close()
+
+
 def test_an_evaluation_that_went_over_after_its_trial_gives_no_score(path, fixture):
     for tail_ms, over in ((598_200, False), (598_201, True)):  # 600 s in all, of which the 180 hands took 1.8
         book = TrialBook(path + str(tail_ms))
@@ -504,7 +561,7 @@ def an_old_run(path, run_id, name):
     old = Plan("cash", "CASH-02 first small trial", SHA, run_id, path, enabled=True)
     book = TrialBook(path)
     found = run_t0(old, book, name, Budget(3, 1), ROLES, empty_training, supervisor=supervisor(sim, task=old.task, version=SHA, run_id=run_id),
-                   meter=sim.meter, clock=sim.clock, cores=lambda: 1)
+                   meter=continued(path, sim.meter), clock=sim.clock, cores=lambda: 1)
     kept = book.trials()
     book.close()
     assert found.halted is False and len(kept) == 1
@@ -837,7 +894,7 @@ def test_two_runs_at_one_version_are_booked_apart_under_their_two_run_ids(path, 
     found, _, _ = rehearse(path, fixture, book)
     runs_ = book._db.execute("SELECT run_id, version, kind, first, trial_id, state FROM run").fetchall()
     assert found.valid and runs_ == [("run-1", SHA, "cash", 1, "cash:a", "cleared"),
-                                     ("run-1-evaluation", SHA, "cash", 0, "cash:a-evaluation", "cleared")]
+                                     ("run-1-evaluation", SHA, "cash", 0, "cash:a-evaluation", "ended")]  # the last one: settled, held, nobody after it
     assert (found.training.plan.run_id, found.evaluation.plan.run_id) == ("run-1", "run-1-evaluation")
     book.close()
 
