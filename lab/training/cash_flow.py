@@ -49,13 +49,18 @@ error text.
 One writer, virtual cents, the stand-in table. Nothing here starts a process.
 """
 
+import copy
+from types import SimpleNamespace
+
 from agents.seat_policy import SeatAgent, Snapshot
 from agents.seat_table import PolicyReferee
-from database.referee_batch import settle_run
+from database.referee_batch import _chain, settle_run
+from database.referee_batch import _plan_error as _feed_error
 from database.referee_deal import COMPLETE, _one_hand, _plan_error
 from database.referee_rebuy_deal import Rebuy, RebuyDealt, _funding_error
 from database.referee_session import MATCHED, check_session
 
+from .cash_sources import stream_mark
 from .trial_guard import Roles
 
 
@@ -77,7 +82,17 @@ def _fixed(names, kind):
 class FullFlow:
     def __init__(self, table, funding, button, rules, roles, lineup, streams, hero, plan, store, ledger, api, *, run_id, trial_id,
                  live):
+        # Held as given at this moment, to the bottom: what is changed outside afterwards is not what is dealt
+        # or settled (review 8143915667). Rows of the funding given as lists are taken as the tuples they were.
+        if type(funding) in (tuple, list) and all(type(pair) in (tuple, list) for pair in funding):
+            funding = tuple(tuple(pair) for pair in funding)
+        try:
+            held = copy.deepcopy((funding, rules, plan))
+        except Exception:  # noqa: BLE001 - what cannot be copied is left; the checks before the first permit judge it
+            held = (funding, rules, plan)
+        funding, rules, plan = held
         self._run = (table, funding, button, rules)
+        self._entry = None  # (the entry plan, the entry's record) of this flow's own run, once it has run
         known = type(roles) is Roles
         self._roles = roles
         self._seeds = _fixed(roles.train_seeds, int) if known else None  # taken once; None when it is no schedule
@@ -89,7 +104,7 @@ class FullFlow:
         self._books = (plan, store, ledger, api)
         self._run_id, self._trial_id, self._live = run_id, trial_id, live
         self._deal, self._hands, self._at = None, [], None  # the referee, the hands dealt, and where the session stands
-        self._permits = []
+        self._permits, self._talks, self._built = [], [], None
         self.result = None
         self.state = "open"  # then "short", "failed" or "settled": none of them is left again
 
@@ -97,6 +112,47 @@ class FullFlow:
     def permits(self):
         """The number of the hand each permit was used for, in order: a copy - the flow's own record is not reachable."""
         return tuple(self._permits)
+
+    @property
+    def evidence(self):
+        """(the hands dealt and checked so far, the talk of each): copies. `hand_evidence.rebuild_run` plays them again."""
+        return copy.deepcopy((tuple(self._hands), tuple(self._talks)))
+
+    @property
+    def built(self):
+        """What this flow made its table with, noted before its first permit: a copy; None before that."""
+        return copy.deepcopy(self._built)
+
+    def verified_evidence(self, expected):
+        """(every hand rebuilt, the totals) of this flow's run, for whoever fixed `expected` before the run.
+
+        Only when the flow is settled. The record is the one the entry gave this flow's own `run` - none is taken
+        from outside - and the book is the one that run was registered in, read again at its path
+        (`hand_evidence.book_error`): `expected["entry"]`, the caller's entry plan, must be the plan it ran under,
+        and the book must show the run whole, within its budget, with every hand done. Then
+        `hand_evidence.run_evidence`: `expected` - not this flow's word for it - against what the flow noted when
+        it made its table, every hand and its talk, and the batch path's answer. BadEvidence otherwise."""
+        from .hand_evidence import (  # it reads this module's flows; not the other way round
+            BadEvidence,
+            book_error,
+            run_evidence,
+        )
+
+        if self.state != "settled" or self.result is None or self._built is None or self._entry is None:
+            raise BadEvidence("run_not_settled")
+        plan, budget, record = self._entry
+        try:
+            same = expected["entry"] == plan and type(expected["entry"]) is type(plan)
+        except Exception:  # noqa: BLE001
+            same = False
+        if not same:
+            raise BadEvidence("another_run")
+        # One permit a hand, in order, whole numbers - by the flow's own record as it is now (review 8145483454).
+        if [type(n) for n in self._permits] != [int] * len(self._hands) or self._permits != list(range(1, len(self._hands) + 1)):
+            raise BadEvidence("permits_differ")
+        if code := book_error(record, plan, self._trial_id, len(self._seeds), budget):
+            raise BadEvidence(code)
+        return run_evidence(expected, *self.evidence, self.result, self.built)
 
     @property
     def run_id(self):
@@ -137,12 +193,32 @@ class FullFlow:
         buyin = [pair[1] for pair in funding]
         try:
             # The referee is made here, of the snapshots and streams that were checked, and of nothing handed in.
-            deal = PolicyReferee([SeatAgent(frozen, stream) for frozen, stream in zip(self._lineup, self._streams, strict=True)])
+            agents = [SeatAgent(frozen, stream) for frozen, stream in zip(self._lineup, self._streams, strict=True)]
+            # Read from the agents that will sit, before any of them draws: the stream each one is really on, and
+            # the snapshot it really holds - not what this flow was told to give them (review 8143441762).
+            marks = tuple(stream_mark(agent._stream) for agent in agents)
+            seated = tuple(agent.snapshot.id for agent in agents)
+            deal = PolicyReferee(agents)
         except Exception:  # noqa: BLE001 - its text is not passed on
             return "deal_failed"
         if _plan_error(table, buyin, button, rules, self._seeds, deal):
             return "deal_failed"  # a seed, the rules, the button or the table's name: nothing of this run may be dealt
+        # What the settling is known to ask of its plan is asked now, before a permit (review 8144437254): a plan
+        # the batch path will refuse at the end is not dealt on first.
+        plan = self._books[0]
+        try:
+            asked = SimpleNamespace(hands=[{"table": table, "rules": rules}] * len(self._seeds))
+            chain = _chain()
+            bad = getattr(plan, "first_hand_seq", 2) != 2 or (chain is not None and _feed_error(asked, plan, funding, chain) is not None)
+        except Exception:  # noqa: BLE001
+            bad = True
+        if bad:
+            return "bad_plan"
         self._deal = deal
+        self._built = copy.deepcopy({  # what this table and its settling are made with, as they are now (CASH-03A)
+            "run_id": self._run_id, "trial_id": self._trial_id, "table": table,
+            "funding": tuple(tuple(pair) for pair in funding), "button": button, "rules": rules, "seeds": self._seeds,
+            "lineup": seated, "streams": self._streams, "hero": self._hero, "plan": plan, "marks": marks})
         self._at = {"stacks": list(buyin), "bank": [pair[0] - pair[1] for pair in funding], "rake": 0, "rebuys": [],
                     "button": button, "total": sum(pair[0] for pair in funding), "buyin": buyin}
         return None
@@ -168,6 +244,7 @@ class FullFlow:
         if sum(at["bank"]) + sum(at["stacks"]) + at["rake"] != at["total"]:
             return "deal_failed"
         self._hands.append(hand)
+        self._talks.append(tuple(self._deal.talk))  # what each seat was shown and answered in this hand (CASH-03A)
         at["button"] = (at["button"] + 1) % len(at["stacks"])
         return None
 
@@ -182,7 +259,13 @@ class FullFlow:
         if type(plan) is not Plan or plan.run_id != self._run_id or type(name) is not str \
                 or f"{plan.kind}:{name}" != self._trial_id or type(self._roles) is not Roles:
             raise FlowError("run_differs")
-        return run_t0(plan, book, name, budget, self._roles, self._step, **measures)
+        fresh = self.state == "open" and not self._permits
+        if fresh:
+            self._entry = (plan, budget, None)
+        record = run_t0(plan, book, name, budget, self._roles, self._step, **measures)
+        if fresh:  # the record of the run that dealt: an entry asked again later does not put its answer in its place
+            self._entry = (plan, budget, record)
+        return record
 
     def _step(self, request, train_seeds, train_opponents, permit):
         if self.state != "open":
