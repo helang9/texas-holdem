@@ -314,6 +314,24 @@ def _elsewhere(book):
         other.close()
 
 
+def _other(book, *statements):
+    """The statements as one transaction of a connection of its own; whether it was committed."""
+    try:
+        other = sqlite3.connect(book._path, isolation_level=None)
+    except sqlite3.Error:
+        return False
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        for sql, args in statements:
+            other.execute(sql, args)
+        other.execute("COMMIT")
+        return not other.in_transaction
+    except sqlite3.Error:
+        return False
+    finally:
+        other.close()
+
+
 def _write(book, sql, args, wanted, confirm=True, also=None):
     """One change of the run table - and, in the same transaction, `also`. With `confirm`, it is taken as made only when a second connection finds `wanted`
     and finds the trials as this connection has them."""
@@ -521,6 +539,16 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     def refused(code, halted=False, left=None):
         return Record(plan, trial_id, Outcome(REFUSED, code), halted, left)
 
+    # The outer start (ruling 8139008778): before anything else - the checks, the lock, the look at the book -
+    # this process notes where its own processor count and the clock stand, by readings of its own that are not
+    # the book's ordered meter (`outer_meter`, `outer_clock`). They say only from where this run is charged and
+    # timed; they are held against nothing, written nowhere, and dropped when the entry is turned away. Without
+    # an `outer_meter` - a caller that gives a `meter` gives its own, or none - the cost starts at the first
+    # reading under the lock, as before; the clock given is also the outer clock unless another is.
+    outer_meter = more.pop("outer_meter", None if "meter" in more else process_meter)
+    outer_clock = more.pop("outer_clock", more.get("clock", time.monotonic))
+    outer = (None if outer_meter is None else _reading(outer_meter)), _tick(outer_clock)
+
     if code := _plan_error(plan):
         return refused(code)
     # What is to stay free is fixed and judged before the lock is taken (review 8135500423).
@@ -567,14 +595,52 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     # Every reading that is written into a book is so taken under its lock: they are in one order, and each is
     # held against all before it. The run's cost starts at this first reading; the first reading stands as it
     # was - one that failed or said nothing is not made good by asking again (review 8133670177).
-    def keep(pair):
-        """Under the lock: the reading as the book's highest, committed. False when that could not be done."""
+    def free():
         try:
-            db.execute(_RAISE, (float(pair[0]), float(pair[1])))
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        return not db.in_transaction
+
+    def keep(pair):
+        """The reading as the book's highest: committed, and found there afterwards (review 8139008778). If this
+        connection cannot do it, another one is tried; False when the book still does not hold it. The transaction
+        this entry holds is let go either way."""
+        pair = (float(pair[0]), float(pair[1]))
+        try:
+            db.execute(_RAISE, pair)
             db.execute("COMMIT")
         except sqlite3.Error:
-            return False
-        return not db.in_transaction
+            pass
+        freed = free()
+
+        def there():
+            got = _top(db)
+            return got is not None and got[0] >= pair[0] and got[1] >= pair[1]
+
+        return freed and (there() or (_other(book, (_RAISE, pair)) and there()))
+
+    def stop(pair):
+        """A note that the meter went back, with `pair`: committed and found afterwards, by this connection or by
+        another. False when the book does not hold it - then nothing has stopped the book, and that is said."""
+        pair = (float(pair[0]), float(pair[1]))
+        put = ("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)", (plan.run_id, *pair))
+        try:
+            db.execute(*put)
+            db.execute("COMMIT")
+        except sqlite3.Error:
+            pass
+        freed = free()
+
+        def there():
+            try:
+                return db.execute("SELECT count(*) FROM anomaly WHERE run_id = ? AND own = ? AND children = ?",
+                                  (plan.run_id, *pair)).fetchall() != [(0,)]
+            except sqlite3.Error:
+                return False
+
+        return freed and (there() or (_other(book, put) and there()))
 
     try:
         for table in (_RUN, _TAIL, _OVER, _ODD, _TOP):
@@ -596,10 +662,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         if first is None or not _storable(first):
             return back("quota_unknown")  # no group, no permit, no trial opened, and the first start not taken
         if first[0] < top[0] or first[1] < top[1]:
-            db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)",
-                       (plan.run_id, max(float(first[0]), top[0]), max(float(first[1]), top[1])))
-            db.execute("COMMIT")
-            return Record(plan, trial_id, Outcome(REFUSED, "meter_went_back"), True, None, stopped=None if db.in_transaction else True)
+            noted = stop((max(first[0], top[0]), max(first[1], top[1])))
+            return Record(plan, trial_id, Outcome(REFUSED, "meter_went_back"), True, None, stopped=True if noted else None)
         try:
             ticked = _tick(more.get("clock", time.monotonic))
         except BaseException:
@@ -607,7 +671,12 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             raise
         if ticked is None:
             return refused("quota_unknown", not keep(first))
-        started = first, ticked
+        # Where the run is charged and timed from: the outer start, which must lie before the first readings - a
+        # start that cannot be so placed is none, and nothing begins (the reading taken is kept all the same).
+        if outer[1] is None or outer[1] > ticked or (outer_meter is not None and (
+                outer[0] is None or outer[0][0] > first[0] or outer[0][1] > first[1])):
+            return refused("quota_unknown", not keep(first))
+        started = (first if outer_meter is None else outer[0]), outer[1]
         made = db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)",
                           (plan.run_id, float(first[0]), float(first[1])))
         if made.rowcount != 1:
@@ -625,7 +694,7 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         except sqlite3.Error:
             pass
         raise
-    meter = more["meter"] = _Kept(more.get("meter", process_meter), started[0])
+    meter = more["meter"] = _Kept(more.get("meter", process_meter), first)
     clock = more["clock"] = _Kept(more.get("clock", time.monotonic), started[1])
     seen["meter"] = meter
     note["held"] = True
@@ -655,7 +724,7 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         # The meter is read here, under the lock, and must be behind neither this entry's reading at the door nor
         # the reading a settled run left - each of its two numbers for itself. What it shows here is kept: no
         # later reading may be behind it either.
-        door = started[0]
+        door = first
         if db.execute("SELECT seq FROM anomaly").fetchall() != [(note["seq"],)]:
             return back("halted", True)
         note["held"] = False  # from here until the reading has held, the note stands whatever happens
