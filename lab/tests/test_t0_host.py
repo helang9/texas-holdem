@@ -12,6 +12,7 @@ from training.t0_entry import Plan, run_t0
 from training.trial_guard import Budget, Outcome, TrialBook
 
 from .test_cgroup_system import ROLES, ROOT, Host, S
+from .test_group_supervisor import Sim, supervisor
 
 SHA = "d" * 40
 
@@ -27,19 +28,30 @@ def nothing(request, train_seeds, train_opponents, permit):
 SMALL = Budget(10, 3)
 
 
-def entry(path, host, name="a", run_id="run-1", budget=SMALL, own=None, **plan):
+def entry(path, host, name="a", run_id="run-1", budget=SMALL, own=None, clock=None, step=nothing, system=None, settled=None, **plan):
     wanted = Plan(**{"kind": "cash", "task": "CASH-02 host", "version": SHA, "run_id": run_id, "book_path": path, "enabled": True,
                      **plan})
-    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id=run_id, enabled=True), wanted.task, SHA, run_id)
+    system = system or CgroupSystem(host, root=ROOT, run_id=run_id, enabled=True)
+    watcher = GroupSupervisor(system, wanted.task, SHA, run_id)
     book = TrialBook(path)
     own = own or (lambda: 1.0)
+    if settled:
+        real = book.settle
+
+        def settle(*args):
+            done = real(*args)
+            settled()
+            return done
+
+        book.settle = settle
 
     def meter():  # this process's own time, and what groups that are gone have used
         return own(), sum(used for folder, used in host.used.items() if not host.members[folder]) / S
 
     try:
-        return run_t0(wanted, book, name, budget, ROLES, nothing, supervisor=watcher, meter=meter, clock=lambda: host.now / S,
-                      cores=lambda: len(host.cores)), book.trials(), watcher
+        found = run_t0(wanted, book, name, budget, ROLES, step, supervisor=watcher, meter=meter,
+                       clock=clock or (lambda: host.now / S), cores=lambda: len(host.cores))
+        return found, book.trials(), watcher
     finally:
         book.close()
 
@@ -115,10 +127,309 @@ def test_what_this_process_spends_on_the_checks_before_the_trial_is_charged_with
     assert found.outcome == Outcome("completed", "completed", 1, 800) and trials[0][6] == 800  # 300 of its own and 500 of the group
 
 
-def test_a_meter_that_does_not_answer_at_the_door_is_left_to_the_guard_which_starts_nothing(path):
-    def own():
-        raise OSError
+# ------------------------------------------------------------- review 8133670177: the first reading stands
 
-    host = Host([("return", 0)])
-    found, trials, _ = entry(path, host, own=own)
-    assert found.outcome == Outcome("refused", "quota_unknown") and host.started() == [] and trials == []
+
+ONE = [("ask",), ("spend", S // 2), ("return", 1)]
+
+
+def failing_first(then, bad=OSError):
+    """A reader that fails (or says `bad`) the first time it is asked and answers as `then` does after it."""
+    asked = []
+
+    def read():
+        asked.append(1)
+        if len(asked) == 1:
+            if type(bad) is type and issubclass(bad, Exception):
+                raise bad
+            return bad
+        return then(len(asked))
+
+    return read
+
+
+def the_book(path):
+    book = TrialBook(path)
+    try:
+        tables = {name for (name,) in book._db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        runs = book._db.execute("SELECT run_id, state FROM run").fetchall() if "run" in tables else []
+        return book.trials(), book.started_once(), runs
+    finally:
+        book.close()
+
+
+FIRST_READING = {
+    "the meter fails once": {"own": "fail"},
+    "the clock fails once": {"clock": "fail"},
+    "both fail once": {"own": "fail", "clock": "fail"},
+    "the meter says nothing once": {"own": None},
+    "the meter says less than nothing once": {"own": -1.0},
+    "the meter says no number once": {"own": float("nan")},
+    "the clock says no number once": {"clock": float("inf")},
+    "the clock says a word once": {"clock": "now"},
+    "the meter fails for good": {"own": "always"},
+    "the clock fails for good": {"clock": "always"},
+}
+
+
+@pytest.mark.parametrize("how", list(FIRST_READING))
+@pytest.mark.parametrize("first", [False, True])
+@pytest.mark.parametrize("fails_after_permit", [False, True])
+def test_a_first_reading_that_failed_is_not_replaced_by_the_second_and_nothing_starts(path, how, first, fails_after_permit):
+    host = Host([("ask",), ("spend", S // 2), ("done", "raised", None)] if fails_after_permit else ONE, [("return", 0)])
+
+    def reader(what, then):
+        if what == "always":
+            def never():
+                raise OSError
+            return never
+        return failing_first(then) if what == "fail" else failing_first(then, bad=what)
+
+    more = {}
+    if "own" in FIRST_READING[how]:
+        more["own"] = reader(FIRST_READING[how]["own"], lambda n: 1.3)
+    if "clock" in FIRST_READING[how]:
+        more["clock"] = reader(FIRST_READING[how]["clock"], lambda n: 11.0 + host.now / S)  # eleven seconds went by at the door
+    found, trials, _ = entry(path, host, first=first, **more)
+    assert found.outcome == Outcome("refused", "quota_unknown") and found.halted is False and found.outside_ms is None
+    assert host.started() == [] and host.channels == [] and trials == []  # no group, no permit, no trial
+    assert the_book(path) == ([], [], [])  # nothing opened, the first start not taken, no run registered
+    again = Host(ONE, [("return", 0)])  # reopened, with readers that answer: the book goes on, and the first start is still to take
+    found, trials, _ = entry(path, again, run_id="run-2", first=first, own=failing_first(lambda n: 1.3, bad=1.0))
+    assert found.outcome == Outcome("completed", "completed", 1, 800) and len(the_book(path)[1]) == int(first)
+
+
+@pytest.mark.parametrize("script, outcome", [(ONE, ("completed", "completed", 1)),
+                                             ([("ask",), ("spend", S // 2), ("done", "raised", None)], ("failed", "step_failed", 1))])
+def test_the_300_of_the_checks_and_the_500_of_the_group_are_800_also_when_the_step_fails(path, script, outcome):
+    host = Host(script, [("return", 0)])
+    found, trials, _ = entry(path, host, own=failing_first(lambda n: 1.3, bad=1.0))
+    assert (found.outcome.status, found.outcome.code) == outcome[:2] and found.outcome.cpu_ms == 800 == trials[0][6]
+    assert found.outside_ms == 0 and found.kind_left_ms == 43_200_000 - 800
+
+
+def test_a_group_that_is_gone_is_counted_once_though_the_children_s_count_shows_it_too(path):
+    """The made-up meter shows a finished group's use among the children, as the system would once it was waited for."""
+    host = Host(ONE, ONE, [("return", 0)])
+    found, trials, _ = entry(path, host)
+    assert found.outcome.cpu_ms == 1000 == trials[0][6]  # two groups of 500, not 2000
+
+
+# ---------------------------------------------------------- what the run costs after the trial's last reading
+
+
+def test_what_this_process_spends_after_the_trial_is_settled_comes_off_the_share_too(path):
+    spent = {"own": 1.0}
+
+    def own():
+        return spent["own"]
+
+    host = Host(ONE, [("return", 0)])
+    found, trials, _ = entry(path, host, own=failing_first(lambda n: spent["own"], bad=1.0),
+                             settled=lambda: spent.update(own=spent["own"] + 0.2))
+    assert own() == 1.2 and trials[0][6] == 500  # the trial: the group's 500
+    assert found.outside_ms == 200 and found.kind_left_ms == 43_200_000 - 700 and found.halted is False
+    book = TrialBook(path)
+    assert book._db.execute("SELECT * FROM tail").fetchall() == [("run-1", 200)]
+    book.close()
+    # 300 at the door, 500 in the group, 200 after the settling: 1000 of the share
+    spent = {"own": 1.0}
+    readings = []
+
+    def with_checks():
+        readings.append(1)
+        return 1.0 if len(readings) == 1 else 1.3 + (spent["own"] - 1.0)
+
+    host = Host(ONE, [("return", 0)])
+    found, trials, _ = entry(path, host, run_id="run-2", name="b", own=with_checks,
+                             settled=lambda: spent.update(own=spent["own"] + 0.2))
+    assert (trials[1][6], found.outside_ms) == (800, 200) and found.kind_left_ms == 43_200_000 - 700 - 1000
+
+
+def test_the_next_run_is_held_against_a_share_that_the_earlier_runs_cost_outside_their_trials_too(path):
+    book = TrialBook(path)
+    from .test_t0_entry import earlier
+
+    earlier(book, "cash:old", 43_190_000)
+    book._db.execute("UPDATE tail SET ms = 500")  # that run cost half a second outside its trial
+    book.close()
+    host = Host(ONE, [("return", 0)])
+    found, _, _ = entry(path, host, budget=Budget(10, 3))  # ten seconds asked, 9.5 left
+    assert found.outcome == Outcome("refused", "share_exhausted") and found.kind_left_ms == 9500 and host.started() == []
+    found, trials, _ = entry(path, host, budget=Budget(9, 3))
+    assert found.outcome.status == "completed" and len(trials) == 2
+
+
+@pytest.mark.parametrize("bad", [OSError, None, 0.5, float("nan")], ids=["fails", "nothing", "gone back", "no number"])
+def test_a_run_whose_last_reading_is_not_had_is_not_cleared(path, bad):
+    state = {"settled": False}
+
+    def own():
+        if state["settled"]:
+            if type(bad) is type:
+                raise bad
+            return bad
+        return 1.0
+
+    host = Host(ONE, [("return", 0)])
+    found, _, _ = entry(path, host, own=own, settled=lambda: state.update(settled=True))
+    assert found.halted is True and found.kind_left_ms is None and found.outside_ms is None
+    assert the_book(path)[2] == [("run-1", "ended")]
+    late = Host(ONE)
+    again, trials, _ = entry(path, late, name="b", run_id="run-2")
+    assert again.outcome == Outcome("refused", "halted") and late.started() == [] and len(trials) == 1
+
+
+def test_a_run_whose_trial_the_guard_refused_is_charged_all_it_spent_since_the_door(path):
+    host = Host(ONE, cores=(0,))
+    readings = []
+
+    def own():
+        readings.append(1)
+        return 1.0 if len(readings) == 1 else 1.25
+
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True)
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
+    book = TrialBook(path)
+    found = run_t0(wanted, book, "a", SMALL, ROLES, nothing, supervisor=watcher, meter=lambda: (own(), 0.0),
+                   clock=lambda: host.now / S, cores=lambda: 2)
+    assert found.outcome == Outcome("refused", "cores_unbound") and found.halted is False and book.trials() == []
+    assert found.outside_ms == 250 and found.kind_left_ms == 43_200_000 - 250 and host.started() == []
+    book.close()
+
+
+def test_a_tail_of_no_run_or_a_cleared_run_without_one_stops_the_book(path):
+    for change in ("INSERT INTO tail VALUES ('run-7', 5)", "DELETE FROM tail", "UPDATE tail SET ms = -1", "UPDATE tail SET ms = 'x'"):
+        where = path + str(abs(hash(change)))
+        entry(where, Host(ONE, [("return", 0)]))
+        book = TrialBook(where)
+        book._db.execute(change)
+        book.close()
+        late = Host(ONE)
+        found, _, _ = entry(where, late, name="b", run_id="run-2")
+        assert found.outcome.status == "refused" and found.halted is True and late.started() == []
+
+
+# ----------------------------------------------- an adapter in this process that does call the callback
+
+
+class Called:
+    """One call of the step, made in this process (a thread, no process): it asks through the channel as a worker would."""
+
+    def __init__(self, sim, step, args, cost):
+        import queue
+        import threading
+
+        self.sim, self.cost, self.cpu, self.answers, self.kills, self.alive = sim, cost, 0.0, [], 0, True
+        self.out, self.back = queue.Queue(), queue.Queue()
+
+        def permit():
+            self.out.put(("ask",))
+            said = self.back.get(timeout=5)
+            if said is None:
+                raise SystemExit
+            return said
+
+        def work():
+            try:
+                value = step(args[0], args[1], args[2], permit)
+            except BaseException:  # noqa: BLE001 - whatever stops the step is reported as a worker's failure
+                self.out.put(("done", "raised", None))
+            else:
+                self.out.put(("done", "returned", value))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def poll(self, timeout_us):
+        event = self.out.get(timeout=5)
+        if event[0] == "done":
+            self.alive = False
+        return event
+
+    def answer(self, yes):
+        self.answers.append(yes)
+        if yes is True:
+            self.cpu, self.sim.now = self.cpu + self.cost, self.sim.now + self.cost  # a hand it may train costs this much
+        self.back.put(yes)
+
+    def cpu_us(self):
+        return round(self.cpu * S)
+
+    def kill(self):
+        self.kills, self.alive = self.kills + 1, False
+        self.back.put(None)
+
+    def gone(self):
+        return not self.alive
+
+
+class Inside(Sim):
+    def __init__(self, cost=0.25):
+        super().__init__()
+        self.cost = cost
+
+    def spawn(self, step, args):
+        self.groups.append(Called(self, step, args, self.cost))
+        return self.groups[-1]
+
+
+def inside(path, step, budget=SMALL, sim=None):
+    sim = sim or Inside()
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True)
+    book = TrialBook(path)
+    try:
+        found = run_t0(wanted, book, "a", budget, ROLES, step, supervisor=supervisor(sim, task=wanted.task, version=SHA),
+                       meter=sim.meter, clock=sim.clock, cores=lambda: 1)
+        return found, sim, book.trials()
+    finally:
+        book.close()
+
+
+def test_the_empty_callback_is_called_with_the_training_s_seeds_and_opponents_and_returns_the_hands_it_was_permitted(path):
+    calls = []
+
+    def counted(request, train_seeds, train_opponents, permit):
+        calls.append((request, train_seeds, train_opponents))
+        done = nothing(request, train_seeds, train_opponents, permit)
+        calls.append(done)
+        return done
+
+    found, sim, trials = inside(path, counted)
+    assert found.outcome.status in ("completed", "stopped") and found.outcome.hands == 3 == trials[0][5]  # the budget's three
+    assert all(call[1:] == ((1, 2, 3), ("station-a",)) for call in calls[::2]) and len(calls) == 2 * len(sim.groups) > 0
+    assert sum(calls[1::2]) == 3 == sum(answers.count(True) for answers in (g.answers for g in sim.groups))  # returned: permitted
+    assert found.outcome.cpu_ms == 750 and found.halted is False
+
+
+def test_the_empty_callback_stops_at_the_first_permit_that_is_refused():
+    answers, asked = iter([True, True, False, True]), []
+
+    def permit():
+        asked.append(1)
+        return next(answers)
+
+    assert nothing(3, (1,), ("a",), permit) == 2 and len(asked) == 3  # it did not ask again after the refusal
+
+
+def test_a_callback_that_raises_after_a_permit_fails_the_run_which_is_charged_and_booked(path):
+    def breaks(request, train_seeds, train_opponents, permit):
+        permit()
+        raise RuntimeError("no")
+
+    found, sim, trials = inside(path, breaks)
+    assert (found.outcome.status, found.outcome.code) == ("failed", "step_failed") and len(sim.groups) == 1
+    assert trials[0][6] == 250 and trials[0][5] == 1 == found.outcome.hands  # the hand it was permitted is charged and booked
+
+
+def test_a_callback_that_claims_more_hands_than_it_was_permitted_is_not_believed(path):
+    def claims(request, train_seeds, train_opponents, permit):
+        permit()
+        return 2
+
+    found, _, _ = inside(path, claims)
+    assert found.outcome.status == "failed" and found.outcome.hands == 0
+
+
+def test_a_callback_that_never_asks_trains_nothing(path):
+    found, sim, trials = inside(path, lambda request, seeds, opponents, permit: 0)
+    assert found.outcome == Outcome("completed", "completed", 0, 0) and len(sim.groups) == 1 and trials[0][5] == 0
