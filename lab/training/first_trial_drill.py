@@ -149,6 +149,9 @@ def _sources_error(roles, schedule, manifest):
     return None
 
 
+_FIXED = (int, float, str, bytes, bool, tuple, type(None), Snapshot)  # what cannot change, and so may be shared
+
+
 def _opponents_error(manifest, runs, make):
     """Why the opponents made for the evaluation's runs are not new for each, or None. They are made here, not declared."""
     seen, held = set(), []  # held to the end, so that no two runs can be handed the same object again
@@ -160,10 +163,15 @@ def _opponents_error(manifest, runs, make):
             held.append(five)
             for agent, stream in zip(five, run["opponent_streams"], strict=True):
                 new = SeatAgent(agent.snapshot, stream)
-                if id(agent) in seen or agent.memory() != {} or agent.seat is not None \
+                if type(agent) is not SeatAgent or set(vars(agent)) != set(vars(new)):
+                    return "opponents_not_new"
+                # The agent and every part of it that can change - what it remembers, the stream it draws from -
+                # must be its own: two agents that are two objects and share either are one agent to the game.
+                parts = [agent, *(part for part in vars(agent).values() if not isinstance(part, _FIXED))]
+                if any(id(part) in seen for part in parts) or agent.memory() != {} or agent.seat is not None \
                         or agent._stream.getstate() != new._stream.getstate():
                     return "opponents_not_new"
-                seen.add(id(agent))
+                seen.update(id(part) for part in parts)
     except Exception:  # noqa: BLE001 - an allocation that fails gives no opponents
         return "opponents_not_made"
     return None
@@ -195,8 +203,9 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
         return Drill(False, "freeze:bad_input")
     if code := _input_error("cash:x", FIRST_BUDGET, roles, Allowance(0, 0), 1):  # every field of the roles, before any is used
         return Drill(False, f"freeze:{code}")
-    if type(evaluation_budget) is not Budget:
-        return Drill(False, "evaluation:bad_budget")
+    if type(evaluation_budget) is not Budget or evaluation_budget.cores != 1 \
+            or any(type(x) is not int or x < 1 for x in (evaluation_budget.cpu_seconds, evaluation_budget.hands, evaluation_budget.cores)):
+        return Drill(False, "evaluation:bad_budget")  # as it was given: nothing of it is mended here
     schedule, checked, partitions, manifest, evaluation = fixed
     if type(parent) is not Snapshot or type(manifest) is not dict or type(manifest.get("snapshots")) is not dict:
         return Drill(False, "freeze:bad_manifest")
@@ -207,6 +216,11 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     wanted = len(ARMS) * len(schedule)
     if not 0 < wanted <= FIRST_BUDGET.hands:
         return Drill(False, "training:bad_schedule")
+    played = _played(evaluation)
+    if played is None or not 0 < played:
+        return Drill(False, "evaluation:evidence_unreadable")
+    if evaluation_budget.hands < played:  # known before anything is started, and before the first start is taken
+        return Drill(False, "evaluation:budget_short")
     if code := _sources_error(roles, schedule, manifest):
         return Drill(False, f"freeze:{code}")
     # Permits end with the frozen schedule: the guard gives out as many as the schedule has hands and no more.
@@ -214,6 +228,8 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
                      **(training or {}))
     if not _whole(trained):
         return Drill(False, f"training:{trained.outcome.code}", trained)
+    if trained.over is not False:  # charged in full, and nothing is built on it
+        return Drill(False, "training:over_limit", trained)
     if trained.outcome.hands != wanted:  # the hands done, not the hands booked: none, fewer or more is not this schedule
         return Drill(False, "training:hands_short" if trained.outcome.hands < wanted else "training:hands_over", trained)
     if _booked(book, trained) != wanted:  # a permit given beyond the hands that were done: something was begun and not ended
@@ -228,19 +244,19 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     kept = Drill(False, None, trained, made.text(), frozen.id)
     if manifest["snapshots"].get("candidate") != frozen.id or manifest["snapshots"].get("incumbent") != parent.id:
         return replace(kept, reason="freeze:not_the_frozen_snapshot")
-    played = _played(evaluation)
-    if played is None or not 0 < played:
-        return replace(kept, reason="evaluation:evidence_unreadable")
     if code := _opponents_error(manifest, evaluation["runs"], make_opponents):
         return replace(kept, reason=f"evaluation:{code}")
     # The guard hands a step the first seeds and opponents of its roles: for the evaluation those are the evaluation's.
     apart = Roles(roles.eval_seeds, roles.train_seeds, roles.eval_opponents, roles.train_opponents)
+    # The budget as given, with its hands drawn in to the evidence's: never more than was given (checked above).
     judged = run_t0(evaluation_plan, book, name + "-evaluation", Budget(evaluation_budget.cpu_seconds, played), apart, evaluation_step,
                     supervisor=evaluation_supervisor, **(evaluating or {}))
     # Its permits end with the hands the evidence shows, so it may end at that count - and at no other limit: an
     # evaluation stopped by the processor or the clock was cut short.
     if not _whole(judged) or (judged.outcome.status == STOPPED and judged.outcome.code != "hand_limit"):
         return replace(kept, reason=f"evaluation:{judged.outcome.code}", evaluation=judged)
+    if judged.over is not False:
+        return replace(kept, reason="evaluation:over_limit", evaluation=judged)
     if judged.outcome.hands != played:
         return replace(kept, reason="evaluation:hands_short" if judged.outcome.hands < played else "evaluation:hands_over",
                        evaluation=judged)

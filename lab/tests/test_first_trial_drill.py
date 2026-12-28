@@ -367,10 +367,92 @@ def test_a_limit_met_inside_a_scheduled_hand_leaves_a_permit_that_was_not_finish
 
 def test_a_run_that_meets_its_limit_exactly_when_the_schedule_is_done_is_whole(path, fixture):
     book = TrialBook(path)
-    found, train, _ = rehearse(path, fixture, book, train=Seen(*[hand(225.0)] * 8))  # 8 x 225 s: the 1800 seconds to the last
-    assert found.training.outcome.hands == 8 and book.trials()[0][5] == 8 and book.trials()[0][6] == 1_800_000
-    assert found.training.outcome.status in ("completed", "stopped") and found.valid and found.reason is None
+    found, train, _ = rehearse(path, fixture, book, train=Seen(*[hand(224.875)] * 8))  # 8 x 224.875 s: the trial's 1799 to the last
+    assert found.training.outcome.hands == 8 and book.trials()[0][5] == 8 and book.trials()[0][6] == 1_799_000
+    assert found.training.outcome.status in ("completed", "stopped") and found.training.over is False
+    assert found.valid and found.reason is None
     assert all(group.answers == [True] for group in train.groups[:8])
+    book.close()
+
+
+# ------------------------------------------------------------------ review 8134065724: runs that went over
+
+
+def with_tail(book, sim, ms, stage="cash:a"):
+    """The guard's keywords for a run whose process spends `ms` more, and as much of the clock, once `stage` is settled."""
+    late = {"s": 0.0}
+    real = book.settle
+
+    def settle(trial_id, *rest):
+        done = real(trial_id, *rest)
+        if trial_id == stage:
+            late["s"] += ms / 1000
+        return done
+
+    book.settle = settle
+
+    def meter():
+        own, kids = sim.meter()
+        return own + late["s"], kids
+
+    return {"meter": meter, "clock": lambda: sim.clock() + late["s"], "cores": lambda: 1}
+
+
+@pytest.mark.parametrize("each, tail_ms, over", [(224.875, 1000, False), (224.875, 1001, True), (224.875, 1200, True),
+                                                 (224.855, 1161, True), (224.855, 1160, False)])
+def test_a_training_that_went_over_its_1800_seconds_after_the_trial_updates_nothing_and_scores_nothing(path, fixture, each, tail_ms, over):
+    book = TrialBook(path)
+    train = Seen(*[hand(each)] * 8)
+    found, _, judge = rehearse(path, fixture, book, train=train, training=with_tail(book, train, tail_ms))
+    assert found.training.outcome.hands == 8 and found.training.outside_ms == tail_ms and found.training.over is over
+    assert book._db.execute("SELECT ms, over FROM tail WHERE run_id = 'run-1'").fetchall() == [(tail_ms, int(over))]  # in full
+    if over:
+        assert found.valid is False and found.reason == "training:over_limit" and found.update_text is None
+        assert found.report is None and judge.groups == [] and len(book.trials()) == 1 and len(book.started_once()) == 1
+    else:
+        assert found.valid
+    book.close()
+
+
+def test_an_evaluation_that_went_over_after_its_trial_gives_no_score(path, fixture):
+    for tail_ms, over in ((598_200, False), (598_201, True)):  # 600 s in all, of which the 180 hands took 1.8
+        book = TrialBook(path + str(tail_ms))
+        judge = Seen(*[hand(0.01)] * 180)
+        found, _, _ = rehearse(path + str(tail_ms), fixture, book, judge=judge,
+                               evaluating=with_tail(book, judge, tail_ms, "cash:a-evaluation"))
+        assert found.evaluation.over is over and found.valid is (not over) and (found.report is None) is over
+        assert found.reason == ("evaluation:over_limit" if over else None)
+        book.close()
+
+
+BUDGETS = {
+    "one hand short": (Budget(600, 179), "evaluation:budget_short"),
+    "no hands": (Budget(600, 0), "evaluation:bad_budget"),
+    "False for hands": (Budget(600, False), "evaluation:bad_budget"),
+    "two cores": (Budget(600, 180, 2), "evaluation:bad_budget"),
+    "True for cores": (Budget(600, 180, True), "evaluation:bad_budget"),
+    "no seconds": (Budget(0, 180), "evaluation:bad_budget"),
+    "half seconds": (Budget(600.5, 180), "evaluation:bad_budget"),
+    "a float for hands": (Budget(600, 180.0), "evaluation:bad_budget"),
+    "not a budget": ((600, 180), "evaluation:bad_budget"),
+}
+
+
+@pytest.mark.parametrize("how", list(BUDGETS))
+def test_an_evaluation_budget_that_is_wrong_or_too_small_starts_nothing_and_is_not_mended(path, fixture, how):
+    budget, reason = BUDGETS[how]
+    book = TrialBook(path)
+    found, train, judge = rehearse(path, fixture, book, evaluation_budget=budget)
+    assert found == Drill(False, reason) and train.groups == [] and judge.groups == []
+    assert book.trials() == [] and book.started_once() == []  # the first start is not taken
+    book.close()
+
+
+@pytest.mark.parametrize("hands", [180, 500])
+def test_an_evaluation_budget_that_covers_the_evidence_is_drawn_in_to_it_and_never_widened(path, fixture, hands):
+    book = TrialBook(path)
+    found, _, judge = rehearse(path, fixture, book, evaluation_budget=Budget(600, hands))
+    assert found.valid and book.trials()[1][3:6] == (599, 180, 180) and len(judge.groups) == 180
     book.close()
 
 
@@ -404,7 +486,55 @@ def _remembering(*where):
     return five
 
 
+def _shallow():
+    cache = {}
+
+    def make(*where):
+        return [copy.copy(agent) for agent in cache.setdefault(where, opponents(*where))]  # new objects, old insides
+
+    return make
+
+
+def _sharing(part):
+    def factory():
+        first = {}
+
+        def make(*where):
+            five = opponents(*where)
+            for n, agent in enumerate(five):
+                setattr(agent, part, getattr(first.setdefault((where, n), agent), part))  # the arms share this one part
+            return five
+
+        return make
+
+    return factory
+
+
+def test_shallow_copies_are_what_the_review_says_they_are():
+    made = [_shallow_once(arm) for arm in range(3)]
+    agents = [agent for five in made for agent in five]
+    assert len({id(a) for a in agents}) == 15 and len({id(a._stream) for a in agents}) == 5  # three arms, one stream each place
+    from .test_evaluation_report import a_view
+
+    made[0][0].act(a_view(4))
+    assert made[1][0].memory() != {}  # an arm that did nothing remembers what another saw
+    apart = [agent for _ in range(3) for agent in opponents(ROOT, "evaluation", "tight_weak", 0, 2)]
+    assert len({id(a._stream) for a in apart}) == 15 == len({id(a) for a in apart})
+
+
+_ONCE = {}
+
+
+def _shallow_once(arm):
+    kept = _ONCE.setdefault("five", opponents(ROOT, "evaluation", "tight_weak", 0, 2))
+    return [copy.copy(agent) for agent in kept]
+
+
 NOT_NEW = {
+    "shallow copies of one set for the three arms": (_shallow, "evaluation:opponents_not_new"),
+    "the arms share the stream": (_sharing("_stream"), "evaluation:opponents_not_new"),
+    "the arms share the memory": (_sharing("_acts"), "evaluation:opponents_not_new"),
+    "a deep copy that has seen a table": (lambda: lambda *where: copy.deepcopy(_remembering(*where)), "evaluation:opponents_not_new"),
     "kept and handed out again": (_kept, "evaluation:opponents_not_new"),
     "one that has seen a table": (lambda: _remembering, "evaluation:opponents_not_new"),
     "the streams of the training partition": (lambda: lambda root, purpose, *rest: opponents(root, "training", *rest),
@@ -424,6 +554,13 @@ def test_opponents_that_are_not_new_for_each_run_stop_the_rehearsal_before_any_e
     found, _, judge = rehearse(path, fixture, book, make_opponents=make())
     assert found.valid is False and found.reason == reason and found.report is None and judge.groups == []
     assert found.update_text is not None and len(book.trials()) == 1  # the training was whole; only it is in the book
+    book.close()
+
+
+def test_deep_copies_of_new_opponents_are_as_good_as_new(path, fixture):
+    book = TrialBook(path)
+    found, _, _ = rehearse(path, fixture, book, make_opponents=lambda *where: copy.deepcopy(opponents(*where)))
+    assert found.valid  # paired arms start alike; what must differ is whose state it is
     book.close()
 
 
