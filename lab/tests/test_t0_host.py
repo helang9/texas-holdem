@@ -1476,6 +1476,73 @@ def test_a_first_reading_behind_what_a_settled_run_left_is_a_step_back_though_th
     assert after.outcome == Outcome("refused", "halted") and late.started() == []
 
 
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("kind", ["cash", "mtt"])
+@pytest.mark.parametrize("theirs", [(2.001, 0.5), (2.0, 0.501)])
+@pytest.mark.parametrize("at", [1, 2])
+@pytest.mark.parametrize("b_run", ["run-1", "run-9"])
+def test_an_entry_that_comes_while_another_takes_its_first_readings_reads_nothing(path, journal, kind, theirs, at, b_run):
+    """Review 8138646088: A left (2, 0.5) and has settled. B is about to take its first reading (or its second, under
+    the lock) when C - another connection, the same meter, a run id that is taken or one that is free - comes in.
+    B holds the book's lock for each of these readings: C gets no reading at all, and B goes by its own."""
+    spent = {"own": 1.0}
+    settled_run(path, spent, used=0, journal=journal)
+    shown, asked, seen = [], [], {}
+    late = Host(ONE, [("return", 0)])
+    book = TrialBook(path)
+
+    def their_meter():
+        asked.append(1)
+        return theirs
+
+    def meter():
+        shown.append((2.0, 0.5))
+        if len(shown) == at:
+            other, host = TrialBook(path), Host(ONE, [("return", 0)])
+            other._db.execute("PRAGMA busy_timeout = 0")
+            wanted = Plan(kind, "CASH-02 host", SHA, b_run, path, enabled=True)
+            watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id=b_run, enabled=True), wanted.task, SHA, b_run)
+            seen["c"] = run_t0(wanted, other, "c", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=their_meter,
+                               clock=lambda: host.now / S, cores=lambda: 1)
+            seen["started"] = host.started()
+            other.close()
+        return shown[-1]
+
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-2", path, enabled=True)
+    watcher = GroupSupervisor(CgroupSystem(late, root=ROOT, run_id="run-2", enabled=True), wanted.task, SHA, "run-2")
+    found = run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=lambda: late.now / S,
+                   cores=lambda: 1)
+    odd, top = book._db.execute("SELECT count(*) FROM anomaly").fetchall(), book._db.execute("SELECT own, children FROM highest").fetchall()
+    book.close()
+    assert asked == [] and seen["started"] == [] and seen["c"].outcome.status == "refused" and seen["c"].halted is True
+    assert found.halted is False and found.outcome.hands == 1 and late.started() != [] and odd == [(0,)] and top == [(2.0, 0.5)]
+
+
+@pytest.mark.parametrize("fault", [OSError, KeyboardInterrupt])
+@pytest.mark.parametrize("first", [(1.999, 0.5), (2.0, 0.499)])
+def test_a_first_reading_that_is_behind_is_noted_before_the_clock_is_asked_at_all(path, fault, first):
+    """Review 8138646088: A left (2, 0.5); B's first reading is behind, and B's clock would fail."""
+    spent, ticks = {"own": 1.0}, []
+    settled_run(path, spent, used=0)
+    late = Host(ONE, [("return", 0)])
+    book = TrialBook(path)
+
+    def clock():
+        ticks.append(1)
+        raise fault
+
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-2", path, enabled=True)
+    watcher = GroupSupervisor(CgroupSystem(late, root=ROOT, run_id="run-2", enabled=True), wanted.task, SHA, "run-2")
+    found = run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: first, clock=clock,
+                   cores=lambda: 1)
+    odd = book._db.execute("SELECT run_id, own, children FROM anomaly").fetchall()
+    book.close()
+    assert found.outcome == Outcome("refused", "meter_went_back") and found.halted is True and ticks == [] and late.started() == []
+    assert odd == [("run-2", 2.0, 0.5)]
+    after, late, _ = direct(path, [(2.0, 0.5)] * 5 + [(2.0, 1.0)], run_id="run-3", name="c")  # reopened, caught up: stopped
+    assert after.outcome == Outcome("refused", "halted") and late.started() == []
+
+
 COSTS_BEFORE_THE_CLAIM = {  # what the meter's own number and the clock gain while the entry puts its note into the book
     "300 ms of processor": (0.3, 0.0),
     "2.1 s of clock": (0.0, 2.1),
