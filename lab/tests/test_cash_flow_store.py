@@ -92,7 +92,8 @@ def metered(tmp_path, budget, chunk=HANDS, settle=settle_run):
     book, inside = TrialBook(path), Inside("run-1")
     wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
     try:
-        found = run_t0(wanted, book, "a", budget, ROLES, step, supervisor=inside, meter=inside.meter, clock=lambda: inside.own,
+        found = run_t0(wanted, book, "a", budget, ROLES, step, supervisor=inside, meter=inside.meter, outer_meter=lambda: (inside.own, 0.0),
+                       clock=lambda: inside.own,
                        cores=lambda: 1, chunk=chunk)
         return found, step, inside, book.trials(), src, dst
     finally:
@@ -152,7 +153,8 @@ def test_a_flow_cut_short_under_one_run_is_not_carried_on_under_the_next(tmp_pat
     wanted = Plan("cash", later.task, SHA, "run-2", path, enabled=True)
     marks = book.started_once()
     try:
-        again = run_t0(wanted, book, "b", Budget(60, HANDS), ROLES, step, supervisor=later, meter=later.meter, clock=lambda: later.own,
+        again = run_t0(wanted, book, "b", Budget(60, HANDS), ROLES, step, supervisor=later, meter=later.meter, outer_meter=lambda: (later.own, 0.0),
+                       clock=lambda: later.own,
                        cores=lambda: 1)
         after = book.trials()
         assert book.started_once() == marks and after[:len(trials)] == trials
