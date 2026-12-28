@@ -664,7 +664,7 @@ def test_a_meter_that_fails_before_the_release_leaves_the_run_held(path, stage):
 
 def test_a_measure_that_no_writing_ever_catches_up_with_leaves_the_run_held(path):
     found, (tail, state), made = ending(path, costs={"measure": 1})  # every writing of it costs another millisecond
-    assert found.halted is True and "settle" not in made and made.count("measure") == 4
+    assert found.halted is True and "settle" not in made and made[:5] == ["hold"] + ["measure"] * 4  # (and then the stop's own holding)
     assert state == [("ended",)] and tail[0][2] == 1
     again, late = next_run(path)
     assert again.outcome == Outcome("refused", "halted") and late.started() == []
@@ -889,7 +889,7 @@ def test_a_settling_told_as_a_stop_is_a_stop_in_the_book_too(path, read, monkeyp
 
     monkeypatch.setattr(module, "_released", lambda book: (None, None, None))
     found, (tail, state), _ = ending(path, lose="settle")
-    assert found.halted is True and found.stopped is True and tail == [(0, 0, 1)] and state == [("ended",)]  # the mark was taken back
+    assert found.halted is True and found.stopped is True and tail == [(1500, 0, 1)] and state == [("ended",)]  # the mark taken back, the rest held
     again, late = next_run(path)  # reopened
     assert again.outcome == Outcome("refused", "halted") and late.started() == []
 
@@ -940,6 +940,74 @@ def test_a_meter_that_goes_back_behind_anything_it_has_shown_gets_no_permit(path
         assert book_of(path, "run-2")[1] == [("pending",)]
         again, after, _ = direct(path, [(4.0, 0.5)], run_id="run-3", name="c")  # reopened, with a meter that holds
         assert again.outcome == Outcome("refused", "halted") and after.started() == []
+
+
+REOPENED = {"the same run": {}, "another run": {"run_id": "run-3", "name": "c"}, "another kind": {"run_id": "run-3", "name": "c", "kind": "mtt"}}
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("again", list(REOPENED))
+@pytest.mark.parametrize("door, high", [((3.001, 0.5), (3.001, 0.5)), ((2.0, 1.501), (2.0, 1.501))])
+def test_a_meter_that_went_back_at_the_door_is_in_the_book_and_nothing_starts_after_reopening(path, journal, again, door, high):
+    """Review 8136256436: 43196500 used; A takes 500 and 1000 and leaves (2, 0.5) and 2000. B's meter shows 1001 ms
+    more at the door than under the lock. Reopened, a meter that shows the low reading from the start gets nothing."""
+    spent = {"own": 1.0}
+    settled_run(path, spent, journal=journal)
+    found, late, _ = direct(path, [door, (2.0, 0.5)])
+    assert found.outcome == Outcome("refused", "meter_went_back") and found.halted is True and found.stopped is True
+    assert late.started() == []
+    book = TrialBook(path)
+    assert book._db.execute("SELECT run_id, own, children FROM anomaly").fetchall() == [("run-2", *high)]  # what it had shown
+    book.close()
+    after, late, trials = direct(path, [(2.0, 0.5), (2.0, 0.5), (2.0, 0.5), (2.0, 1.0)], **REOPENED[again])
+    assert after.outcome == Outcome("refused", "halted") and after.halted is True and late.started() == [] and late.channels == []
+    assert len(trials) == 2 and book_of(path) == ([(1000, 0, 2)], [("ended",)]) and len(the_book(path)[1]) == 1  # A, and its mark, kept
+
+
+def test_the_same_reading_kept_up_gets_no_permit_either_and_is_booked_in_full(path):
+    spent = {"own": 1.0}
+    settled_run(path, spent)
+    found, late, trials = direct(path, [(3.001, 0.5)])
+    assert late.started() == [] and trials[-1][6] == 1001 and found.kind_left_ms == 999 and found.halted is False
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("steady", [3, 4, 5, 6])  # the reading that goes back comes before the permit, or after it
+@pytest.mark.parametrize("bad, cpu_ms", [((3.501, 0.499), 2001), ((1.999, 2.001), 1501)])
+def test_when_one_number_goes_back_what_the_other_shows_is_still_booked(path, journal, steady, bad, cpu_ms):
+    """From (2, 0.5), two seconds asked, the group takes 500: own 1501 and the group's 500, or the children's 1501
+    (which the group's 500 are part of) - not the second the trial was given."""
+    spent = {"own": 1.0}
+    settled_run(path, spent, used=0, journal=journal)
+    found, late, trials = direct(path, [(2.0, 0.5)] * steady + [bad])
+    assert found.halted is True and found.stopped is True and found.outcome.cpu_ms == cpu_ms and trials[-1][6] == cpu_ms
+    assert late.started() != [] and found.outcome.code == "usage_unknown"
+    book = TrialBook(path)
+    assert book._db.execute("SELECT own, children FROM anomaly").fetchall() == [(max(2.0, bad[0]), max(0.5, bad[1]))]
+    book.close()
+    after, late, _ = direct(path, [(4.0, 3.0)], run_id="run-3", name="c")
+    assert after.outcome == Outcome("refused", "halted") and late.started() == []
+
+
+@pytest.mark.parametrize("bad, held", [((3.501, 0.499), 1501), ((1.999, 2.001), 1500)])
+def test_a_meter_that_goes_back_after_the_trial_was_settled_leaves_what_it_showed_held_against_the_run(path, bad, held):
+    spent = {"own": 1.0}
+    settled_run(path, spent, used=0)
+    found, _, trials = direct(path, [(2.0, 0.5)] * 7 + [bad])
+    assert trials[-1][6] == 500 and found.halted is True and found.kind_left_ms is None
+    assert book_of(path, "run-2") == ([(held, 0, 1)], [("ended",)])  # no less than the rest of its two seconds, nor than was seen
+    after, late, _ = direct(path, [(4.0, 3.0)], run_id="run-3", name="c")
+    assert after.outcome == Outcome("refused", "halted") and late.started() == []
+
+
+def test_a_reading_ahead_under_the_lock_and_back_again_before_anything_is_opened_leaves_the_run_registered_and_the_reading_in_the_book(path):
+    spent = {"own": 1.0}
+    settled_run(path, spent, used=0)
+    found, late, trials = direct(path, [(2.0, 0.5), (3.001, 0.5), (2.0, 0.5)])
+    assert found.outcome == Outcome("refused", "meter_went_back") and late.started() == [] and len(trials) == 2
+    book = TrialBook(path)
+    assert book._db.execute("SELECT run_id, own, children FROM anomaly").fetchall() == [("run-2", 3.001, 0.5)]  # the 1001 ms are known
+    book.close()
 
 
 def test_a_door_that_is_older_than_the_reading_left_is_lawful_when_the_meter_has_caught_up_under_the_lock(path):
