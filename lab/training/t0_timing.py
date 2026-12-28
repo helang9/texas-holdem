@@ -28,11 +28,15 @@ and the entry it then goes through still asks for a plan that is enabled and for
 timing bound to them is refused `balance_unknown` until that is settled.
 """
 
+import dataclasses
+import importlib
 import json
 from dataclasses import dataclass
 from fractions import Fraction
 
 from agents.seat_policy import snapshot
+from database.referee_rebuy_ledger import Settled
+from database.referee_session import MATCHED, check_session
 from engine.game_engine import Rules
 
 from .cash_flow import FlowError
@@ -154,6 +158,56 @@ def _wrote(pair, result):
         return (hands, units) == (CASE.hands, CASE.entries) == (result.stored, result.booked)
     except Exception:  # noqa: BLE001
         return False
+
+
+def _mark(pair):
+    """What moves when anyone else writes to an arm's files at all - read on the arm's own connections; None for books
+    with no files."""
+    try:
+        return tuple(held._db.execute("PRAGMA data_version").fetchone()[0] for held in pair)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _reads_again(pair, flow):
+    """Whether an arm's files, read now, are the arm that was settled (review 8163540338): the cash-game chain's own
+    reading of store and ledger against the plan, its figures the flow's result, and every hand of the flow the
+    hand in the store. For books of the chain; others - a made-up settlement, no files - are not read here."""
+    plan, _, _, api = flow._books
+    if tuple(pair) == (None, None) or type(flow.result) is not Settled or not dataclasses.is_dataclass(plan):
+        return True
+    try:
+        store, ledger = pair
+        reconcile_left = importlib.import_module("database.cash_rebuy_reconcile").reconcile_left
+        read = reconcile_left(store, ledger, plan, flow._run[1], api)
+        return (read.ok is True and tuple(read.scores) == tuple(flow.result.scores) and read.rake_cents == flow.result.rake_cents
+                and check_session(store, plan.session_id, list(flow.evidence[0])).status == MATCHED)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class _Watching:
+    """The supervisor of arm b: the same in everything, but that no hand is given leave for once arm a's files, which
+    were confirmed, have been written to by anyone (review 8163540338). `still` says whether they stand."""
+
+    def __init__(self, inner, still):
+        self._inner, self._still, self.broke = inner, still, False
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def call(self, step, args, cpu_left, wall_left):
+        if type(args) is tuple and len(args) == 4 and callable(args[3]):
+            real = args[3]
+
+            def permit(*said):
+                if self.broke or not self._still():
+                    self.broke = True
+                    return False
+                return real(*said)
+
+            args = (*args[:3], permit)
+        return self._inner.call(step, args, cpu_left, wall_left)
 
 
 def _since(clock, start):
@@ -323,6 +377,7 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
     if code := _apart_and_empty(books):
         return Timing(False, code)
     records, wanted, whole, inside, used = [], [], [], [], None
+    settled, watch = [], None  # (the flow, its files' marks) of each arm once it is confirmed; arm b's supervisor
     roles = Roles(CASE.seeds, CASE.apart, (CALLER.id,), ("t0-timing-apart",))
     for number, arm in enumerate(ARMS):
         plan, given = plans[number], dict(measures[number])
@@ -359,7 +414,15 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
                              feed_plans[number], [books[number]], api, run_id=plan.run_id, trial_id=f"speed:t0-{arm}",
                              live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
             flow = table.flow
-            record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisors[number], history=history, **given)
+            supervisor = supervisors[number]
+            if number:
+                # Arm a, confirmed, is looked after while arm b runs: before arm b is entered, and before every hand
+                # of it is given leave for.
+                still = lambda was=settled[0][1]: was is None or _mark(books[0]) == was
+                if not still():
+                    raise FlowError("arm_a_differs")
+                watch = supervisor = _Watching(supervisor, still)
+            record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given)
         except FlowError as failed:
             if number:
                 counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], order.back)
@@ -376,7 +439,9 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
         try:
             # Whole: ended by itself, or stopped at its limit of hands and at nothing else - the budget is the case's hands.
             ended = outcome.status == "completed" or (outcome.status, outcome.code) == ("stopped", "hand_limit")
-            if not ended or outcome.hands != CASE.hands or flow.state != "settled":
+            if watch is not None and watch.broke:
+                code = "arm_a_differs"
+            elif not ended or outcome.hands != CASE.hands or flow.state != "settled":
                 code = "not_settled" if ended else outcome.code
             elif record.halted or record.over:
                 code = "halted" if record.halted else "over"
@@ -390,6 +455,12 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
                     code = "not_written_whole"
                 else:
                     wanted.append(tuple(totals["net"]))
+                    settled.append((flow, _mark(books[number])))
+            if code is None and number == 1:
+                # Before there is a result: both arms' files once more, whole - untouched since each was confirmed,
+                # and read again as the arm that was settled, hand for hand.
+                other = [n for n, (one, was) in enumerate(settled) if _mark(books[n]) != was or not _reads_again(books[n], one)]
+                code = None if not other else "not_written_whole" if other == [1] else "arm_a_differs"
             if code is None and number == 1:
                 # The last look at the book, which the timing cannot do without, is the last arm's cost like its
                 # evidence: done here, before that arm is closed. It sees everything but what closing it books.
