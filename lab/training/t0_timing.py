@@ -39,6 +39,7 @@ from .cash_scenarios import _file_of
 from .hand_evidence import BadEvidence
 from .ledger_audit import ON_RECORD, audit, names_cross
 from .t0_entry import (
+    _MOST_AFTER,
     Plan,
     _finite,
     _plan_error,
@@ -46,6 +47,7 @@ from .t0_entry import (
     charge_after,
     hold_open,
     note_back,
+    pair_mark,
     run_in_progress,
 )
 from .trial_guard import Budget, Roles, _reading, _tick
@@ -166,8 +168,9 @@ class _OrderedCounts:
     def note(self, book, run_id, trial_id):
         """A count that went back is written into the book, to the run it was seen under: a reading that cannot be
         trusted is not a limit passed with a use that is known. The book is stopped by it, as by the entry's own."""
-        if self.back and not note_back(book, run_id, [0.0 if x is None else x for x in self.high]):
-            hold_open(book, trial_id)  # the note could not be written: the book is stopped by the other mark - once
+        # a note that cannot be written: the book is stopped by the other mark - once
+        if self.back and not note_back(book, run_id, [0.0 if x is None else x for x in self.high]) and book.unconfirmed() == []:
+            hold_open(book, trial_id)
 
     def keep(self, book, run_id, trial_id, meter, over):
         """Book to the settled run `run_id` what the counts are known to have reached since the reading it left -
@@ -208,7 +211,9 @@ class _OrderedCounts:
                 # a count that is no finite number is no count: it is never the highest shown (an infinity kept
                 # here could not be written down afterwards)
                 # afterwards) - nor is one no book could hold; and each is judged for itself (review 8160918635)
-                if not (_finite(now[i]) and _storable((now[i],))) or (self.high[i] is not None and now[i] < self.high[i]):
+                # - nor one that rose by more than a run can be charged with (review 8161661525)
+                if not (_finite(now[i]) and _storable((now[i],))) or (
+                        self.high[i] is not None and not 0 <= now[i] - self.high[i] <= _MOST_AFTER):
                     self.back = True
                 else:
                     self.high[i] = now[i]
@@ -322,7 +327,8 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
         # Between the arms the book is held open (review 8160068315): the mark is written before arm b's first
         # reading is taken, and taken away by arm b's entry as it registers. A reading that is none, or less, or
         # no number, an entry that turns arm b away - the mark stays, and the book stopped.
-        if number and not hold_open(book, "speed:t0-a"):
+        mark = pair_mark(book, plans[0].run_id, "speed:t0-a", plan.run_id, "speed:t0-b") if number else None
+        if number and (mark is None or not hold_open(book, mark)):
             return Timing(False, "a:usage_unknown", tuple(records))
         began = start if number == 0 else (counts.first(given["outer_meter"]), walls[number]())
         if None in began or order.back or counts.back:
@@ -333,7 +339,7 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             # The mark is not taken away here (review 8160918635): arm b's entry does that, in the transaction
             # that takes arm a's run over and registers arm b's. Until that is committed the book is stopped -
             # for another run on another connection, and for whoever opens it after this process was cut off.
-            given["releasing"] = "speed:t0-a"
+            given["releasing"] = mark  # arm a's run, as it was left, to arm b's run and to no other
         given["outer_start"] = began
         if number == 0:
             given["outer_seen"] = (_reading(given["outer_meter"]), walls[0]())

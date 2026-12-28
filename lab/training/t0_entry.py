@@ -327,6 +327,50 @@ def _marked(book, change, trial_id, then):
     return False
 
 
+def pair_mark(book, run_id, trial_id, next_run, next_trial):
+    """The mark by which the settled run `run_id` is handed to one run and no other (review 8161661525): both runs'
+    names and trials, and the reading the settled run has left as it stands now. None when that cannot be read."""
+    try:
+        left = _left(book._db)
+        return None if not left or run_id not in left else json.dumps([trial_id, run_id, next_run, next_trial, *left[run_id][0]])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _paired(mark, plan, trial_id, waiting, left):
+    """Whether `mark` is `pair_mark`'s for exactly this take-over: the run that waits, as it was left, to this run."""
+    try:
+        a_trial, a_run, b_run, b_trial, own, children = json.loads(mark)
+        return (len(waiting) == 1 and (waiting[0][0], waiting[0][7], waiting[0][3]) == (a_run, a_trial, plan.kind)
+                and (b_run, b_trial) == (plan.run_id, trial_id) and left[a_run][0] == (own, children))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_BEGUN = "CREATE TABLE IF NOT EXISTS begun (run_id TEXT PRIMARY KEY, own REAL NOT NULL, children REAL NOT NULL) STRICT"
+
+
+def _begun_unsettled(db, runs, opened):
+    """{kind: milliseconds} known to be used by runs that took a settled run of their kind over, were registered,
+    and have no trial in the book (review 8161661525): from the reading they start at to the highest the book has
+    been shown, each count for itself. Cut off there, that much is known of them and no more. None: not readable."""
+    try:
+        if db.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'begun'").fetchall() == [(0,)]:
+            return {}
+        rows, top = {row[0]: row[1:] for row in db.execute("SELECT run_id, own, children FROM begun").fetchall()}, _top(db)
+    except sqlite3.Error:
+        return None
+    if top is None:
+        return None
+    found = {}
+    for run in runs:
+        if run[8] == _PENDING and run[0] in rows and run[7] not in opened:
+            if _reading(lambda pair=tuple(rows[run[0]]): pair) is None:
+                return None
+            found[run[3]] = found.get(run[3], 0) + sum(_ms(max(high, was), was) for high, was in zip(top, rows[run[0]]))
+    return found
+
+
 def hold_open(book, trial_id):
     """Mark `trial_id`'s closing as not confirmed, before a step whose failing must leave the book stopped (review
     8160068315): a stop that is only written once something has gone wrong is not written when that write is what
@@ -572,7 +616,10 @@ def _used(book, kind):
     runs, tails = _runs(book._db), _tails(book._db)
     if own is None or every is None or runs is None or tails is None:
         return None
-    outside = sum(tails.get(run[0], (0, 0))[0] for run in runs if run[3] == kind)
+    begun = _begun_unsettled(book._db, runs, {row[0] for row in read[0]})
+    if begun is None:
+        return None
+    outside = sum(tails.get(run[0], (0, 0))[0] for run in runs if run[3] == kind) + begun.get(kind, 0)
     return own[0] + outside, every[0] - own[0], every[1], outside
 
 
@@ -612,7 +659,9 @@ class _Kept:
         if self.high is not None and type(got) is tuple and len(got) == 2:
             # Each count for itself (review 8160918635): one that is no number, or one no book could hold, is
             # not the highest shown - and does not take the other's rise with it, nor what was shown before.
-            sound = tuple(_finite(x) and _storable((x,)) for x in got)
+            # Nor is one that rose by more than a run can be charged (review 8161661525): what `charge_after` would
+            # not book must not stand here in place of what it would.
+            sound = tuple(_finite(x) and _storable((x,)) and x - high <= _MOST_AFTER for x, high in zip(got, self.high))
             self.broken = self.broken or any(ok and x < high for x, high, ok in zip(got, self.high, sound))
             self.high = tuple(max(x, high) if ok else high for x, high, ok in zip(got, self.high, sound))
         return got
@@ -965,6 +1014,10 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         # changed - the book is left as it is, for whoever settles it, and takes no run.
         if waiting and waiting[0][0] != runs[-1][0]:
             return back(_contradiction(book, runs, waiting[0][0]) or "halted", True)
+        # The mark is taken away only by the run it names, for the run it names, left as it names it (review
+        # 8161661525): a text that matches is no leave to clear another run's unconfirmed closing.
+        if releasing is not None and not _paired(releasing, plan, trial_id, waiting, left):
+            return back("settle_unconfirmed", True)
         # The meter is read here, under the lock, and must be behind neither this entry's reading at the door nor
         # the reading a settled run left - each of its two numbers for itself. What it shows here is kept: no
         # later reading may be behind it either.
@@ -1013,6 +1066,12 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
                           db.execute("DELETE FROM handover WHERE run_id = ?", (run_id,)).rowcount)
             if taken_over != (1, 1, 1):
                 return back("halted", True)
+            if same:
+                # Where this run starts is written down with its registration: cut off before its trial is in
+                # the book, what the meter was shown to have reached since is known to be its kind's.
+                db.execute(_BEGUN)
+                if db.execute("INSERT INTO begun VALUES (?, ?, ?)", (plan.run_id, float(begin[0]), float(begin[1]))).rowcount != 1:
+                    return back("halted", True)
             if gap:
                 theirs_used = _used(book, run[3])
                 if theirs_used is None:
