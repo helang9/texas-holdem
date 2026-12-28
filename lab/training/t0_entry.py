@@ -298,8 +298,84 @@ def _change(book, *statements):
     return not db.in_transaction
 
 
+def _finite(x):
+    """Whether `x` is a number that is one: an int too large for a float is none (review 8151776750)."""
+    try:
+        return type(x) in (int, float) and math.isfinite(x)
+    except OverflowError:
+        return False
+
+
 def _ms(later, earlier):
     return -(-round((later - earlier) * 1_000_000) // 1000)
+
+
+_MOST_AFTER = 366 * 24 * 3600.0  # seconds: a count that rose by more since a run's last reading is no reading of it
+
+
+def charge_after(book, run_id, meter, over=False, also=0):
+    """Book to a settled run, now, what this process has spent since the reading it left - with no other run
+    starting (review 8145994092): what is done with a run's results after its last reading is the run's cost, and
+    is not left for a next entry that may never come. In one transaction the reading left is moved on to this one,
+    so whoever takes the account over later measures from here: nothing twice, nothing missed. A second call books
+    only what was spent since the first.
+
+    What is booked is this process's own time and its children's since that reading: outside a supervised call no
+    group's reading says whose the children's time was, so none of it is taken to be counted elsewhere (review
+    8147002392). `over` marks the run over whatever the sum - for a limit the meter does not show, the wall clock's.
+    `also` is milliseconds booked to another run that count against this one's limit too: judged with, not added.
+
+    (milliseconds added, whether the run is over its budget with them) - or None when it cannot be told or booked:
+    no settled run waiting under that name, a meter that fails. A meter of which one count shows less than was
+    left is booked by the other, over, with a note that stops the book. The run is then
+    marked over where that can be written: a use that cannot be verified is not within a limit."""
+    db, found = book._db, None
+    try:
+        if db.in_transaction:
+            return None
+        db.execute("BEGIN IMMEDIATE")
+        left, runs = _left(db), _runs(db)
+        row = next((run for run in runs or () if run[0] == run_id and run[8] == _ENDED), None)
+        tail = db.execute("SELECT ms, over FROM tail WHERE run_id = ? AND held = ?", (run_id, _SETTLED)).fetchall()
+        if left and row is not None and run_id in left and len(tail) == 1:
+            since, limit = left[run_id]
+            try:
+                now = meter()
+            except Exception:  # noqa: BLE001
+                now = None
+            if type(now) is tuple and len(now) == 2:
+                # Each count for itself (reviews 8150191362, 8151154716): one that shows less than was left, or is
+                # no number, or one no run could have reached, does not take the other's rise with it. What rose
+                # is booked as the least that was used, the reading left is moved to the highest of each that can
+                # be told, and the count that cannot is noted in the book: over, and no entry until it has been
+                # looked into.
+                sound = tuple(_finite(x) and _storable((x,)) and x >= was
+                              and x - was <= _MOST_AFTER for x, was in zip(now, since))
+                back = not all(sound)
+                high = tuple(float(x) if ok else was for x, was, ok in zip(now, since, sound))
+                gap = _ms(high[0], since[0]) + _ms(high[1], since[1])
+                over = over is True or back or bool(tail[0][1]) or json.loads(row[9])[3] + tail[0][0] + gap + also > limit
+                wrote = (db.execute("UPDATE tail SET ms = ms + ?, over = ? WHERE run_id = ? AND held = ?",
+                                    (gap, int(over), run_id, _SETTLED)).rowcount,
+                         db.execute("UPDATE handover SET own = ?, children = ? WHERE run_id = ?", (*high, run_id)).rowcount,
+                         1 if not back else  # one note a run, with the highest of each count
+                         db.execute("UPDATE anomaly SET own = max(own, ?), children = max(children, ?) WHERE run_id = ?",
+                                    (*high, run_id)).rowcount
+                         or db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)", (run_id, *high)).rowcount)
+                if wrote == (1, 1, 1):
+                    found = (gap, over)
+        if found is None:
+            db.execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,))
+        db.execute("COMMIT")
+    except (sqlite3.Error, ValueError, TypeError, IndexError, OverflowError):
+        found = None
+        try:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            db.execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,))  # not known to be within a limit
+        except sqlite3.Error:
+            pass
+    return found
 
 
 def _elsewhere(book):
@@ -461,12 +537,12 @@ class _Kept:
                 raise OSError("the book is stopped, or cannot say what its meter has shown")
             self.high = (max(kept[0], self.high[0]), max(kept[1], self.high[1]))
         got = self._raw()
-        if self.shown is not None and type(got) in (int, float) and math.isfinite(got):
+        if self.shown is not None and _finite(got):
             if got < self.shown:
                 self.broken = True
                 raise OSError("the clock went back")
             self.shown = got
-        if self.high is not None and type(got) is tuple and len(got) == 2 and all(type(x) in (int, float) and math.isfinite(x) for x in got):
+        if self.high is not None and type(got) is tuple and len(got) == 2 and all(_finite(x) for x in got):
             self.broken = self.broken or got[0] < self.high[0] or got[1] < self.high[1]
             self.high = (max(got[0], self.high[0]), max(got[1], self.high[1]))
         return got
@@ -728,6 +804,9 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             # Nothing is known of the meter by this: the note goes out as it came in, or stays.
             return refused("quota_unknown", not settle(top))  # no group, no permit, no trial opened, the first start not taken
         low = top if floor is None else (max(top[0], float(floor[0][0])), max(top[1], float(floor[0][1])))
+        # And behind this entry's own outer reading of the same meter (review 8149406490): a step back like any
+        # other - the note stands with the highest of each count, and the book takes no entry until it is looked into.
+        low = (max(low[0], float(outer[0][0])), max(low[1], float(outer[0][1])))
         if first[0] < low[0] or first[1] < low[1]:  # behind the book, or behind what the caller saw of this meter
             try:
                 db.execute("UPDATE anomaly SET own = ?, children = ? WHERE seq = ?",
@@ -830,7 +909,7 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             # judged again, with that, against its own budget and its own kind's share.
             same = run[3] == plan.kind
             begin = theirs if same else tuple(max(mine, other) for mine, other in zip(started[0], theirs))
-            gap = _ms(begin[0], theirs[0])
+            gap = _ms(begin[0], theirs[0]) + _ms(begin[1], theirs[1])  # the children's time too (review 8148416051)
             taken_over = (db.execute("UPDATE tail SET ms = ms + ?, held = 0 WHERE run_id = ? AND held = ?", (gap, run_id, _SETTLED)).rowcount,
                           db.execute("UPDATE run SET state = ? WHERE run_id = ? AND state = ?", (_CLEARED, run_id, _ENDED)).rowcount,
                           db.execute("DELETE FROM handover WHERE run_id = ?", (run_id,)).rowcount)
@@ -949,14 +1028,16 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     def stop():
         # Held, or ended and not held: never settled. What is held is no less than what the meter is known to
         # have shown since the trial - also when it then went back, or could not be read again.
-        known = max(limit - outcome.cpu_ms, _ms(meter.high[0], since[0]), 0)
+        known = max(limit - outcome.cpu_ms, _ms(meter.high[0], since[0]) + _ms(max(meter.high[1], since[1]), since[1]), 0)
         if not _change(book, ("INSERT INTO tail VALUES (?, ?, 0, 1)", (plan.run_id, known))):
             _change(book, ("UPDATE tail SET ms = max(ms, ?) WHERE run_id = ? AND held = 1", (known, plan.run_id)))
         return Record(plan, trial_id, outcome, True, None, stopped=True)
     now, wall = _reading(meter._read, since), _tick(clock._read, clock.last)
     if now is None or wall is None:
         return stop()
-    held = max(limit - outcome.cpu_ms, _ms(now[0], since[0]), 0)
+    # Own time and the children's (review 8148416051): no group's reading covers what a child used after the
+    # trial's last reading, so none of it is taken to be counted elsewhere.
+    held = max(limit - outcome.cpu_ms, _ms(now[0], since[0]) + _ms(now[1], since[1]), 0)
     if not _change(book, ("INSERT INTO tail VALUES (?, ?, 0, 1)", (plan.run_id, held))):
         return stop()
 
@@ -969,7 +1050,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         now, wall = _reading(meter._read, now), _tick(clock._read, wall)
         if now is None or wall is None:
             return stop()
-        tail, over = _ms(now[0], since[0]), over_at(_ms(now[0], since[0]), wall)
+        tail = _ms(now[0], since[0]) + _ms(now[1], since[1])
+        over = over_at(tail, wall)
         if (tail, over) == written:
             break  # read after the writing, and nothing has moved: the book holds the last reading
         if not _change(book, ("UPDATE tail SET ms = ?, over = ? WHERE run_id = ? AND held = 1", (tail, int(over), plan.run_id))):

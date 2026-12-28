@@ -501,6 +501,11 @@ class _Watch:
             self._seen = seen if callable(seen) else (lambda: seen)
             self._raise()
         self.group = 0  # what supervisors said their groups used, summed over the calls
+        # The children's count, stretch by stretch (review 8148416051). A group's time may be in the children's
+        # count too - but only in what that count rose by during the group's own call. What it rose by outside
+        # any call is nobody's group: it is charged for itself, and a later group's time is not set against it.
+        self._settled = 0.0  # microseconds charged for the children's count and the groups over the stretches closed
+        self._base = self._kids0 if self.ok else 0.0  # the children's count where the open stretch began
         self.cpu = self.wall = 0  # microseconds since the start, as last read
         self.worst_cpu = self.worst_wall = 0  # the most one stretch between two readings has cost
 
@@ -509,8 +514,17 @@ class _Watch:
         if known is not None:
             self._pair = (max(self._pair[0], known[0]), max(self._pair[1], known[1]))
 
-    def read(self, group=0):
+    def enter(self):
+        """A supervised call begins: the stretch before it is closed, its rise of the children's count charged whole."""
+        if self.started:
+            self._settled += max(self._pair[1] - self._base, 0.0) * 1_000_000
+            self._base = max(self._pair[1], self._base)
+
+    def read(self, group=0, ended=False):
         """Read both again and keep whichever answered. False when either did not - now or at any earlier reading.
+
+        `ended`: this is the reading after a supervised call. The call's stretch is closed with it: of what the
+        children's count rose by during the call and what the supervisor says its group used, the larger.
 
         A reading that failed is not forgotten, and it does not stop the other from being read: on
         the way out the trial is charged what the meter shows then, not what it showed before. The
@@ -546,7 +560,12 @@ class _Watch:
         # others with it (reviews 8130576141, 8130765399).
         own, kids = (self._pair[0] - self._own0) * 1_000_000, (self._pair[1] - self._kids0) * 1_000_000
         sound = [part for part in (kids, self.group) if part <= _MOST]
-        least = (own if own <= _MOST else 0) + max(sound, default=0)
+        rise = max(self._pair[1] - self._base, 0.0) * 1_000_000  # of the children's count, in the open stretch
+        if ended:
+            self._settled += max(rise, group if group <= _MOST else 0)
+            self._base, rise = max(self._pair[1], self._base), 0.0
+        charged = self._settled + rise
+        least = (own if own <= _MOST else 0) + (charged if len(sound) == 2 else max(sound, default=0))
         if own > _MOST or len(sound) < 2 or least > _MOST:
             self.known = False
             least = min(least, _MOST)
@@ -673,6 +692,7 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
         call.update(granted=0, left=request)
         args = (request, roles.train_seeds, roles.train_opponents, issue())
         try:  # the hard limits are the supervisor's: what is left of each, in microseconds
+            watch.enter()
             said = supervisor.call(step, args, cpu_limit - watch.cpu, cpu_limit - watch.wall)
             told = (type(said) is Supervised and said.ended in ("returned", "raised", "stopped")
                     and type(said.group_gone) is bool and _whole(said.cpu_us))
@@ -681,7 +701,7 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
             told, least = False, getattr(failed, "least_cpu_us", 0)  # what its group is known to have used, at least
             least = least if _whole(least) else 0
         call.update(left=0, live=None)  # no permit of this call is good any longer
-        measured = watch.read(least)
+        measured = watch.read(least, True)
         if not told:  # whether the step ran, runs still or was stopped is not known
             return closed(FAILED, "supervisor_failed", whole=True)
         if not said.group_gone:  # something it started may still be using the processor

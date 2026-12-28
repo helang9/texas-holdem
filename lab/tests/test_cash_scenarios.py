@@ -17,7 +17,7 @@ import pytest
 from agents.seat_policy import PRESSURE, STATION
 from training import cash_flow, cash_sources
 from training.cash_flow import FlowError
-from training.cash_scenarios import Scenario, ScenarioRun, scenario_sources
+from training.cash_scenarios import Receipt, Scenario, ScenarioRun, scenario_sources
 from training.cash_sources import derive
 from training.evaluation_report import LINEUPS
 from training.hand_evidence import BadEvidence
@@ -86,7 +86,7 @@ class Inside:
             self.calls.append(getattr(failed, "code", "raised"))
             return Supervised("raised", None, True, 0)
         self.own += self.cost
-        self.calls.append(value)
+        self.calls.append(len(value.permits) if type(value) is Receipt else value)  # what the entry is told
         return Supervised("returned", value, True, 0)
 
     def meter(self):

@@ -1,0 +1,572 @@
+"""CASH-03D: the one entry of the first small trial - played, updated, frozen, evaluated and reported in one book.
+
+Issue #1, plan 8142605557. NOT RELEASED: this module is exercised with a
+made-up clock, a stand-in supervisor and temporary books only. No process is
+started by it, nothing is timed, and no training or match has been run.
+
+`first_trial_drill.drill` rehearsed the order of the stages on records it was
+handed, with a step that deals nothing. Here the same order is kept and the
+records are the runs' own:
+
+  0 before     every static question, of both halves, before the first start
+               is taken: the plans (a first cash run, and a second cash run
+               of the same task, version and dependencies in the same book),
+               the two runs unopened and of those plans, the measures, the
+               budgets (1800 processor-seconds or 1000 training hands - one
+               permit a hand - whichever comes first), the manifest and its
+               tables, the snapshots of both evaluations (the incumbent is
+               the parent; the candidate the parent with the one value
+               changed, or the parent itself), and the two
+               partitions held apart both ways: each run's roles name the
+               other's seeds and the opponents that really sit at the
+               other's tables, and the training derives its own picture of
+               the other partitions from the very root, groups and hands the
+               manifest has. Neither run id nor trial name may be taken.
+  1 training   `ScenarioRun.run`: all its scenarios under ONE registration,
+               the first start. The evaluation's run id and trial name are
+               looked at again in the transaction that registers it.
+  2 snapshot   `paired_update` on the run's own verified evidence.
+  3 freeze     the update is read back from its own canonical text
+               (`load_update`) and the snapshot it leaves is loaded from
+               that: the trial version when it was strictly better, the
+               parent on a tie or a loss (review 8145483454). Two
+               evaluations were locked beforehand, one for each outcome -
+               the same design, the candidate the trial version in one and
+               the parent in the other; the one whose candidate is the
+               snapshot loaded is run, the other is never opened.
+  4 evaluation `EvaluationRun.run`: a second run in the same book, cash too,
+               booked apart.
+  5 report     `evaluated` on the run's own verified records - and the
+               training's evidence asked for once more, now that the
+               evaluation has taken its account over: a training whose
+               account does not stand after the hand-over gives no report.
+
+Neither run's step is taken out of it: each goes through its own `run`, and
+that through `t0_entry.run_t0`. Nothing is opened a second time for a
+scenario.
+
+What is metered. The entry's own first readings of this process are taken
+before anything handed in is touched and given to the first run as its outer
+start, as in the rehearsal: the questions of stage 0 are the training's
+cost. A run's account in the book ends with the reading it left there; what
+is spent after it is charged, in the book, to whoever takes the account
+over. This entry does not wait for that to judge (review 8145994092):
+
+  - before the evaluation is started, what the update and the freeze cost
+    - this process's own time and its children's - is booked to the
+    training's run (`t0_entry.charge_after`) and the reading it left is
+    moved on. With the training's own use it must be within the first
+    trial's limit, by the meter and by the wall clock from this entry's
+    first reading - else `freeze:over_limit`, the run marked over, and no
+    evaluation; a meter or a clock that cannot be read or shows less than
+    it showed, `freeze:usage_unknown`. The evaluation starts at the
+    reading moved on: a child's time spent on the update is not taken for
+    the time of a group its supervisor reports later. The same time counts
+    against the evaluation's budget at the end: booked once, limited twice;
+  - after the evaluation's records, the report and the training's evidence
+    are taken - the last things done here - that time is booked to the
+    evaluation's run in the book (`t0_entry.charge_after`): added to what
+    it spent outside its trial, the reading it left moved on, in one
+    transaction. With it the run must be within the evaluation's budget -
+    else the run is marked over in the book and `report:over_limit`; a
+    meter that cannot be read or shows less, or a book that cannot be
+    written, `report:usage_unknown`, the run marked over where that can be
+    written. Either way there is no report and the trial is not valid.
+
+`Trial.pending_ms` is that last stretch, as booked. What is not in it: the
+return of this function and whatever its caller does with the result. A
+next entry on the book measures from the reading moved on, so that is
+charged once, to the run that takes the account over.
+
+A stage that is refused, fails, is cut short, goes over or lacks its record
+stops the trial there: `valid` is False, `reason` is "<stage>:<code>", what
+was gathered up to then is kept - the permits used stay used in the book -
+and there is no report. Starting again is the book's to refuse: the first
+trial's mark, the run ids and whatever is left unsettled are all in it.
+"""
+
+import contextlib
+import copy
+import math
+from dataclasses import dataclass, replace
+
+from agents.seat_policy import Snapshot
+
+from .candidate_update import Refused, load_update
+from .cash_flow import FlowError
+from .cash_scenarios import ScenarioRun, _file_of
+from .cash_sources import BadSource
+from .evaluation_run import EvaluationRun, evaluated, tables
+from .first_trial_drill import (
+    _MEASURES,
+    FIRST_BUDGET,
+    _booked,
+    _first,
+    _whole,
+    wall_clock,
+)
+from .hand_evidence import BadEvidence
+from .paired_update import paired_update
+from .t0_entry import Plan, Record, _finite, _left, charge_after, precheck, taken
+from .trial_guard import (
+    STOPPED,
+    Allowance,
+    Budget,
+    Roles,
+    _input_error,
+    process_meter,
+)
+
+
+@dataclass(frozen=True)
+class Trial:
+    valid: bool
+    reason: str | None  # "<stage>:<code>" of the stage that stopped it
+    training: Record | None = None
+    update_text: str | None = None
+    candidate: str | None = None  # the id of the frozen snapshot that was evaluated
+    kept: bool | None = None  # whether that is the trial version (strictly better) or the parent (a tie or a loss)
+    evaluation: Record | None = None
+    report: dict | None = None
+    pending_ms: int | None = None  # spent after the evaluation's last reading, as booked to its run before this is given out
+
+
+def _measures(given, phase):
+    given = {} if given is None else given
+    if not isinstance(given, dict) or any(type(key) is not str or key not in _MEASURES for key in given):
+        return None, f"{phase}:bad_measure"
+    if any(key in given and not callable(given[key]) for key in ("meter", "clock", "cores", "outer_clock")):
+        return None, f"{phase}:bad_measure"
+    if "chunk" in given and (type(given["chunk"]) is not int or given["chunk"] < 1):
+        return None, f"{phase}:bad_chunk"
+    if ("meter" in given) != ("outer_meter" in given) or ("outer_meter" in given and not callable(given["outer_meter"])):
+        return None, f"{phase}:outer_start_missing"
+    return dict(given), None
+
+
+def _unopened(run, kind, plan, name):
+    return type(run) is kind and run.state == "open" and run.permits == () and run._entry is None \
+        and (run._run_id, run._trial_id) == (plan.run_id, f"{plan.kind}:{name}")
+
+
+ENDS = ("trial", "parent")  # what an update may leave: the trial version, or the parent
+
+
+class _Seen:
+    """The meters and wall clocks of a trial, each with what it has shown - to this entry or to the guard of
+    either run (reviews 8147712514, 8148416051, 8149406490). The readers handed on are these, the default ones
+    too. A clock that shows less than it showed has measured nothing from then on. A meter's two counts are kept
+    apart: one that shows less than it showed stays at the least it then showed, though the real one comes back
+    up, and the other is passed on as it is read - so that whoever reads next sees the step back, keeps what the
+    other count shows, and writes it down. `back` says that any did, for good."""
+
+    def __init__(self):
+        self._cells, self._made, self.back = {}, {}, False
+
+    def _cell(self, readers, new):
+        """One history for the readers of one phase that tell one thing - the clock and the outer clock, the meter
+        and the outer meter (review 8152607273): what one showed, the other may not show less than, in the order
+        they are really read. A reader that is in two phases brings them together."""
+        cell = next((self._cells[read] for read in readers if read in self._cells), None) or new
+        for read in readers:
+            self._cells.setdefault(read, cell)
+        return cell
+
+    def clocks(self, readers):
+        cell = self._cell(readers, {"last": None, "gone": False})
+
+        def make(read):
+            def reader():
+                now = _first(read)
+                if cell["gone"] or not _finite(now) or (cell["last"] is not None and now < cell["last"]):
+                    cell["gone"] = self.back = True
+                    return None
+                cell["last"] = now
+                return now
+            return reader
+        return [self._made.setdefault((read, id(cell)), make(read)) for read in readers]
+
+    def meters(self, readers):
+        cell = self._cell(readers, {"high": [None, None], "low": [None, None]})
+        high, low = cell["high"], cell["low"]
+
+        def make(read):
+            def reader():
+                now = read()  # one that raises, raises to whoever asked
+                if type(now) is not tuple or len(now) != 2:
+                    self.back = True  # no reading: what was used is not known by this meter
+                    return now
+                out = list(now)
+                for i in (0, 1):
+                    if not _finite(now[i]):
+                        # A count that is no number - an int no float can hold among them (review 8151776750) -
+                        # is passed on as no number, and the other as it is read.
+                        out[i], self.back = math.nan, True
+                    elif low[i] is not None:
+                        out[i] = low[i] = min(low[i], now[i])
+                    elif high[i] is not None and now[i] < high[i]:
+                        low[i], self.back = now[i], True
+                    else:
+                        high[i] = now[i]
+                return tuple(out)
+            return reader
+        return [self._made.setdefault((read, id(cell)), make(read)) for read in readers]
+
+
+def _default_meter():
+    return process_meter()  # this module's, as it is when asked
+
+
+def _default_clock():
+    return wall_clock()
+
+
+def _since(clock, start):
+    now = clock()
+    return None if now is None or start is None or now < start else now - start
+
+
+def first_trial(plan, book, name, *, training, expected, parent, parameter, value, evaluation_plan, evaluation,
+                evaluation_expected, evaluation_budget, training_supervisor=None, evaluation_supervisor=None,
+                measures=None, evaluating=None) -> Trial:
+    """The first small trial, whole. `expected` is the training's plan as its caller fixed it - {"root", "groups",
+    "scenarios"} and "evaluation_hands". `evaluation` is {"trial": an EvaluationRun, "parent": another} and
+    `evaluation_expected` {"trial": ..., "parent": ...}, each the plan of its run - {"manifest", "snapshots",
+    "rules", "plans"}: one design, locked twice, for the two snapshots the update may leave. The entry plans, run
+    ids and trial names are put to them here."""
+    waiting = {}  # once a run is registered: the runs whose account may be waiting, with the meter each is read by
+    try:
+        found = _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
+                       evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
+                       waiting)
+    except BaseException:
+        _close(book, waiting, None)
+        raise
+    return found if found.valid else _close(book, waiting, found)
+
+
+def _close(book, waiting, found):
+    """On every way out that is not the report's (review 8147002392): what was spent since the last reading a run
+    of this trial left is booked to that run now - the update that took too long, the evidence that did not hold -
+    and the run marked over when the stop was a limit's or the use cannot be told. The record given back says what
+    the book says."""
+    for field in ("evaluation", "training"):
+        if field not in waiting:
+            continue
+        run_id, meter, run = waiting[field]
+        try:
+            left = _left(book._db)
+        except Exception:  # noqa: BLE001
+            left = None
+        if not left or run_id not in left:
+            continue  # closed by the guard in its own way, or taken over already
+        # The same limit on a way out that failed: the evaluation's, less what the update and the freeze took of it.
+        # And the same clock (review 8149406490): the stage's, from where the stage began - a way out that failed
+        # after the wall clock ran out, or went back, is over like one that did not fail.
+        over = waiting.get("over") is True or waiting["seen"].back
+        if field in waiting.get("walls", {}):
+            clock, start, limit = waiting["walls"][field]
+            lasted = _since(clock, start)
+            over = over or lasted is None or lasted > limit
+        booked = charge_after(book, run_id, meter, over=over,
+                              also=waiting.get("also", 0) if field == "evaluation" else 0)
+        if booked is not None and found is not None:
+            with contextlib.suppress(Exception):  # a run with no record of its own: the book has it
+                found = replace(found, **{field: run.charged_after(*booked)})
+        break
+    return found
+
+
+def _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
+           evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating, waiting) -> Trial:
+    measures, code = _measures(measures, "training")
+    if code:
+        return Trial(False, code)
+    evaluating, code = _measures(evaluating, "evaluation")
+    if code:
+        return Trial(False, code)
+    seen = waiting["seen"] = _Seen()
+    for given in (measures, evaluating):  # the same reader under either name, in either run, is one reader
+        # The default readers too (review 8149406490): the entries below are given them, not left to take their own.
+        if "meter" not in given:
+            given["meter"] = given["outer_meter"] = _default_meter
+        given.setdefault("clock", _default_clock)
+        given["meter"], given["outer_meter"] = seen.meters([given["meter"], given["outer_meter"]])
+        keys = [key for key in ("clock", "outer_clock") if key in given]
+        for key, reader in zip(keys, seen.clocks([given[key] for key in keys]), strict=True):
+            given[key] = reader
+    wall, wall_later = measures["clock"], evaluating["clock"]
+    meter, meter_later = measures["meter"], evaluating["meter"]
+    # The training's start: its own meter and clock as they read now, before anything else is done - read by the
+    # readers that are read ever after, not reckoned back from other readings later (review 8150191362).
+    outer_wall = measures.get("outer_clock", wall)
+    start = _first(measures["outer_meter"]), _first(outer_wall)
+    # The wall clock of the whole first trial - training, update, freeze - from the one start the training's own
+    # entry times it from (review 8151154716): not from a reading after it.
+    # Two readers given for it are taken to tell one time, as that entry takes them (review 8151776750): the
+    # start is the outer one's, and what the other shows next may not lie before it - else nothing is registered.
+    began = start[1]
+    if outer_wall is not wall:
+        beside = wall()
+        if began is None or beside is None or beside < began:
+            return Trial(False, "training:clocks_differ")
+    if type(plan) is not Plan or plan.first is not True or plan.kind != "cash":
+        return Trial(False, "training:not_first_cash")
+    if type(evaluation_plan) is not Plan or evaluation_plan.first is not False or evaluation_plan.kind != "cash" \
+            or evaluation_plan.run_id == plan.run_id or evaluation_plan.book_path != plan.book_path:
+        return Trial(False, "evaluation:bad_plan")
+    if (evaluation_plan.task, evaluation_plan.version, evaluation_plan.depends_on) != (plan.task, plan.version, plan.depends_on):
+        return Trial(False, "evaluation:another_version")
+    if type(name) is not str:
+        return Trial(False, "training:bad_name")
+    later = name + "-evaluation"
+    if not _unopened(training, ScenarioRun, plan, name):
+        return Trial(False, "training:not_this_run")
+    if type(evaluation) is not dict or tuple(evaluation) != ENDS or evaluation["trial"] is evaluation["parent"] \
+            or not all(_unopened(evaluation[end], EvaluationRun, evaluation_plan, later) for end in ENDS):
+        return Trial(False, "evaluation:not_this_run")
+    evaluation = {end: evaluation[end] for end in ENDS}  # these two runs, whatever the caller's mapping is made to hold later
+    try:
+        # Fixed here, as copies of this entry's own (review 8147002392): what the caller's objects are made to say
+        # afterwards - while a run is on, before the report - changes nothing of what the runs are held to.
+        expected, evaluation_expected, parent = copy.deepcopy((expected, evaluation_expected, parent))
+        scenarios = list(expected["scenarios"])
+        ours = {**{key: expected[key] for key in ("root", "groups", "scenarios")}, "evaluation_hands": expected["evaluation_hands"],
+                "entry": plan, "run_id": plan.run_id, "trial_id": f"cash:{name}"}
+        if type(evaluation_expected) is not dict or tuple(evaluation_expected) != ENDS:
+            raise TypeError("evaluation_expected")
+        both = {end: {**{key: evaluation_expected[end][key] for key in ("manifest", "snapshots", "rules", "plans")},
+                      "entry": evaluation_plan, "run_id": evaluation_plan.run_id, "trial_id": f"cash:{later}"} for end in ENDS}
+        lays = {end: tables(both[end]["manifest"], both[end]["snapshots"], both[end]["rules"], both[end]["plans"]) for end in ENDS}
+        manifest, laid = both["trial"]["manifest"], lays["trial"]
+        played = sum(len(one["seeds"]) for one in laid)
+        deals = tuple(dict.fromkeys(seed for one in laid for seed in one["seeds"]))
+        if type(parent) is not Snapshot:
+            raise TypeError("parent")
+        tried = parent.changed(parameter, value)
+        leaves = {"trial": tried, "parent": parent}
+        seated = {seat.id for one in laid for number, seat in enumerate(one["lineup"]) if number != one["hero"]}
+        beside = {seat.id for one in scenarios for number, seat in enumerate(one.lineup) if number != one.hero}
+        # One design, locked twice: the two plans differ in the candidate and in nothing else.
+        one_design = all({**both["parent"]["manifest"], "snapshots": None} == {**manifest, "snapshots": None}
+                         and both[end]["rules"] == both["trial"]["rules"] and list(both[end]["plans"]) == list(both["trial"]["plans"])
+                         and evaluation[end]._roles == evaluation["trial"]._roles and type(evaluation[end]._roles) is Roles
+                         for end in ENDS)
+        frozen_before = all(both[end]["snapshots"]["incumbent"] == parent and both[end]["snapshots"]["candidate"] == leaves[end]
+                            and both[end]["snapshots"]["initial"] == both["trial"]["snapshots"]["initial"] for end in ENDS)
+    except Exception:  # noqa: BLE001 - whatever is wrong with what was handed in, nothing is begun on it
+        return Trial(False, "freeze:bad_input")
+    wanted = len(scenarios)
+    if not 0 < wanted <= FIRST_BUDGET.hands:
+        return Trial(False, "training:bad_schedule")
+    if not frozen_before or tried == parent:
+        return Trial(False, "freeze:not_the_frozen_snapshot")  # known beforehand: what would be evaluated is not this trial's
+    if not one_design:
+        return Trial(False, "freeze:another_design")
+    mine, other = training._roles, evaluation["trial"]._roles
+    for roles in (mine, other):  # every field of the roles, by the guard's own rules, before any is used (review 8145994092)
+        if type(roles) is not Roles:
+            return Trial(False, "freeze:bad_input")
+        if code := _input_error("cash:x", FIRST_BUDGET, roles, Allowance(0, 0), 1):
+            return Trial(False, f"freeze:{code}")
+    if tuple(other.train_seeds) != deals \
+            or tuple(mine.eval_seeds) != deals or tuple(other.eval_seeds) != tuple(mine.train_seeds) \
+            or set(mine.eval_opponents) != set(other.train_opponents) or set(other.eval_opponents) != set(mine.train_opponents) \
+            or set(mine.train_opponents) != beside or set(other.train_opponents) != seated:
+        # Each run names the other's seeds and opponents, and no others - and the opponents by who really sits at
+        # the tables (review 8144974326): a name put in an identity's place would hide a shared opponent from the guard.
+        return Trial(False, "freeze:partitions_not_apart")
+    if (ours["root"], ours["evaluation_hands"]) != (manifest["root"], manifest["planned_hands"]) or ours["groups"] != manifest["groups"]:
+        return Trial(False, "freeze:another_design")  # the training keeps clear of this evaluation's sources, not of another's
+    if type(evaluation_budget) is not Budget or evaluation_budget.cores != 1 \
+            or any(type(x) is not int or x < 1 for x in (evaluation_budget.cpu_seconds, evaluation_budget.hands)):
+        return Trial(False, "evaluation:bad_budget")
+    if evaluation_budget.hands < played:
+        return Trial(False, "evaluation:budget_short")
+    budgets = Budget(FIRST_BUDGET.cpu_seconds, wanted), Budget(evaluation_budget.cpu_seconds, played)
+    if code := precheck(plan, book, name, budgets[0], training_supervisor):
+        return Trial(False, f"training:{code}")
+    for budget in (evaluation_budget, budgets[1]):
+        if code := precheck(evaluation_plan, book, later, budget, evaluation_supervisor):
+            return Trial(False, f"evaluation:{code}")
+    if code := taken(book, plan, name):
+        return Trial(False, f"training:{code}")
+    if code := taken(book, evaluation_plan, later):
+        return Trial(False, f"evaluation:{code}")
+    # Each run's own plan, as the run itself holds it together - sessions, accounts, files, sources, tables - now,
+    # before the first start is taken (review 8145994092): what is made here is what is dealt on.
+    # The hand stores and ledgers of the two partitions are apart (review 8148416051): by the file each really
+    # writes, whatever connection or name holds it. The two evaluations, of which one runs, may share theirs.
+    try:
+        files = [{_file_of(one) for pair in run._books for one in pair if one is not None}
+                 for run in (training, evaluation["trial"], evaluation["parent"])]
+        shared = "freeze:books_shared" if files[0] & (files[1] | files[2]) else None
+    except Exception:  # noqa: BLE001
+        shared = "freeze:books_unknown"  # which file one of them writes cannot be told now: not known to be apart
+    if shared:
+        return Trial(False, shared)
+    for phase, run in (("training", training), ("evaluation", evaluation["trial"]), ("evaluation", evaluation["parent"])):
+        if code := run.prepared():
+            return Trial(False, f"{phase}:{code}")
+    # And what each run really holds, item for item, against the copies fixed above (review 8147002392): a run made
+    # with another candidate, or scenarios in another order, is found here - not after its permits are used.
+    try:
+        same = list(training.scenarios) == scenarios and training._root == ours["root"] \
+            and training._evaluation_hands == ours["evaluation_hands"] \
+            and {key: list(row) for key, row in training._groups.items()} == {key: list(row) for key, row in ours["groups"].items()}
+    except Exception:  # noqa: BLE001
+        same = False
+    if not same:
+        return Trial(False, "training:plan_differs")
+    # The pairing, as far as it can be told before a hand is dealt (review 8147712514): two tables a schedule, the
+    # parent's then the trial version's, each seating the snapshot it is named for - the one this update tries.
+    try:
+        arms, paired = {"parent": parent, "trial": tried}, wanted % 2 == 0
+        for at in range(0, wanted if paired else 0, 2):
+            pair = scenarios[at:at + 2]
+            paired = paired and [one.arm for one in pair] == ["parent", "trial"] and pair[0].label == pair[1].label and all(
+                one.lineup[one.hero] == arms[one.arm] and flow.built["lineup"][one.hero] == arms[one.arm].id
+                for one, flow in zip(pair, training.flows[at:at + 2], strict=True))
+    except Exception:  # noqa: BLE001
+        paired = False
+    if not paired:
+        return Trial(False, "training:bad_pairing")
+    for end in ENDS:
+        try:
+            run = evaluation[end]
+            same = run.tables == lays[end] and len(run.flows) == len(lays[end]) and all(
+                (flow.built["lineup"], flow.built["seeds"], flow.built["streams"], flow.built["hero"], flow.built["funding"])
+                == (tuple(seat.id for seat in one["lineup"]), tuple(one["seeds"]), tuple(one["streams"]), one["hero"],
+                    tuple(tuple(pair) for pair in one["funding"]))
+                for flow, one in zip(run.flows, lays[end], strict=True))
+        except Exception:  # noqa: BLE001
+            same = False
+        if not same:
+            return Trial(False, "evaluation:plan_differs")
+    measures["outer_start"], measures["outer_seen"] = start, (_first(measures["outer_meter"]), _first(outer_wall))
+    if seen.back:  # a reader has gone back since the entry: nothing is registered, no permit asked for
+        return Trial(False, "training:usage_unknown")
+    try:
+        trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
+                               with_free=((evaluation_plan.run_id, f"cash:{later}"),), **measures)
+    except FlowError as failed:
+        return Trial(False, f"training:{failed.code}")
+    waiting["training"] = (plan.run_id, meter, training)
+    waiting["walls"] = {"training": (wall, began, budgets[0].cpu_seconds)}
+    wall()  # where the wall clock stood when the training came back: it may not show less afterwards
+    if trained.outcome.code in ("later_run_started_before", "later_trial_exists"):
+        return Trial(False, "evaluation:" + trained.outcome.code[len("later_"):])
+    if not _whole(trained):
+        return Trial(False, f"training:{trained.outcome.code}", trained)
+    if trained.over is not False:
+        return Trial(False, "training:over_limit", trained)  # charged in full, and nothing is built on it
+    if trained.outcome.hands != wanted:
+        return Trial(False, "training:hands_short" if trained.outcome.hands < wanted else "training:hands_over", trained)
+    if _booked(book, trained) != wanted:
+        return Trial(False, "training:permit_not_finished", trained)
+    try:
+        made = paired_update(training, ours, parent, parameter, value)[0]
+    except BadEvidence as failed:
+        return Trial(False, f"snapshot:{failed.code}", trained)
+    except Refused as refused:
+        return Trial(False, f"snapshot:{refused}", trained)
+    # Read back from its own text, and the snapshot loaded from that: nothing is evaluated on the object in hand.
+    try:
+        again = load_update(made.text())
+        frozen = again.after()
+    except Exception:  # noqa: BLE001
+        return Trial(False, "freeze:update_not_reloaded", trained)
+    end = "trial" if again.kept is True else "parent"
+    kept = Trial(False, None, trained, made.text(), frozen.id, again.kept)
+    if again != made or frozen != leaves[end] or frozen.id != both[end]["manifest"]["snapshots"]["candidate"]:
+        return replace(kept, reason="freeze:not_the_frozen_snapshot")
+    # The update and the freeze are booked now, to the training's run, own time and children's alike, and the
+    # reading it left is moved on (review 8147712514): the evaluation starts from here, so a child's time spent
+    # here is not taken for the time of a group the evaluation's supervisor reports later. It is the first trial's
+    # cost, within the first limit - and it counts against the evaluation's budget too, at the end: booked once,
+    # limited twice.
+    lasted = _since(wall, began)
+    lasted = None if seen.back else lasted  # a reader went back somewhere since the entry: nothing is known by it
+    waiting["over"] = lasted is None or lasted > budgets[0].cpu_seconds  # by the wall clock: training, update and freeze
+    frozen_cost = charge_after(book, plan.run_id, meter, over=waiting["over"])
+    if frozen_cost is None:
+        return replace(kept, reason="freeze:usage_unknown")
+    trained = training.charged_after(*frozen_cost)
+    kept = replace(kept, training=trained)
+    if lasted is None or seen.back:  # the clock, or the meter as it was read just now
+        return replace(kept, reason="freeze:usage_unknown")
+    # The evaluation starts with what is left of its budget (review 8148416051): the guard gives no permit past
+    # it, and keeps its own reserve for the end inside it. Whole seconds are the guard's; the part of a second
+    # left over stays the run's to use after its trial.
+    left = budgets[1].cpu_seconds * 1000 - frozen_cost[0]
+    budget, slack = Budget(max(left // 1000, 0), played), left % 1000 if left > 0 else 0
+    if frozen_cost[1] or left < 1000 or precheck(evaluation_plan, book, later, budget, evaluation_supervisor):
+        return replace(kept, reason="freeze:over_limit")  # past the first limit, or nothing left to evaluate in: none is started
+    waiting["over"], waiting["also"] = False, -slack
+    waiting["walls"].pop("training")  # booked and judged; what follows is the evaluation's
+    opened = wall_later()  # the evaluation's wall clock: its run, its records, the report
+    if opened is None:
+        return replace(kept, reason="freeze:usage_unknown")
+    evaluation, theirs = evaluation[end], both[end]
+    try:
+        judged = evaluation.run(evaluation_plan, book, later, budget, supervisor=evaluation_supervisor, **evaluating)
+    except FlowError as failed:
+        return replace(kept, reason=f"evaluation:{failed.code}")
+    waiting["evaluation"] = (evaluation_plan.run_id, meter_later, evaluation)
+    waiting["walls"]["evaluation"] = (wall_later, opened, budgets[1].cpu_seconds)
+    wall_later()
+    if not _whole(judged) or (judged.outcome.status == STOPPED and judged.outcome.code != "hand_limit"):
+        return replace(kept, reason=f"evaluation:{judged.outcome.code}", evaluation=judged)
+    if judged.over is not False:
+        return replace(kept, reason="evaluation:over_limit", evaluation=judged)
+    # The hands it really had (review 8145994092): every table all of its planned hands, but for those whose tested
+    # seat ran out - which the records below hold to the chips. The planned hands stay the report's denominator.
+    try:
+        flows = evaluation.flows
+        had = sum(len(flow.evidence[0]) for flow in flows) if len(flows) == len(lays[end]) else None
+        whole = had is not None and all(len(flow.evidence[0]) == (len(one["seeds"]) if flow.busted is None else flow.busted)
+                                        and flow.state == "settled" for flow, one in zip(flows, lays[end], strict=True))
+    except Exception:  # noqa: BLE001
+        had, whole = None, False
+    if judged.outcome.hands != played and not whole:
+        return replace(kept, reason="evaluation:hands_short" if judged.outcome.hands < played else "evaluation:hands_over",
+                       evaluation=judged)
+    if not whole or evaluation.state != "settled":
+        return replace(kept, reason="evaluation:run_not_settled", evaluation=judged)
+    if judged.outcome.hands != had or had > played:
+        return replace(kept, reason="evaluation:hands_short" if judged.outcome.hands < had else "evaluation:hands_over",
+                       evaluation=judged)
+    if _booked(book, judged) != had:
+        return replace(kept, reason="evaluation:permit_not_finished", evaluation=judged)
+    try:
+        found, _ = evaluated(evaluation, theirs)
+    except (BadEvidence, BadSource) as failed:
+        return replace(kept, reason=f"evaluation:{getattr(failed, 'code', failed)}", evaluation=judged)
+    try:  # the training again, now that its account has been taken over with the update's and the freeze's cost on it
+        training.verified_evidence(ours)
+    except BadEvidence as failed:
+        return replace(kept, reason=f"training:{failed.code}_at_hand_over", evaluation=judged)
+    if found.get("scored") is not True:
+        return replace(kept, reason=f"report:{found.get('reason')}", evaluation=judged)
+    # Before the report: the version loaded from the update is the one that sat at the candidate's tables.
+    try:
+        sat = {flow.built["lineup"][flow.built["hero"]] for flow, one in zip(evaluation.flows, lays[end], strict=True)
+               if one["key"][3] == "candidate"}
+    except Exception:  # noqa: BLE001
+        sat = set()
+    if sat != {frozen.id} or load_update(kept.update_text).after().id != frozen.id:
+        return replace(kept, reason="report:not_the_frozen_snapshot", evaluation=judged)
+    # The last thing done here: what all of that cost since the evaluation's last reading, before anything is given out.
+    lasted = _since(wall_later, opened)
+    lasted = None if seen.back else lasted
+    late = lasted is None or lasted > budgets[1].cpu_seconds  # by the wall clock: its run, its records and the report
+    waiting.pop("evaluation")  # booked here, once
+    booked = charge_after(book, evaluation_plan.run_id, meter_later, over=late, also=-slack)
+    if booked is None:
+        return replace(kept, reason="report:usage_unknown", evaluation=judged)
+    judged = evaluation.charged_after(*booked)  # the record as the book now has the run
+    if lasted is None or seen.back:
+        return replace(kept, reason="report:usage_unknown", evaluation=judged, pending_ms=booked[0])
+    if booked[1] or judged.outcome.cpu_ms + judged.outside_ms + frozen_cost[0] > budgets[1].cpu_seconds * 1000:
+        return replace(kept, reason="report:over_limit", evaluation=judged, pending_ms=booked[0])
+    return replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])

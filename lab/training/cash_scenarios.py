@@ -56,14 +56,14 @@ noted of the agents it seated, its hand and talk, and its settlement.
 
 import copy
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from agents.seat_policy import Snapshot
 
 from .cash_flow import FlowError, FullFlow, _fixed
 from .cash_sources import BadSource, evaluation_sources, flat, hand_sources, plan_error
 from .evaluation_report import LINEUPS
-from .trial_guard import Roles
+from .trial_guard import Roles, Supervised
 
 
 @dataclass(frozen=True)
@@ -131,13 +131,61 @@ def _design(groups):
 
 
 def _file_of(held):
-    """The file a store or ledger really writes, when it can be told; else the thing itself."""
-    try:
-        files = [path for _, name, path in held._db.execute("PRAGMA database_list").fetchall() if name == "main" and path]
-        on_disk = os.stat(files[0])  # the file itself, whatever name it was opened by: a link is the same file
-        return (on_disk.st_dev, on_disk.st_ino)
-    except Exception:  # noqa: BLE001
+    """The file a store or ledger really writes: (device, inode), whatever name or connection it was opened by.
+    What holds no database at all, or one in memory, is the thing itself. Raises when a database's file cannot be
+    told just now (review 8150191362): a store that cannot be told from another is not known to be apart from it."""
+    if not hasattr(held, "_db"):
         return id(held)
+    files = [path for _, name, path in held._db.execute("PRAGMA database_list").fetchall() if name == "main"]
+    if len(files) != 1:
+        raise OSError("no main database")
+    if not files[0]:
+        return id(held._db)  # in memory: this connection's own
+    on_disk = os.stat(files[0])  # the file itself: a link is the same file
+    return (on_disk.st_dev, on_disk.st_ino)
+
+
+@dataclass(frozen=True)
+class Receipt:
+    """What one call of a run's step did, in plain values: all that comes back from a call made on a copy."""
+
+    run_id: str
+    trial_id: str
+    before: tuple  # (tables done, permits taken) the call started from
+    permits: tuple  # the table of each permit it took, in order
+    state: str  # the run after it
+    tables: tuple  # (number, hands, talks, permits, busted, state, result) of each table it stood at, in order
+
+
+class _Relay:
+    """The supervisor a run hands to the entry in its own supervisor's place: the same in everything, but that it
+    has the supervisor call `_chunk`, and takes the receipt over before the entry hears of the call. A call that
+    returned without a receipt the run can take over - unknown, missing, out of order, or not what the run finds
+    when it deals the hands again - is a call that failed: the run is failed and no further permit is asked."""
+
+    def __init__(self, inner, run):
+        self._inner, self._run = inner, run
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def call(self, step, args, cpu_left, wall_left):
+        run = self._run
+        try:
+            said = self._inner.call(run._chunk, args, cpu_left, wall_left)
+        except BaseException:
+            run.state, run.result = "failed", None  # what the call did is not known: the guard hears it as it came
+            raise
+        # Whatever the supervisor says goes to the guard as it was said (review 8147002392): an answer that is
+        # none, a state that is not known, a group not gone, a stop - the guard's to judge, and to charge. Only
+        # a call that returned whole is put in the entry's terms: the hands of a receipt taken over, or - when
+        # there is no receipt this run can take over - a step that failed: its permits stay booked as they were
+        # given, and no other is asked.
+        whole = type(said) is Supervised and said.ended == "returned" and said.group_gone is True
+        if whole and run._take(said.value) is None:
+            return replace(said, value=len(said.value.permits))
+        run.state, run.result = "failed", None
+        return replace(said, ended="raised", value=None) if whole else said
 
 
 class ScenarioRun:
@@ -154,6 +202,7 @@ class ScenarioRun:
         self._run_id, self._trial_id, self._live = run_id, trial_id, live
         self._flows, self._sources, self._seeds = None, None, None
         self._permits, self._done = [], 0
+        self._confirmed, self._had = (0, 0), {}  # the progress the receipts taken over bear out; hands a table had then
         self.result = None
         self.state = "open"  # then "short", "failed" or "settled": none of them is left again
 
@@ -201,7 +250,10 @@ class ScenarioRun:
         books = self._books
         if books is None or len(books) != len(scenarios) or any(type(pair) is not tuple or len(pair) != 2 for pair in books):
             return "bad_books"
-        held = [_file_of(one) for pair in books for one in pair if one is not None]
+        try:
+            held = [_file_of(one) for pair in books for one in pair if one is not None]
+        except Exception:  # noqa: BLE001
+            return "bad_books"  # which file one of them writes cannot be told
         if len(set(held)) != len(held):
             return "bad_books"  # one file for two scenarios, or for a store and a ledger - whatever connection holds it
         if self._groups is None:
@@ -232,6 +284,20 @@ class ScenarioRun:
                 return code
         self._flows, self._sources, self._seeds = flows, sources, seeds
         return None
+
+    def prepared(self):
+        """Before the run is entered: the whole plan held together and every table made, with no permit asked and
+        nothing registered - the code of what is wrong with it, or None (review 8145994092). What is made here is
+        what the run then deals on: the plan is not put together a second time."""
+        if self.state != "open" or self._permits or self._entry is not None:
+            return "run_not_new"
+        if self._flows is not None:
+            return None
+        try:
+            return self._plan()
+        except Exception:  # noqa: BLE001 - whatever was handed in: nothing is begun on it
+            self._flows = None
+            return "bad_plan"
 
     def _enter(self, request, train_seeds, train_opponents, permit):
         try:
@@ -294,6 +360,57 @@ class ScenarioRun:
             self.state, self.result = "settled", tuple(flow.result for flow in self._flows)
         return granted
 
+    def _chunk(self, request, train_seeds, train_opponents, permit):
+        """The step a supervisor is handed: `_step`, and a receipt of what it did (review 8145994092).
+
+        A supervisor may call it on a copy of this run - another process would. So a call starts only from progress
+        that was confirmed: a run that stands further than the last receipt taken has a receipt missing, and asks
+        for no permit."""
+        before = (self._done, len(self._permits))
+        if before != self._confirmed:
+            self._fail("receipt_missing")
+        self._step(request, train_seeds, train_opponents, permit)
+        last = min(self._done, len(self._flows) - 1)
+        tables = tuple((number, *flow.evidence, flow.permits, flow.busted, flow.state, copy.deepcopy(flow.result))
+                       for number in range(before[0], last + 1) for flow in (self._flows[number],))
+        return Receipt(self._run_id, self._trial_id, before, tuple(self._permits[before[1]:]), self.state, tables)
+
+    def _take(self, receipt):
+        """Take a call's receipt over: the code of why it cannot be, or None. In order, of this run, and every hand
+        it adds dealt again here from the confirmed progress and found the same (`FullFlow._adopt`)."""
+        try:
+            if type(receipt) is not Receipt or (receipt.run_id, receipt.trial_id) != (self._run_id, self._trial_id):
+                return "receipt_unknown"
+            if self.state == "failed" or receipt.before != self._confirmed:
+                return "receipt_out_of_order"
+            if self._flows is None and self._plan():
+                return "receipt_differs"
+            confirmed = self._permits[:self._confirmed[1]]
+            numbers = [table[0] for table in receipt.tables]
+            if receipt.state not in ("open", "short", "settled") or numbers != list(range(self._confirmed[0], self._confirmed[0] + len(numbers))) \
+                    or (numbers and numbers[-1] >= len(self._flows)) or self._permits not in (confirmed, confirmed + list(receipt.permits)):
+                return "receipt_differs"
+            added = []
+            for number, hands, talks, permits, busted, state, result in receipt.tables:
+                flow = self._flows[number]
+                had = self._had.get(number, 0)
+                if code := flow._adopt(hands, talks, permits, busted, state, result):
+                    return code
+                added += [number + 1] * (len(flow.permits) - had)
+                self._had[number] = len(flow.permits)
+            done = next((number for number, flow in enumerate(self._flows) if flow.state != "settled"), len(self._flows))
+            if added != list(receipt.permits) or (receipt.state == "settled") != (done == len(self._flows)) \
+                    or any(type(n) is not int for n in receipt.permits):
+                return "receipt_differs"
+            self._permits = confirmed + added
+            self._done, self.state = done, receipt.state
+            if receipt.state == "settled":
+                self.result = tuple(flow.result for flow in self._flows)
+            self._confirmed = (self._done, len(self._permits))
+            return None
+        except Exception:  # noqa: BLE001
+            return "receipt_differs"
+
     def run(self, plan, book, name, budget, **measures):
         """Run the scenarios as the trial `name` of `plan`, through `t0_entry.run_t0`: one registration, its record.
 
@@ -307,9 +424,21 @@ class ScenarioRun:
         fresh = self.state == "open" and not self._permits
         if fresh:
             self._entry = (plan, budget, None)
+        if measures.get("supervisor") is not None:  # every call's receipt is taken over before the next call is made
+            measures = {**measures, "supervisor": _Relay(measures["supervisor"], self)}
         record = run_t0(plan, book, name, budget, self._roles, self._step, **measures)
         if fresh:  # the record of the run that dealt: an entry asked again later does not put its answer in its place
             self._entry = (plan, budget, record)
+        return record
+
+    def charged_after(self, gap, over):
+        """Note on this run's record what `t0_entry.charge_after` booked to its run since it settled: the record
+        goes on saying what the book says, and the evidence is still held to the book to the millisecond."""
+        plan, budget, record = self._entry
+        left = record.kind_left_ms  # what the kind has left goes down with it (review 8147002392)
+        record = replace(record, outside_ms=record.outside_ms + gap, over=bool(record.over or over),
+                         kind_left_ms=None if left is None else left - gap)
+        self._entry = (plan, budget, record)
         return record
 
     def verified_evidence(self, expected):
