@@ -429,20 +429,16 @@ class _Kept:
     def _read(self):
         if self.broken:
             raise OSError("the meter went back")
-        got = self._raw()
         if self.floor is not None and self.high is not None:
             # What the book says by now counts as seen (review 8137424150): a stop noted there by anyone, or a
-            # higher reading kept there, is this meter's step back as well.
+            # higher reading kept there, is this meter's step back as well. The book is asked first and the
+            # meter after it (review 8137667827): what was kept there had been read before this reading is taken.
             kept = self.floor()
             if kept is None:
                 self.broken = True
                 raise OSError("the book is stopped, or cannot say what its meter has shown")
-            behind = type(got) is tuple and len(got) == 2 and all(type(x) in (int, float) for x in got) and (
-                got[0] < kept[0] or got[1] < kept[1]) and got[0] >= self.high[0] and got[1] >= self.high[1]
             self.high = (max(kept[0], self.high[0]), max(kept[1], self.high[1]))
-            if behind:  # behind the book only: whoever measures by this meter has not seen what it is behind, and is not given it
-                self.broken = True
-                raise OSError("the meter is behind what the book has kept")
+        got = self._raw()
         if self.high is not None and type(got) is tuple and len(got) == 2 and all(type(x) in (int, float) and math.isfinite(x) for x in got):
             self.broken = self.broken or got[0] < self.high[0] or got[1] < self.high[1]
             self.high = (max(got[0], self.high[0]), max(got[1], self.high[1]))
@@ -765,7 +761,7 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     # What the meter has shown since - under the lock, and just now - goes with it as `seen`: a first reading
     # behind that is a step back at once, and what lay before it is kept (review 8136641248).
     meter._first, meter.last = [started[0]], started[0]
-    more["seen"] = meter.high
+    more["seen"] = lambda: meter.high
     outcome = entry(book, trial_id, within, roles, allowance, step, supervisor=supervisor, **more)  # an exception leaves it pending
     after = _used(book, plan.kind)
     read = book._history()  # one reading: the trial's row, and the hands booked, are taken from it or from nothing
