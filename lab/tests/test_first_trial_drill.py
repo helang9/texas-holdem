@@ -483,8 +483,12 @@ def test_an_evaluation_whose_meter_goes_back_is_given_no_permit_and_no_score(pat
     judge, asked = Seen(*[hand(0.01)] * 180), []
     one = continued(path, judge.meter)  # the judge's sim as a stretch of the book's one meter, and then the fault on top
 
+    lift = []
+
     def meter():
-        got = list(one())
+        if not lift:  # where the stretch begins is settled once: a reading the book has kept since must not move it
+            lift.extend(high - raw for high, raw in zip(one(), judge.meter()))
+        got = [raw + up for raw, up in zip(judge.meter(), lift)]
         asked.append(len(asked))
         got[part] += 0.001 if asked[-1] in ahead else 0.0
         return tuple(got)
