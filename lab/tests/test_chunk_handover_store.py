@@ -665,7 +665,7 @@ def test_a_table_just_settled_whose_stored_hand_is_another_of_the_same_amounts_i
 # ------------------------------------------------------------------------------------------------- CASH-05B
 
 
-def evaluation_through_the_chain(tmp_path, chunk, host=None, reads_back=None, **change):
+def evaluation_through_the_chain(tmp_path, chunk, host=None, reads_back=None, first=None, **change):
     """Ninety tables of two hands on real books, `chunk` hands a call, every call a worker of its own: counted."""
     from training import cash_flow
     from training import chunk_handover as handover
@@ -707,6 +707,8 @@ def evaluation_through_the_chain(tmp_path, chunk, host=None, reads_back=None, **
             counts["dealt" if not again else "dealt again by the parent" if threading.get_ident() == parent else "dealt again by workers"] += 1
         return code
 
+    if first:
+        first(made, books)
     EvaluationRun._take, Handing._reads_back, cash_flow.FullFlow._next = take, staticmethod(reads_back), deal
     handover._open_pair = open_pair
     book = TrialBook(path)
@@ -1233,3 +1235,88 @@ def test_a_settled_table_changed_where_the_parent_s_connection_still_sees_it_as_
     monkeypatch.undo()
     again, _, _, host, files = ran(tmp_path, "WAL", host=host)
     assert again.outcome.status == "refused" and given(host) == hands
+
+
+# ------------------------------------------------------------------------------------------------- review 8166722029
+
+
+def prepared_with_the_first_table_s_files_changed_under_it(made, books, tmp_path, journal, at=1):
+    """`prepared()`, with the first table's folder moved aside and empty files made in its place while the files are
+    being told: as the last table's ledger is asked what file it is on for the `at`th time - by when the first
+    table's have been told. Nothing a query answers is changed."""
+    seen, db = [], books[-1][1]._db
+
+    def watch(statement):
+        if "database_list" in statement:
+            seen.append(statement)
+            if len(seen) == at:
+                aside(tmp_path, journal)
+
+    db.set_trace_callback(watch)
+    try:
+        return made.prepared(), seen
+    finally:
+        db.set_trace_callback(None)
+
+
+@JOURNALS
+def test_a_table_s_files_changed_while_the_run_tells_its_files_start_nothing(tmp_path, journal):
+    """P1: the files were told twice as the run was prepared - once to hold them apart, once to keep - and the
+    second telling was the one kept. The first table's files changed between the two: prepared, one permit, a hand
+    and twenty entries written to the files put in their place."""
+    files = files_of(tmp_path, journal)
+    books = [(opened(src), cl.CashLedger(dst)) for src, dst in files]
+    path, scenarios, host = str(tmp_path / "t0.db"), direct.stored_plan(), Working()
+    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, books, cl, run_id="run-1", trial_id="cash:a",
+                       live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    said, seen = prepared_with_the_first_table_s_files_changed_under_it(made, books, tmp_path, journal)
+    assert said is None and len(seen) == 1  # told once: there is no second telling for other files to be found by
+    book = TrialBook(path)
+    try:
+        record = made.run(entry(path), book, "a", Budget(60, 2), supervisor=chain(host, path, files), **measures(host, 1))
+    finally:
+        book.close()
+        for store, ledger in books:
+            store.close()
+            ledger.close()
+    assert (record.outcome.hands, record.outcome.cpu_ms) == (0, 0) and record.outcome.status in ("failed", "refused")
+    assert given(host) == 0 and host.channels == [] and hands_in(files) == [0, 0] and [units_in(dst) for _, dst in files] == [0, 0]
+    old = str(tmp_path / "books-0-aside")
+    assert hands_in([(old + "/hands.db", None)]) == [0] and units_in(old + "/ledger.db") == 0
+
+
+@JOURNALS
+def test_two_tables_whose_files_are_told_and_not_changed_settle(tmp_path, journal):
+    """The control: the same watching, and nothing moved."""
+    files = files_of(tmp_path, journal)
+    books = [(opened(src), cl.CashLedger(dst)) for src, dst in files]
+    path, scenarios, host = str(tmp_path / "t0.db"), direct.stored_plan(), Working()
+    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, books, cl, run_id="run-1", trial_id="cash:a",
+                       live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    said, seen = prepared_with_the_first_table_s_files_changed_under_it(made, books, tmp_path, journal, at=10 ** 6)
+    assert said is None and len(seen) == 1  # each file told once
+    book = TrialBook(path)
+    try:
+        record = made.run(entry(path), book, "a", Budget(60, 2), supervisor=chain(host, path, files), **measures(host, 1))
+    finally:
+        book.close()
+        for store, ledger in books:
+            store.close()
+            ledger.close()
+    assert (record.outcome.status, record.outcome.hands) == ("stopped", 2) and given(host) == 2 and hands_in(files) == [1, 1]
+
+
+def test_ninety_tables_whose_first_has_its_files_changed_while_they_are_told_start_nothing(tmp_path):
+    """... ninety tables, seven hands a call, as the ninetieth is told: seven permits, the first three tables written."""
+    seen = []
+
+    def first(made, books):
+        seen.extend(prepared_with_the_first_table_s_files_changed_under_it(made, books, tmp_path, "DELETE"))
+
+    record, _, found, host, files, counts = evaluation_through_the_chain(tmp_path, 7, first=first)
+    assert seen[0] is None and len(seen[1]) == 1
+    assert (record.outcome.hands, record.outcome.cpu_ms) == (0, 0) and record.outcome.status in ("failed", "refused")
+    assert given(host) == 0 and host.channels == [] and sum(hands_in(files)) == 0 and sum(units_in(dst) for _, dst in files) == 0
+    assert counts["dealt"] == 0 and isinstance(found, str)
+    old = str(tmp_path / "books-0-aside")
+    assert hands_in([(old + "/hands.db", None)]) == [0] and units_in(old + "/ledger.db") == 0
