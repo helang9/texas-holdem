@@ -480,7 +480,9 @@ class Supervised:
     # CASH-04C: how much of `cpu_us` is known to be in this process's children's count as well - the time of the
     # processes of the call that the supervisor itself waited for, as the wait gave it. That much of the two
     # counts is one time and is charged once; the rest of each is charged for itself. None: the supervisor
-    # cannot say - and then, when both counts rose, whose time the children's count shows is not known.
+    # does not say - and then, when both counts rose, whose time the children's count shows is not known.
+    # Anything else is a count that was said: it is held against both counts it is a part of (review
+    # 8154846407), and one that is no count, or more than either, contradicts them.
     waited_us: int | None = None
 
 
@@ -532,8 +534,10 @@ class _Watch:
         how much of the group's time the supervisor knows to be in the children's count too (review 8153211340):
         that much is one time, charged once, and the rest of each count is charged for itself - a child of this
         process that is not the group's, before the group started or after it was gone, is not hidden behind the
-        group. Without that knowledge, when both rose, the larger of the two is the least the call can have used,
-        and what it did use is not known (`known` is False): the trial is stopped on it.
+        group. What was waited for is a part of both counts: said to be more than the group used, or more than
+        the children's count rose by - also when that is nothing - it contradicts them (review 8154846407). Not
+        said at all, it leaves the two unexplained when both rose. Either way the larger of the two is the least
+        the call can have used, and what it did use is not known (`known` is False): the trial is stopped on it.
 
         A reading that failed is not forgotten, and it does not stop the other from being read: on
         the way out the trial is charged what the meter shows then, not what it showed before. The
@@ -573,13 +577,15 @@ class _Watch:
         told = True
         if ended:
             mine = group if group <= _MOST else 0
-            if type(waited) is int and 0 <= waited <= rise + 0.5:  # the half is the rounding of a count kept in seconds
-                self._settled += mine + rise - min(waited, mine)
+            # (the half is the rounding of a count kept in seconds)
+            if type(waited) is int and 0 <= waited <= rise + 0.5 and waited <= mine and group <= _MOST:
+                self._settled += mine + rise - waited
             else:
                 self._settled += max(rise, mine)
-                # both rose, and how much of one is the other is not known. (`said` False: the supervisor gave no
-                # answer at all - the guard fails the trial on that, by its own name for it.)
-                told = not (said and rise > 0 and mine > 0)
+                # Not said: both rose, and how much of one is the other is not known. Said, and not a part of
+                # both counts: the three contradict each other. (`said` False: the supervisor gave no answer
+                # at all - the guard fails the trial on that, by its own name for it.)
+                told = not said or (waited is None and not (rise > 0 and mine > 0))
             self._base, rise = max(self._pair[1], self._base), 0.0
         charged = self._settled + rise
         least = (own if own <= _MOST else 0) + (charged if len(sound) == 2 else max(sound, default=0))

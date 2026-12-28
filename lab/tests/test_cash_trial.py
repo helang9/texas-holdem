@@ -87,7 +87,9 @@ class Watch:
         self.clock.kids += self.inside  # what the children's count shows of the call, if anything
         self.clock.late += self.group_us / 1_000_000  # a group's time passes on the wall clock
         self.calls.append(len(value.permits) if type(value) is Receipt else value)  # what the entry is told
-        return Supervised("returned", value, True, self.group_us)
+        # CASH-04C: `inside` is what the children's count shows of this call's group - that much of it was waited for
+        waited = min(round(self.inside * 1_000_000), self.group_us) if self.group_us and self.inside else None
+        return Supervised("returned", value, True, self.group_us, waited)
 
 
 class Made:
@@ -454,18 +456,17 @@ def test_a_parent_s_200_ms_and_a_group_s_500_in_the_children_s_count_are_700_of_
         made.clock.own += 0.2
         kids[0] += 0.5
         watch.calls.append(len(value.permits))
-        return Supervised("returned", value, True, 500)
+        return Supervised("returned", value, True, 500_000, 500_000)  # microseconds; all of it waited for (review 8154846407)
 
     watch.call = call
     made.clock.meter = lambda: (made.clock.own, kids[0])
     found, trials = made.run(chunk=(4, 180))
-    # 700 of the made-up meter - and, on top, what this process really spent on the questions before the start,
-    # which the entry charges to the training (a few milliseconds here; not a measurement of anything).
-    assert 700 <= found.training.outcome.cpu_ms == trials[0][6] < 1700 and found.training.outcome.hands == 4
+    assert found.valid is True and found.training.outcome.cpu_ms == trials[0][6] == 700 and found.training.outcome.hands == 4
 
 
 @pytest.mark.parametrize("shown", [0.5, 0.0], ids=["in the children's count too", "in the group's reading alone"])
-def test_the_parent_s_200_ms_and_the_group_s_500000_microseconds_are_exactly_700_ms(tmp_path, monkeypatch, shown):
+@pytest.mark.parametrize("said", [True, False], ids=["what was waited for is said", "nothing said of it"])
+def test_the_parent_s_200_ms_and_the_group_s_500000_microseconds_are_exactly_700_ms(tmp_path, monkeypatch, shown, said):
     """Review 8145994092 (P2): `Supervised.cpu_us` is microseconds - 500 of them is half a millisecond, and a margin
     of a second let 500 ms be counted twice. This process's own cost before the start is held at nothing here, so
     the account is the made-up meter's to the millisecond: 200 + 500, the group's time once, whichever shows it."""
@@ -482,11 +483,15 @@ def test_the_parent_s_200_ms_and_the_group_s_500000_microseconds_are_exactly_700
         made.clock.own += 0.2
         kids[0] += shown
         watch.calls.append(len(value.permits))
-        return Supervised("returned", value, True, 500_000)
+        return Supervised("returned", value, True, 500_000, round(shown * 1_000_000) if said else None)
 
     watch.call = call
     made.clock.meter = lambda: (made.clock.own, kids[0])
     found, trials = made.run(chunk=(4, 180))
+    if shown and not said:  # CASH-04C: both counts rose and nothing says how much of one is the other - stopped
+        assert (found.valid, found.reason, found.report) == (False, "training:usage_unknown", None)
+        assert trials[0][1] == "unknown" and trials[0][6] == 1_799_000 and made.watch[1].calls == [] and len(trials) == 1
+        return
     assert found.training.outcome.cpu_ms == trials[0][6] == 700 and found.training.outcome.hands == 4 and watch.calls == [4, 0][:len(watch.calls)]
 
 

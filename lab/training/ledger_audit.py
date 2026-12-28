@@ -213,16 +213,30 @@ def audit(book, history) -> Audit:
                  waiting, names, first_taken)
 
 
+def registration_error(plan, book, name, budget, history):
+    """For `t0_entry.run_t0`, inside the transaction that registers the run: (code, whether the book is stopped)
+    when the book as it stands there and the records do not let this run start, else None. By then the entry has
+    taken over the run that waited: none may wait still."""
+    code = _judged(plan, book, name, budget, history, waiting=False)
+    return None if code is None else (code, code.startswith("halted:"))
+
+
 def entry_error(plan, book, name, budget, supervisor, history):
     """Why this run may not be started as the book and the records stand, or None. Reads only; starts nothing, and
     is no leave to start: the entry checks share and names again as it registers the run."""
     if code := precheck(plan, book, name, budget, supervisor):
         return code
+    return _judged(plan, book, name, budget, history, waiting=True)
+
+
+def _judged(plan, book, name, budget, history, waiting):
     try:
         history = tuple(history)  # once, for the names and for the sums alike
     except TypeError:
         return "halted:bad_history"
     found = audit(book, history)
+    if found.waiting is not None and not waiting:
+        return "halted:run_left"
     if found.stops:
         return "halted:" + found.stops[0][0]
     if plan.run_id in found.names:

@@ -116,10 +116,15 @@ class GroupSupervisor:
         ended, value, used = "stopped", None, 0
         try:
             while True:
-                last, spent = group.cpu_us(), self._clock() - began
-                if not _whole(last) or last < used or not _whole(spent):
+                # The group's count first, and kept when it is one (review 8154846407): a clock that then fails
+                # does not take what the group is known to have used with it.
+                last = group.cpu_us()
+                if not _whole(last) or last < used:
                     raise Unsupervisable("group_unmeasured")
                 used = last
+                spent = self._clock() - began
+                if not _whole(spent):
+                    raise Unsupervisable("group_unmeasured")
                 if used >= cpu_left or spent >= wall_left:
                     break
                 event = group.poll(min(cpu_left - used, wall_left - spent, self.tick_us))
@@ -128,10 +133,13 @@ class GroupSupervisor:
                 if event == ("ask",):
                     # Asked again before a permit (review 8153211340): what the group has used by now and how long
                     # it has run. A group that waited its way to a limit is stopped, not given another hand.
-                    last, spent = group.cpu_us(), self._clock() - began
-                    if not _whole(last) or last < used or not _whole(spent):
+                    last = group.cpu_us()
+                    if not _whole(last) or last < used:
                         raise Unsupervisable("group_unmeasured")
                     used = last
+                    spent = self._clock() - began
+                    if not _whole(spent):
+                        raise Unsupervisable("group_unmeasured")
                     if used >= cpu_left or spent >= wall_left:
                         break
                     group.answer(permit() is True)
@@ -155,13 +163,18 @@ class GroupSupervisor:
 
     @staticmethod
     def _waited(group, used):
-        """How much of the group's time this process waited for, as the group says it - or None: not said, not a
-        whole number, or more than the group used at all."""
-        try:
-            waited = group.waited_us()
-        except Exception:  # noqa: BLE001 - a group that cannot say has not said
+        """How much of the group's time this process waited for, as the group says it. None only when the group
+        does not say: has no such count, or gives none. What it does say is passed on as it was said (review
+        8154846407) - more than the group used, or no count at all (-1 here, for an answer that failed): the
+        guard holds it against the counts it is a part of."""
+        ask = getattr(group, "waited_us", None)
+        if ask is None:
             return None
-        return waited if _whole(waited) and waited <= used else None
+        try:
+            waited = ask()
+        except Exception:  # noqa: BLE001 - asked, and no answer: not the same as not said
+            return -1
+        return waited if waited is None or (type(waited) is int and waited >= 0) else -1
 
     def _clock(self):
         """The system's clock, which only goes forward: one that gives nothing or steps back is not waited on."""

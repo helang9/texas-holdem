@@ -75,7 +75,7 @@ class Group:
         return None if self.sim.blind else round(self.cpu * S)
 
     def waited_us(self):  # CASH-04C: the sim's meter counts a group that is gone among the children - it was waited for
-        return round(self.cpu * S) if self.gone() else 0
+        return round(self.cpu * S) if self.gone() and getattr(self.sim, "shown", True) else 0
 
     def kill(self):
         self.kills += 1
@@ -336,6 +336,7 @@ def test_a_supervisor_that_lacks_anything_opens_no_trial(book):
 def test_the_group_s_time_reaches_the_trial_s_account_though_the_guard_s_meter_never_shows_it(book):
     for meter, cpu_ms in ((lambda: (5.0, 2.0), 500), (None, 500)):
         sim = Sim([("spend", 0.5, 0.5), ("return", 0)])
+        sim.shown = meter is None  # CASH-04C: a meter that never shows the group is one whose process did not wait for it
         watcher = supervisor(sim)
         found = run_trial(book, f"T{cpu_ms}{meter is None}", FULL, ROLES, PLENTY, lambda *args: 0, supervisor=watcher,
                           meter=meter or sim.meter, clock=sim.clock, cores=lambda: 1)

@@ -106,6 +106,7 @@ from .first_trial_drill import (
     wall_clock,
 )
 from .hand_evidence import BadEvidence
+from .ledger_audit import ON_RECORD
 from .paired_update import paired_update
 from .t0_entry import Plan, Record, _finite, _left, charge_after, precheck, taken
 from .trial_guard import (
@@ -288,6 +289,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     seen = waiting["seen"] = _Seen()
     kinds = {}
     for phase, given in (("training", measures), ("evaluation", evaluating)):  # the same reader under either name, in either run, is one reader
+        # CASH-04C: the project's entry is bound to what is on record beside the book, unless its caller binds others.
+        given.setdefault("history", ON_RECORD)
         # The default readers too (review 8149406490): the entries below are given them, not left to take their own.
         if "meter" not in given:
             given["meter"] = given["outer_meter"] = _default_meter

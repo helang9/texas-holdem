@@ -644,6 +644,15 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     outer_meter = more.pop("outer_meter", None if "meter" in more else process_meter)
     outer_clock = more.pop("outer_clock", more.get("clock", time.monotonic))
     handed = more.pop("outer_start", None)
+    # CASH-04C: the records of use beside the book (`ledger_audit.Earlier`), fixed here once. With them, the
+    # registration below holds the book against them in its own transaction. None: no records are bound - a
+    # made-up book that is known to have none.
+    history = more.pop("history", None)
+    if history is not None:
+        try:
+            history = tuple(history)
+        except TypeError:
+            return refused("bad_history")
     shown = more.pop("outer_seen", None)
     # What is left is the guard's, and only what a caller may set of it: a keyword that is none of these - one
     # misspelt, or one the entry sets itself - is known now, before anything is claimed or registered, and not
@@ -953,6 +962,15 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         share = SHARES[plan.kind] * 1000
         if own + budget.cpu_seconds * 1000 > share:
             return back("share_exhausted", False, share - own)
+        if history is not None:
+            # Once more, here: the book as it stands under this lock against the records - the order of its
+            # runs, what each is, the names that are taken, the first start, and what is left of this kind's
+            # share with what was used beside the book (review 8153982617). The look before the entry was no
+            # leave to start.
+            from .ledger_audit import registration_error
+
+            if found := registration_error(plan, book, name, budget, history):
+                return back(*found)
         row = (plan.run_id, plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on),
                json.dumps(plan.inputs), trial_id, _PENDING, "")
         if db.execute("INSERT INTO run VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row).rowcount != 1 or row not in (_runs(db) or []):

@@ -104,7 +104,7 @@ def handed(tmp_path, journal="delete", host=None, **more):
     db.execute(f"PRAGMA journal_mode = {journal}")
     db.close()
     host = host or Working()
-    made.host = host
+    made.host, host.shown = host, True  # the meter below counts the groups that are gone
 
     def chain(run_id, tables):
         system = CgroupSystem(host, root=ROOT, run_id=run_id, enabled=True)
