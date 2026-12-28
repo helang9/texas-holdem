@@ -165,10 +165,13 @@ class _Seen:
         self._cells, self._made, self.back = {}, {}, False
 
     def _cell(self, readers, new):
-        """One history for the readers of one phase that tell one thing - the clock and the outer clock, the meter
-        and the outer meter (review 8152607273): what one showed, the other may not show less than, in the order
-        they are really read. A reader that is in two phases brings them together."""
-        cell = next((self._cells[read] for read in readers if read in self._cells), None) or new
+        """One history for all the readers of a trial that tell one thing - the clocks, the meters - whichever phase
+        they are of and whatever callable reads them (reviews 8152607273, 8158505423): the two runs are this one
+        process's, one after the other, so what a reader of the training showed, a reader of the evaluation may
+        not show less than, in the order they are really read. Another callable on the same count is no new
+        count, and a step back that the next reading makes good again is a step back."""
+        kind = "clock" if "last" in new else "meter"
+        cell = self._cells.setdefault(kind, new)
         for read in readers:
             self._cells.setdefault(read, cell)
         return cell
