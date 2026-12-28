@@ -1432,8 +1432,9 @@ def a_flow(seeds=(1, *range(60, 68))):
 NOT_EMPTY = {
     "a flow": lambda: a_flow(),
     "a flow of eight": lambda: a_flow((1, *range(60, 67))),
-    "a flow's bound method": lambda: a_flow().__call__,
-    "a flow in a partial": lambda: functools.partial(a_flow()),
+    "a flow's step": lambda: a_flow()._step,
+    "a flow's step in a partial": lambda: functools.partial(a_flow()._step),
+    "a flow's way in": lambda: a_flow().run,
     "the empty step in a partial": lambda: functools.partial(empty_training),
     "a function round the empty step": lambda: (lambda *args: empty_training(*args)),
     "another function": lambda: (lambda request, seeds, opponents, permit: 0),
