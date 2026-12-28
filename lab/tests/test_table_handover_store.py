@@ -6,6 +6,7 @@ worker in this process, from the order's text alone, on connections of the worke
 host says it costs.
 """
 
+import sqlite3
 from dataclasses import replace
 
 import pytest
@@ -53,6 +54,7 @@ def ran(tmp_path, journal, chunk=1, host=None, pairs=None, **more):
     named = files if pairs is None else pairs(files)
     watch = tuple(Handing(GroupSupervisor(CgroupSystem(host, root=GROUP_ROOT, run_id=run_id, enabled=True), CASE.task, SHA, run_id),
                           path, [named[number]]) for number, run_id in enumerate(RUNS))
+    host.watch = watch
     book = TrialBook(path)
     try:
         found = timing(book, SHA, RUNS, (plan_of("a"), plan_of("b")), books, cl, watch, (dict(given), dict(given)),
@@ -162,3 +164,166 @@ def test_a_table_said_to_be_settled_that_is_not_what_the_parent_reads_in_its_boo
     found, trials, files, path, host = ran(tmp_path, journal, host=host)
     assert found.valid is False and found.cost_ms == () and found.reason == "a:step_failed" and len(host.channels) == 2
     assert account(path) == (500, False, ["speed-a"]) and trials[0][5:] == (2, 500) and written(files)[1] == (0, 0)
+
+
+# ------------------------------------------------------------------------------------------------- review 8163540338
+
+
+def at_return(host, number, then):
+    """Do `then` when the host hears the `number`th worker return, before the supervisor does."""
+    heard = []
+
+    def back(event):
+        heard.append(event)
+        if len(heard) == number:
+            then()
+        return event
+
+    host.back = back
+
+
+def renamed(host, name):
+    supervisor = host.watch[0]._inner
+    setattr(supervisor, name, {"version": "b" * 40, "task": "another task", "run_id": "speed-x"}[name])
+
+
+NAMES = pytest.mark.parametrize("name", ["version", "task", "run_id"])
+
+
+@JOURNALS
+@NAMES
+def test_a_supervisor_that_is_another_s_once_the_first_hand_is_back_gets_no_more(tmp_path, journal, name):
+    """It was held to the plan when the arm was entered, and to nothing after: the book said one version, the group's
+    record another, and both arms were given their four hands and found valid."""
+    host = Working(cost=S // 4)
+    at_return(host, 1, lambda: renamed(host, name))
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    assert found.valid is False and found.reason.startswith("a:") and found.cost_ms == () and found.nets == ()
+    assert given(host) == 1 and len(host.channels) == 1 and account(path) == (250, False, ["speed-a"])  # arm b is not begun
+    assert host.watch[0]._inner.records[-1][name] != {"version": SHA, "task": CASE.task, "run_id": "speed-a"}[name]
+
+
+@JOURNALS
+@NAMES
+def test_a_supervisor_that_is_another_s_between_two_hands_of_a_call_gives_no_leave_for_the_second(tmp_path, journal, name):
+    host = Working(cost=S // 4)
+    real = host.start
+
+    def start(path, step, args):
+        channel = real(path, step, args)
+        answer = channel.answer
+
+        def answered(yes):
+            answer(yes)
+            if yes is True and given(host) == 1:
+                renamed(host, name)
+
+        channel.answer = answered
+        return channel
+
+    host.start = start
+    found, _, _, path, host = ran(tmp_path, journal, chunk=2, host=host)
+    assert found.valid is False and found.reason.startswith("a:") and found.cost_ms == ()
+    assert given(host) == 1 and len(host.channels) == 1 and account(path) == (250, False, ["speed-a"])
+
+
+@JOURNALS
+@NAMES
+def test_a_supervisor_that_is_another_s_at_the_arm_s_last_receipt_keeps_what_was_used_and_arm_b_is_not_begun(tmp_path, journal, name):
+    host = Working(cost=S // 4)
+    at_return(host, 2, lambda: renamed(host, name))
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    assert found.valid is False and found.reason.startswith("a:") and found.cost_ms == ()
+    assert given(host) == 2 and len(host.channels) == 2 and account(path) == (500, False, ["speed-a"])
+
+
+class ByTheCall(Working):
+    """A host whose made-up count is 250 ms for each worker started, and nothing for a hand (review 8163540338)."""
+
+    def start(self, path, step, args):
+        channel = super().start(path, step, args)
+        self.used[path] += S // 4
+        self.now += S // 4
+        return channel
+
+
+@JOURNALS
+@pytest.mark.parametrize("chunk", [1, 2])
+def test_counted_by_the_call_an_arm_costs_what_its_calls_cost(tmp_path, journal, chunk):
+    found, _, files, _, _ = ran(tmp_path, journal, chunk, host=ByTheCall(cost=0))
+    assert found.valid is True and found.hands == (2, 2) and found.difference == (0,) * 6 and written(files) == [(2, 26), (2, 26)]
+    assert found.cost_ms == (500 // chunk,) * 2 and found.used_ms == 1000 // chunk  # made-up readings: no rate is told from them
+
+
+def close_changed(files):
+    db = sqlite3.connect(files[0][1])
+    done = db.execute("UPDATE events SET bank_after_cents = bank_after_cents + 1 WHERE trajectory_id = 'T0-a-0' AND type = 'CLOSE'")
+    db.commit()
+    db.close()
+    assert done.rowcount == 1
+
+
+def hand_gone(files):
+    db = sqlite3.connect(files[0][0])
+    done = db.execute("DELETE FROM hands WHERE hand_no = 1")
+    db.commit()
+    db.close()
+    assert done.rowcount == 1
+
+
+CHANGES = pytest.mark.parametrize("change", [close_changed, hand_gone])
+
+
+def files_under(tmp_path):
+    return [(str(tmp_path / arm / "hands.db"), str(tmp_path / arm / "ledger.db")) for arm in "ab"]
+
+
+@JOURNALS
+@CHANGES
+@pytest.mark.parametrize("at, hands", [(3, 3), (4, 4)])
+def test_arm_a_changed_while_arm_b_runs_is_no_result(tmp_path, journal, change, at, hands):
+    """Each arm's files were read when it ended, and the run's account at the end: arm a's settled files, changed by
+    another connection during arm b, were never looked at again, and the timing was valid. Changed as arm b's first
+    hand comes back, its second hand is given no leave; changed at its last, there is no result all the same."""
+    host = Working(cost=S // 4)
+    at_return(host, at, lambda: change(files_under(tmp_path)))
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    assert found.valid is False and found.reason == "b:arm_a_differs" and found.cost_ms == () and found.nets == ()
+    assert given(host) == hands and account(path)[0] == 250 * hands
+    # ... and taken up again nothing more is given leave for, or written
+    again = Working(cost=S // 4)
+    once_more, _, _, _, _ = ran(tmp_path, journal, host=again)
+    assert once_more.valid is False and given(again) == 0 and again.channels == [] and account(path)[0] == 250 * hands
+
+
+@JOURNALS
+@CHANGES
+def test_arm_a_changed_before_arm_b_is_entered_starts_no_arm_b(tmp_path, journal, change):
+    host = Working(cost=S // 4)
+    at_return(host, 2, lambda: change(files_under(tmp_path)))
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    assert found.valid is False and found.cost_ms == () and given(host) == 2 and account(path)[0] == 500
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", ["raises", "not ok", "other scores"])
+def test_arm_a_that_cannot_be_read_again_at_the_end_is_no_result(tmp_path, journal, how, monkeypatch):
+    import importlib
+
+    module = importlib.import_module("database.cash_rebuy_reconcile")
+    real, calls = module.reconcile_left, []
+
+    def reconcile_left(store, ledger, plan, *more):
+        read = real(store, ledger, plan, *more)
+        calls.append(plan.session_id)
+        if plan.session_id != plan_of("a").session_id:
+            return read  # arm b's own settling, in the parent, is as it was: the last reading of arm a is not
+        if how == "raises":
+            raise sqlite3.OperationalError("disk I/O error")
+        return replace(read, ok=False) if how == "not ok" else replace(read, scores=tuple(reversed(read.scores)))
+
+    host = Working(cost=S // 4)
+    at_return(host, 4, lambda: monkeypatch.setattr(module, "reconcile_left", reconcile_left))
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    assert calls and found.valid is False and found.reason == "b:arm_a_differs" and found.cost_ms == ()
+    assert given(host) == 4 and account(path)[0] == 1000

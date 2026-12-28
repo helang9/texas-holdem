@@ -337,6 +337,32 @@ class Handing:
     def __init__(self, inner, book_path, books):
         self._inner, self._run, self._book_path, self._books = inner, None, book_path, tuple(books)
         self._receipts = []
+        # What the supervisor that starts and measures is the supervisor of, as it was when the run was handed this
+        # one (review 8163540338): the entry holds that to its plan before anything is begun, and it is held to
+        # here at every call, with every permit, and when a call comes back - a supervisor that is another task's,
+        # version's or run's by then starts nothing more, and what it brings back is not taken.
+        self._named = self._names()
+
+    def _names(self):
+        try:
+            names = tuple(getattr(self._inner, name) for name in ("task", "version", "run_id"))
+        except Exception:  # noqa: BLE001
+            return None
+        return names if all(type(name) is str and name for name in names) else None
+
+    def _same(self, run, last=False):
+        """Whether the supervisor is still the one of this run, task and version - and, `last`, its record of the
+        call that has just come back says so too."""
+        names = self._names()
+        if names is None or names != self._named or names[2] != run._run_id:
+            return False
+        if not last:
+            return True
+        try:
+            record = self._inner.records[-1]
+            return tuple(record[name] for name in ("task", "version", "run_id")) == names
+        except Exception:  # noqa: BLE001
+            return False
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -347,6 +373,8 @@ class Handing:
             self._run = run  # the one run this supervisor hands on: its receipts are that run's
         if run is None or run is not self._run or len(args) != 4 or not callable(args[3]):
             raise Unsupervisable("bad_call")
+        if not self._same(run):
+            return Supervised("raised", None, True, 0)  # nothing was started under another name
         try:
             files = self._bound(run)
         except Exception:  # noqa: BLE001 - a path that leads nowhere, a store that cannot say what file it is
@@ -366,7 +394,7 @@ class Handing:
         word, differs, real = shown(text, files), [], args[3]
 
         def permit(said=None):
-            if differs or type(said) is not str or said != word:
+            if differs or type(said) is not str or said != word or not self._same(run):
                 differs.append(said)
                 return False
             return real()
@@ -376,6 +404,8 @@ class Handing:
         except Exception:  # noqa: BLE001 - a book that cannot be read is not handed on
             return Supervised("raised", None, True, 0)
         said = self._inner.call(WORK, (text, permit), cpu_left, wall_left)
+        if not self._same(run, last=True):
+            differs.append(None)  # what comes back under another name is no receipt of this run's
         if differs and type(said) is Supervised:
             return dataclasses.replace(said, ended="raised", value=None) if said.ended == "returned" else said
         if type(said) is not Supervised or said.ended != "returned" or said.group_gone is not True:
