@@ -11,6 +11,10 @@ started through it. What a real host has to provide, and what each is for:
         start the worker as a member of the group at `path` *before* it runs
         any of the step, with an empty environment, no network and one core;
         the channel has `poll(timeout_us)` and `answer(bool)`
+  waited(path) -> microseconds
+        the processor time of the members of the group at `path` that the
+        host waited for, summed from what each wait returned: that much of
+        the group's time is in this process's children's count too
   affinity() -> tuple of cores, environ() -> names of the environment,
   network() -> True if anything but loopback can be reached, clock_us()
 
@@ -64,6 +68,12 @@ class _Group:
         """All members, running or exited; None when the file does not say."""
         found = _USAGE.findall(self._host.read(self._path + "/cpu.stat"))
         return int(found[0]) if len(found) == 1 else None
+
+    def waited_us(self):
+        """The processor time of this group's members that this process waited for - what their exit added to its
+        children's count - as the host kept it from each wait; None from a host that keeps none."""
+        waited = getattr(self._host, "waited", None)
+        return waited(self._path) if callable(waited) else None
 
     def kill(self):
         self._host.write(self._path + "/cgroup.kill", "1")

@@ -126,6 +126,14 @@ class GroupSupervisor:
                 if event == ("idle",):
                     continue
                 if event == ("ask",):
+                    # Asked again before a permit (review 8153211340): what the group has used by now and how long
+                    # it has run. A group that waited its way to a limit is stopped, not given another hand.
+                    last, spent = group.cpu_us(), self._clock() - began
+                    if not _whole(last) or last < used or not _whole(spent):
+                        raise Unsupervisable("group_unmeasured")
+                    used = last
+                    if used >= cpu_left or spent >= wall_left:
+                        break
                     group.answer(permit() is True)
                 elif type(event) is tuple and len(event) == 3 and event[0] == "done" and event[1] in ("returned", "raised"):
                     ended, value = event[1], event[2] if event[1] == "returned" else None
@@ -143,7 +151,17 @@ class GroupSupervisor:
         if not clean and ended == "returned":  # it came back and left something running: not a return to build on
             ended, value = "raised", None
         gone, used = self._end(group, ended, used, began, kill=not clean)
-        return Supervised(ended, value, gone, used)
+        return Supervised(ended, value, gone, used, self._waited(group, used))
+
+    @staticmethod
+    def _waited(group, used):
+        """How much of the group's time this process waited for, as the group says it - or None: not said, not a
+        whole number, or more than the group used at all."""
+        try:
+            waited = group.waited_us()
+        except Exception:  # noqa: BLE001 - a group that cannot say has not said
+            return None
+        return waited if _whole(waited) and waited <= used else None
 
     def _clock(self):
         """The system's clock, which only goes forward: one that gives nothing or steps back is not waited on."""

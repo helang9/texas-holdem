@@ -477,6 +477,11 @@ class Supervised:
     # supervisor read it last. The guard's own meter may not show it (a child not waited for, a group
     # read elsewhere); the trial is charged whichever of the two is more, never both.
     cpu_us: int = 0
+    # CASH-04C: how much of `cpu_us` is known to be in this process's children's count as well - the time of the
+    # processes of the call that the supervisor itself waited for, as the wait gave it. That much of the two
+    # counts is one time and is charged once; the rest of each is charged for itself. None: the supervisor
+    # cannot say - and then, when both counts rose, whose time the children's count shows is not known.
+    waited_us: int | None = None
 
 
 class _Watch:
@@ -520,11 +525,15 @@ class _Watch:
             self._settled += max(self._pair[1] - self._base, 0.0) * 1_000_000
             self._base = max(self._pair[1], self._base)
 
-    def read(self, group=0, ended=False):
+    def read(self, group=0, ended=False, waited=None, said=True):
         """Read both again and keep whichever answered. False when either did not - now or at any earlier reading.
 
-        `ended`: this is the reading after a supervised call. The call's stretch is closed with it: of what the
-        children's count rose by during the call and what the supervisor says its group used, the larger.
+        `ended`: this is the reading after a supervised call. The call's stretch is closed with it. `waited` is
+        how much of the group's time the supervisor knows to be in the children's count too (review 8153211340):
+        that much is one time, charged once, and the rest of each count is charged for itself - a child of this
+        process that is not the group's, before the group started or after it was gone, is not hidden behind the
+        group. Without that knowledge, when both rose, the larger of the two is the least the call can have used,
+        and what it did use is not known (`known` is False): the trial is stopped on it.
 
         A reading that failed is not forgotten, and it does not stop the other from being read: on
         the way out the trial is charged what the meter shows then, not what it showed before. The
@@ -561,12 +570,20 @@ class _Watch:
         own, kids = (self._pair[0] - self._own0) * 1_000_000, (self._pair[1] - self._kids0) * 1_000_000
         sound = [part for part in (kids, self.group) if part <= _MOST]
         rise = max(self._pair[1] - self._base, 0.0) * 1_000_000  # of the children's count, in the open stretch
+        told = True
         if ended:
-            self._settled += max(rise, group if group <= _MOST else 0)
+            mine = group if group <= _MOST else 0
+            if type(waited) is int and 0 <= waited <= rise + 0.5:  # the half is the rounding of a count kept in seconds
+                self._settled += mine + rise - min(waited, mine)
+            else:
+                self._settled += max(rise, mine)
+                # both rose, and how much of one is the other is not known. (`said` False: the supervisor gave no
+                # answer at all - the guard fails the trial on that, by its own name for it.)
+                told = not (said and rise > 0 and mine > 0)
             self._base, rise = max(self._pair[1], self._base), 0.0
         charged = self._settled + rise
         least = (own if own <= _MOST else 0) + (charged if len(sound) == 2 else max(sound, default=0))
-        if own > _MOST or len(sound) < 2 or least > _MOST:
+        if own > _MOST or len(sound) < 2 or least > _MOST or not told:
             self.known = False
             least = min(least, _MOST)
             self.cpu = max(self.cpu, round(least))
@@ -696,12 +713,12 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
             said = supervisor.call(step, args, cpu_limit - watch.cpu, cpu_limit - watch.wall)
             told = (type(said) is Supervised and said.ended in ("returned", "raised", "stopped")
                     and type(said.group_gone) is bool and _whole(said.cpu_us))
-            least = said.cpu_us if told else 0
+            least, waited = (said.cpu_us, said.waited_us) if told else (0, None)
         except Exception as failed:  # noqa: BLE001 - its text may quote hands and is not passed on
-            told, least = False, getattr(failed, "least_cpu_us", 0)  # what its group is known to have used, at least
+            told, least, waited = False, getattr(failed, "least_cpu_us", 0), None  # what its group is known to have used, at least
             least = least if _whole(least) else 0
         call.update(left=0, live=None)  # no permit of this call is good any longer
-        measured = watch.read(least, True)
+        measured = watch.read(least, True, waited, told)
         if not told:  # whether the step ran, runs still or was stopped is not known
             return closed(FAILED, "supervisor_failed", whole=True)
         if not said.group_gone:  # something it started may still be using the processor

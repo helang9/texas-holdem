@@ -386,6 +386,9 @@ class Called:
     def cpu_us(self):
         return round(self.cpu * S)
 
+    def waited_us(self):
+        return 0 if self.alive else round(self.cpu * S)
+
     def kill(self):
         self.kills, self.alive = self.kills + 1, False
         self.back.put(None)
