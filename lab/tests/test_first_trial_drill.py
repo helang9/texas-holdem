@@ -1135,3 +1135,41 @@ def test_an_evaluation_whose_first_reading_is_behind_what_the_training_left_give
         assert judge.groups == [] and len(book.trials()) == 1
         assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() == [(1,)]
     book.close()
+
+
+@pytest.mark.parametrize("kind", ["cash", "mtt"])
+@pytest.mark.parametrize("ahead", [(0.001, 0.0), (0.0, 0.001)])
+def test_an_entry_that_comes_as_the_evaluation_takes_its_first_reading_reads_nothing_and_the_report_stands(path, fixture, kind, ahead):
+    """Review 8138646088: the training has settled. As the evaluation is about to take its first reading, another
+    connection asks - the training's run id, a meter that would show a millisecond more."""
+    from training.t0_entry import run_t0
+
+    book = TrialBook(path)
+    judge, lift, seen, asked = Seen(*[hand(0.01)] * 180), [], {}, []
+    one = continued(path, judge.meter)
+
+    def meter():
+        if not lift:
+            lift.extend(high - raw for high, raw in zip(one(), judge.meter()))
+            now = tuple(raw + up for raw, up in zip(judge.meter(), lift))
+            theirs = TrialBook(path)
+            theirs._db.execute("PRAGMA busy_timeout = 0")
+            wanted = Plan(kind, "CASH-02 first small trial", SHA, "run-1", path, enabled=True)
+            late = Seen(hand(0.01))
+
+            def their_meter():
+                asked.append(1)
+                return now[0] + ahead[0], now[1] + ahead[1]
+
+            seen["b"] = run_t0(wanted, theirs, "b", Budget(2, 3), ROLES, lambda *a, **k: None,
+                               supervisor=supervisor(late, task=wanted.task, version=SHA, run_id="run-1"), meter=their_meter,
+                               clock=late.clock, cores=lambda: 1)
+            seen["started"] = list(late.groups)
+            theirs.close()
+        return tuple(raw + up for raw, up in zip(judge.meter(), lift))
+
+    found, _, _ = rehearse(path, fixture, book, judge=judge, evaluating=Raw(meter=meter, clock=judge.clock, cores=lambda: 1))
+    assert seen["b"].outcome.status == "refused" and seen["started"] == [] and asked == []
+    assert found.valid and found.report is not None and len(judge.groups) == 180
+    assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() == [(0,)] and len(book.started_once()) == 1
+    book.close()
