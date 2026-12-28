@@ -107,7 +107,7 @@ from .first_trial_drill import (
 )
 from .hand_evidence import BadEvidence
 from .paired_update import paired_update
-from .t0_entry import Plan, Record, _left, charge_after, precheck, taken
+from .t0_entry import Plan, Record, _finite, _left, charge_after, precheck, taken
 from .trial_guard import (
     STOPPED,
     Allowance,
@@ -168,7 +168,7 @@ class _Seen:
             def reader():
                 last = self._last.get(read)
                 now = _first(read)
-                sound = type(now) in (int, float) and math.isfinite(now) and (last is None or now >= last)
+                sound = _finite(now) and (last is None or now >= last)
                 if (read in self._last and last is None) or not sound:
                     self._last[read], self.back = None, True
                     return None
@@ -183,13 +183,16 @@ class _Seen:
 
             def reader():
                 now = read()  # one that raises, raises to whoever asked
-                if type(now) is not tuple or len(now) != 2 or any(
-                        type(x) not in (int, float) or not math.isfinite(x) for x in now):
+                if type(now) is not tuple or len(now) != 2:
                     self.back = True  # no reading: what was used is not known by this meter
                     return now
                 out = list(now)
                 for i in (0, 1):
-                    if low[i] is not None:
+                    if not _finite(now[i]):
+                        # A count that is no number - an int no float can hold among them (review 8151776750) -
+                        # is passed on as no number, and the other as it is read.
+                        out[i], self.back = math.nan, True
+                    elif low[i] is not None:
                         out[i] = low[i] = min(low[i], now[i])
                     elif high[i] is not None and now[i] < high[i]:
                         low[i], self.back = now[i], True
@@ -291,7 +294,13 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     start = _first(measures["outer_meter"]), _first(outer_wall)
     # The wall clock of the whole first trial - training, update, freeze - from the one start the training's own
     # entry times it from (review 8151154716): not from a reading after it.
-    began = start[1] if outer_wall is wall else wall()
+    # Two readers given for it are taken to tell one time, as that entry takes them (review 8151776750): the
+    # start is the outer one's, and what the other shows next may not lie before it - else nothing is registered.
+    began = start[1]
+    if outer_wall is not wall:
+        beside = wall()
+        if began is None or beside is None or beside < began:
+            return Trial(False, "training:clocks_differ")
     if type(plan) is not Plan or plan.first is not True or plan.kind != "cash":
         return Trial(False, "training:not_first_cash")
     if type(evaluation_plan) is not Plan or evaluation_plan.first is not False or evaluation_plan.kind != "cash" \

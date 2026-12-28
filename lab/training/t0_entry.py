@@ -298,6 +298,14 @@ def _change(book, *statements):
     return not db.in_transaction
 
 
+def _finite(x):
+    """Whether `x` is a number that is one: an int too large for a float is none (review 8151776750)."""
+    try:
+        return type(x) in (int, float) and math.isfinite(x)
+    except OverflowError:
+        return False
+
+
 def _ms(later, earlier):
     return -(-round((later - earlier) * 1_000_000) // 1000)
 
@@ -341,7 +349,7 @@ def charge_after(book, run_id, meter, over=False, also=0):
                 # is booked as the least that was used, the reading left is moved to the highest of each that can
                 # be told, and the count that cannot is noted in the book: over, and no entry until it has been
                 # looked into.
-                sound = tuple(type(x) in (int, float) and math.isfinite(x) and _storable((x,)) and x >= was
+                sound = tuple(_finite(x) and _storable((x,)) and x >= was
                               and x - was <= _MOST_AFTER for x, was in zip(now, since))
                 back = not all(sound)
                 high = tuple(float(x) if ok else was for x, was, ok in zip(now, since, sound))
@@ -529,12 +537,12 @@ class _Kept:
                 raise OSError("the book is stopped, or cannot say what its meter has shown")
             self.high = (max(kept[0], self.high[0]), max(kept[1], self.high[1]))
         got = self._raw()
-        if self.shown is not None and type(got) in (int, float) and math.isfinite(got):
+        if self.shown is not None and _finite(got):
             if got < self.shown:
                 self.broken = True
                 raise OSError("the clock went back")
             self.shown = got
-        if self.high is not None and type(got) is tuple and len(got) == 2 and all(type(x) in (int, float) and math.isfinite(x) for x in got):
+        if self.high is not None and type(got) is tuple and len(got) == 2 and all(_finite(x) for x in got):
             self.broken = self.broken or got[0] < self.high[0] or got[1] < self.high[1]
             self.high = (max(got[0], self.high[0]), max(got[1], self.high[1]))
         return got

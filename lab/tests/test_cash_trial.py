@@ -1730,7 +1730,8 @@ def test_the_two_evaluations_of_which_one_runs_may_share_a_store(tmp_path):
 
 @pytest.mark.parametrize("late, over", [(1799.75, True), (1799.625, False), (10.0, False)], ids=["an eighth over", "at the limit", "within"])
 @pytest.mark.parametrize("fails", [False, True], ids=["returns", "raises"])
-def test_the_first_trial_s_wall_clock_runs_from_the_start_its_entry_is_timed_from(tmp_path, monkeypatch, late, over, fails):
+@pytest.mark.parametrize("two", [False, True], ids=["one reader", "two readers"])
+def test_the_first_trial_s_wall_clock_runs_from_the_start_its_entry_is_timed_from(tmp_path, monkeypatch, late, over, fails, two):
     """P1: the clock read 1.000 first and 1.125 at its second reading; 0.250 of training; 1799.750 more by the
     wall clock alone before the update came back: 1800.125 seconds from the start, 1800.000 from the second
     reading - not over, 180 permits and a scored report."""
@@ -1746,6 +1747,9 @@ def test_the_first_trial_s_wall_clock_runs_from_the_start_its_entry_is_timed_fro
         return plain()
 
     made.clock.wall = wall
+    if two:  # the same clock under two readers (review 8151776750)
+        plain_measures = made.measures
+        made.measures = lambda chunk: {**plain_measures(chunk), **({"outer_clock": lambda: wall()} if chunk == 4 else {})}
     if fails:
         def failing(*args):
             made.clock.late += late
@@ -1765,8 +1769,10 @@ def test_the_first_trial_s_wall_clock_runs_from_the_start_its_entry_is_timed_fro
     assert Made(tmp_path).renamed().run()[0].valid is False and booked(made.path, "run-t")[0][2] == int(over)
 
 
-@pytest.mark.parametrize("odd", [(None, float("nan")), (float("nan"), None), (None, 1e25), (1e25, None), (None, float("inf")), (None, "x")],
-                         ids=["children nan", "own nan", "children huge", "own huge", "children inf", "children no number"])
+@pytest.mark.parametrize("odd", [(None, float("nan")), (float("nan"), None), (None, 1e25), (1e25, None), (None, float("inf")), (None, "x"),
+                                 (None, 10**309), (10**309, None), (None, 10**308)],
+                         ids=["children nan", "own nan", "children huge", "own huge", "children inf", "children no number",
+                              "children past a float", "own past a float", "children a huge int"])
 @pytest.mark.parametrize("where", ["update", "report", "report fails"])
 def test_a_count_that_is_no_reading_leaves_the_other_s_rise_booked_and_the_book_stopped(tmp_path, monkeypatch, odd, where):
     """P1: (1.25, 1) to (2.25, NaN) after the update, or (1.5, 1) to (2.5, NaN) after the report: no report - and a
@@ -1825,3 +1831,71 @@ def test_a_count_that_is_no_reading_leaves_the_other_s_rise_booked_and_the_book_
     finally:
         book.close()
     assert booked(made.path, run)[0] == tail
+
+
+# --- review 8151776750 -------------------------------------------------------------------------------------------------
+
+
+def test_two_clocks_that_cannot_tell_one_time_register_nothing(tmp_path):
+    made = Made(tmp_path)
+    plain = made.measures
+    made.measures = lambda chunk: {**plain(chunk), **({"outer_clock": lambda: made.clock.wall() + 100.0} if chunk == 4 else {})}
+    found, trials = made.run()
+    nothing_begun(made, found, trials, "training:clocks_differ")
+    assert not first_mark(made.path)
+
+
+@pytest.mark.parametrize("where", ["update", "report", "report fails"])
+def test_a_wall_clock_that_is_no_number_does_not_keep_what_the_meter_shows_from_the_book(tmp_path, monkeypatch, where):
+    """P1: the wall clock at 10**309 from before the update, or the report, came back, and a second more on the
+    meter: an OverflowError out of the entry, and a tail of 0 ms, not over."""
+    from training import cash_trial
+
+    made = Made(tmp_path)
+    no_cost_before(monkeypatch)
+    odd, plain = [], made.clock.wall
+    made.clock.wall = lambda: 10**309 if odd else plain()
+
+    def act():
+        made.clock.own += 1.0
+        odd.append(1)
+
+    if where == "update":
+        real = cash_trial.paired_update
+
+        def update(*args):
+            found = real(*args)
+            act()
+            return found
+
+        monkeypatch.setattr(cash_trial, "paired_update", update)
+    elif where == "report":
+        after_the_report(made, monkeypatch, act)
+        no_cost_before(monkeypatch)
+    else:
+        def failing(*args):
+            act()
+            raise BadEvidence("settled_differs")
+
+        monkeypatch.setattr(cash_trial, "evaluated", failing)
+    found, _ = made.run(chunk=(4, 180))
+    run = "run-t" if where == "update" else "run-e"
+    tail = booked(made.path, run)[0]
+    assert found.valid is False and found.report is None and tail[1:3] == (1000, 1)
+    assert (made.watch[1].calls == []) is (where == "update")
+    monkeypatch.undo()
+    assert Made(tmp_path).renamed().run()[0].valid is False and booked(made.path, run)[0] == tail
+
+
+def test_charge_after_takes_a_count_no_float_can_hold_for_no_reading(tmp_path, whole):
+    made = Made(tmp_path)
+    found, _ = made.run()
+    assert found.valid is True
+    before = booked(made.path)[0]
+    book = TrialBook(made.path)
+    try:
+        assert charge_after(book, "run-e", lambda: (made.clock.own + 1.0, 10**309)) == (1000, True)
+        assert charge_after(book, "run-e", lambda: (made.clock.own + 1.0, 10**309)) == (0, True)
+    finally:
+        book.close()
+    assert booked(made.path)[0] == ("run-e", before[1] + 1000, 1, 2) and noted(made.path) == [("run-e", made.clock.own + 1.0, 0.0)]
