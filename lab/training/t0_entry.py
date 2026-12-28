@@ -441,8 +441,11 @@ def _write(book, sql, args, wanted, confirm=True, also=None):
     return runs is not None and wanted in runs and history is not None and history == book._history()
 
 
-def _contradiction(book, runs):
+def _contradiction(book, runs, waiting=None):
     """Why the runs and the trials of the book do not tell one story, or None when they do.
+
+    `waiting`: a run whose account is settled and waits to be taken over by the next entry - told apart, by who
+    only reads the book, from one that was never settled (review 8153667372). The entry itself passes none.
 
     Every trial is the trial of exactly one cleared run that ended as the trial's row says, a run that
     was refused has no trial, and a halt left by the first version of this entry still stands.
@@ -486,7 +489,7 @@ def _contradiction(book, runs):
     tails = _tails(db)  # what each cleared run cost outside its trial: one number a run, and none for a run that is none
     if tails is None or set(tails) != {run[0] for run in runs}:
         return "book_inconsistent"
-    if any(held for _, held in tails.values()):
+    if any(held and not (run == waiting and held == _SETTLED) for run, (_, held) in tails.items()):
         return "halted"  # a run whose cost after its trial was held and never settled: what it used is not known
     # The first small trial, both ways: every first run that was opened has the one mark, and the mark is of such a run.
     return None if len(firsts) <= 1 and [tuple(mark) for mark in read[1]] == firsts else "book_inconsistent"

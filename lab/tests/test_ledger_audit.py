@@ -47,7 +47,7 @@ def asked(path, kind="speed", run_id="run-new", seconds=60):
 
 def test_an_empty_book_and_no_records_leave_every_share_whole(path):
     book = TrialBook(path)
-    found = audit(book)
+    found = audit(book, ())
     book.close()
     assert found.stops == () and found.left_ms == {"speed": SPEED, "cash": CASH, "mtt": MTT}
     assert (SPEED, CASH, MTT) == (7_200_000, 43_200_000, 36_000_000) and SPEED + CASH + MTT == 24 * 3600 * 1000
@@ -58,9 +58,9 @@ def test_a_second_of_speed_and_half_a_second_that_failed_leave_7198500(path):
     book = TrialBook(path)
     booked(book, "speed:a", 1000, state="completed", code="done")
     booked(book, "speed:b", 400, state="failed", code="step_failed", tail=100)  # 400 in its trial, 100 after it
-    found = audit(book)
+    found = audit(book, ())
     plan, budget, label = asked(path)
-    code = entry_error(plan, book, "c", budget, label)
+    code = entry_error(plan, book, "c", budget, label, ())
     book.close()
     assert found.stops == () and found.used_ms == {"speed": 1500, "cash": 0, "mtt": 0}
     assert found.left_ms == {"speed": 7_198_500, "cash": CASH, "mtt": MTT} and code is None
@@ -101,14 +101,14 @@ def test_the_shares_do_not_lend_to_each_other(path):
     book = TrialBook(path)
     booked(book, "speed:a", SPEED - 59_000)  # 59 seconds of speed left
     booked(book, "cash:a", 1000)
-    found = audit(book)
+    found = audit(book, ())
     assert found.left_ms == {"speed": 59_000, "cash": CASH - 1000, "mtt": MTT}
     plan, budget, label = asked(path)
-    assert entry_error(plan, book, "c", budget, label) == "share_exhausted"  # a minute asked of 59 seconds
+    assert entry_error(plan, book, "c", budget, label, ()) == "share_exhausted"  # a minute asked of 59 seconds
     plan, budget, label = asked(path, seconds=59)
-    assert entry_error(plan, book, "c", budget, label) is None
+    assert entry_error(plan, book, "c", budget, label, ()) is None
     plan, budget, label = asked(path, kind="mtt")
-    assert entry_error(plan, book, "m", budget, label) is None
+    assert entry_error(plan, book, "m", budget, label, ()) is None
     book.close()
 
 
@@ -128,11 +128,11 @@ def test_a_run_left_or_a_use_never_confirmed_stops_every_kind(path, how):
         book._db.execute("INSERT INTO anomaly (run_id, own, children) VALUES ('run-cash:a', 2.0, 1.0)")
     else:
         book._db.execute("INSERT INTO trial VALUES ('cash:z', 'stopped', 'cpu_limit', 1800, 1000, 0, 5)")
-    found = audit(book)
+    found = audit(book, ())
     assert found.stops != () and set(found.left_ms.values()) == {None}
     for kind in SHARES:
         plan, budget, label = asked(path, kind=kind)
-        assert entry_error(plan, book, "n", budget, label).startswith("halted:")
+        assert entry_error(plan, book, "n", budget, label, ()).startswith("halted:")
     book.close()
 
 
@@ -169,8 +169,172 @@ def test_the_plan_s_own_check_comes_first_and_nothing_is_written(path):
     booked(book, "speed:a", 1000)
     before = book._db.execute("SELECT * FROM run").fetchall(), book.trials()
     plan, budget, label = asked(path)
-    assert entry_error(replace(plan, enabled=False), book, "c", budget, label) == "disabled"
-    assert entry_error(replace(plan, version="abc"), book, "c", budget, label) == "bad_plan"
-    assert entry_error(plan, book, "c", budget, Label(replace(plan, run_id="other"))) == "version_mismatch"
+    assert entry_error(replace(plan, enabled=False), book, "c", budget, label, ()) == "disabled"
+    assert entry_error(replace(plan, version="abc"), book, "c", budget, label, ()) == "bad_plan"
+    assert entry_error(plan, book, "c", budget, Label(replace(plan, run_id="other")), ()) == "version_mismatch"
     assert (book._db.execute("SELECT * FROM run").fetchall(), book.trials()) == before
+    book.close()
+
+
+# --- review 8153667372 -------------------------------------------------------------------------------------------------
+
+
+def nearly_spent(book):
+    """Speed: one run of 900 ms and 100 after it, and four more that leave two seconds."""
+    run_id = booked(book, "speed:a", 900, state="completed", code="done", tail=100)
+    for name in "bcde":
+        booked(book, f"speed:{name}", 1_799_250)
+    return run_id
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_a_record_of_a_run_in_the_book_is_held_to_the_book_s_whole_sum_and_to_how_it_ended(path, journal):
+    """P1: a complete record of the book's run for 1001 ms where the book has 900 and 100: two seconds left were
+    still reported, and two seconds granted; and the same run recorded as failed was no conflict."""
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    run_id = nearly_spent(book)
+    same = Earlier("speed", "t", SHA, run_id, 1000, True)
+    plan, budget, label = asked(path, seconds=2)
+    found = audit(book, [same])
+    assert found.stops == () and found.left_ms["speed"] == 2000 and entry_error(plan, book, "n", budget, label, [same]) is None
+    more = replace(same, cpu_ms=1001)
+    found = audit(book, [more])
+    assert found.stops == (("history_conflict", run_id),) and found.used_ms["speed"] == SPEED - 1999 and found.left_ms["speed"] is None
+    assert entry_error(plan, book, "n", budget, label, [more]) == "halted:history_conflict"
+    for other in (replace(same, cpu_ms=999), replace(same, failed=True)):
+        found = audit(book, [other])
+        assert found.stops == (("history_conflict", run_id),) and found.used_ms["speed"] == SPEED - 2000, other
+    partly = replace(same, cpu_ms=500, complete=False)  # part of it, under the book's name: not known for that
+    found = audit(book, [partly])
+    assert found.stops == () and found.left_ms["speed"] is None and found.unknown["speed"] == (run_id,)
+    assert entry_error(plan, book, "n", budget, label, [partly]) == "balance_unknown"
+    book.close()
+
+
+def test_a_run_in_the_book_that_bears_the_leads_of_the_record_is_not_the_record_s_run(path):
+    """P1: a run of 1 ms booked under the label and the commit of the 64.82 seconds: 1 ms used, 7199999 left."""
+    book = TrialBook(path)
+    one = ON_RECORD[0]
+    book._db.execute(_RUN)
+    book._db.execute(_TAIL)
+    book._db.execute("INSERT INTO tail VALUES (?, 0, 0, 0)", (one.run_id,))
+    book._db.execute("INSERT INTO trial VALUES ('speed:a', 'completed', 'done', 1800, 1000, 0, 1)")
+    book._db.execute("INSERT INTO run VALUES (?, ?, ?, 'speed', 0, '[]', '[]', 'speed:a', 'cleared', ?)",
+                     (one.run_id, one.task, one.version, json.dumps(["completed", "done", 0, 1, 0])))
+    found = audit(book, ON_RECORD)
+    plan, budget, label = asked(path)
+    code = entry_error(plan, book, "n", budget, label, ON_RECORD)
+    book.close()
+    assert found.used_ms["speed"] == 64_821 and found.left_ms["speed"] is None and code == "balance_unknown"
+
+
+@pytest.mark.parametrize("held", [list, tuple, iter, lambda records: (one for one in records)], ids=["list", "tuple", "iterator", "generator"])
+def test_the_records_are_read_once_whatever_holds_them(path, held):
+    """P1: the same record in an iterator: used up by the sums, and the name was free."""
+    book = TrialBook(path)
+    one = Earlier("speed", "t", SHA, "run-1", 1000, True)
+    plan, budget, label = asked(path, run_id="run-1")
+    assert entry_error(plan, book, "n", budget, label, held([one])) == "run_on_record"
+    plan, budget, label = asked(path, run_id="run-1", kind="cash")
+    assert entry_error(plan, book, "n", budget, label, held([one])) == "run_on_record"  # another kind: the same name
+    plan, budget, label = asked(path, run_id="run-2")
+    assert entry_error(plan, book, "n", budget, label, held([one])) is None
+    book.close()
+
+
+def test_a_run_or_a_trial_already_in_the_book_is_not_free(path):
+    book = TrialBook(path)
+    run_id = booked(book, "speed:a", 1000)
+    for kind in ("speed", "cash"):
+        plan, budget, label = asked(path, run_id=run_id, kind=kind)
+        assert entry_error(plan, book, "n", budget, label, ()) == "run_on_record"
+    plan, budget, label = asked(path, run_id="run-new")
+    assert entry_error(plan, book, "a", budget, label, ()) == "trial_on_record"  # `speed:a` again, under a new run
+    assert entry_error(plan, book, "b", budget, label, ()) is None
+    book.close()
+    book = TrialBook(path)  # opened again: the same
+    assert entry_error(plan, book, "a", budget, label, ()) == "trial_on_record"
+    book.close()
+
+
+@pytest.mark.parametrize("left", ["once", "halt", "held tail", "handover", "open trial", "inputs", "depends_on", "unconfirmed"])
+def test_what_is_left_in_a_book_stops_it_with_or_without_runs(path, left):
+    """P1: a new book with one mark, one halt, one held account or one reading left and no run: no stop, and
+    speed and cash both passed."""
+    from training.t0_entry import _ODD, _OVER, _TOP
+
+    book = TrialBook(path)
+    for table in (_RUN, _TAIL, _OVER, _ODD, _TOP):
+        book._db.execute(table)
+    if left == "once":
+        book._db.execute("INSERT INTO once VALUES ('CASH-01 first small trial', 'cash:a', 't', ?, 'run-1')", (SHA,))
+    elif left == "halt":
+        book._db.execute("CREATE TABLE halt (code TEXT)")
+        book._db.execute("INSERT INTO halt VALUES ('usage_unknown')")
+    elif left == "held tail":
+        book._db.execute("INSERT INTO tail VALUES ('run-1', 5, 0, 1)")
+    elif left == "handover":
+        book._db.execute("INSERT INTO handover VALUES ('run-1', 1.0, 1.0, 10000)")
+    elif left == "open trial":
+        booked(book, "cash:a", 0, state="open", code="open")
+    elif left == "unconfirmed":
+        booked(book, "cash:a", 5)
+        book._db.execute("INSERT INTO unconfirmed VALUES ('cash:a')")
+    else:
+        booked(book, "cash:a", 5)
+        book._db.execute(f"UPDATE run SET {left} = 'not json'")
+    found = audit(book, ())
+    assert found.stops != () and set(found.left_ms.values()) == {None}, found
+    for kind in ("speed", "cash"):
+        plan, budget, label = asked(path, kind=kind)
+        assert entry_error(plan, book, "n", budget, label, ()).startswith("halted:")
+    book.close()
+
+
+def test_a_book_with_the_entry_s_tables_and_nothing_in_them_is_whole(path):
+    from training.t0_entry import _ODD, _OVER, _TOP
+
+    book = TrialBook(path)
+    for table in (_RUN, _TAIL, _OVER, _ODD, _TOP):
+        book._db.execute(table)
+    found = audit(book, ())
+    book.close()
+    assert found.stops == () and found.left_ms == {"speed": SPEED, "cash": CASH, "mtt": MTT} and found.waiting is None
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_the_run_that_waits_to_be_taken_over_is_not_a_run_left(path, journal):
+    """P1: two calls of 500 ms on the made-up host: one row, ended, settled, its reading left - and the check before
+    the next entry said `halted:halted` of a book the entry itself takes over and goes on from."""
+    import sqlite3
+
+    from .test_t0_host import ONE, Host, entry
+
+    db = sqlite3.connect(path)
+    db.execute(f"PRAGMA journal_mode = {journal}")
+    db.close()
+    found, _, _ = entry(path, Host(ONE, ONE, [("return", 0)]))
+    assert found.kind_left_ms == CASH - 1000 and found.halted is False
+    book = TrialBook(path)
+    seen = audit(book, ())
+    plan = Plan("cash", "CASH-02 host", SHA, "run-2", path, enabled=True)
+    assert seen.stops == () and seen.waiting == "run-1" and seen.left_ms["cash"] == CASH - 1000
+    assert entry_error(plan, book, "b", Budget(10, 3), Label(plan), ()) is None
+    before = book._db.execute("SELECT * FROM tail").fetchall(), book._db.execute("SELECT * FROM handover").fetchall()
+    assert before[0][0][3] == 2 and len(before[1]) == 1  # nothing cleared by the look
+    book.close()
+    after, _, _ = entry(path, Host(ONE, [("return", 0)]), name="b", run_id="run-2")  # taken over: nothing twice
+    assert after.halted is False and after.kind_left_ms == CASH - 1500
+    book = TrialBook(path)
+    assert audit(book, ()).left_ms["cash"] == CASH - 1500 and audit(book, ()).waiting == "run-2"
+    # what is not such a run stops the book: held and not settled, another reading left, none left, two that wait
+    for change in ("UPDATE tail SET held = 1 WHERE run_id = 'run-2'", "INSERT INTO handover VALUES ('run-9', 1.0, 1.0, 10000)",
+                   "DELETE FROM handover", "UPDATE handover SET run_id = 'run-1'",
+                   "UPDATE run SET state = 'ended' WHERE run_id = 'run-1'"):
+        book._db.execute("BEGIN")
+        book._db.execute(change)
+        found = audit(book, ())
+        book._db.execute("ROLLBACK")
+        assert found.stops != () and found.waiting is None and set(found.left_ms.values()) == {None}, change
     book.close()

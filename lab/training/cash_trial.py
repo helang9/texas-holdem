@@ -287,17 +287,19 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return Trial(False, code)
     seen = waiting["seen"] = _Seen()
     kinds = {}
-    for phase, given in (("training", measures), ("evaluation", evaluating)):
-        # A reader is a meter or a clock, not both (review 8153211340): one handed in as the one here and the other
-        # there measures nothing that can be told, and nothing is registered.
-        for key in ("meter", "outer_meter", "clock", "outer_clock"):
-            if key in given and kinds.setdefault(given[key], key[-5:]) != key[-5:]:
-                return Trial(False, f"{phase}:bad_measure")
-    for given in (measures, evaluating):  # the same reader under either name, in either run, is one reader
+    for phase, given in (("training", measures), ("evaluation", evaluating)):  # the same reader under either name, in either run, is one reader
         # The default readers too (review 8149406490): the entries below are given them, not left to take their own.
         if "meter" not in given:
             given["meter"] = given["outer_meter"] = _default_meter
         given.setdefault("clock", _default_clock)
+        # A reader is a meter or a clock, not both (reviews 8153211340, 8153667372) - the default ones too - and one
+        # that cannot be told from another by what it is, is none: nothing can be measured, and nothing is registered.
+        try:
+            if any(key in given and kinds.setdefault(given[key], key[-5:]) != key[-5:]
+                   for key in ("meter", "outer_meter", "clock", "outer_clock")):
+                return Trial(False, f"{phase}:bad_measure")
+        except TypeError:
+            return Trial(False, f"{phase}:bad_measure")
         given["meter"], given["outer_meter"] = seen.meters([given["meter"], given["outer_meter"]])
         keys = [key for key in ("clock", "outer_clock") if key in given]
         for key, reader in zip(keys, seen.clocks([given[key] for key in keys]), strict=True):
