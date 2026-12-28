@@ -1173,3 +1173,30 @@ def test_an_entry_that_comes_as_the_evaluation_takes_its_first_reading_reads_not
     assert found.valid and found.report is not None and len(judge.groups) == 180
     assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() == [(0,)] and len(book.started_once()) == 1
     book.close()
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_an_evaluation_that_is_over_its_time_while_it_looks_at_the_book_gets_no_permit_and_no_report(path, fixture, late):
+    """Review 8139008778: the training has settled. At the evaluation's first query of the runs the clock gains 3.1 s."""
+    book = TrialBook(path)
+    judge, seen = Seen(*[hand(0.01)] * 180), {"left": False, "gain": 0.0}
+
+    def traced(sql):
+        if sql.startswith("INSERT INTO handover"):
+            seen["settled"] = True
+        elif seen.get("settled") and sql.startswith("BEGIN IMMEDIATE"):
+            seen["left"] = True  # the evaluation's entry has the lock: its look at the book is next
+        elif seen["left"] and sql.startswith("SELECT * FROM run ORDER BY rowid") and not seen.get("done"):
+            seen["done"] = True
+            seen["gain"] = 3.1 if late else 0.0
+
+    book._db.set_trace_callback(traced)
+    found, _, _ = rehearse(path, fixture, book, judge=judge, evaluation_budget=Budget(3, 180),
+                           evaluating={"meter": continued(path, judge.meter), "clock": lambda: judge.clock() + seen["gain"], "cores": lambda: 1})
+    book._db.set_trace_callback(None)
+    assert seen.get("done")
+    if late:
+        assert not found.valid and found.report is None and judge.groups == [] and found.reason == "evaluation:wall_overrun"
+    else:
+        assert found.valid and found.report is not None and len(judge.groups) == 180
+    book.close()
