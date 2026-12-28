@@ -30,7 +30,7 @@ def earlier(book, trial_id, cpu_ms, ended=None):
 
     book._db.execute(_RUN)
     book._db.execute(_TAIL)
-    book._db.execute("INSERT INTO tail VALUES (?, 0, 0)", ("old-" + trial_id,))
+    book._db.execute("INSERT INTO tail VALUES (?, 0, 0, 0)", ("old-" + trial_id,))
     book._db.execute("INSERT INTO trial VALUES (?, 'stopped', 'cpu_limit', 1800, 1000, 0, ?)", (trial_id, cpu_ms))
     book._db.execute("INSERT INTO run VALUES (?, 't', ?, ?, 0, '[]', '[]', ?, 'cleared', ?)",
                      ("old-" + trial_id, SHA, trial_id.split(":")[0], trial_id,
