@@ -395,9 +395,12 @@ class Handing:
             if not hasattr(store, "_db") or not hasattr(ledger, "_db"):
                 found.append(None)
                 continue
+            # ... and the mark of each file that moves when another connection has written to it at all
+            # (review 8156797047): a row changed where no row was added is seen by that, and by nothing else here.
             found.append((store._db.execute("SELECT count(*) FROM hands").fetchone()[0], ledger._db.execute(
                 "SELECT (SELECT count(*) FROM tables) + (SELECT count(*) FROM hands)"
-                " + (SELECT count(*) FROM events WHERE type != 'HAND_RESULT')").fetchone()[0]))
+                " + (SELECT count(*) FROM events WHERE type != 'HAND_RESULT')").fetchone()[0],
+                store._db.execute("PRAGMA data_version").fetchone()[0], ledger._db.execute("PRAGMA data_version").fetchone()[0]))
         return found
 
     def _written(self, run, receipt, before):
@@ -419,6 +422,9 @@ class Handing:
                 continue
             stored, booked = said.get(number, (0, 0))
             if type(stored) is not int or type(booked) is not int or stored != now[0] - was[0] or booked != now[1] - was[1]:
+                return False
+            # Books that this call was to leave alone were left alone: not a row more, and not written to at all.
+            if (stored == 0 and now[2] != was[2]) or (booked == 0 and now[3] != was[3]):
                 return False
         return True
 

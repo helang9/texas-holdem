@@ -541,3 +541,33 @@ def test_fewer_entries_than_the_ledger_shows_are_not_taken_after_a_lawful_start_
     host.back = lambda event: ("done", "returned", changed(event[2], "booked", left - 1)) if len(host.receipts) == 1 else event
     record, made, _, host, _ = ran(tmp_path, journal, host=host)
     assert (record.outcome.code, record.outcome.hands, given(host), made.state) == ("step_failed", 1, 1, "failed")
+
+
+# ------------------------------------------------------------------------------------------------- review 8156797047
+
+
+@JOURNALS
+@pytest.mark.parametrize("which, change", [
+    (1, "UPDATE events SET bank_after_cents = bank_after_cents + 1 WHERE type = 'CLOSE' AND trajectory_id = (SELECT min(trajectory_id) FROM events)"),
+    (0, "UPDATE hands SET hand_no = hand_no"),  # the store: written to, and nothing in it another
+])
+def test_books_of_a_table_this_call_was_not_to_write_that_were_written_to_all_the_same(tmp_path, journal, which, change):
+    """P1: while the second table's call ran, one cent in a row of the first table's ledger was changed by another
+    connection - no row more, no row fewer. The receipt was taken, the run settled, the evidence passed."""
+    host = Working()
+    files = files_of(tmp_path, journal)
+
+    def back(event):
+        if len(host.receipts) == 2:
+            db = sqlite3.connect(files[0][which])
+            assert db.execute(change).rowcount >= 1
+            db.commit()
+            db.close()
+        return event
+
+    host.back = back
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", 2)
+    assert given(host) == 2 and hands_in(files) == [1, 1] and made.state == "failed" and made.result is None and isinstance(found, str)
+    again, _, _, host, files = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and len(host.channels) == 2 and hands_in(files) == [1, 1]
