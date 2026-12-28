@@ -619,28 +619,34 @@ def test_a_run_id_or_trial_name_the_book_has_already_stops_both_halves_before_th
 
 
 class Late(Seen):
-    """A training system at whose first reading of the meter - after the rehearsal's own look at the book, before
-    the training is registered - another connection completes a run."""
+    """A training system: once the rehearsal has looked at the book for both of its runs - and before the training
+    asks for the book at all - another connection completes a run."""
 
-    def __init__(self, path, run_id, name, *scripts):
+    def __init__(self, monkeypatch, path, run_id, name, *scripts):
+        import training.first_trial_drill as drill_module
+
         super().__init__(*scripts)
-        self.path, self.run_id, self.name, self.kept = path, run_id, name, None
+        self.kept, looks, look = None, [], drill_module.taken
 
-    def meter(self):
-        if self.kept is None:
-            self.kept = an_old_run(self.path, self.run_id, self.name)
-        return super().meter()
+        def looking(*args, **more):
+            found = look(*args, **more)
+            looks.append(1)
+            if len(looks) == 2:
+                self.kept = an_old_run(path, run_id, name)
+            return found
+
+        monkeypatch.setattr(drill_module, "taken", looking)
 
 
 @pytest.mark.parametrize("journal", ["delete", "wal"])
 @pytest.mark.parametrize("how", ["the evaluation's run id", "the evaluation's trial name", "the training's run id"])
-def test_a_run_id_or_name_taken_between_the_look_and_the_registration_starts_nothing(path, fixture, journal, how):
+def test_a_run_id_or_name_taken_between_the_look_and_the_registration_starts_nothing(path, fixture, monkeypatch, journal, how):
     (run_id, name), reason = TAKEN[how]
     book = TrialBook(path)
     book._db.execute(f"PRAGMA journal_mode = {journal}")
-    train = Late(path, run_id, name, *[hand(0.25)] * 8)
+    train = Late(monkeypatch, path, run_id, name, *[hand(0.25)] * 8)
     found, _, judge = rehearse(path, fixture, book, train=train)
-    assert (found.valid, found.reason, found.update_text, found.report) == (False, reason, None, None)
+    assert train.kept is not None and (found.valid, found.reason, found.update_text, found.report) == (False, reason, None, None)
     assert train.groups == [] and judge.groups == []  # no permit, no candidate
     assert book.trials() == train.kept and book.started_once() == []  # the other's record as it was, and no mark
     book.close()
@@ -650,9 +656,9 @@ def test_a_run_id_or_name_taken_between_the_look_and_the_registration_starts_not
     book.close()
 
 
-def test_a_run_of_other_names_that_gets_in_between_is_in_nobody_s_way(path, fixture):
+def test_a_run_of_other_names_that_gets_in_between_is_in_nobody_s_way(path, fixture, monkeypatch):
     book = TrialBook(path)
-    train = Late(path, "run-old", "old", *[hand(0.25)] * 8)
+    train = Late(monkeypatch, path, "run-old", "old", *[hand(0.25)] * 8)
     found, _, _ = rehearse(path, fixture, book, train=train)
     assert found.valid and len(book.trials()) == 3 and len(book.started_once()) == 1
     book.close()
@@ -1037,24 +1043,25 @@ class Raw(dict):
     """Guard keywords whose meter `rehearse` is to leave as it is."""
 
 
-CROSSED = {  # what the other entry is shown beyond the evaluation's meter, and whether the evaluation then stands
-    "own ahead": ((0.001, 0.0), False),
-    "children ahead": ((0.0, 0.8), False),
-    "the same": ((0.0, 0.0), True),
+CROSSED = {  # what the other entry's meter would show beyond the evaluation's
+    "own ahead": (0.001, 0.0),
+    "children ahead": (0.0, 0.8),
+    "the same": (0.0, 0.0),
 }
 
 
 @pytest.mark.parametrize("kind", ["cash", "mtt"])
 @pytest.mark.parametrize("where", ["cores", "settle"])
 @pytest.mark.parametrize("how", list(CROSSED))
-def test_an_evaluation_crossed_by_an_entry_that_was_shown_more_gives_no_report(path, fixture, kind, where, how):
-    """Review 8137424150: another connection asks for another run on the same book and the same meter, before the
-    evaluation's first group or before it settles its trial; after that the evaluation's meter shows what it did."""
+def test_an_evaluation_crossed_by_another_entry_is_as_it_would_be_alone_and_the_other_reads_nothing(path, fixture, kind, where, how):
+    """Reviews 8137424150 and 8138015175: another connection asks for another run on the same book, before the
+    evaluation's first group or before it settles its trial. It is turned away before it reads its meter; the
+    evaluation's own meter never goes down, and its report stands."""
     from training.t0_entry import run_t0
 
-    ahead, stands = CROSSED[how]
+    ahead = CROSSED[how]
     book = TrialBook(path)
-    judge, lift, seen = Seen(*[hand(0.01)] * 180), [], {}
+    judge, lift, seen, asked = Seen(*[hand(0.01)] * 180), [], {}, []
     one = continued(path, judge.meter)
 
     def meter():  # the judge's sim as a stretch of the book's one meter, begun once and not mended after that
@@ -1067,10 +1074,15 @@ def test_an_evaluation_crossed_by_an_entry_that_was_shown_more_gives_no_report(p
             return
         now = meter()
         theirs = TrialBook(path)
+
+        def their_meter():
+            asked.append(1)
+            return now[0] + ahead[0], now[1] + ahead[1]
+
         wanted = Plan(kind, "CASH-02 first small trial", SHA, "run-x", path, enabled=True)
         late = Seen(hand(0.01))
         seen["b"] = run_t0(wanted, theirs, "x", Budget(2, 3), ROLES, lambda *a, **k: None, supervisor=supervisor(late, task=wanted.task, version=SHA, run_id="run-x"),
-                           meter=lambda: (now[0] + ahead[0], now[1] + ahead[1]), clock=late.clock, cores=lambda: 1)
+                           meter=their_meter, clock=late.clock, cores=lambda: 1)
         seen["started"] = list(late.groups)
         theirs.close()
 
@@ -1090,12 +1102,8 @@ def test_an_evaluation_crossed_by_an_entry_that_was_shown_more_gives_no_report(p
         return 1
 
     found, _, _ = rehearse(path, fixture, book, judge=judge, evaluating=Raw(meter=meter, clock=judge.clock, cores=cores))
-    assert seen["b"].outcome == Outcome("refused", "halted") and seen["started"] == []
+    assert seen["b"].outcome == Outcome("refused", "halted") and seen["started"] == [] and asked == []  # not one reading
     assert len(book.started_once()) == 1  # the first trial's mark is kept
-    if stands:
-        assert found.valid and found.report is not None and len(judge.groups) == 180
-    else:
-        assert found.valid is False and found.report is None and found.reason.startswith("evaluation:")
-        assert judge.groups == [] if where == "cores" else len(book.trials()) == 2  # no permit; or what was spent, kept
-        assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() != [(0,)]
+    assert found.valid and found.report is not None and len(judge.groups) == 180
+    assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() == [(0,)]
     book.close()
