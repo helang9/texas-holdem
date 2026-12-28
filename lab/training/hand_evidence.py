@@ -50,6 +50,7 @@ class Rebuilt:
     raises: tuple[int, ...]
     raise_opportunities: tuple[int, ...]
     decisions: tuple[str, ...]  # seat by seat: `candidate_update.digest` of its [view, answer] pairs, in order
+    decided: tuple[int, ...] = ()  # seat by seat: how many decisions that is
 
 
 def rebuild(hand, talk) -> Rebuilt:
@@ -99,7 +100,7 @@ def rebuild(hand, talk) -> Rebuilt:
         same = False
     if not same:
         raise BadEvidence("record_differs")
-    return Rebuilt(hand["hand_no"], net, engine.rake, tuple(did), tuple(could), tuple(digest(one) for one in said))
+    return Rebuilt(hand["hand_no"], net, engine.rake, tuple(did), tuple(could), tuple(digest(one) for one in said), tuple(len(one) for one in said))
 
 
 def rebuild_run(hands, talks) -> tuple:
