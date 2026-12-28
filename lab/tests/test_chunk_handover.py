@@ -26,7 +26,7 @@ from training.chunk_handover import (
     unpack,
     work,
 )
-from training.group_supervisor import GroupSupervisor
+from training.group_supervisor import GroupSupervisor, Unsupervisable
 from training.trial_guard import Roles
 
 from .test_cash_trial import SHA, TASK, Made, first_mark, table_changed
@@ -44,8 +44,8 @@ class Worker:
         module, _, name = WORK.partition(":")
         entry = getattr(importlib.import_module(module), name)
 
-        def permit():
-            self.out.put(("ask",))
+        def permit(word=None):  # the worker's word for what it stands on goes with the question
+            self.out.put(("ask",) if word is None else ("ask", word))
             said = self.back.get(timeout=30)
             if said is None:
                 raise SystemExit
@@ -362,7 +362,9 @@ def test_a_receipt_replayed_or_lost_stops_the_run_and_is_not_asked_for_again(tmp
     if how == "the order before, again":
         host.sent = lambda text: host.orders[0] if len(host.orders) == 2 else text
     found, trials = made.run(chunk=(1, 7))
-    stopped_there(made, found, trials, tmp_path, 2)
+    # An order that is not the one written for this call is seen at its first question (review 8155082574): the
+    # second worker gets no permit at all, where before it was given one and its receipt then refused.
+    stopped_there(made, found, trials, tmp_path, 1 if how == "the order before, again" else 2)
 
 
 def test_a_worker_that_fails_is_a_call_that_failed(tmp_path):
@@ -399,3 +401,51 @@ def test_a_text_that_names_its_run_twice_is_no_receipt_and_no_order(tmp_path, wh
     given = sum(channel.answers.count(True) for channel in host.channels)
     assert given == trials[0][5] == (4 if where == "receipt" else 0) and groups(host, "run-e") == [] and len(trials) == 1
     assert host.failures == ([] if where == "receipt" else ["bad_order"])
+
+
+# ------------------------------------------------------------------------------------------------- review 8155082574
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [1, 2])
+@pytest.mark.parametrize("how", ["one letter of the order", "nothing said with the question", "another word"])
+def test_a_worker_that_does_not_stand_on_the_order_as_written_gets_no_permit(tmp_path, journal, at, how, monkeypatch):
+    """The worker says, with every question, what it read and what it has open; the caller gives a permit only to its
+    own order and its own files. The first call so: nothing permitted. The second: the first stays, and no more."""
+    made = handed(tmp_path, journal)
+    host = made.host
+    if how == "one letter of the order":
+        host.sent = lambda text: text if len(host.orders) != at else pack(replace(unpack(text), book_path=unpack(text).book_path + " "))
+    else:
+        import training.chunk_handover as handover
+
+        real = handover.shown
+        said = {"nothing said with the question": None, "another word": "0" * 64}[how]
+
+        def shown(text, files):
+            caller = threading.current_thread() is threading.main_thread()
+            return real(text, files) if caller or len(host.orders) != at else said
+
+        monkeypatch.setattr(handover, "shown", shown)
+    found, trials = made.run(chunk=(1, 7))
+    stopped_there(made, found, trials, tmp_path, at - 1)
+    assert sum(channel.answers.count(True) for channel in host.channels) == at - 1
+
+
+def test_a_plain_permit_is_not_asked_with_a_word(tmp_path):
+    """The supervisor passes a worker's word on as it came; a permit that takes none is not a permit for it."""
+    from .test_group_supervisor import Sim, supervisor, yes
+
+    sim = Sim([("ask", "word"), ("return", 1)])
+    asked = []
+    found = supervisor(sim).call(None, (1, (1,), ("a",), lambda word: asked.append(word) or True), S, S)
+    assert asked == ["word"] and found.ended == "returned" and sim.groups[0].answers == [True]
+    sim = Sim([("ask", "word"), ("return", 1)])
+    with pytest.raises(TypeError):
+        supervisor(sim).call(None, (1, (1,), ("a",), yes), S, S)
+    assert sim.groups[0].answers == [] and sim.groups[0].kills == 1
+    for event in (("ask", 5), ("ask", "a", "b"), ("ask", None)):
+        sim = Sim([event, ("return", 1)])
+        with pytest.raises(Unsupervisable):
+            supervisor(sim).call(None, (1, (1,), ("a",), yes), S, S)
+        assert sim.groups[0].answers == []

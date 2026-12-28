@@ -23,7 +23,8 @@ when the totals still add up.
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass
+from fractions import Fraction
 
 from agents.seat_policy import SeatAgent
 from agents.seat_table import VIEW_KEYS, PolicyReferee, read_reply, view_of
@@ -241,6 +242,24 @@ def run_evidence(expected, hands, talks, settled, built) -> tuple:
                     or tuple(tuple(step) for step in score.equity_cents) != tuple(path) \
                     or any(type(x) is not int for step in score.equity_cents for x in step):
                 raise BadEvidence("settled_differs")
+            # What is reckoned from those figures is reckoned again (review 8155082574): the score over the hands
+            # the session was planned for - all the seat had, when the run ended on the tested seat's last chip -
+            # and the deepest fall from the highest equity, both exact. Under a plan of the ledger's own kind.
+            plan = expected["plan"]
+            if is_dataclass(plan) and not isinstance(plan, type):
+                planned = plan.planned_hands if len(hands) == len(expected["seeds"]) else len(hands)
+                peak, fall = 0, Fraction(0)
+                for _, stands in path:
+                    peak = max(peak, stands)
+                    fall = max(fall, Fraction(peak - stands, peak))
+                wanted = (Fraction((stands - funding[seat][0]) * 100, dict(plan.rules)["bb"] * planned), fall)
+                if (type(score.bb_per_100_planned), type(score.max_drawdown)) != (Fraction, Fraction) \
+                        or (score.bb_per_100_planned, score.max_drawdown) != wanted or type(score.net_cents) is not int:
+                    raise BadEvidence("settled_differs")
+        # The answer itself is the whole one: complete, at no place, at no hand - and its counts are counts.
+        if is_dataclass(settled) and ((settled.code, settled.path, settled.hand_no) != ("complete", "", None) or any(
+                type(n) is not int or n < 0 for n in (settled.stored, settled.booked)) or settled.stored > len(hands)):
+            raise BadEvidence("settled_differs")
     except BadEvidence:
         raise
     except Exception:  # noqa: BLE001

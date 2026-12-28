@@ -143,6 +143,10 @@ class GroupSupervisor:
                     if used >= cpu_left or spent >= wall_left:
                         break
                     group.answer(permit() is True)
+                elif type(event) is tuple and len(event) == 2 and event[0] == "ask" and type(event[1]) is str:
+                    # CASH-04B (review 8155082574): a worker that says what it stands on as it asks - the word
+                    # goes to the permit as it came, and a permit that takes no word is not asked this way.
+                    group.answer(permit(event[1]) is True)
                 elif type(event) is tuple and len(event) == 3 and event[0] == "done" and event[1] in ("returned", "raised"):
                     ended, value = event[1], event[2] if event[1] == "returned" else None
                     break

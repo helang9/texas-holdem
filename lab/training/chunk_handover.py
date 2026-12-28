@@ -35,6 +35,7 @@ run, the permits given stay booked, and no other call is made. Nothing is done a
 """
 
 import dataclasses
+import hashlib
 import importlib
 import json
 import os
@@ -229,6 +230,19 @@ def _open_pair(pair, files, opened):
     return (store, ledger), cash_ledger
 
 
+def shown(text, files):
+    """The word a worker asks every permit with, and the caller holds it to (review 8155082574): the order as it
+    was read, to the letter, and the file of every table's store and ledger as it was opened, in the order's order.
+    An order changed on its way - two tables' paths and files changed about together - is another word, and so is
+    a store that is another file than the caller's."""
+    return hashlib.sha256(pack((text, tuple(files))).encode()).hexdigest()
+
+
+def _files_of(books):
+    """The file each table's store and ledger really is, as it is open: `(None, None)` for a table with neither."""
+    return tuple((None, None) if tuple(pair) == (None, None) else (_file_of(pair[0]), _file_of(pair[1])) for pair in books)
+
+
 def _run_of(order, opened):
     """A run of the worker's own, made from the order and standing where its receipts leave it."""
     if type(order) is not Order or order.kind not in _MADE or type(order.made) is not dict \
@@ -276,7 +290,8 @@ def work(text, permit) -> str:
     opened, done, shut = [], None, True
     try:
         run = _run_of(order, opened)
-        done = pack(run._chunk(order.request, order.train_seeds, order.train_opponents, permit))
+        word = shown(text, _files_of(run._books))  # what this worker read and what it has open, said with every question
+        done = pack(run._chunk(order.request, order.train_seeds, order.train_opponents, lambda: permit(word)))
     except BadWire:
         raise FlowError("bad_receipt") from None
     finally:
@@ -337,17 +352,68 @@ class Handing:
                               tuple(self._receipts), args[0], tuple(args[1]), tuple(args[2])))
         except Exception:  # noqa: BLE001 - nothing was started on an order that cannot be written
             raise Unsupervisable("bad_order") from None
-        said = self._inner.call(WORK, (text, args[3]), cpu_left, wall_left)
+        # Every permit is asked with the worker's word for what it read and what it has open, and given only when
+        # that is the order as it was written here and the run's own files, table by table (review 8155082574).
+        # A worker that stands on anything else, or says nothing, gets none - not the first - and its call is one
+        # that failed, whatever it answers.
+        word, differs, real = shown(text, files), [], args[3]
+
+        def permit(said=None):
+            if differs or type(said) is not str or said != word:
+                differs.append(said)
+                return False
+            return real()
+
+        try:
+            before = self._counts(run)
+        except Exception:  # noqa: BLE001 - a book that cannot be read is not handed on
+            return Supervised("raised", None, True, 0)
+        said = self._inner.call(WORK, (text, permit), cpu_left, wall_left)
+        if differs and type(said) is Supervised:
+            return dataclasses.replace(said, ended="raised", value=None) if said.ended == "returned" else said
         if type(said) is not Supervised or said.ended != "returned" or said.group_gone is not True:
             return said  # the guard's to judge, as it was said
         try:
             receipt = unpack(said.value)
-            if type(receipt) is not Receipt:
+            if type(receipt) is not Receipt or not self._written(run, receipt, before):
                 raise BadWire("bad_text")
         except BadWire:
             return dataclasses.replace(said, value=None)  # no receipt: the run's relay fails the run on it
+        except Exception:  # noqa: BLE001 - a receipt that cannot be held to the books is none
+            return dataclasses.replace(said, value=None)
         self._receipts.append(said.value)
         return dataclasses.replace(said, value=receipt)
+
+    @staticmethod
+    def _counts(run):
+        """Where each table's books stand, read by the run's own connections: the hands in its store, and the mark
+        of its ledger that moves when another connection has written to it. None for a table with neither."""
+        found = []
+        for store, ledger in run._books:
+            if not hasattr(store, "_db") or not hasattr(ledger, "_db"):
+                found.append(None)
+                continue
+            found.append((store._db.execute("SELECT count(*) FROM hands").fetchone()[0],
+                          ledger._db.execute("PRAGMA data_version").fetchone()[0]))
+        return found
+
+    def _written(self, run, receipt, before):
+        """Whether what the receipt says was written is what the books show was (review 8155082574): for every table
+        it says it settled, as many hands newly stored as its store has more, and something sent to the ledger
+        exactly when the ledger was written to; for every other table, nothing."""
+        after, said = self._counts(run), {}
+        for number, _, _, _, _, state, result in receipt.tables:
+            if state == "settled" and result is not None and type(number) is int and 0 <= number < len(before) \
+                    and before[number] is not None:
+                said[number] = (result.stored, result.booked)
+        for number, (was, now) in enumerate(zip(before, after, strict=True)):
+            if was is None:
+                continue
+            stored, booked = said.get(number, (0, 0))
+            if type(stored) is not int or type(booked) is not int or booked < 0 \
+                    or stored != now[0] - was[0] or (booked > 0) != (now[1] != was[1]):
+                return False
+        return True
 
     def _bound(self, run):
         """What each table's files are, when the paths given are the run's own books in the run's own order; else None."""
