@@ -28,6 +28,7 @@ and the entry it then goes through still asks for a plan that is enabled and for
 timing bound to them is refused `balance_unknown` until that is settled.
 """
 
+import math
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -38,7 +39,15 @@ from .cash_flow import FlowError, FullFlow
 from .cash_scenarios import _file_of
 from .hand_evidence import BadEvidence
 from .ledger_audit import ON_RECORD, audit, names_cross
-from .t0_entry import Plan, _plan_error, charge_after, note_back, run_in_progress
+from .t0_entry import (
+    Plan,
+    _plan_error,
+    charge_after,
+    hold_open,
+    let_go,
+    note_back,
+    run_in_progress,
+)
 from .trial_guard import Budget, Roles, _reading, _tick
 
 SHOVE = snapshot("pressure", open_bps=0, reraise_bps=0, multiway_bps=0, versus_raiser_bps=0, bluff_bps=0, call_margin_bps=0,
@@ -157,17 +166,32 @@ class _OrderedCounts:
     def note(self, book, run_id):
         """A count that went back is written into the book, to the run it was seen under: a reading that cannot be
         trusted is not a limit passed with a use that is known. The book is stopped by it, as by the entry's own."""
-        if self.back:
-            note_back(book, run_id, [0.0 if x is None else x for x in self.high])
+        if self.back and not note_back(book, run_id, [0.0 if x is None else x for x in self.high]):
+            hold_open(book, str(run_id))  # the note could not be written: the book is stopped by the other mark
+
+    def first(self, meter):
+        """A reading taken here, or None - a meter that raises has shown nothing, and is not to be trusted."""
+        try:
+            now = meter()
+        except Exception:  # noqa: BLE001
+            self.back = True
+            return None
+        return _reading(lambda: now)
 
     def of(self, meter):
         def read():
-            now = meter()  # one that raises, raises to whoever asked
+            try:
+                now = meter()
+            except BaseException:
+                self.back = True  # one that raises, raises to whoever asked - and has been seen to
+                raise
             if type(now) is not tuple or len(now) != 2:
                 self.back = True
                 return now
             for i in (0, 1):
-                if type(now[i]) not in (int, float) or now[i] != now[i] or (self.high[i] is not None and now[i] < self.high[i]):
+                # a count that is no finite number is no count: it is never the highest shown (an infinity kept
+                # here could not be written down afterwards)
+                if type(now[i]) not in (int, float) or not math.isfinite(now[i]) or (self.high[i] is not None and now[i] < self.high[i]):
                     self.back = True
                 else:
                     self.high[i] = now[i]
@@ -278,12 +302,19 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
         given["outer_clock"] = walls[number]
         # Each arm's start is read here, once, and handed to its entry: the entry and the guard time the arm from
         # it, and hold their first readings against it. Arm b's is read when arm a has been closed.
-        began = start if number == 0 else (_reading(given["outer_meter"]), walls[number]())
+        # Between the arms the book is held open (review 8160068315): the mark is written before arm b's first
+        # reading is taken, and taken away when that reading is one to go on from. A reading that is none, or
+        # less, or no number - or a note of it that cannot be written - leaves the mark, and the book stopped.
+        if number and not hold_open(book, "speed:t0-a"):
+            return Timing(False, "a:usage_unknown", tuple(records))
+        began = start if number == 0 else (counts.first(given["outer_meter"]), walls[number]())
         if None in began or order.back or counts.back:
-            if number:  # a clock or a count went back between the arms: arm a, begun, is marked for it where that is kept
+            if number:  # arm a, begun, is marked for it where that is kept; what it is known to have used stays
                 charge_after(book, plans[0].run_id, measures[0]["meter"], over=True)
                 counts.note(book, plans[0].run_id)
             return Timing(False, f"{ARMS[number - 1] if number else arm}:usage_unknown", tuple(records))
+        if number and not let_go(book, "speed:t0-a"):
+            return Timing(False, "a:usage_unknown", tuple(records))
         given["outer_start"] = began
         if number == 0:
             given["outer_seen"] = (_reading(given["outer_meter"]), walls[0]())

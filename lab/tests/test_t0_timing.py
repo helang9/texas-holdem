@@ -4,6 +4,7 @@ Issue #1, plan 8153211340. The settling is a stand-in (the real books are in tes
 supervisor calls the step in this process; the meter and the clock are numbers.
 """
 
+import sqlite3
 from dataclasses import replace
 from fractions import Fraction
 from types import SimpleNamespace
@@ -59,10 +60,13 @@ class Inside:
 def ran(path, costs=(0.25, 0.25), chunk=1, run_ids=("speed-a", "speed-b"), settling=settle, before=None, **more):
     clock = SimpleNamespace(own=1.0, kids=0.0, late=0.0)  # `late`: what the wall clock is ahead of the processor
     watch = tuple(Inside(clock, run_id, cost) for run_id, cost in zip(run_ids, costs, strict=True))
-    clock.counted, clock.less = 0, {}  # the meter's readings, counted; `less`: what a test has one of them show less by
+    clock.counted, clock.less, clock.shown = 0, {}, {}  # the meter's readings, counted; `less`: what a test has one of them show less by
 
     def meter():
         clock.counted += 1
+        if clock.counted in clock.shown:  # what a test has this one reading do, or be
+            said = clock.shown[clock.counted]
+            return said(clock) if callable(said) else said
         own, kids = clock.less.get(clock.counted, (0.0, 0.0))
         return clock.own - own, clock.kids - kids
 
@@ -595,3 +599,79 @@ def test_a_run_id_no_plan_can_be_made_of_on_either_side_begins_neither_arm(path,
     found, trials, watch, _ = ran(path, run_ids=run_ids)
     assert (found.valid, found.reason, found.records, trials) == (False, f"{'ab'[side]}:bad_plan", (), [])
     assert [one.calls for one in watch] == [[], []]
+
+
+# ------------------------------------------------------------------------------------------------- review 8160068315
+
+
+def stopped_and_not_to_be_started_on(path, clock, found, trials, watch, kept=500):
+    assert (found.valid, found.reason, found.cost_ms, found.used_ms) == (False, "a:usage_unknown", (), None)
+    assert len(watch[0].calls) == 2 and watch[1].calls == [] and len(trials) == 1 and trials[0][6] == 500
+    record, calls, seen = taken_over(path, clock)
+    assert (record.outcome.status, calls) == ("refused", []) and record.outcome.code in ("halted", "settle_unconfirmed")
+    assert seen.stops != () and seen.first_taken is False and seen.left_ms["speed"] is None and seen.used_ms["speed"] == kept
+
+
+def raising(clock):
+    raise OSError("MARK-9")
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("shown", [lambda clock: (clock.own, float("inf")), lambda clock: (float("inf"), clock.kids), raising,
+                                   lambda clock: (clock.own, None), lambda clock: (float("nan"), clock.kids), lambda clock: None])
+def test_a_first_reading_of_arm_b_that_is_no_reading_leaves_the_book_stopped(tmp_path, monkeypatch, journal, shown):
+    """P1: arm b's first reading (1.5, infinity), or the meter raising once, and right again after: this timing
+    stopped, and the book, opened again, showed no stop - the infinity kept as the highest could not be written
+    down, and the meter that raised was not seen to."""
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch, "meter")
+    path = str(tmp_path / "t0.db")
+
+    def before(clock, book):
+        book._db.execute(f"PRAGMA journal_mode = {journal}")
+        clock.shown[first] = shown
+
+    found, trials, watch, clock = ran(path, before=before)
+    stopped_and_not_to_be_started_on(path, clock, found, trials, watch)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("answer", [sqlite3.SQLITE_DENY, sqlite3.SQLITE_IGNORE])
+@pytest.mark.parametrize("table", ["anomaly", "unconfirmed", "both"])
+def test_a_note_of_the_step_back_that_cannot_be_written_leaves_the_book_stopped_all_the_same(tmp_path, monkeypatch, journal, answer, table):
+    """P1: arm b's first reading 0.125 less, and from then on the book's connection let no row into `anomaly`: the
+    tail was marked over, no note was there, and the book opened again let another run take the first start.
+    The mark the book is held open by between the arms was written before that reading was taken. With that one
+    refused instead - from before arm a - arm b is not begun either."""
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch, "meter")
+    path = str(tmp_path / "t0.db")
+
+    def refuse(book, names):
+        book._db.set_authorizer(lambda action, one, *rest: answer if action == sqlite3.SQLITE_INSERT and one in names else sqlite3.SQLITE_OK)
+
+    def stepping(clock, book):
+        refuse(book, ("anomaly",) if table == "anomaly" else ("anomaly", "unconfirmed"))
+        return clock.own - 0.125, clock.kids
+
+    def before(clock, book):
+        book._db.execute(f"PRAGMA journal_mode = {journal}")
+        if table == "unconfirmed":
+            refuse(book, ("unconfirmed",))  # the mark itself cannot be written: nothing is read, nothing begun after arm a
+        else:
+            clock.shown[first] = lambda clock: stepping(clock, book)
+
+    found, trials, watch, clock = ran(path, before=before)
+    if table == "unconfirmed":
+        # (the guard's own closing of arm a's trial needs that mark too: arm a does not get as far as arm b's start)
+        assert (found.valid, found.cost_ms, found.used_ms) == (False, (), None) and found.reason.startswith("a:") and watch[1].calls == []
+        return
+    stopped_and_not_to_be_started_on(path, clock, found, trials, watch)
+    book = TrialBook(path)
+    assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() == [(0,)] and "speed:t0-a" in book.unconfirmed()
+    book.close()
+
+
+def test_a_timing_that_goes_well_leaves_no_mark_between_its_arms(path):
+    found, _, _, _ = ran(path)
+    book = TrialBook(path)
+    assert found.valid is True and book.unconfirmed() == [] and audit(book, ()).stops == ()
+    book.close()

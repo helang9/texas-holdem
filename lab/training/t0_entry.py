@@ -293,13 +293,33 @@ def note_back(book, run_id, high):
                            (own, children, run_id)).rowcount \
             or db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)", (run_id, own, children)).rowcount
         db.execute("COMMIT")
-        return wrote == 1
+        # ... and read again (review 8160068315): a write that was let pass and left nothing is no note
+        return wrote == 1 and db.execute("SELECT count(*) FROM anomaly WHERE run_id = ?", (run_id,)).fetchall() == [(1,)]
     except (sqlite3.Error, TypeError, ValueError, OverflowError):
         try:
             if db.in_transaction:
                 db.execute("ROLLBACK")
         except sqlite3.Error:
             pass
+        return False
+
+
+def hold_open(book, trial_id):
+    """Mark `trial_id`'s closing as not confirmed, before a step whose failing must leave the book stopped (review
+    8160068315): a stop that is only written once something has gone wrong is not written when that write is what
+    goes wrong. While the mark is there no entry starts anything on this book; `let_go` takes it away when the
+    step has gone well. True when the mark is there, read again."""
+    try:
+        return _change(book, ("INSERT INTO unconfirmed VALUES (?)", (trial_id,))) is True and book.unconfirmed() == [trial_id]
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def let_go(book, trial_id):
+    """Take `hold_open`'s mark away. True when it is gone, read again; else the book stays stopped."""
+    try:
+        return _change(book, ("DELETE FROM unconfirmed WHERE trial_id = ?", (trial_id,))) is True and book.unconfirmed() == []
+    except Exception:  # noqa: BLE001
         return False
 
 
