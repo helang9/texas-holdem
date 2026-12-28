@@ -202,6 +202,9 @@ def _played(evaluation):
         return None
 
 
+_MEASURES = ("meter", "outer_meter", "clock", "outer_clock", "cores", "chunk")  # the guard's keywords a rehearsal may set
+
+
 def _first(read):
     """What `read` gives, or None when it raises: the entry judges it."""
     try:
@@ -215,6 +218,33 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
           evaluating=None, step=empty_training, evaluation_step=empty_training, make_opponents=opponents) -> Drill:
     """One rehearsal. `evaluation` is {"run_id": the evaluation run's, "runs": its run records}; `training` and
     `evaluating` are the guard's keywords for each run (meter, clock, cores)."""
+    # How each run is measured and called is settled before anything else (reviews 8139405389, 8139980842,
+    # 8140394573): only the guard's keywords that a rehearsal may set, each of them what it must be. A phase either
+    # leaves meter and outer meter to the entry's own - this process's - or brings both, of one source. A meter
+    # without its outer one, a reader that is none, a chunk that is no count, a step that cannot be called, a
+    # keyword that is not one: the rehearsal does not begin - no run is registered, and the first start is not
+    # taken. (No run is charged from its first reading under the lock - review 8140177142.)
+    measures = []
+    for phase, given, call in (("training", training, step), ("evaluation", evaluating, evaluation_step)):
+        given = {} if given is None else given
+        if not isinstance(given, dict) or any(type(key) is not str or key not in _MEASURES for key in given):
+            return Drill(False, f"{phase}:bad_measure")
+        if any(key in given and not callable(given[key]) for key in ("meter", "clock", "cores", "outer_clock")):
+            return Drill(False, f"{phase}:bad_measure")
+        if "chunk" in given and (type(given["chunk"]) is not int or given["chunk"] < 1):
+            return Drill(False, f"{phase}:bad_chunk")
+        if ("meter" in given) != ("outer_meter" in given) or (
+                "outer_meter" in given and not callable(given["outer_meter"])):
+            return Drill(False, f"{phase}:outer_start_missing")
+        if not callable(call):
+            return Drill(False, f"{phase}:bad_step")
+        measures.append(dict(given))
+    training, evaluating = measures
+    # The training is charged and timed from here: before this rehearsal fixes what it was given, checks it, or
+    # looks at the book (review 8140394573). The two readings are this process's own - not the book's ordered
+    # meter - and are handed to the entry, which takes none again.
+    training["outer_start"] = (_first(training.get("outer_meter", process_meter)),
+                               _first(training.get("outer_clock", training.get("clock", time.monotonic))))
     if type(plan) is not Plan or plan.first is not True or plan.kind != "cash":
         return Drill(False, "training:not_first_cash")
     if type(evaluation_plan) is not Plan or evaluation_plan.first is not False or evaluation_plan.kind != "cash" \
@@ -222,22 +252,6 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
         return Drill(False, "evaluation:bad_plan")  # its cost is cash too, in the same book, and a run of its own
     if (evaluation_plan.task, evaluation_plan.version, evaluation_plan.depends_on) != (plan.task, plan.version, plan.depends_on):
         return Drill(False, "evaluation:another_version")  # one task, one commit, one set of dependencies for both runs
-    # How each run is measured is settled before anything else (reviews 8139405389, 8139980842): a phase either
-    # leaves meter and outer meter to the entry's own - this process's - or brings both, of one source. A meter
-    # without its outer one, or one that is no reader: the rehearsal does not begin, and the first start is not
-    # taken. (No run is charged from its first reading under the lock - review 8140177142.)
-    measures = []
-    for phase, given in (("training", training), ("evaluation", evaluating)):
-        given = {} if given is None else given
-        if not isinstance(given, dict):
-            return Drill(False, f"{phase}:bad_measure")
-        if any(key in given and not callable(given[key]) for key in ("meter", "clock", "cores", "outer_clock")) or "outer_start" in given:
-            return Drill(False, f"{phase}:bad_measure")
-        if ("meter" in given) != ("outer_meter" in given) or (
-                "outer_meter" in given and not callable(given["outer_meter"])):
-            return Drill(False, f"{phase}:outer_start_missing")
-        measures.append(dict(given))
-    training, evaluating = measures
     fixed = _fixed(schedule, checked, partitions, manifest, evaluation)
     if fixed is None or type(roles) is not Roles:
         return Drill(False, "freeze:bad_input")
@@ -264,11 +278,6 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     # Both runs are put to the entry's own static checks now - plans, names, the book, the supervisors' labels and
     # the budgets as asked and after the reserve - so that the first start is not taken for a rehearsal whose
     # second half is known not to run.
-    # The training is charged and timed from here: what was given is fixed, and this rehearsal has not yet
-    # looked at the book. The two readings
-    # are this process's own - not the book's ordered meter - and are handed to the entry, which takes none again.
-    training["outer_start"] = (_first(training.get("outer_meter", process_meter)),
-                               _first(training.get("outer_clock", training.get("clock", time.monotonic))))
     budgets = Budget(FIRST_BUDGET.cpu_seconds, wanted), Budget(evaluation_budget.cpu_seconds, played)
     if code := precheck(plan, book, name, budgets[0], training_supervisor):
         return Drill(False, f"training:{code}")

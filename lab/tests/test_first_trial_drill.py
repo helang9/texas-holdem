@@ -101,6 +101,10 @@ def plans(path, run="run-1", **second):
                           "enabled": True, **second})
 
 
+def plain_clock(sim):
+    return Seen.clock(sim) if isinstance(sim, Seen) else sim.clock()
+
+
 def rehearse(path, fixture, book, *, train=None, judge=None, name="a", run="run-1", second=None, roles=ROLES, **more):
     rows, checked = fixture
     first, after = plans(path, run, **(second or {}))
@@ -111,8 +115,10 @@ def rehearse(path, fixture, book, *, train=None, judge=None, name="a", run="run-
              "evaluation_budget": Budget(600, 500), "evaluation": {"run_id": after.run_id, "runs": judged()},
              "training_supervisor": supervisor(train, task=first.task, version=first.version, run_id=first.run_id),
              "evaluation_supervisor": supervisor(judge, task=after.task, version=after.version, run_id=after.run_id),
-             "training": {"meter": train.meter, "clock": train.clock, "cores": lambda: 1},
-             "evaluating": {"meter": judge.meter, "clock": judge.clock, "cores": lambda: 1}, **more}
+             # the outer clock is the sim's own, apart from what a test hangs on the clock the entry reads
+             "training": {"meter": train.meter, "clock": train.clock, "outer_clock": lambda: plain_clock(train), "cores": lambda: 1},
+             "evaluating": {"meter": judge.meter, "clock": judge.clock, "outer_clock": lambda: plain_clock(judge), "cores": lambda: 1},
+             **more}
     for half in ("training", "evaluating"):  # the two sims are stretches of the one meter the book is measured by
         if type(given[half]) is dict and "meter" in given[half]:
             given[half] = {**given[half], "meter": continued(path, given[half]["meter"])}
@@ -1330,6 +1336,13 @@ BAD_MEASURES = {
     "clock None": ({"clock": None}, "bad_measure"),
     "cores None": ({"cores": None}, "bad_measure"),
     "a start handed in": ({"outer_start": ((0.0, 0.0), 0.0)}, "bad_measure"),
+    "a start handed in that is none": ({"outer_start": "bad"}, "bad_measure"),
+    "a chunk of none": ({"chunk": 0}, "bad_chunk"),
+    "a chunk that is a flag": ({"chunk": True}, "bad_chunk"),
+    "a chunk that is no whole number": ({"chunk": 1.0}, "bad_chunk"),
+    "a keyword that is not one": ({"chunks": 1}, "bad_measure"),
+    "the guard's own keyword": ({"once": None}, "bad_measure"),
+    "a key that is no name": ({1: 1}, "bad_measure"),
     "not keywords": ([("meter", None)], "bad_measure"),
 }
 
@@ -1348,4 +1361,66 @@ def test_a_phase_whose_measuring_is_not_valid_is_refused_before_the_first_start_
     assert found.candidate is None and found.report is None and train.groups == [] and judge.groups == [] and book.started_once() == []
     again, _, _ = rehearse(path, fixture, book)
     assert again.valid and again.report is not None and len(book.started_once()) == 1
+    book.close()
+
+
+@pytest.mark.parametrize("phase", ["step", "evaluation_step"])
+@pytest.mark.parametrize("bad", [None, 0, "step"])
+def test_a_step_that_cannot_be_called_is_refused_before_the_first_start_is_taken(path, fixture, phase, bad):
+    """Review 8140394573."""
+    book = TrialBook(path)
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, **{phase: bad})
+    assert not found.valid and found.reason == ("training" if phase == "step" else "evaluation") + ":bad_step"
+    assert found.candidate is None and found.report is None and train.groups == [] and judge.groups == [] and book.started_once() == []
+    assert book._db.execute("SELECT name FROM sqlite_master WHERE name = 'run'").fetchall() == []  # nothing registered: no table yet
+    again, _, _ = rehearse(path, fixture, book)
+    assert again.valid and len(book.started_once()) == 1
+    book.close()
+
+
+@pytest.mark.parametrize("chunk", [1, 3])
+def test_a_lawful_chunk_goes_through_both_phases(path, fixture, chunk):
+    book = TrialBook(path)
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge,
+                           training={"meter": train.meter, "clock": train.clock, "cores": lambda: 1, "chunk": chunk},
+                           evaluating={"meter": judge.meter, "clock": judge.clock, "cores": lambda: 1, "chunk": chunk})
+    assert found.valid and found.training.outcome.hands == 8 and found.evaluation.outcome.hands == 180
+    book.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("where", ["_fixed", "_played", "precheck"])
+@pytest.mark.parametrize("gain", ["300 ms of processor and clock", "1800.1 s of clock"])
+def test_what_the_rehearsal_s_own_checks_cost_before_it_looks_at_the_book_is_the_training_s(path, fixture, monkeypatch, journal, where, gain):
+    """Review 8140394573: the time is used when the rehearsal first fixes its input, counts the evaluation's hands,
+    or puts a run to the entry's static checks - before any query of the book."""
+    import training.first_trial_drill as module
+
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    seen = {"own": 0.0, "wall": 0.0}
+    real = getattr(module, where)
+
+    def costly(*args, **more):
+        if "done" not in seen:
+            seen["done"] = True
+            seen.update({"own": 0.3, "wall": 0.3} if gain.startswith("300") else {"wall": 1800.1})
+        return real(*args, **more)
+
+    monkeypatch.setattr(module, where, costly)
+
+    def of(sim):
+        return {"meter": lambda: (sim.meter()[0] + seen["own"], sim.meter()[1]), "clock": lambda: sim.clock() + seen["wall"],
+                "cores": lambda: 1}
+
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, training=of(train), evaluating=of(judge))
+    assert seen.get("done")
+    if gain.startswith("300"):
+        assert found.valid and found.training.outcome.cpu_ms == 2300 and found.evaluation.outcome.cpu_ms == 1800
+    else:
+        assert not found.valid and found.reason == "training:wall_overrun" and found.candidate is None and found.report is None
+        assert train.groups == [] and judge.groups == []
     book.close()
