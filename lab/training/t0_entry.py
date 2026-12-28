@@ -99,6 +99,7 @@ directory.
 """
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -200,6 +201,8 @@ _TAIL = ("CREATE TABLE IF NOT EXISTS tail (run_id TEXT PRIMARY KEY, ms INTEGER N
          "held INTEGER NOT NULL)")
 _OVER = ("CREATE TABLE IF NOT EXISTS handover (run_id TEXT PRIMARY KEY, own REAL NOT NULL, children REAL NOT NULL, "
          "limit_ms INTEGER NOT NULL)")
+_ODD = ("CREATE TABLE IF NOT EXISTS anomaly (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, own REAL NOT NULL, "
+        "children REAL NOT NULL)")  # a meter that went back: the highest it had shown. While one is here, nothing starts.
 _HELD, _SETTLED = 1, 2  # of a tail: held and not known; held, its last reading in the book, waiting to be taken over
 RESERVE_SECONDS = 1  # of every run's budget, kept back from the trial for what the run costs after it
 
@@ -389,9 +392,11 @@ class _Kept:
     """A reader whose first reading was taken, and judged, at the door. That one is given out once; after it the
     reader reads afresh. The last pair of numbers it gave is kept, so that what comes after the trial can be measured.
 
-    Where the first reading is given out and what has been seen are two things (review 8136035430): `high` is
-    the highest reading the meter has shown this entry, whoever asked. A meter that then shows less, in either of
-    its two numbers, is no meter: it reads as nothing from then on, also when it comes back up."""
+    Where the cost starts and what has been seen are two things (review 8136035430): `high` is the highest
+    reading the meter has shown this entry, whoever asked. A meter that then shows less, in either of its two
+    numbers, has gone back. That reading is still passed on as it is - whoever measures by it can then keep what
+    the other number shows (review 8136256436) - but the meter is `broken`: after it there is no reading at all,
+    also when it comes back up, and the entry writes the fact into the book."""
 
     def __init__(self, read, first):
         self._raw, self._first, self.last = read, [first], first
@@ -401,11 +406,9 @@ class _Kept:
         if self.broken:
             raise OSError("the meter went back")
         got = self._raw()
-        if self.high is not None and type(got) is tuple and len(got) == 2 and all(type(x) in (int, float) for x in got):
-            if got[0] < self.high[0] or got[1] < self.high[1]:
-                self.broken = True
-                raise OSError("the meter went back")
-            self.high = got
+        if self.high is not None and type(got) is tuple and len(got) == 2 and all(type(x) in (int, float) and math.isfinite(x) for x in got):
+            self.broken = got[0] < self.high[0] or got[1] < self.high[1]
+            self.high = (max(got[0], self.high[0]), max(got[1], self.high[1]))
         return got
 
     def __call__(self):
@@ -458,6 +461,27 @@ def precheck(plan, book, name, budget, supervisor):
 
 def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=(), **more) -> Record:
     """One measured run of `plan`, booked as `<kind>:<name>` in `book`. See the module."""
+    seen = {}
+    try:
+        found = _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, more)
+    finally:
+        # A meter that went back is written into the book, with the highest reading it had shown, whatever became
+        # of the run: until someone has settled what that means, no entry of any kind starts anything on this book.
+        meter = seen.get("meter")
+        noted = None
+        if meter is not None and meter.broken:
+            try:
+                book._db.execute(_ODD)
+                noted = _change(book, ("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)",
+                                       (str(getattr(plan, "run_id", "")), float(meter.high[0]), float(meter.high[1]))))
+            except (sqlite3.Error, TypeError, ValueError, AttributeError):
+                noted = False
+    if noted is not None:
+        return replace(found, halted=True, kind_left_ms=None, stopped=True if noted else found.stopped)
+    return found
+
+
+def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, more) -> Record:
     trial_id = f"{getattr(plan, 'kind', '')}:{name}"
     # The checks below are part of the run: the trial's meter and clock start from readings taken here, before
     # any of them, so that what this process spends on them is charged with the rest. A reading that cannot be
@@ -468,6 +492,7 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
     started = _reading(more.get("meter", process_meter)), _tick(more.get("clock", time.monotonic))
     meter = more["meter"] = _Kept(more.get("meter", process_meter), started[0])
     clock = more["clock"] = _Kept(more.get("clock", time.monotonic), started[1])
+    seen["meter"] = meter
 
     def refused(code, halted=False, left=None):
         return Record(plan, trial_id, Outcome(REFUSED, code), halted, left)
@@ -500,6 +525,7 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
         db.execute(_RUN)
         db.execute(_TAIL)
         db.execute(_OVER)
+        db.execute(_ODD)
         if db.in_transaction:
             return refused("book_unverifiable", True)
         db.execute("BEGIN IMMEDIATE")
@@ -508,6 +534,8 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
         runs, tails, left = _runs(db), _tails(db), _left(db)
         if runs is None or tails is None or left is None:
             return back("book_unverifiable", True)
+        if db.execute("SELECT count(*) FROM anomaly").fetchall() != [(0,)]:
+            return back("halted", True)  # a meter went back on this book and nobody has settled it
         # A run that settled and stayed held is taken over here, under the lock and together with this run's
         # registration: at most one, whole and consistent - ended, held as settled, its last reading beside it -
         # and by a the meter that left that reading. From that reading on, this run measures.
@@ -517,9 +545,10 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
         # The meter is read here, under the lock, and must be behind neither this entry's reading at the door nor
         # the reading a settled run left - each of its two numbers for itself. What it shows here is kept: no
         # later reading may be behind it either.
-        locked = _reading(meter._read, started[0])
+        door = started[0]
+        locked = _reading(meter._read, door)
         if locked is None:
-            return back("meter_went_back", True)
+            return back("meter_went_back" if meter.broken else "quota_unknown", True)
         for run in waiting:
             run_id, (theirs, their_limit) = run[0], left[run[0]]
             if locked[0] < theirs[0] or locked[1] < theirs[1]:
@@ -547,7 +576,11 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
                 if gone_over and db.execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,)).rowcount != 1:
                     return back("halted", True)
             started = (begin, started[1])
-            meter._first, meter.last = [started[0]], started[0]
+        # The readings this entry has taken are handed on in their order: where the cost starts, then what the
+        # meter showed under the lock. Whoever measures next measures on from the latter, so that a reading
+        # behind it is seen as one - and what lay before it is kept.
+        meter._first, meter.last = [locked, started[0]], locked
+        under_lock = locked
         runs = _runs(db)
         if runs is None:
             return back("book_unverifiable", True)
@@ -597,6 +630,12 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
     # The trial is given the budget less the reserve: permits stop that much before the run's limit, so that the
     # settling and the clearing that follow have room inside it. The run as a whole is held to the whole budget.
     within = replace(budget, cpu_seconds=budget.cpu_seconds - RESERVE_SECONDS)
+    # Once more before anything is opened: the meter must not be behind what it showed under the lock. A run that
+    # is registered and finds it so stays as it is - registered, not begun - and the book takes no more.
+    check = _reading(meter._read, under_lock)
+    if check is None:
+        return Record(plan, trial_id, Outcome(REFUSED, "meter_went_back" if meter.broken else "quota_unknown"), True, None, stopped=True)
+    meter._first, meter.last = [check, started[0]], check
     outcome = entry(book, trial_id, within, roles, allowance, step, supervisor=supervisor, **more)  # an exception leaves it pending
     after = _used(book, plan.kind)
     read = book._history()  # one reading: the trial's row, and the hands booked, are taken from it or from nothing
@@ -623,11 +662,16 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
     # until a reading after the writing shows no more, marks itself settled with that reading beside it, and
     # stays held for the next entry to take over. Whatever cannot be read, written or read back on the way
     # leaves the run held and not settled: the book is stopped.
-    def stop():
-        return Record(plan, trial_id, outcome, True, None, stopped=True)  # held, or ended and not held: never settled
-
     since = started[0] if outcome.status == REFUSED else meter.last
     limit = budget.cpu_seconds * 1000
+
+    def stop():
+        # Held, or ended and not held: never settled. What is held is no less than what the meter is known to
+        # have shown since the trial - also when it then went back, or could not be read again.
+        known = max(limit - outcome.cpu_ms, _ms(meter.high[0], since[0]), 0)
+        if not _change(book, ("INSERT INTO tail VALUES (?, ?, 0, 1)", (plan.run_id, known))):
+            _change(book, ("UPDATE tail SET ms = max(ms, ?) WHERE run_id = ? AND held = 1", (known, plan.run_id)))
+        return Record(plan, trial_id, outcome, True, None, stopped=True)
     now, wall = _reading(meter._read, since), _tick(clock._read, clock.last)
     if now is None or wall is None:
         return stop()
