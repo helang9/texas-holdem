@@ -728,7 +728,7 @@ def test_a_mark_between_the_arms_that_is_not_seen_gone_is_still_there(tmp_path, 
         clock.shown[first] = lambda clock: reading(clock, book)
 
     found, trials, watch, clock = ran(path, before=before)
-    assert (found.valid, found.reason, found.cost_ms, found.used_ms) == (False, "a:usage_unknown", (), None)
+    assert (found.valid, found.cost_ms, found.used_ms) == (False, (), None) and found.reason.startswith("b:")
     assert len(watch[0].calls) == 2 and watch[1].calls == [] and len(trials) == 1
     stood = book_as_it_stands(path)
     assert stood["unconfirmed"] == [("speed:t0-a",)] and [row[0] for row in stood["run"]] == ["speed-a"] and stood["once"] == []
@@ -814,8 +814,126 @@ def test_what_the_readings_between_the_arms_showed_is_kept_when_the_mark_cannot_
         clock.shown[first + 1] = raising if then_shows == "raises" else lambda clock: (clock.own + then_shows[0], clock.kids + then_shows[1])
 
     found, trials, watch, clock = ran(path, before=before)
-    assert (found.valid, found.reason, found.cost_ms) == (False, "a:usage_unknown", ()) and watch[1].calls == [] and len(trials) == 1
+    assert (found.valid, found.cost_ms) == (False, ()) and found.reason.startswith("b:") and watch[1].calls == [] and len(trials) == 1
     assert a_s_account(path) == (kept, None, True, False, ["speed-a"])
     stood = book_as_it_stands(path)
     record, calls, _ = taken_over(path, clock, history=())
     assert (record.outcome.status, calls) == ("refused", []) and book_as_it_stands(path) == stood
+
+
+# ------------------------------------------------------------------------------------------------- review 8160918635
+
+
+def stays(clock, more):
+    clock.own, clock.kids = clock.own + more[0], clock.kids + more[1]  # used since arm a was closed, and it stays
+    return clock.own, clock.kids
+
+
+class CutOff(BaseException):
+    pass
+
+
+def cut_off(clock):
+    raise CutOff
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("at", [0, 1])  # arm b's own first reading; its entry's first reading under the lock
+@pytest.mark.parametrize("history", [None, ()])
+def test_a_measurement_cut_off_between_the_arms_leaves_the_book_stopped(tmp_path, monkeypatch, journal, at, history):
+    """P1: the mark was taken away, and committed, before arm b's entry had taken arm a's run over. Cut off there,
+    the book opened again had no mark, no note, arm a's reading at (1.5, 1): another run took the first start."""
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch, "meter")
+    path = str(tmp_path / "t0.db")
+
+    def before(clock, book):
+        book._db.execute(f"PRAGMA journal_mode = {journal}")
+        clock.shown[first] = cut_off if at == 0 else lambda clock: stays(clock, (0.125, 0.0))
+        clock.shown[first + 1] = cut_off
+
+    with pytest.raises(CutOff):
+        ran(path, before=before)
+    stood = book_as_it_stands(path)
+    assert stood["unconfirmed"] == [("speed:t0-a",)] and [row[0] for row in stood["run"]] == ["speed-a"] and stood["once"] == []
+    used, left, stopped, taken, _ = a_s_account(path)
+    assert used >= 500 and (left, stopped, taken) == (None, True, False)
+
+    class Clock:
+        own, kids, late = 1.5, 1.0, 100.0  # the process that was cut off is gone; another, by a count that shows less
+
+    record, calls, _ = taken_over(path, Clock, **({} if history is None else {"history": history}))
+    assert (record.outcome.status, calls) == ("refused", []) and book_as_it_stands(path) == stood
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("history", [None, ()])
+@pytest.mark.parametrize("where", ["at arm b's first reading", "as arm b's entry is called"])
+def test_another_run_that_comes_between_the_arms_on_another_connection_is_turned_away_and_arm_b_goes_on(tmp_path, monkeypatch, journal, history,
+                                                                                                    where):
+    """P1, without anything cut off: where the mark used to be gone and arm b's entry not yet called, another run on
+    another connection completed and took the first start - and arm b was then told its meter had gone back."""
+    import training.t0_entry as entry
+
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch, "meter")
+    path = str(tmp_path / "t0.db")
+    came, clocks, real = [], [], entry.run_t0
+
+    def comes(clock):
+        stood = book_as_it_stands(path)
+        record, calls, _ = taken_over(path, clock, **({} if history is None else {"history": history}))
+        came.append((record.outcome.status, calls, book_as_it_stands(path) == stood, stood["unconfirmed"]))
+
+    def reading(clock):
+        now = stays(clock, (0.125, 0.0))
+        if where == "at arm b's first reading":
+            comes(clock)
+        return now
+
+    def entered(plan, *args, **more):
+        if plan.run_id == "speed-b" and where == "as arm b's entry is called":
+            comes(clocks[0])
+        return real(plan, *args, **more)
+
+    def before(clock, book):
+        book._db.execute(f"PRAGMA journal_mode = {journal}")
+        clock.shown[first] = reading
+        clocks.append(clock)
+        monkeypatch.setattr(entry, "run_t0", entered)
+
+    found, _, _, clock = ran(path, before=before)
+    assert came == [("refused", [], True, [("speed:t0-a",)])]
+    assert found.valid is True and found.cost_ms == (500, 625) and found.used_ms == 1125  # the 125 ms once, and arm b's
+    assert book_as_it_stands(path)["unconfirmed"] == []
+    record, calls, seen = taken_over(path, clock, history=())
+    assert record.outcome.status == "completed" and len(calls) == 1 and seen.used_ms["speed"] == 1125 and seen.stops == ()
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("first_shows, then_shows, kept", [
+    ((0.125, 0.0), (2**1024, 0.25), 875),  # no float at all: the other count's rise is kept, 500 + 125 + 250
+    ((0.125, 0.0), (2**62, 0.0), 625),  # a number no book could hold does not take the place of what was shown
+    ((0.0, 0.125), (0.25, 2**1024), 875),
+    ((0.0, 0.125), (0.0, 2**62), 625),
+    ((0.125, 0.0), (float("inf"), 0.25), 875),
+])
+def test_a_count_that_is_no_count_takes_neither_the_other_s_rise_nor_what_was_shown_before(tmp_path, monkeypatch, journal, first_shows, then_shows, kept):
+    """P2: `(2**1024, 1.25)` overflowed where the own count was judged, and the children's rise and the mark of it were
+    lost with it; `(2**62, 1)` was kept as the highest shown, and nothing could be booked by it."""
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch, "meter")
+    path = str(tmp_path / "t0.db")
+
+    def odd(clock):
+        return tuple(x if type(x) is int or x == float("inf") else now + x for x, now in zip(then_shows, (clock.own, clock.kids)))
+
+    def before(clock, book):
+        book._db.execute(f"PRAGMA journal_mode = {journal}")
+        clock.shown[first] = lambda clock: stays(clock, first_shows)
+        clock.shown[first + 1] = odd  # once; after it the meter shows what it showed before
+
+    found, trials, watch, clock = ran(path, before=before)
+    assert found.valid is False and found.cost_ms == () and found.reason.startswith("b:") and watch[1].calls == [] and len(trials) == 1
+    assert a_s_account(path) == (kept, None, True, False, ["speed-a"])
+    stood = book_as_it_stands(path)
+    for history in ({}, {"history": ()}):
+        record, calls, _ = taken_over(path, clock, **history)
+        assert (record.outcome.status, calls) == ("refused", []) and book_as_it_stands(path) == stood

@@ -28,7 +28,6 @@ and the entry it then goes through still asks for a plan that is enabled and for
 timing bound to them is refused `balance_unknown` until that is settled.
 """
 
-import math
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -41,10 +40,11 @@ from .hand_evidence import BadEvidence
 from .ledger_audit import ON_RECORD, audit, names_cross
 from .t0_entry import (
     Plan,
+    _finite,
     _plan_error,
+    _storable,
     charge_after,
     hold_open,
-    let_go,
     note_back,
     run_in_progress,
 )
@@ -207,7 +207,8 @@ class _OrderedCounts:
             for i in (0, 1):
                 # a count that is no finite number is no count: it is never the highest shown (an infinity kept
                 # here could not be written down afterwards)
-                if type(now[i]) not in (int, float) or not math.isfinite(now[i]) or (self.high[i] is not None and now[i] < self.high[i]):
+                # afterwards) - nor is one no book could hold; and each is judged for itself (review 8160918635)
+                if not (_finite(now[i]) and _storable((now[i],))) or (self.high[i] is not None and now[i] < self.high[i]):
                     self.back = True
                 else:
                     self.high[i] = now[i]
@@ -319,8 +320,8 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
         # Each arm's start is read here, once, and handed to its entry: the entry and the guard time the arm from
         # it, and hold their first readings against it. Arm b's is read when arm a has been closed.
         # Between the arms the book is held open (review 8160068315): the mark is written before arm b's first
-        # reading is taken, and taken away when that reading is one to go on from. A reading that is none, or
-        # less, or no number - or a note of it that cannot be written - leaves the mark, and the book stopped.
+        # reading is taken, and taken away by arm b's entry as it registers. A reading that is none, or less, or
+        # no number, an entry that turns arm b away - the mark stays, and the book stopped.
         if number and not hold_open(book, "speed:t0-a"):
             return Timing(False, "a:usage_unknown", tuple(records))
         began = start if number == 0 else (counts.first(given["outer_meter"]), walls[number]())
@@ -328,11 +329,11 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             if number:  # arm a, begun, is marked for it where that is kept; what it is known to have used stays
                 counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], True)
             return Timing(False, f"{ARMS[number - 1] if number else arm}:usage_unknown", tuple(records))
-        if number and not let_go(book, "speed:t0-a"):
-            # The mark is still there, and the book stopped by it. What arm b's first reading showed used since
-            # arm a was closed is booked to arm a: seen, it is not lost with the refusal.
-            counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], True)
-            return Timing(False, "a:usage_unknown", tuple(records))
+        if number:
+            # The mark is not taken away here (review 8160918635): arm b's entry does that, in the transaction
+            # that takes arm a's run over and registers arm b's. Until that is committed the book is stopped -
+            # for another run on another connection, and for whoever opens it after this process was cut off.
+            given["releasing"] = "speed:t0-a"
         given["outer_start"] = began
         if number == 0:
             given["outer_seen"] = (_reading(given["outer_meter"]), walls[0]())

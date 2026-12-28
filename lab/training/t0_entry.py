@@ -609,9 +609,12 @@ class _Kept:
                 self.broken = True
                 raise OSError("the clock went back")
             self.shown = got
-        if self.high is not None and type(got) is tuple and len(got) == 2 and all(_finite(x) for x in got):
-            self.broken = self.broken or got[0] < self.high[0] or got[1] < self.high[1]
-            self.high = (max(got[0], self.high[0]), max(got[1], self.high[1]))
+        if self.high is not None and type(got) is tuple and len(got) == 2:
+            # Each count for itself (review 8160918635): one that is no number, or one no book could hold, is
+            # not the highest shown - and does not take the other's rise with it, nor what was shown before.
+            sound = tuple(_finite(x) and _storable((x,)) for x in got)
+            self.broken = self.broken or any(ok and x < high for x, high, ok in zip(got, self.high, sound))
+            self.high = tuple(max(x, high) if ok else high for x, high, ok in zip(got, self.high, sound))
         return got
 
     def __call__(self):
@@ -715,6 +718,13 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     # this run's, like every other question asked before its first permit.
     history = more.pop("history", None)
     shown = more.pop("outer_seen", None)
+    # A caller that stopped the book with a mark of its own (`hold_open`) between two runs of one measurement
+    # names it here (review 8160918635): the mark is taken away by this entry, in the transaction that takes the
+    # waiting run over and registers this one - gone with the registration, or there. No moment between the two
+    # in which the book is open to another run.
+    releasing = more.pop("releasing", None)
+    if releasing is not None and (type(releasing) is not str or not releasing):
+        return refused("bad_keyword")
     # What is left is the guard's, and only what a caller may set of it: a keyword that is none of these - one
     # misspelt, or one the entry sets itself - is known now, before anything is claimed or registered, and not
     # when the guard is called under a run that is already in the book (review 8141967673).
@@ -942,7 +952,7 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         # A closing that is not confirmed stops the book here, under the lock, before the run that waits is taken
         # over and before this one is registered (review 8160330965) - with or without records bound: found only
         # when the trial is opened, it had cleared the one and left the other pending.
-        if book.unconfirmed(db) != []:
+        if book.unconfirmed(db) != ([] if releasing is None else [releasing]):
             return back("settle_unconfirmed", True)
         # A run that settled and stayed held is taken over here, under the lock and together with this run's
         # registration: at most one, whole and consistent - ended, held as settled, its last reading beside it -
@@ -1043,6 +1053,9 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         share = SHARES[plan.kind] * 1000
         if own + budget.cpu_seconds * 1000 > share:
             return back("share_exhausted", False, share - own)
+        if releasing is not None and (db.execute("DELETE FROM unconfirmed WHERE trial_id = ?", (releasing,)).rowcount != 1
+                                      or book.unconfirmed(db) != []):
+            return back("settle_unconfirmed", True)  # rolled back: the mark is there
         if history is not None:
             # Once more, here: the book as it stands under this lock against the records - the order of its
             # runs, what each is, the names that are taken, the first start, and what is left of this kind's
