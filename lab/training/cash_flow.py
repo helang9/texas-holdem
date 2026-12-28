@@ -58,6 +58,7 @@ from database.referee_deal import COMPLETE, _one_hand, _plan_error
 from database.referee_rebuy_deal import Rebuy, RebuyDealt, _funding_error
 from database.referee_session import MATCHED, check_session
 
+from .cash_sources import stream_mark
 from .trial_guard import Roles
 
 
@@ -173,7 +174,12 @@ class FullFlow:
         buyin = [pair[1] for pair in funding]
         try:
             # The referee is made here, of the snapshots and streams that were checked, and of nothing handed in.
-            deal = PolicyReferee([SeatAgent(frozen, stream) for frozen, stream in zip(self._lineup, self._streams, strict=True)])
+            agents = [SeatAgent(frozen, stream) for frozen, stream in zip(self._lineup, self._streams, strict=True)]
+            # Read from the agents that will sit, before any of them draws: the stream each one is really on, and
+            # the snapshot it really holds - not what this flow was told to give them (review 8143441762).
+            marks = tuple(stream_mark(agent._stream) for agent in agents)
+            seated = tuple(agent.snapshot.id for agent in agents)
+            deal = PolicyReferee(agents)
         except Exception:  # noqa: BLE001 - its text is not passed on
             return "deal_failed"
         if _plan_error(table, buyin, button, rules, self._seeds, deal):
@@ -183,7 +189,7 @@ class FullFlow:
         self._built = copy.deepcopy({  # what this table and its settling are made with, as they are now (CASH-03A)
             "run_id": self._run_id, "trial_id": self._trial_id, "table": table,
             "funding": tuple(tuple(pair) for pair in funding), "button": button, "rules": rules, "seeds": self._seeds,
-            "lineup": tuple(seat.id for seat in self._lineup), "streams": self._streams, "hero": self._hero, "plan": plan})
+            "lineup": seated, "streams": self._streams, "hero": self._hero, "plan": plan, "marks": marks})
         self._at = {"stacks": list(buyin), "bank": [pair[0] - pair[1] for pair in funding], "rake": 0, "rebuys": [],
                     "button": button, "total": sum(pair[0] for pair in funding), "buyin": buyin}
         return None

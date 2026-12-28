@@ -30,6 +30,7 @@ from database.referee_record import audit_record
 from engine.game_engine import Hand
 
 from .candidate_update import digest
+from .cash_sources import fresh_mark
 
 
 class BadEvidence(Exception):
@@ -119,16 +120,18 @@ def totals(rebuilt) -> dict:
             "rake": sum(one.rake for one in rebuilt)}
 
 
-BUILT_KEYS = ("run_id", "trial_id", "table", "funding", "button", "rules", "seeds", "lineup", "streams", "hero", "plan")
+BUILT_KEYS = ("run_id", "trial_id", "table", "funding", "button", "rules", "seeds", "lineup", "streams", "hero", "plan", "marks")
 
 
 def _same_run(expected, built):
     """Whether what the flow built its table and its settling with is, item by item, what was planned."""
-    if type(built) is not dict or tuple(built) != BUILT_KEYS or any(key not in expected for key in BUILT_KEYS):
+    if type(built) is not dict or tuple(built) != BUILT_KEYS or any(key not in expected for key in BUILT_KEYS[:-1]):
         return False
     for key in BUILT_KEYS:
-        planned, was = expected[key], built[key]
-        if key == "lineup":
+        planned, was = expected["streams" if key == "marks" else key], built[key]
+        if key == "marks":  # the state each seated agent's stream was in before its first draw is the planned stream's
+            planned = tuple(fresh_mark(stream) for stream in planned)
+        elif key == "lineup":
             planned = tuple(seat.id for seat in planned)
         elif key in ("funding", "seeds", "streams"):
             planned = tuple(tuple(x) if type(x) in (list, tuple) else x for x in planned)
@@ -154,7 +157,8 @@ def run_evidence(expected, hands, talks, settled, built) -> tuple:
     of the fixed snapshots on the fixed streams say when the hands are played again in order - so each seat's
     stream was the one fixed; and seat by seat the nets rebuilt are the nets settled, and the rake the rake.
     `built` is what the flow itself noted when it made its table, before its first permit: the run and trial, the
-    funding, the plan it settles under, the snapshot at every seat, every stream, the hero's seat. It must be the
+    funding, the plan it settles under, the hero's seat, the streams - and, read from the agents it seated, the
+    snapshot each holds and the state its stream was in before the first draw (`marks`). It must be the
     plan, item for item (review 8143441762): hands and nets cannot show that - a bankroll of 20000 for 500000
     plays the same two hands, another player's account takes the same net, the stream 8 draws like 101 here, and
     a parent and its trial version may answer alike. The same cards and the same actions are not the same run.

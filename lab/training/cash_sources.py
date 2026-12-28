@@ -23,7 +23,9 @@ and compares. A record that names a source can so be replayed from the
 name, and a seed that was put there by hand, shortened or swapped is seen.
 """
 
+import hashlib
 from dataclasses import dataclass
+from random import Random
 
 from .evaluation_report import LINEUPS, PURPOSES, source
 
@@ -125,3 +127,15 @@ def evaluation_sources(root: int, groups: dict) -> list:
                     found.append(derive(root, purpose, lineup, group, "tested", seat))
                     found.extend(derive(root, purpose, lineup, group, "opponent", seat, n) for n in range(5))
     return found
+
+
+def stream_mark(generator) -> str:
+    """The name of the state a random stream is in. Two generators with one mark give the same numbers from here on."""
+    return hashlib.sha256(repr(generator.getstate()).encode()).hexdigest()
+
+
+def fresh_mark(seed: int) -> str:
+    """The mark of the stream that `seed` starts, before anything is drawn from it."""
+    if type(seed) is not int:
+        raise BadSource("bad_seed")
+    return stream_mark(Random(seed))

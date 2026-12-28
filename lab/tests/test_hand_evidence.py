@@ -169,8 +169,11 @@ def expected(seeds=TWO, **change):
 
 def as_built(plan):
     """What a flow that made its table exactly as `plan` says would have noted."""
-    return {**{key: plan[key] for key in BUILT_KEYS}, "funding": tuple(tuple(pair) for pair in plan["funding"]),
-            "seeds": tuple(plan["seeds"]), "streams": tuple(plan["streams"]), "lineup": tuple(seat.id for seat in plan["lineup"])}
+    from training.cash_sources import fresh_mark
+
+    return {**{key: plan[key] for key in BUILT_KEYS[:-1]}, "funding": tuple(tuple(pair) for pair in plan["funding"]),
+            "seeds": tuple(plan["seeds"]), "streams": tuple(plan["streams"]), "lineup": tuple(seat.id for seat in plan["lineup"]),
+            "marks": tuple(fresh_mark(stream) for stream in plan["streams"])}
 
 
 def judged(plan, hands, talks, answer, built=None):
@@ -436,3 +439,24 @@ def test_only_a_run_the_entry_and_the_book_show_whole_and_within_its_budget_give
     still gave the evidence of a normal run."""
     record, rows, code = ENDS[how]
     assert entry_error(record, rows, "run-1", "cash:a", 2) == code
+
+
+def test_the_stream_a_seated_agent_is_really_on_is_read_from_the_agent(evidence, monkeypatch):
+    """What the flow notes of the streams is read from the agents it seated, before their first draw: a flow that
+    says 101 and seats its hero on 8 plays the same two hands, and its note does not bear the plan out."""
+    from agents.seat_policy import SeatAgent
+    from training import cash_flow
+    from training.cash_sources import fresh_mark
+
+    assert played().built["marks"] == tuple(fresh_mark(stream) for stream in range(101, 107))
+
+    def seated(frozen, stream):
+        return SeatAgent(frozen, 8 if stream == 101 else stream)
+
+    monkeypatch.setattr(cash_flow, "SeatAgent", seated)
+    step = played()
+    assert step.evidence == evidence and step.built["streams"] == tuple(range(101, 107))  # it says 101, and plays alike
+    assert step.built["marks"][0] == fresh_mark(8) and step.built["marks"][1:] == tuple(fresh_mark(n) for n in range(102, 107))
+    with pytest.raises(BadEvidence) as raised:
+        run_evidence(expected(), *step.evidence, settled(), step.built)
+    assert raised.value.code == "run_differs"
