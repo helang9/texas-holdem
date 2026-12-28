@@ -22,6 +22,8 @@ from .test_referee_rebuy_ledger import FUNDING
 from .test_referee_record import RULES
 from .test_seat_table import LINEUP, table
 
+pytestmark = pytest.mark.usefixtures("stand_in_books")
+
 SEEDS = tuple(range(60, 66))
 PLAN = SimpleNamespace(session_id="S", seats=tuple((seat, f"P{seat}") for seat in range(6)), first_hand_seq=2)
 

@@ -157,3 +157,32 @@ def test_a_source_opened_by_a_hard_link_is_the_same_source(tmp_path):
         return [(opened(files[0][0]), cl.CashLedger(files[0][1])), (opened(str(tmp_path / "hard.db")), cl.CashLedger(files[1][1]))]
 
     assert refused_whole(tmp_path, stored_plan(), linked) == "bad_books"
+
+
+FAULTS = (  # review 8144699584: one thing changed in a fresh copy of the book, each a book the next entry stops on
+    "UPDATE once SET name = 'other'",
+    "UPDATE handover SET own = -1",
+    "UPDATE handover SET children = -1",
+    "UPDATE tail SET ms = 1",
+)
+
+
+def test_a_book_the_next_entry_would_stop_on_gives_no_evidence_of_the_real_settling(tmp_path):
+    import shutil
+    import sqlite3
+
+    record, made, found, _ = ran(tmp_path, "DELETE", chunk=2)
+    path = str(tmp_path / "t0.db")
+    assert record.outcome.hands == 2 and record.outside_ms == 0 and len(found) == 2 and made.permits == (1, 2)
+    shutil.copy(path, path + ".kept")
+    for sql in FAULTS:
+        db = sqlite3.connect(path)
+        assert db.execute(sql).rowcount == 1
+        db.commit()
+        db.close()
+        with pytest.raises(BadEvidence) as raised:
+            made.verified_evidence(expected(stored_plan(), path=path))
+        assert raised.value.code in ("book_differs", "run_not_cleared"), sql
+        assert made.permits == (1, 2) and made.done == 2  # what was used stays used
+        shutil.copy(path + ".kept", path)
+        assert len(made.verified_evidence(expected(stored_plan(), path=path))) == 2  # the book as it was: borne out again
