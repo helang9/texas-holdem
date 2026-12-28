@@ -28,6 +28,7 @@ and the entry it then goes through still asks for a plan that is enabled and for
 timing bound to them is refused `balance_unknown` until that is settled.
 """
 
+import json
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -163,7 +164,7 @@ class _OrderedCounts:
     """The readings of one process's meter - (own, children's) - in the order they are taken, whoever takes them."""
 
     def __init__(self):
-        self.high, self.back = [None, None], False
+        self.high, self.back, self.since = [None, None], False, [None, None]
 
     def note(self, book, run_id, trial_id):
         """A count that went back is written into the book, to the run it was seen under: a reading that cannot be
@@ -212,8 +213,12 @@ class _OrderedCounts:
                 # here could not be written down afterwards)
                 # afterwards) - nor is one no book could hold; and each is judged for itself (review 8160918635)
                 # - nor one that rose by more than a run can be charged with (review 8161661525)
-                if not (_finite(now[i]) and _storable((now[i],))) or (
-                        self.high[i] is not None and not 0 <= now[i] - self.high[i] <= _MOST_AFTER):
+                # - reckoned from where it would be charged from, `since` (review 8162225121): the reading a
+                # settled run left, or the first this order was shown, and not the highest so far
+                sound = _finite(now[i]) and _storable((now[i],))
+                if sound and self.since[i] is None:
+                    self.since[i] = now[i]
+                if not sound or now[i] - self.since[i] > _MOST_AFTER or (self.high[i] is not None and now[i] < self.high[i]):
                     self.back = True
                 else:
                     self.high[i] = now[i]
@@ -327,9 +332,11 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
         # Between the arms the book is held open (review 8160068315): the mark is written before arm b's first
         # reading is taken, and taken away by arm b's entry as it registers. A reading that is none, or less, or
         # no number, an entry that turns arm b away - the mark stays, and the book stopped.
-        mark = pair_mark(book, plans[0].run_id, "speed:t0-a", plan.run_id, "speed:t0-b") if number else None
+        mark = pair_mark(book, plans[0].run_id, "speed:t0-a", plan, "speed:t0-b") if number else None
         if number and (mark is None or not hold_open(book, mark)):
             return Timing(False, "a:usage_unknown", tuple(records))
+        if number:
+            counts.since = list(json.loads(mark)[-2:])  # what arm a's run left: from there the rest is charged
         began = start if number == 0 else (counts.first(given["outer_meter"]), walls[number]())
         if None in began or order.back or counts.back:
             if number:  # arm a, begun, is marked for it where that is kept; what it is known to have used stays

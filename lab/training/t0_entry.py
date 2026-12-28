@@ -327,12 +327,21 @@ def _marked(book, change, trial_id, then):
     return False
 
 
-def pair_mark(book, run_id, trial_id, next_run, next_trial):
+def _whole(plan):
+    """What a plan is, beside its name: as its run is registered (review 8162225121)."""
+    return [plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on), json.dumps(plan.inputs)]
+
+
+def pair_mark(book, run_id, trial_id, plan, next_trial):
     """The mark by which the settled run `run_id` is handed to one run and no other (review 8161661525): both runs'
-    names and trials, and the reading the settled run has left as it stands now. None when that cannot be read."""
+    names and trials, the plan of the run that is to take over - task, version, kind, what it depends on and is
+    given (review 8162225121) - and the reading the settled run has left as it stands now. None when that cannot
+    be read."""
     try:
         left = _left(book._db)
-        return None if not left or run_id not in left else json.dumps([trial_id, run_id, next_run, next_trial, *left[run_id][0]])
+        if not left or run_id not in left:
+            return None
+        return json.dumps([trial_id, run_id, plan.run_id, next_trial, _whole(plan), *left[run_id][0]])
     except Exception:  # noqa: BLE001
         return None
 
@@ -340,9 +349,9 @@ def pair_mark(book, run_id, trial_id, next_run, next_trial):
 def _paired(mark, plan, trial_id, waiting, left):
     """Whether `mark` is `pair_mark`'s for exactly this take-over: the run that waits, as it was left, to this run."""
     try:
-        a_trial, a_run, b_run, b_trial, own, children = json.loads(mark)
+        a_trial, a_run, b_run, b_trial, whole, own, children = json.loads(mark)
         return (len(waiting) == 1 and (waiting[0][0], waiting[0][7], waiting[0][3]) == (a_run, a_trial, plan.kind)
-                and (b_run, b_trial) == (plan.run_id, trial_id) and left[a_run][0] == (own, children))
+                and (b_run, b_trial) == (plan.run_id, trial_id) and whole == _whole(plan) and left[a_run][0] == (own, children))
     except Exception:  # noqa: BLE001
         return False
 
@@ -636,6 +645,7 @@ class _Kept:
     def __init__(self, read, first, shown=None):
         self._raw, self._first, self.last = read, [first], first
         self.high, self.broken, self.floor = (first if type(first) is tuple else None), False, None
+        self.since = self.high  # where a rise is reckoned from: the first reading, or what a settled run left
         self.shown = shown  # a clock: the latest it has shown, which is not where the time starts
 
     def _read(self):
@@ -661,7 +671,8 @@ class _Kept:
             # not the highest shown - and does not take the other's rise with it, nor what was shown before.
             # Nor is one that rose by more than a run can be charged (review 8161661525): what `charge_after` would
             # not book must not stand here in place of what it would.
-            sound = tuple(_finite(x) and _storable((x,)) and x - high <= _MOST_AFTER for x, high in zip(got, self.high))
+            # - reckoned from where it would be charged from, not from the highest so far (review 8162225121).
+            sound = tuple(_finite(x) and _storable((x,)) and x - since <= _MOST_AFTER for x, since in zip(got, self.since))
             self.broken = self.broken or any(ok and x < high for x, high, ok in zip(got, self.high, sound))
             self.high = tuple(max(x, high) if ok else high for x, high, ok in zip(got, self.high, sound))
         return got
@@ -1022,6 +1033,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         # the reading a settled run left - each of its two numbers for itself. What it shows here is kept: no
         # later reading may be behind it either.
         door = first
+        if waiting and meter.since is not None:
+            meter.since = tuple(min(mine, theirs) for mine, theirs in zip(meter.since, left[waiting[0][0]][0]))
         if db.execute("SELECT seq FROM anomaly").fetchall() != [(note["seq"],)]:
             return back("halted", True)
         note["held"] = False  # from here until the reading has held, the note stands whatever happens

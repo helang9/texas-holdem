@@ -4,6 +4,7 @@ Issue #1, plan 8153211340. The settling is a stand-in (the real books are in tes
 supervisor calls the step in this process; the meter and the clock are numbers.
 """
 
+import dataclasses
 import json
 import sqlite3
 from dataclasses import replace
@@ -524,13 +525,15 @@ def test_a_last_look_that_fails_is_still_charged_to_arm_b(path, monkeypatch):
 # ------------------------------------------------------------------------------------------------- review 8158505423
 
 
-def taken_over(path, clock, journal=None, who=("cash", "run-1", "x", True), **more):
+def taken_over(path, clock, journal=None, who=("cash", "run-1", "x", True), change=None, **more):
     """Another run, the first of its kind, entered on the book by the same meter: its record and whether it was called."""
     book = TrialBook(path)
     watch = Inside(clock, who[1], 0.25)
     meter = lambda: (clock.own, clock.kids)
+    plan = dataclasses.replace(Plan(who[0], CASE.task, SHA, who[1], path, first=who[3], enabled=True), **(change or {}))
+    watch.task, watch.version = plan.task, plan.version  # the supervisor is the changed plan's own
     try:
-        record = run_t0(Plan(who[0], CASE.task, SHA, who[1], path, first=who[3], enabled=True), book, who[2], FIRST_BUDGET, Roles((1,), (2,), ("x",), ("y",)),
+        record = run_t0(plan, book, who[2], FIRST_BUDGET, Roles((1,), (2,), ("x",), ("y",)),
                         lambda *args: 0, supervisor=watch, meter=meter, outer_meter=meter, clock=lambda: clock.own + clock.late,
                         cores=lambda: 1, **more)
         return record, watch.calls, audit(book, ())
@@ -684,7 +687,7 @@ def test_a_timing_that_goes_well_leaves_no_mark_between_its_arms(path):
 def the_mark(rows):
     """Whether the book's marks are the one mark between the arms: arm a's run, as left, to arm b's run."""
     rows = [row[0] if type(row) is tuple else row for row in rows]
-    return len(rows) == 1 and json.loads(rows[0])[:4] == ["speed:t0-a", "speed-a", "speed-b", "speed:t0-b"]
+    return len(rows) == 1 and json.loads(rows[0])[:4] == ["speed:t0-a", "speed-a", "speed-b", "speed:t0-b"] and len(json.loads(rows[0])) == 7
 
 
 def book_as_it_stands(path):
@@ -925,6 +928,10 @@ def test_another_run_that_comes_between_the_arms_on_another_connection_is_turned
     # (review 8161661525) one a book can hold, half a second past what a run can be charged with: as little a count
     ((0.125, 0.0), (31622402, 0.25), 875), ((0.125, 0.0), (31622402, 0.0), 625),
     ((0.0, 0.125), (0.25, 31622402), 875), ((0.0, 0.125), (0.0, 31622402), 625),
+    # (review 8162225121) a sixteenth of a second past the most, reckoned from what arm a left - (1.5, 1) - and
+    # a sixteenth short of it reckoned from arm b's first reading: it is reckoned from where it would be charged from
+    ((0.125, 0.0), (31622399.9375, 0.25), 875), ((0.125, 0.0), (31622399.9375, 0.0), 625),
+    ((0.0, 0.125), (0.25, 31622399.9375), 875), ((0.0, 0.125), (0.0, 31622399.9375), 625),
 ])
 def test_a_count_that_is_no_count_takes_neither_the_other_s_rise_nor_what_was_shown_before(tmp_path, monkeypatch, journal, first_shows, then_shows, kept):
     """P2: `(2**1024, 1.25)` overflowed where the own count was judged, and the children's rise and the mark of it were
@@ -953,6 +960,10 @@ def test_a_count_that_is_no_count_takes_neither_the_other_s_rise_nor_what_was_sh
 
 WRONG = {"another kind": ("cash", "run-1", "x", True), "another run": ("speed", "speed-c", "t0-b", False),
          "another trial": ("speed", "speed-b", "t0-c", False)}
+# (review 8162225121) arm b's run id, trial and kind - and another plan: one field of it changed
+CHANGED = {"other inputs": {"inputs": ("other",)}, "other depends_on": {"depends_on": ("other",)}, "other version": {"version": "b" * 40},
+           "other task": {"task": "other-task"}}
+B = ("speed", "speed-b", "t0-b", False)
 
 
 def the_one_mark(path):
@@ -961,7 +972,7 @@ def the_one_mark(path):
 
 @pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 @pytest.mark.parametrize("history", [None, ()])
-@pytest.mark.parametrize("wrong", [*WRONG, "the reading left has moved", "another text"])
+@pytest.mark.parametrize("wrong", [*WRONG, *CHANGED, "the reading left has moved", "another text"])
 def test_the_mark_is_taken_away_by_the_run_it_names_and_by_no_other__after_a_cut_off(tmp_path, monkeypatch, journal, history, wrong):
     """P1: cut off before arm b's entry, the book had the mark. A cash run that only passed the mark's text as
     `releasing` completed on it, took the first start, cleared arm a's run - by a count that showed less."""
@@ -998,9 +1009,10 @@ def test_the_mark_is_taken_away_by_the_run_it_names_and_by_no_other__after_a_cut
         Clock.own = 1.625
         who = ("speed", "speed-b", "t0-b", False)
     else:
-        who = WRONG.get(wrong, ("cash", "run-1", "x", True))
+        who = B if wrong in CHANGED else WRONG.get(wrong, ("cash", "run-1", "x", True))
     stood = book_as_it_stands(path)
-    record, calls, seen = taken_over(path, Clock, who=who, releasing="speed:t0-a" if wrong == "another text" else mark, **given)
+    record, calls, seen = taken_over(path, Clock, who=who, change=CHANGED.get(wrong), releasing="speed:t0-a" if wrong == "another text" else mark,
+                                     **given)
     assert (record.outcome.status, calls) == ("refused", []) and book_as_it_stands(path) == stood
     assert seen.first_taken is False and seen.left_ms["speed"] is None and seen.stops != ()
 
@@ -1037,7 +1049,7 @@ def test_the_run_the_mark_names_takes_arm_a_s_run_over_after_a_cut_off_by_the_sa
 
 @pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 @pytest.mark.parametrize("history", [None, ()])
-@pytest.mark.parametrize("wrong", [*WRONG, "another text"])
+@pytest.mark.parametrize("wrong", [*WRONG, *CHANGED, "another text"])
 def test_the_mark_is_taken_away_by_the_run_it_names_and_by_no_other__on_another_connection(tmp_path, monkeypatch, journal, history, wrong):
     import training.t0_entry as entry
 
@@ -1048,8 +1060,8 @@ def test_the_mark_is_taken_away_by_the_run_it_names_and_by_no_other__on_another_
     def entered(plan, *args, **more):
         if plan.run_id == "speed-b":
             stood = book_as_it_stands(path)
-            record, calls, _ = taken_over(path, clocks[0], who=WRONG.get(wrong, ("cash", "run-1", "x", True)),
-                                          releasing="speed:t0-a" if wrong == "another text" else the_one_mark(path),
+            record, calls, _ = taken_over(path, clocks[0], who=B if wrong in CHANGED else WRONG.get(wrong, ("cash", "run-1", "x", True)),
+                                          change=CHANGED.get(wrong), releasing="speed:t0-a" if wrong == "another text" else the_one_mark(path),
                                           **({} if history is None else {"history": history}))
             came.append((record.outcome.status, calls, book_as_it_stands(path) == stood))
         return real(plan, *args, **more)
@@ -1101,3 +1113,28 @@ def test_cut_off_when_arm_b_is_registered_and_has_no_trial_what_was_used_between
     for history in ({}, {"history": ()}):
         record, calls, _ = taken_over(path, Clock, **history)
         assert (record.outcome.status, calls) == ("refused", []) and book_as_it_stands(path) == stood
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("first_shows, then_shows, more", [
+    ((0.125, 0.0), (31622399.875, 0.0), 31622400000),  # to (31622401.5, 1): the most a run can be charged with, from (1.5, 1)
+    ((0.0, 0.125), (0.0, 31622399.875), 31622400000),
+    ((0.125, 0.0), (31622398.875, 0.0), 31622399000),  # a second short of it
+    ((0.0, 0.125), (0.0, 31622398.875), 31622399000),
+    ((0.125, 0.0), (60.375, 0.0), 60500),  # to 62: more than the budget, and a count all the same
+])
+def test_a_count_within_what_a_run_can_be_charged_with_is_kept_whatever_the_budget(tmp_path, monkeypatch, journal, first_shows, then_shows, more):
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch, "meter")
+    path = str(tmp_path / "t0.db")
+
+    def before(clock, book):
+        book._db.execute(f"PRAGMA journal_mode = {journal}")
+        clock.shown[first] = lambda clock: stays(clock, first_shows)
+        clock.shown[first + 1] = lambda clock: (clock.own + then_shows[0], clock.kids + then_shows[1])  # once; then as before
+
+    found, _, watch, clock = ran(path, before=before)
+    assert found.valid is False and found.cost_ms == () and watch[1].calls == []
+    used, left, stopped, taken, _ = a_s_account(path)
+    assert (used, left, stopped, taken) == (500 + more, None, True, False)
+    record, calls, _ = taken_over(path, clock, history=())
+    assert (record.outcome.status, calls) == ("refused", [])
