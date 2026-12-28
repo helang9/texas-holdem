@@ -88,14 +88,13 @@ trial's mark, the run ids and whatever is left unsettled are all in it.
 import contextlib
 import copy
 import math
-import os
 from dataclasses import dataclass, replace
 
 from agents.seat_policy import Snapshot
 
 from .candidate_update import Refused, load_update
 from .cash_flow import FlowError
-from .cash_scenarios import ScenarioRun
+from .cash_scenarios import ScenarioRun, _file_of
 from .cash_sources import BadSource
 from .evaluation_run import EvaluationRun, evaluated, tables
 from .first_trial_drill import (
@@ -103,7 +102,6 @@ from .first_trial_drill import (
     FIRST_BUDGET,
     _booked,
     _first,
-    _handed,
     _whole,
     wall_clock,
 )
@@ -210,16 +208,6 @@ def _default_clock():
     return wall_clock()
 
 
-def _file(held):
-    """The file a store or ledger really writes: (device, inode). Raises when it cannot be told (review 8149406490)
-    - between two partitions, a store that cannot be told from another is not known to be apart from it."""
-    files = [path for _, name, path in held._db.execute("PRAGMA database_list").fetchall() if name == "main"]
-    if len(files) != 1 or not files[0]:
-        raise OSError("no file")
-    on_disk = os.stat(files[0])
-    return (on_disk.st_dev, on_disk.st_ino)
-
-
 def _since(clock, start):
     now = clock()
     return None if now is None or start is None or now < start else now - start
@@ -278,7 +266,6 @@ def _close(book, waiting, found):
 
 def _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
            evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating, waiting) -> Trial:
-    received = _first(process_meter), _first(wall_clock)  # this process's own, before anything handed in is touched
     measures, code = _measures(measures, "training")
     if code:
         return Trial(False, code)
@@ -298,6 +285,10 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
                 given[key] = seen.clock(given[key])
     wall, wall_later = measures["clock"], evaluating["clock"]
     meter, meter_later = measures["meter"], evaluating["meter"]
+    # The training's start: its own meter and clock as they read now, before anything else is done - read by the
+    # readers that are read ever after, not reckoned back from other readings later (review 8150191362).
+    outer_wall = measures.get("outer_clock", wall)
+    start = _first(measures["outer_meter"]), _first(outer_wall)
     began = wall()  # the wall clock of the whole first trial: training, update, freeze
     if type(plan) is not Plan or plan.first is not True or plan.kind != "cash":
         return Trial(False, "training:not_first_cash")
@@ -387,7 +378,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # The hand stores and ledgers of the two partitions are apart (review 8148416051): by the file each really
     # writes, whatever connection or name holds it. The two evaluations, of which one runs, may share theirs.
     try:
-        files = [{_file(one) for pair in run._books for one in pair if one is not None}
+        files = [{_file_of(one) for pair in run._books for one in pair if one is not None}
                  for run in (training, evaluation["trial"], evaluation["parent"])]
         shared = "freeze:books_shared" if files[0] & (files[1] | files[2]) else None
     except Exception:  # noqa: BLE001
@@ -432,7 +423,9 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
             same = False
         if not same:
             return Trial(False, "evaluation:plan_differs")
-    measures["outer_start"], measures["outer_seen"] = _handed(measures, received)
+    measures["outer_start"], measures["outer_seen"] = start, (_first(measures["outer_meter"]), _first(outer_wall))
+    if seen.back:  # a reader has gone back since the entry: nothing is registered, no permit asked for
+        return Trial(False, "training:usage_unknown")
     try:
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
                                with_free=((evaluation_plan.run_id, f"cash:{later}"),), **measures)
@@ -480,7 +473,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return replace(kept, reason="freeze:usage_unknown")
     trained = training.charged_after(*frozen_cost)
     kept = replace(kept, training=trained)
-    if lasted is None:
+    if lasted is None or seen.back:  # the clock, or the meter as it was read just now
         return replace(kept, reason="freeze:usage_unknown")
     # The evaluation starts with what is left of its budget (review 8148416051): the guard gives no permit past
     # it, and keeps its own reserve for the end inside it. Whole seconds are the guard's; the part of a second
@@ -552,7 +545,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     if booked is None:
         return replace(kept, reason="report:usage_unknown", evaluation=judged)
     judged = evaluation.charged_after(*booked)  # the record as the book now has the run
-    if lasted is None:
+    if lasted is None or seen.back:
         return replace(kept, reason="report:usage_unknown", evaluation=judged, pending_ms=booked[0])
     if booked[1] or judged.outcome.cpu_ms + judged.outside_ms + frozen_cost[0] > budgets[1].cpu_seconds * 1000:
         return replace(kept, reason="report:over_limit", evaluation=judged, pending_ms=booked[0])

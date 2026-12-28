@@ -562,7 +562,8 @@ def test_what_the_records_and_the_report_cost_is_read_before_anything_is_given_o
     made = Made(tmp_path, name="back.db")  # the meter shows less than the evaluation left
     after_the_report(made, monkeypatch, lambda: setattr(made.clock, "own", made.clock.own - 0.5))
     found, _ = made.run()
-    assert (found.valid, found.reason, found.report, found.pending_ms) == (False, "report:usage_unknown", None, None)
+    # no report; what the other count shows is booked all the same (review 8150191362) - here nothing
+    assert (found.valid, found.reason, found.report, found.pending_ms) == (False, "report:usage_unknown", None, 0)
     assert booked(made.path)[0] == ("run-e", 0, 1, 2)  # how much is not known: the run is marked over, its reading left as it was
 
     made = Made(tmp_path, name="lost.db")  # the meter cannot be read any more
@@ -1528,8 +1529,6 @@ def test_a_store_whose_file_cannot_be_told_just_now_is_not_taken_to_be_apart(tmp
     they were, and one file had the hands of both partitions."""
     import os
 
-    from training import cash_trial
-
     made = Made(tmp_path)
     ours, other = Held(tmp_path / "s.db"), Held(tmp_path / theirs)
     if how == "stat":
@@ -1541,7 +1540,7 @@ def test_a_store_whose_file_cannot_be_told_just_now_is_not_taken_to_be_apart(tmp
                 raise OSError("not now")
             return real(path, *args, **more)
 
-        monkeypatch.setattr(cash_trial.os, "stat", stat)
+        monkeypatch.setattr(os, "stat", stat)
     else:
         ours._db = Flaky(ours._db)
     made.training._books = ((ours, None), *made.training._books[1:])
@@ -1559,3 +1558,168 @@ def test_a_store_whose_file_cannot_be_told_just_now_is_not_taken_to_be_apart(tmp
     finally:
         ours._db.close()
         other._db.close()
+
+
+# --- review 8150191362 -------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("what, read, by, valid", [
+    ("own", 2, -0.25, False), ("children", 2, -0.25, False), ("wall", 2, -0.25, False),  # the second reading alone
+    ("own", 3, 0.25, False),  # 1, 1, 1.25 - and 1 again under the lock
+    ("own", None, 0.0, True)], ids=["own dips", "children dip", "wall dips", "own ahead, then back", "steady"])
+def test_every_reading_of_a_source_from_the_entry_on_is_one_history(tmp_path, monkeypatch, what, read, by, valid):
+    """P1: with the default readers, a count or the clock at 0.75 for its second reading alone - 4 + 180 permits and
+    a scored report: this entry's first reading was taken beside the history, and the start reckoned from others."""
+    made = Made(tmp_path)
+    made.clock.kids = 1.0
+    count = {"meter": 0, "wall": 0}
+    plain_meter, plain_wall = made.clock.meter, made.clock.wall
+
+    def meter():
+        count["meter"] += 1
+        now = list(plain_meter())
+        if what != "wall" and count["meter"] == read:
+            now[what == "children"] += by
+        return tuple(now)
+
+    def wall():
+        count["wall"] += 1
+        return plain_wall() + (by if what == "wall" and count["wall"] == read else 0.0)
+
+    made.clock.meter, made.clock.wall = meter, wall
+    default_readers(made, monkeypatch)
+    found, trials = made.run(chunk=(4, 180))
+    if valid:
+        assert found.valid is True and [row[5:7] for row in trials] == [(4, 250), (180, 250)]
+        return
+    assert found.valid is False and found.report is None
+    assert made.watch[0].calls == made.watch[1].calls == [] and made.training.permits == () and made.evaluation.permits == ()
+    assert [row[5] for row in trials] in ([], [0])
+
+
+def test_what_the_checks_before_the_first_start_cost_is_in_the_training_s_account(tmp_path, monkeypatch, whole):
+    made = Made(tmp_path)
+    count = [0]
+    plain = made.clock.meter
+
+    def meter():
+        count[0] += 1
+        if count[0] == 2:
+            made.clock.own += 0.25  # between the entry's first reading and its second: the checks
+        return plain()
+
+    made.clock.meter = meter
+    default_readers(made, monkeypatch)
+    found, trials = made.run(chunk=(4, 180))
+    assert found.valid is True and found.report == whole[1].report and [row[5:7] for row in trials] == [(4, 500), (180, 250)]
+
+
+def noted(path):
+    import sqlite3
+
+    db = sqlite3.connect(path)
+    try:
+        return db.execute("SELECT run_id, own, children FROM anomaly").fetchall()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("own, kids, back", [(1.0, -0.25, True), (-0.125, 1.0, True), (1.0, 0.0, False)],
+                         ids=["children back", "own back", "neither"])
+@pytest.mark.parametrize("where", ["update", "report", "report fails"])
+def test_a_count_that_goes_back_at_the_freeze_or_the_report_leaves_the_other_s_rise_booked(tmp_path, monkeypatch, own, kids, back, where):
+    """P1: (1.25, 1) to (2.25, 0.75) before the update came back, or (1.5, 1) to (2.5, 0.75) before the report did:
+    refused, the tail 0 ms, and the reading left for the next run where it had been."""
+    from training import cash_trial
+
+    made = Made(tmp_path)
+    made.clock.kids = 1.0
+    no_cost_before(monkeypatch)
+    late = max(-own, 0.0)  # the wall clock goes on
+
+    def act():
+        made.clock.own, made.clock.kids, made.clock.late = made.clock.own + own, made.clock.kids + kids, made.clock.late + late
+
+    if where == "update":
+        slowed(made, monkeypatch, own, late=late, kids=kids)
+    elif where == "report":
+        after_the_report(made, monkeypatch, act)
+        no_cost_before(monkeypatch)
+    else:
+        def failing(*args):
+            act()
+            raise BadEvidence("settled_differs")
+
+        monkeypatch.setattr(cash_trial, "evaluated", failing)
+    found, _ = made.run(chunk=(4, 180))
+    run = "run-t" if where == "update" else "run-e"
+    tail, left = booked(made.path, run)
+    assert tail[1] == 1000 and tail[2] == int(back)
+    if left is None:  # taken over by the evaluation that followed
+        assert where == "update" and not back
+    else:
+        assert left[1:3] == (max(made.clock.own, made.clock.own - own), max(made.clock.kids, made.clock.kids - kids))
+    assert noted(made.path) == ([(run, left[1], left[2])] if back else [])
+    if back or where == "report fails":
+        assert found.valid is False and found.report is None
+        if back and where != "report fails":
+            assert found.reason == ("freeze" if where == "update" else "report") + ":usage_unknown"
+        assert (made.watch[1].calls == []) is (where == "update")
+    else:
+        assert found.valid is True
+    monkeypatch.undo()
+    again = Made(tmp_path).renamed()
+    again.clock.own, again.clock.kids = made.clock.own + 5.0, made.clock.kids + 5.0
+    assert again.run()[0].valid is False and again.training.permits == ()
+    assert booked(made.path, run)[0] == tail  # taken over or not: not booked again
+
+
+@pytest.mark.parametrize("fails", [None, 1, 2, 3, 4, "database_list"])
+@pytest.mark.parametrize("side", ["training", "trial"])
+def test_two_tables_of_one_run_do_not_write_one_store_though_its_file_cannot_be_told_at_first(tmp_path, monkeypatch, side, fails):
+    """P1: the first two training tables on two connections to one source file. Refused as `bad_books` - unless
+    the run's own look at the file failed once: then each was taken for the thing it was, and one file had the
+    hands of both tables."""
+    import os
+
+    made = Made(tmp_path)
+    one, two = Held(tmp_path / "s.db"), Held(tmp_path / "s.db")
+    one._db.execute("CREATE TABLE t (x)")
+    one._db.commit()
+    real, asked = os.stat, []
+
+    def stat(path, *args, **more):
+        if str(path).endswith("s.db"):
+            asked.append(1)
+            if len(asked) == fails:
+                raise OSError("not now")
+        return real(path, *args, **more)
+
+    if fails == "database_list":
+        two._db = Flaky(two._db)
+    else:
+        monkeypatch.setattr(os, "stat", stat)
+    run = made.training if side == "training" else made.evaluations["trial"]
+    run._books = ((one, None), (two, None), *run._books[2:])
+    found, trials = made.run()
+    monkeypatch.undo()
+    try:
+        assert found.reason in ("freeze:books_unknown", ("training" if side == "training" else "evaluation") + ":bad_books")
+        nothing_begun(made, found, trials, found.reason)
+        assert not first_mark(made.path)
+    finally:
+        one._db.close()
+        two._db.close()
+
+
+def test_the_two_evaluations_of_which_one_runs_may_share_a_store(tmp_path):
+    made = Made(tmp_path)
+    one, two = Held(tmp_path / "s.db"), Held(tmp_path / "s.db")
+    one._db.execute("CREATE TABLE t (x)")
+    one._db.commit()
+    for end, held in (("trial", one), ("parent", two)):
+        made.evaluations[end]._books = ((held, None), *made.evaluations[end]._books[1:])
+    found, _ = made.run()
+    one._db.close()
+    two._db.close()
+    assert found.reason not in ("freeze:books_unknown", "freeze:books_shared", "evaluation:bad_books")

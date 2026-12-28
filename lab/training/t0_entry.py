@@ -315,7 +315,8 @@ def charge_after(book, run_id, meter, over=False, also=0):
     `also` is milliseconds booked to another run that count against this one's limit too: judged with, not added.
 
     (milliseconds added, whether the run is over its budget with them) - or None when it cannot be told or booked:
-    no settled run waiting under that name, a meter that fails or shows less than was left. The run is then
+    no settled run waiting under that name, a meter that fails. A meter of which one count shows less than was
+    left is booked by the other, over, with a note that stops the book. The run is then
     marked over where that can be written: a use that cannot be verified is not within a limit."""
     db, found = book._db, None
     try:
@@ -327,15 +328,27 @@ def charge_after(book, run_id, meter, over=False, also=0):
         tail = db.execute("SELECT ms, over FROM tail WHERE run_id = ? AND held = ?", (run_id, _SETTLED)).fetchall()
         if left and row is not None and run_id in left and len(tail) == 1:
             since, limit = left[run_id]
-            now = _reading(meter, since)
-            if now is not None:
-                gap = _ms(now[0], since[0]) + _ms(now[1], since[1])
-                over = over is True or bool(tail[0][1]) or json.loads(row[9])[3] + tail[0][0] + gap + also > limit
+            try:
+                now = meter()
+            except Exception:  # noqa: BLE001
+                now = None
+            if type(now) is tuple and len(now) == 2 and all(type(x) in (int, float) and math.isfinite(x) for x in now):
+                # Each count for itself (review 8150191362): one that shows less than was left does not take the
+                # other's rise with it. What rose is booked as the least that was used, the reading left is moved
+                # to the highest of each, and the step back is noted in the book: over, and no entry until it has
+                # been looked into.
+                back = now[0] < since[0] or now[1] < since[1]
+                high = (max(float(now[0]), since[0]), max(float(now[1]), since[1]))
+                gap = _ms(high[0], since[0]) + _ms(high[1], since[1])
+                over = over is True or back or bool(tail[0][1]) or json.loads(row[9])[3] + tail[0][0] + gap + also > limit
                 wrote = (db.execute("UPDATE tail SET ms = ms + ?, over = ? WHERE run_id = ? AND held = ?",
                                     (gap, int(over), run_id, _SETTLED)).rowcount,
-                         db.execute("UPDATE handover SET own = ?, children = ? WHERE run_id = ?",
-                                    (float(now[0]), float(now[1]), run_id)).rowcount)
-                if wrote == (1, 1):
+                         db.execute("UPDATE handover SET own = ?, children = ? WHERE run_id = ?", (*high, run_id)).rowcount,
+                         1 if not back else  # one note a run, with the highest of each count
+                         db.execute("UPDATE anomaly SET own = max(own, ?), children = max(children, ?) WHERE run_id = ?",
+                                    (*high, run_id)).rowcount
+                         or db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)", (run_id, *high)).rowcount)
+                if wrote == (1, 1, 1):
                     found = (gap, over)
         if found is None:
             db.execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,))

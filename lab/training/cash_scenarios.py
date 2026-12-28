@@ -131,13 +131,18 @@ def _design(groups):
 
 
 def _file_of(held):
-    """The file a store or ledger really writes, when it can be told; else the thing itself."""
-    try:
-        files = [path for _, name, path in held._db.execute("PRAGMA database_list").fetchall() if name == "main" and path]
-        on_disk = os.stat(files[0])  # the file itself, whatever name it was opened by: a link is the same file
-        return (on_disk.st_dev, on_disk.st_ino)
-    except Exception:  # noqa: BLE001
+    """The file a store or ledger really writes: (device, inode), whatever name or connection it was opened by.
+    What holds no database at all, or one in memory, is the thing itself. Raises when a database's file cannot be
+    told just now (review 8150191362): a store that cannot be told from another is not known to be apart from it."""
+    if not hasattr(held, "_db"):
         return id(held)
+    files = [path for _, name, path in held._db.execute("PRAGMA database_list").fetchall() if name == "main"]
+    if len(files) != 1:
+        raise OSError("no main database")
+    if not files[0]:
+        return id(held._db)  # in memory: this connection's own
+    on_disk = os.stat(files[0])  # the file itself: a link is the same file
+    return (on_disk.st_dev, on_disk.st_ino)
 
 
 @dataclass(frozen=True)
@@ -245,7 +250,10 @@ class ScenarioRun:
         books = self._books
         if books is None or len(books) != len(scenarios) or any(type(pair) is not tuple or len(pair) != 2 for pair in books):
             return "bad_books"
-        held = [_file_of(one) for pair in books for one in pair if one is not None]
+        try:
+            held = [_file_of(one) for pair in books for one in pair if one is not None]
+        except Exception:  # noqa: BLE001
+            return "bad_books"  # which file one of them writes cannot be told
         if len(set(held)) != len(held):
             return "bad_books"  # one file for two scenarios, or for a store and a ledger - whatever connection holds it
         if self._groups is None:

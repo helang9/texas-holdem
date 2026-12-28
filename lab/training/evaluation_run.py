@@ -130,7 +130,10 @@ class EvaluationRun(ScenarioRun):
         books = self._books
         if books is None or len(books) != len(laid) or any(type(pair) is not tuple or len(pair) != 2 for pair in books):
             return "bad_books"
-        held = [_file_of(one) for pair in books for one in pair if one is not None]
+        try:
+            held = [_file_of(one) for pair in books for one in pair if one is not None]
+        except Exception:  # noqa: BLE001
+            return "bad_books"  # which file one of them writes cannot be told
         if len(set(held)) != len(held) or len({one["plan"].session_id for one in laid}) != len(laid):
             return "bad_books"
         # Every source once: the arms and starting seats of a group share its deals, the arms of a seat its streams.
