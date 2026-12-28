@@ -14,7 +14,7 @@ cl = pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py
 
 from agents.seat_policy import STATION
 from database.referee_batch import settle_run
-from training.cash_flow import FullFlow
+from training.cash_flow import FlowError, FullFlow
 from training.t0_entry import Plan, run_in_progress
 from training.t0_entry import run_t0 as entry_t0
 from training.trial_guard import Budget, Roles, Supervised, TrialBook
@@ -94,7 +94,7 @@ def metered(tmp_path, budget, chunk=HANDS, settle=settle_run):
     book, inside = TrialBook(path), Inside("run-1")
     wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
     try:
-        found = run_t0(wanted, book, "a", budget, ROLES, step, supervisor=inside, meter=inside.meter, outer_meter=lambda: (inside.own, 0.0),
+        found = step.run(wanted, book, "a", budget, supervisor=inside, meter=inside.meter, outer_meter=lambda: (inside.own, 0.0),
                        clock=lambda: inside.own,
                        cores=lambda: 1, chunk=chunk)
         return found, step, inside, book.trials(), src, dst
@@ -155,7 +155,10 @@ def test_a_flow_cut_short_under_one_run_is_not_carried_on_under_the_next(tmp_pat
     wanted = Plan("cash", later.task, SHA, "run-2", path, enabled=True)
     marks = book.started_once()
     try:
-        again = run_t0(wanted, book, "b", Budget(60, HANDS), ROLES, step, supervisor=later, meter=later.meter, outer_meter=lambda: (later.own, 0.0),
+        with pytest.raises(FlowError):
+            step.run(wanted, book, "b", Budget(60, HANDS), supervisor=later)  # not this flow's run: nothing begun
+        assert book.trials() == trials and later.calls == []
+        again = run_t0(wanted, book, "b", Budget(60, HANDS), ROLES, step._step, supervisor=later, meter=later.meter, outer_meter=lambda: (later.own, 0.0),
                        clock=lambda: later.own,
                        cores=lambda: 1)
         after = book.trials()
@@ -173,10 +176,10 @@ def test_the_public_permit_record_cleared_between_two_calls_changes_nothing(tmp_
     try:
         step = FullFlow("T", FUNDING, 5, RULES, ROLES, LINEUP, STREAMS, 0, plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
                         trial_id="cash:a", live=lambda run_id, trial_id: True)
-        assert step(1, SEEDS, ROLES.train_opponents, lambda: True) == 1
+        assert step._step(1, SEEDS, ROLES.train_opponents, lambda: True) == 1
         shown = step.permits
         assert shown == (1,) and not hasattr(shown, "clear")
-        assert step(7, SEEDS, ROLES.train_opponents, lambda: True) == 7
+        assert step._step(7, SEEDS, ROLES.train_opponents, lambda: True) == 7
         assert step.state == "settled" and step.result.ok and step.permits == tuple(range(1, HANDS + 1))
     finally:
         store.close()
@@ -198,9 +201,63 @@ def test_a_flow_is_not_carried_on_under_another_trial_of_a_run_whose_end_was_not
     book._db.execute("UPDATE run SET state = 'pending'")  # as the failed write would have left it
     assert run_in_progress(path, "run-1", "cash:a") is False and run_in_progress(path, "run-1", "cash:b") is False
     try:
-        again = run_trial(book, "cash:b", Budget(60, HANDS), ROLES, Allowance(43200, 1_000_000), step, supervisor=later,
+        again = run_trial(book, "cash:b", Budget(60, HANDS), ROLES, Allowance(43200, 1_000_000), step._step, supervisor=later,
                           meter=later.meter, clock=lambda: later.own, cores=lambda: 1)
     finally:
         book.close()
     assert again.hands == 0 and again.status == "failed" and later.calls == ["raised"]
     assert step.state == "failed" and step.result is None and step.permits == (1,) and (rows(src), books(dst)) == before
+
+
+MISMATCHED = {  # the roles someone hands the entry beside the flow, whose own are ROLES: training SEEDS, evaluation (4, 5)
+    "the hero's stream as an evaluation seed": Roles(SEEDS, (101, 5), (STATION.id,), ("station-b",)),
+    "an opponent's stream as an evaluation seed": Roles(SEEDS, (102, 5), (STATION.id,), ("station-b",)),
+    "no evaluation seeds": Roles(SEEDS, (), (STATION.id,), ("station-b",)),
+    "the same content, a copy": Roles(tuple(SEEDS), (4, 5), (STATION.id,), ("station-b",)),
+}
+
+
+@pytest.mark.parametrize("how", list(MISMATCHED))
+def test_the_entry_cannot_be_handed_the_flow_with_other_partitions_beside_it(tmp_path, how):
+    """Review 8141635027: handed to the entry as its step with roles whose evaluation seeds were the streams 101 or
+    102, the flow was given its permits and settled. The flow itself is no step now - whatever the roles beside it."""
+    src, dst = fresh(tmp_path, "DELETE")
+    store, ledger = opened(src), cl.CashLedger(dst)
+    path = str(tmp_path / "t0.db")
+    step = FullFlow("T", FUNDING, 5, RULES, ROLES, LINEUP, STREAMS, 0, plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
+                    trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    book, inside = TrialBook(path), Inside("run-1")
+    wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
+    try:
+        found = run_t0(wanted, book, "a", Budget(60, HANDS), MISMATCHED[how], step, supervisor=inside, meter=inside.meter,
+                       outer_meter=lambda: (inside.own, 0.0), clock=lambda: inside.own, cores=lambda: 1)
+        assert found.outcome.hands == 0 and found.outcome.status != "completed" and inside.calls == [] and book.started_once() == []
+        assert step.permits == () and step.state == "open" and all(table == [] for table in rows(src).values())
+        lawful = step.run(wanted, book, "a", Budget(60, HANDS), supervisor=inside, meter=inside.meter,
+                          outer_meter=lambda: (inside.own, 0.0), clock=lambda: inside.own, cores=lambda: 1)
+        assert lawful.outcome.hands == HANDS and step.state == "settled" and step.result.ok
+    finally:
+        book.close()
+        store.close()
+        ledger.close()
+
+
+@pytest.mark.parametrize("change", [{"streams": (4, 102, 103, 104, 105, 106)}, {"roles": Roles(SEEDS, (), (STATION.id,), ("station-b",))},
+                                    {"roles": Roles(SEEDS, (101, 5), (STATION.id,), ("station-b",))}])
+def test_a_flow_whose_own_partitions_and_streams_meet_is_started_and_deals_nothing(tmp_path, change):
+    src, dst = fresh(tmp_path, "DELETE")
+    store, ledger = opened(src), cl.CashLedger(dst)
+    path = str(tmp_path / "t0.db")
+    step = FullFlow("T", FUNDING, 5, RULES, change.get("roles", ROLES), LINEUP, change.get("streams", STREAMS), 0, plan_of(6, HANDS), store,
+                    ledger, cl, run_id="run-1", trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    book, inside = TrialBook(path), Inside("run-1")
+    wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
+    try:
+        found = step.run(wanted, book, "a", Budget(60, HANDS), supervisor=inside, meter=inside.meter,
+                         outer_meter=lambda: (inside.own, 0.0), clock=lambda: inside.own, cores=lambda: 1)
+        assert found.outcome.hands == 0 and found.outcome.status != "completed"
+        assert step.permits == () and step.result is None and all(table == [] for table in rows(src).values())
+    finally:
+        book.close()
+        store.close()
+        ledger.close()
