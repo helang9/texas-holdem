@@ -4,10 +4,13 @@ Issue #1, comments 8132134110 and 8133506119. Nothing is trained and no number h
 """
 
 import copy
+import functools
 import json
+from unittest.mock import patch
 
 import pytest
 
+import training.first_trial_drill as drill_module
 from agents.seat_policy import PRESSURE, STATION, SeatAgent
 from agents.seat_table import PolicyReferee
 from training.candidate_update import digest
@@ -101,11 +104,10 @@ def plans(path, run="run-1", **second):
                           "enabled": True, **second})
 
 
-def plain_clock(sim):
-    return Seen.clock(sim) if isinstance(sim, Seen) else sim.clock()
+STILL = (lambda: (0.0, 0.0), lambda: 0.0)  # this process's own meter and clock, standing still while the rehearsal checks
 
 
-def rehearse(path, fixture, book, *, train=None, judge=None, name="a", run="run-1", second=None, roles=ROLES, **more):
+def rehearse(path, fixture, book, *, train=None, judge=None, name="a", run="run-1", second=None, roles=ROLES, own=STILL, **more):
     rows, checked = fixture
     first, after = plans(path, run, **(second or {}))
     train = train if train is not None else Seen(*[hand(0.25)] * 8)
@@ -115,10 +117,8 @@ def rehearse(path, fixture, book, *, train=None, judge=None, name="a", run="run-
              "evaluation_budget": Budget(600, 500), "evaluation": {"run_id": after.run_id, "runs": judged()},
              "training_supervisor": supervisor(train, task=first.task, version=first.version, run_id=first.run_id),
              "evaluation_supervisor": supervisor(judge, task=after.task, version=after.version, run_id=after.run_id),
-             # the outer clock is the sim's own, apart from what a test hangs on the clock the entry reads
-             "training": {"meter": train.meter, "clock": train.clock, "outer_clock": lambda: plain_clock(train), "cores": lambda: 1},
-             "evaluating": {"meter": judge.meter, "clock": judge.clock, "outer_clock": lambda: plain_clock(judge), "cores": lambda: 1},
-             **more}
+             "training": {"meter": train.meter, "clock": train.clock, "cores": lambda: 1},
+             "evaluating": {"meter": judge.meter, "clock": judge.clock, "cores": lambda: 1}, **more}
     for half in ("training", "evaluating"):  # the two sims are stretches of the one meter the book is measured by
         if type(given[half]) is dict and "meter" in given[half]:
             given[half] = {**given[half], "meter": continued(path, given[half]["meter"])}
@@ -127,7 +127,10 @@ def rehearse(path, fixture, book, *, train=None, judge=None, name="a", run="run-
             # a meter that is to be asked by the entry only: the outer start is given apart (both runs are cash,
             # so the evaluation is charged from where the training stopped whatever this says)
             given[half] = {"outer_meter": lambda: (0.0, 0.0), **given[half]}
-    return drill(first, book, name, roles, **given), train, judge
+    if own is None:  # the test has put its own in the module's place
+        return drill(first, book, name, roles, **given), train, judge
+    with patch.object(drill_module, "process_meter", own[0]), patch.object(drill_module, "wall_clock", own[1]):
+        return drill(first, book, name, roles, **given), train, judge
 
 
 def test_the_first_trial_is_1800_seconds_of_one_core_or_1000_hands():
@@ -1364,21 +1367,6 @@ def test_a_phase_whose_measuring_is_not_valid_is_refused_before_the_first_start_
     book.close()
 
 
-@pytest.mark.parametrize("phase", ["step", "evaluation_step"])
-@pytest.mark.parametrize("bad", [None, 0, "step"])
-def test_a_step_that_cannot_be_called_is_refused_before_the_first_start_is_taken(path, fixture, phase, bad):
-    """Review 8140394573."""
-    book = TrialBook(path)
-    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
-    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, **{phase: bad})
-    assert not found.valid and found.reason == ("training" if phase == "step" else "evaluation") + ":bad_step"
-    assert found.candidate is None and found.report is None and train.groups == [] and judge.groups == [] and book.started_once() == []
-    assert book._db.execute("SELECT name FROM sqlite_master WHERE name = 'run'").fetchall() == []  # nothing registered: no table yet
-    again, _, _ = rehearse(path, fixture, book)
-    assert again.valid and len(book.started_once()) == 1
-    book.close()
-
-
 @pytest.mark.parametrize("chunk", [1, 3])
 def test_a_lawful_chunk_goes_through_both_phases(path, fixture, chunk):
     book = TrialBook(path)
@@ -1416,7 +1404,8 @@ def test_what_the_rehearsal_s_own_checks_cost_before_it_looks_at_the_book_is_the
         return {"meter": lambda: (sim.meter()[0] + seen["own"], sim.meter()[1]), "clock": lambda: sim.clock() + seen["wall"],
                 "cores": lambda: 1}
 
-    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, training=of(train), evaluating=of(judge))
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, training=of(train), evaluating=of(judge),
+                           own=(lambda: (seen["own"], 0.0), lambda: seen["wall"]))  # the process's own show the same time passing
     assert seen.get("done")
     if gain.startswith("300"):
         assert found.valid and found.training.outcome.cpu_ms == 2300 and found.evaluation.outcome.cpu_ms == 1800
@@ -1426,30 +1415,139 @@ def test_what_the_rehearsal_s_own_checks_cost_before_it_looks_at_the_book_is_the
     book.close()
 
 
-@pytest.mark.parametrize("phase", ["step", "evaluation_step"])
-@pytest.mark.parametrize("seeds", [(1, *range(60, 68)), (1, *range(60, 67)), (1, *range(60, 66))])
-def test_a_full_flow_is_not_yet_a_step_of_the_rehearsal(path, fixture, phase, seeds):
-    """Review 8139590773: with a flow of nine seeds the training's eight permits were all given, the flow stayed
-    open with nothing stored, and a report was made; with eight seeds that are not the schedule's, likewise."""
-    from agents.seat_table import PolicyReferee
+# ------------------------------------------------ review 8141363693: only the empty step; nothing called before the copies
+
+
+def a_flow(seeds=(1, *range(60, 68))):
+    from agents.seat_policy import STATION
     from training.cash_flow import FullFlow
 
-    from .test_cash_flow import FUNDING, LINEUP, PLAN, STREAMS
+    from .test_cash_flow import FUNDING, LINEUP, PLAN
 
-    asked = []
+    roles = Roles(seeds, (4, 5), (STATION.id,), ("another",))
+    return FullFlow("T", FUNDING, 5, RULES, roles, LINEUP, (201, 202, 203, 204, 205, 206), 0, PLAN, None, None, None, run_id="run-1",
+                    trial_id="cash:a", live=lambda run_id, trial_id: True)
 
-    def referee(agents):
-        asked.append(1)
-        return PolicyReferee(agents)
 
-    flow = FullFlow("T", FUNDING, 5, RULES, seeds, LINEUP, STREAMS, 0, PLAN, None, None, None, run_id="run-1", trial_id="cash:first",
-                    live=lambda run_id, trial_id: asked.append(2) or True, referee=referee)
+NOT_EMPTY = {
+    "a flow": lambda: a_flow(),
+    "a flow of eight": lambda: a_flow((1, *range(60, 67))),
+    "a flow's bound method": lambda: a_flow().__call__,
+    "a flow in a partial": lambda: functools.partial(a_flow()),
+    "the empty step in a partial": lambda: functools.partial(empty_training),
+    "a function round the empty step": lambda: (lambda *args: empty_training(*args)),
+    "another function": lambda: (lambda request, seeds, opponents, permit: 0),
+    "no function": lambda: 0,
+    "a name": lambda: "empty_training",
+}
+
+
+@pytest.mark.parametrize("phase", ["step", "evaluation_step"])
+@pytest.mark.parametrize("how", list(NOT_EMPTY))
+def test_a_step_that_is_not_the_empty_callback_itself_is_refused_before_anything_is_registered(path, fixture, phase, how):
+    """Reviews 8139590773, 8141363693: with a flow of nine seeds - or its bound method, or a partial of it - the
+    training's eight permits were given, the flow stayed open with nothing stored, and a report was made."""
     book = TrialBook(path)
     train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
-    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, **{phase: flow})
-    assert found == Drill(False, ("training" if phase == "step" else "evaluation") + ":flow_not_connected")
-    assert asked == [] and flow.permits == () and flow.state == "open" and train.groups == [] and judge.groups == []
-    assert book.started_once() == [] and book._db.execute("SELECT name FROM sqlite_master WHERE name = 'run'").fetchall() == []
-    again, _, _ = rehearse(path, fixture, book)
-    assert again.valid
+    given = NOT_EMPTY[how]()
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, **{phase: given})
+    assert found == Drill(False, ("training" if phase == "step" else "evaluation") + ":step_not_empty")
+    assert train.groups == [] and judge.groups == [] and book.started_once() == []
+    assert book._db.execute("SELECT name FROM sqlite_master WHERE name = 'run'").fetchall() == []  # nothing registered: no table yet
+    flow = getattr(given, "__self__", None) or getattr(given, "func", None) or given
+    if hasattr(flow, "permits"):
+        assert flow.permits == () and flow.state == "open"
+    again, _, _ = rehearse(path, fixture, book, **{phase: empty_training})
+    assert again.valid and len(book.started_once()) == 1
+    book.close()
+
+
+FIRST_READ = ("clock", "outer_clock", "outer_meter")
+CHANGED = ("the big blind", "the evidence's run, set right", "the evidence's run, set wrong")
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("reader", FIRST_READ)
+@pytest.mark.parametrize("what", CHANGED)
+def test_what_a_reader_changes_at_its_first_reading_is_not_what_is_scored(path, fixture, journal, reader, what):
+    """Review 8141363693: the training's readers were asked before the copies were made; one of them changed the
+    manifest's big blind (+300 for +150), another set right an evidence handed in under a wrong run."""
+    wanted = manifest(planned=PLANNED, ids=IDS)
+    evidence = {"run_id": "wrong" if what == CHANGED[1] else "run-1-evaluation", "runs": judged()}
+    done = []
+
+    def change():
+        if not done:
+            done.append(1)
+            if what == CHANGED[0]:
+                wanted["bb"] = 100
+            else:
+                evidence["run_id"] = "run-1-evaluation" if what == CHANGED[1] else "wrong"
+
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    meter = continued(path, train.meter)
+    readers = {"meter": train.meter, "clock": train.clock, "cores": lambda: 1}
+    if reader == "clock":
+        readers["clock"] = lambda: (change(), train.clock())[1]
+    elif reader == "outer_clock":
+        readers["outer_clock"] = lambda: (change(), train.clock())[1]
+    else:
+        readers.update(meter=meter, outer_meter=lambda: (change(), meter())[1])
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, training=readers, manifest=wanted, evaluation=evidence)
+    if what == CHANGED[1]:  # handed in wrong: wrong it stays, and nothing is begun
+        assert found == Drill(False, "evaluation:evidence_of_another_run") and evidence["run_id"] == "run-1-evaluation"  # set right outside, too late
+        assert train.groups == [] and judge.groups == [] and book.started_once() == []
+        assert book._db.execute("SELECT name FROM sqlite_master WHERE name = 'run'").fetchall() == []
+        evidence["run_id"] = "run-1-evaluation"
+        again, _, _ = rehearse(path, fixture, book, manifest=wanted, evaluation=evidence)
+        assert again.valid and len(book.started_once()) == 1  # the same names, the same book: nothing of them was spent
+    else:
+        assert done == [1] and found.valid and found.report["versus"]["incumbent"]["bb100_planned"] == 150
+        assert found.training.outcome.hands == 8 and found.evaluation.outcome.hands == 180
+    book.close()
+
+
+def test_no_reader_handed_in_is_asked_before_the_copies_are_made(path, fixture, monkeypatch):
+    order = []
+    real = drill_module._fixed
+    monkeypatch.setattr(drill_module, "_fixed", lambda *args: order.append("copied") or real(*args))
+    book = TrialBook(path)
+    train = Seen(*[hand(0.25)] * 8)
+    meter = continued(path, train.meter)
+
+    def told(name, read):
+        return lambda: (order.append(name), read())[1]
+
+    found, _, _ = rehearse(path, fixture, book, train=train,
+                           training={"meter": told("meter", meter), "outer_meter": told("outer_meter", meter),
+                                     "clock": told("clock", train.clock), "outer_clock": told("outer_clock", train.clock),
+                                     "cores": told("cores", lambda: 1)},
+                           own=(lambda: (order.append("own meter"), (0.0, 0.0))[1], lambda: (order.append("own clock"), 0.0)[1]))
+    assert found.valid and order[:3] == ["own meter", "own clock", "copied"] and set(order[3:7]) == {"outer_meter", "own meter", "outer_clock", "own clock"}
+    book.close()
+
+
+@pytest.mark.parametrize("where", ["_fixed", "_played", "precheck"])
+def test_with_the_process_s_own_readers_alone_the_start_is_the_reading_at_the_entry(path, fixture, monkeypatch, where):
+    """The lawful default: no meter handed in for the training - the module's own, here a simulated one of the same source."""
+    import training.t0_entry as entry_module
+
+    book = TrialBook(path)
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    seen = {"own": 0.0}
+    real = getattr(drill_module, where)
+
+    def costly(*args, **more):
+        seen.setdefault("done", seen.update(own=0.3))
+        return real(*args, **more)
+
+    monkeypatch.setattr(drill_module, where, costly)
+    shared = continued(path, lambda: (train.meter()[0] + seen["own"], train.meter()[1]))
+    for module in (drill_module, entry_module):
+        monkeypatch.setattr(module, "process_meter", shared)
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, own=None,
+                           training={"clock": train.clock, "cores": lambda: 1})
+    assert found.valid and found.training.outcome.cpu_ms == 2300
     book.close()

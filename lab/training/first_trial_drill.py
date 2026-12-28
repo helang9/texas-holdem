@@ -8,7 +8,13 @@ steps before it built, so that one run can be followed from end to end.
 Everything it is given is fixed first: the schedule, the checked rows, the
 training records, the manifest and the evaluation's evidence are copied when
 the rehearsal is entered, and only the copies are used - for the freeze as
-for the report. What a caller changes afterwards changes nothing.
+for the report. What a caller changes afterwards changes nothing. Nothing
+that was handed in is called before the copies are made: the rehearsal is
+timed and charged from its entry by this process's own meter and clock, and
+a phase's own readers are first asked after the copying, their reading set
+back by what the process's own show was spent since the entry (review
+8141363693). The two steps are the empty callback and nothing else: what
+deals and settles hands is not connected to the update yet.
 
   0 sources     every scheduled training hand's deal and stream must be the
                 ones `training_sources` derives from the first training
@@ -59,7 +65,6 @@ from dataclasses import dataclass, replace
 from agents.seat_policy import SeatAgent, Snapshot
 
 from .candidate_update import Refused, update
-from .cash_flow import FullFlow
 from .evaluation_report import LINEUPS, PURPOSES, opponents, report, source, sources
 from .t0_entry import Plan, Record, precheck, run_t0, taken
 from .trial_guard import (
@@ -206,6 +211,9 @@ def _played(evaluation):
 _MEASURES = ("meter", "outer_meter", "clock", "outer_clock", "cores", "chunk")  # the guard's keywords a rehearsal may set
 
 
+wall_clock = time.monotonic  # this process's own clock, as `process_meter` is its own meter
+
+
 def _first(read):
     """What `read` gives, or None when it raises: the entry judges it."""
     try:
@@ -214,17 +222,36 @@ def _first(read):
         return None
 
 
+def _handed(training, received):
+    """The training's outer start: (meter, clock) as at the entry, either of them None when it cannot be told."""
+    meter, wall = received
+    try:
+        if "outer_meter" in training:
+            shown, now = training["outer_meter"](), process_meter()
+            meter = (shown[0] - (now[0] - meter[0]), shown[1] - (now[1] - meter[1])) if len(shown) == 2 else None
+    except Exception:  # noqa: BLE001 - a reading that cannot be set back is no start
+        meter = None
+    try:
+        reader = training.get("outer_clock", training.get("clock"))
+        if reader is not None:
+            wall = reader() - (wall_clock() - wall)
+    except Exception:  # noqa: BLE001
+        wall = None
+    return meter, wall
+
+
 def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checked, partitions, manifest, evaluation_plan,
           evaluation_budget, evaluation, training_supervisor=None, evaluation_supervisor=None, training=None,
-          evaluating=None, step=empty_training, evaluation_step=empty_training, make_opponents=opponents) -> Drill:
+          evaluating=None, step=None, evaluation_step=None, make_opponents=opponents) -> Drill:
     """One rehearsal. `evaluation` is {"run_id": the evaluation run's, "runs": its run records}; `training` and
     `evaluating` are the guard's keywords for each run (meter, clock, cores)."""
+    received = _first(process_meter), _first(wall_clock)  # this process's own, before anything handed in is touched
     # How each run is measured and called is settled before anything else (reviews 8139405389, 8139980842,
-    # 8140394573): only the guard's keywords that a rehearsal may set, each of them what it must be. A phase either
-    # leaves meter and outer meter to the entry's own - this process's - or brings both, of one source. A meter
-    # without its outer one, a reader that is none, a chunk that is no count, a step that cannot be called, a
-    # keyword that is not one: the rehearsal does not begin - no run is registered, and the first start is not
-    # taken. (No run is charged from its first reading under the lock - review 8140177142.)
+    # 8140394573, 8141363693): only the guard's keywords that a rehearsal may set, each of them what it must be. A
+    # phase either leaves meter and outer meter to the entry's own - this process's - or brings both, of one
+    # source. A meter without its outer one, a reader that is none, a chunk that is no count, a keyword that is not
+    # one, a step that is not the empty callback itself - a flow, a method of one, anything wrapped round one: the
+    # rehearsal does not begin - no run is registered, and the first start is not taken.
     measures = []
     for phase, given, call in (("training", training, step), ("evaluation", evaluating, evaluation_step)):
         given = {} if given is None else given
@@ -237,20 +264,12 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
         if ("meter" in given) != ("outer_meter" in given) or (
                 "outer_meter" in given and not callable(given["outer_meter"])):
             return Drill(False, f"{phase}:outer_start_missing")
-        if not callable(call):
-            return Drill(False, f"{phase}:bad_step")
-        if isinstance(call, FullFlow):
-            # The rehearsal's update reads the paired records it was handed, not what a full flow deals and settles:
-            # the two are not connected yet, so a flow's hands could be permitted here and a report made that
-            # rests on none of them (reviews 8138265718, 8139590773). Refused, until the records come from the flow.
-            return Drill(False, f"{phase}:flow_not_connected")
+        if call is not None and call is not empty_training:
+            # The update reads the paired records it was handed, not what a step deals: until the two are connected
+            # a step that plays could be permitted here and a report made that rests on none of its hands.
+            return Drill(False, f"{phase}:step_not_empty")
         measures.append(dict(given))
     training, evaluating = measures
-    # The training is charged and timed from here: before this rehearsal fixes what it was given, checks it, or
-    # looks at the book (review 8140394573). The two readings are this process's own - not the book's ordered
-    # meter - and are handed to the entry, which takes none again.
-    training["outer_start"] = (_first(training.get("outer_meter", process_meter)),
-                               _first(training.get("outer_clock", training.get("clock", time.monotonic))))
     if type(plan) is not Plan or plan.first is not True or plan.kind != "cash":
         return Drill(False, "training:not_first_cash")
     if type(evaluation_plan) is not Plan or evaluation_plan.first is not False or evaluation_plan.kind != "cash" \
@@ -263,6 +282,9 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
         return Drill(False, "freeze:bad_input")
     if code := _input_error("cash:x", FIRST_BUDGET, roles, Allowance(0, 0), 1):  # every field of the roles, before any is used
         return Drill(False, f"freeze:{code}")
+    # Everything handed in is held now in copies or cannot change. Only here are the training's own readers first
+    # asked; the entry is given the start they would have shown when the rehearsal was entered.
+    training["outer_start"] = _handed(training, received)
     if type(evaluation_budget) is not Budget or evaluation_budget.cores != 1 \
             or any(type(x) is not int or x < 1 for x in (evaluation_budget.cpu_seconds, evaluation_budget.hands, evaluation_budget.cores)):
         return Drill(False, "evaluation:bad_budget")  # as it was given: nothing of it is mended here
@@ -303,7 +325,7 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     # The evaluation's run id and trial name are looked at once more by the entry, in the very transaction that
     # registers the training: whoever took one of them since the look above is seen there, before anything starts.
     later = ((evaluation_plan.run_id, f"{evaluation_plan.kind}:{name}-evaluation"),)
-    trained = run_t0(plan, book, name, budgets[0], roles, step, supervisor=training_supervisor, with_free=later,
+    trained = run_t0(plan, book, name, budgets[0], roles, empty_training, supervisor=training_supervisor, with_free=later,
                      **training)
     if trained.outcome.code in ("later_run_started_before", "later_trial_exists"):
         return Drill(False, "evaluation:" + trained.outcome.code[len("later_"):])  # nothing was started: no record to keep
@@ -330,7 +352,7 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     # The guard hands a step the first seeds and opponents of its roles: for the evaluation those are the evaluation's.
     apart = Roles(roles.eval_seeds, roles.train_seeds, roles.eval_opponents, roles.train_opponents)
     # The budget as given, with its hands drawn in to the evidence's: never more than was given (checked above).
-    judged = run_t0(evaluation_plan, book, name + "-evaluation", budgets[1], apart, evaluation_step,
+    judged = run_t0(evaluation_plan, book, name + "-evaluation", budgets[1], apart, empty_training,
                     supervisor=evaluation_supervisor, **evaluating)
     # Its permits end with the hands the evidence shows, so it may end at that count - and at no other limit: an
     # evaluation stopped by the processor or the clock was cut short.
