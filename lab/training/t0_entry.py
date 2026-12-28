@@ -400,7 +400,7 @@ class _Kept:
 
     def __init__(self, read, first):
         self._raw, self._first, self.last = read, [first], first
-        self.high, self.broken = (first if type(first) is tuple else None), False
+        self.high, self.broken, self._after = (first if type(first) is tuple else None), False, []
 
     def _read(self):
         if self.broken:
@@ -414,7 +414,15 @@ class _Kept:
     def __call__(self):
         if self._first:
             return self._first.pop()
+        if self._after:
+            return self._after.pop()
+        before = self.high
         got = self._read()
+        if self.broken and before != self.last:
+            # Whoever asks here was last given less than the meter has since shown (the entry itself read in
+            # between). So that the step back is seen as one, and what lay before it kept, the highest the meter
+            # had shown is given first, and the reading that went back after it.
+            self._after, got = [got], before
         if type(got) is type(self.last):
             self.last = got
         return got
@@ -469,7 +477,7 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
         # of the run: until someone has settled what that means, no entry of any kind starts anything on this book.
         meter = seen.get("meter")
         noted = None
-        if meter is not None and meter.broken:
+        if meter is not None and meter.broken and not seen.get("noted"):
             try:
                 book._db.execute(_ODD)
                 noted = _change(book, ("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)",
@@ -545,10 +553,24 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         # The meter is read here, under the lock, and must be behind neither this entry's reading at the door nor
         # the reading a settled run left - each of its two numbers for itself. What it shows here is kept: no
         # later reading may be behind it either.
+        # That it may have gone back is written down before it is read (review 8136438798): the note is made
+        # here, in this transaction, and taken out again in this transaction when the reading holds. When it does
+        # not, the note is committed with what the meter had shown - the lock is not let go in between, and
+        # nothing has to be written after the fact. An entry that cannot make the note does not read at all.
         door = started[0]
+        noted = db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)", (plan.run_id, door[0], door[1]))
+        if noted.rowcount != 1 or db.execute("SELECT count(*) FROM anomaly").fetchall() != [(1,)]:
+            return back("book_unverifiable", True)
         locked = _reading(meter._read, door)
         if locked is None:
-            return back("meter_went_back" if meter.broken else "quota_unknown", True)
+            if not meter.broken:
+                return back("quota_unknown", True)
+            db.execute("UPDATE anomaly SET own = ?, children = ?", meter.high)
+            db.execute("COMMIT")
+            seen["noted"] = not db.in_transaction
+            return Record(plan, trial_id, Outcome(REFUSED, "meter_went_back"), True, None, stopped=True if seen["noted"] else None)
+        if db.execute("DELETE FROM anomaly").rowcount != 1:
+            return back("book_unverifiable", True)
         for run in waiting:
             run_id, (theirs, their_limit) = run[0], left[run[0]]
             if locked[0] < theirs[0] or locked[1] < theirs[1]:
@@ -576,10 +598,6 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
                 if gone_over and db.execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,)).rowcount != 1:
                     return back("halted", True)
             started = (begin, started[1])
-        # The readings this entry has taken are handed on in their order: where the cost starts, then what the
-        # meter showed under the lock. Whoever measures next measures on from the latter, so that a reading
-        # behind it is seen as one - and what lay before it is kept.
-        meter._first, meter.last = [locked, started[0]], locked
         under_lock = locked
         runs = _runs(db)
         if runs is None:
@@ -635,7 +653,9 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     check = _reading(meter._read, under_lock)
     if check is None:
         return Record(plan, trial_id, Outcome(REFUSED, "meter_went_back" if meter.broken else "quota_unknown"), True, None, stopped=True)
-    meter._first, meter.last = [check, started[0]], check
+    # The guard is given where the cost starts, and after that reads for itself: what `cores` and the opening of
+    # the trial cost is in its first own reading, before any group (review 8136438798).
+    meter._first, meter.last = [started[0]], started[0]
     outcome = entry(book, trial_id, within, roles, allowance, step, supervisor=supervisor, **more)  # an exception leaves it pending
     after = _used(book, plan.kind)
     read = book._history()  # one reading: the trial's row, and the hands booked, are taken from it or from nothing
