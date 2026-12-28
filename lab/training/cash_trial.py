@@ -52,13 +52,17 @@ cost. A run's account in the book ends with the reading it left there; what
 is spent after it is charged, in the book, to whoever takes the account
 over. This entry does not wait for that to judge (review 8145994092):
 
-  - before the evaluation is started the meter is read against the reading
-    the training left. The update and the freeze, with the training's own
-    use, must be within the first trial's limit - else `freeze:over_limit`
-    and no evaluation; a meter that cannot be read or shows less,
-    `freeze:usage_unknown`. The evaluation, a run of the same kind, then
-    measures from the training's reading, so that time is in its trial's
-    account too and counts against its budget: charged once, limited twice;
+  - before the evaluation is started, what the update and the freeze cost
+    - this process's own time and its children's - is booked to the
+    training's run (`t0_entry.charge_after`) and the reading it left is
+    moved on. With the training's own use it must be within the first
+    trial's limit, by the meter and by the wall clock from this entry's
+    first reading - else `freeze:over_limit`, the run marked over, and no
+    evaluation; a meter or a clock that cannot be read or shows less than
+    it showed, `freeze:usage_unknown`. The evaluation starts at the
+    reading moved on: a child's time spent on the update is not taken for
+    the time of a group its supervisor reports later. The same time counts
+    against the evaluation's budget at the end: booked once, limited twice;
   - after the evaluation's records, the report and the training's evidence
     are taken - the last things done here - that time is booked to the
     evaluation's run in the book (`t0_entry.charge_after`): added to what
@@ -104,14 +108,13 @@ from .first_trial_drill import (
 )
 from .hand_evidence import BadEvidence
 from .paired_update import paired_update
-from .t0_entry import Plan, Record, _left, _ms, charge_after, precheck, taken
+from .t0_entry import Plan, Record, _left, charge_after, precheck, taken
 from .trial_guard import (
     STOPPED,
     Allowance,
     Budget,
     Roles,
     _input_error,
-    _reading,
     process_meter,
 )
 
@@ -127,20 +130,6 @@ class Trial:
     evaluation: Record | None = None
     report: dict | None = None
     pending_ms: int | None = None  # spent after the evaluation's last reading, as booked to its run before this is given out
-
-
-def _since(book, run_id, meter):
-    """Milliseconds of the meter since the reading the run left in the book - own and children's - or None when
-    that cannot be told: no reading left, a meter that fails, or one that shows less than was left."""
-    try:
-        left = _left(book._db)
-    except Exception:  # noqa: BLE001
-        left = None
-    if not left or run_id not in left:
-        return None
-    since = left[run_id][0]
-    now = _reading(meter, since)
-    return None if now is None else _ms(now[0], since[0])  # this process's own, as the book reckons a run's time outside its trial
 
 
 def _measures(given, phase):
@@ -164,12 +153,26 @@ def _unopened(run, kind, plan, name):
 ENDS = ("trial", "parent")  # what an update may leave: the trial version, or the parent
 
 
-def _elapsed(read, since):
-    """Seconds of the clock `read` since the reading `since`, or None: a reading that is no finite number, or less."""
-    now = _first(read)
-    if any(type(x) not in (int, float) or not math.isfinite(x) for x in (now, since)) or now < since:
-        return None
-    return now - since
+class _Clocks:
+    """The wall clocks of a trial, each with the last reading it gave (review 8147712514): a clock that shows less
+    than it showed before - at any stage, not only less than where the stage began - has measured nothing."""
+
+    def __init__(self):
+        self._last = {}
+
+    def read(self, clock):
+        """The clock's reading, or None: no finite number, or less than its last. Once None, None."""
+        now = _first(clock)
+        last = self._last.get(clock, -math.inf)
+        if last is None or type(now) not in (int, float) or not math.isfinite(now) or now < last:
+            self._last[clock] = None
+            return None
+        self._last[clock] = now
+        return now
+
+    def since(self, clock, start):
+        now = self.read(clock)
+        return None if now is None or start is None or now < start else now - start
 
 
 def first_trial(plan, book, name, *, training, expected, parent, parameter, value, evaluation_plan, evaluation,
@@ -223,7 +226,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     evaluating, code = _measures(evaluating, "evaluation")
     if code:
         return Trial(False, code)
-    began = _first(measures.get("clock", wall_clock))  # the wall clock of the whole first trial: training, update, freeze
+    clocks, wall, wall_later = _Clocks(), measures.get("clock", wall_clock), evaluating.get("clock", wall_clock)
+    began = clocks.read(wall)  # the wall clock of the whole first trial: training, update, freeze
     if type(plan) is not Plan or plan.first is not True or plan.kind != "cash":
         return Trial(False, "training:not_first_cash")
     if type(evaluation_plan) is not Plan or evaluation_plan.first is not False or evaluation_plan.kind != "cash" \
@@ -239,6 +243,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     if type(evaluation) is not dict or tuple(evaluation) != ENDS or evaluation["trial"] is evaluation["parent"] \
             or not all(_unopened(evaluation[end], EvaluationRun, evaluation_plan, later) for end in ENDS):
         return Trial(False, "evaluation:not_this_run")
+    evaluation = {end: evaluation[end] for end in ENDS}  # these two runs, whatever the caller's mapping is made to hold later
     try:
         # Fixed here, as copies of this entry's own (review 8147002392): what the caller's objects are made to say
         # afterwards - while a run is on, before the report - changes nothing of what the runs are held to.
@@ -315,11 +320,25 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # with another candidate, or scenarios in another order, is found here - not after its permits are used.
     try:
         same = list(training.scenarios) == scenarios and training._root == ours["root"] \
+            and training._evaluation_hands == ours["evaluation_hands"] \
             and {key: list(row) for key, row in training._groups.items()} == {key: list(row) for key, row in ours["groups"].items()}
     except Exception:  # noqa: BLE001
         same = False
     if not same:
         return Trial(False, "training:plan_differs")
+    # The pairing, as far as it can be told before a hand is dealt (review 8147712514): two tables a schedule, the
+    # parent's then the trial version's, each seating the snapshot it is named for - the one this update tries.
+    try:
+        arms, paired = {"parent": parent, "trial": tried}, wanted % 2 == 0
+        for at in range(0, wanted if paired else 0, 2):
+            pair = scenarios[at:at + 2]
+            paired = paired and [one.arm for one in pair] == ["parent", "trial"] and pair[0].label == pair[1].label and all(
+                one.lineup[one.hero] == arms[one.arm] and flow.built["lineup"][one.hero] == arms[one.arm].id
+                for one, flow in zip(pair, training.flows[at:at + 2], strict=True))
+    except Exception:  # noqa: BLE001
+        paired = False
+    if not paired:
+        return Trial(False, "training:bad_pairing")
     for end in ENDS:
         try:
             run = evaluation[end]
@@ -339,6 +358,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     except FlowError as failed:
         return Trial(False, f"training:{failed.code}")
     waiting["training"] = (plan.run_id, measures.get("meter", process_meter), training)
+    clocks.read(wall)  # where the wall clock stood when the training came back: it may not show less afterwards
     if trained.outcome.code in ("later_run_started_before", "later_trial_exists"):
         return Trial(False, "evaluation:" + trained.outcome.code[len("later_"):])
     if not _whole(trained):
@@ -365,26 +385,33 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     kept = Trial(False, None, trained, made.text(), frozen.id, again.kept)
     if again != made or frozen != leaves[end] or frozen.id != both[end]["manifest"]["snapshots"]["candidate"]:
         return replace(kept, reason="freeze:not_the_frozen_snapshot")
-    spent = _since(book, plan.run_id, measures.get("meter", process_meter))
-    if spent is None:
+    # The update and the freeze are booked now, to the training's run, own time and children's alike, and the
+    # reading it left is moved on (review 8147712514): the evaluation starts from here, so a child's time spent
+    # here is not taken for the time of a group the evaluation's supervisor reports later. It is the first trial's
+    # cost, within the first limit - and it counts against the evaluation's budget too, at the end: booked once,
+    # limited twice.
+    lasted = clocks.since(wall, began)
+    waiting["over"] = lasted is None or lasted > budgets[0].cpu_seconds  # by the wall clock: training, update and freeze
+    frozen_cost = charge_after(book, plan.run_id, measures.get("meter", process_meter), over=waiting["over"])
+    if frozen_cost is None:
         return replace(kept, reason="freeze:usage_unknown")
-    if trained.outcome.cpu_ms + (trained.outside_ms or 0) + spent > budgets[0].cpu_seconds * 1000:
-        return replace(kept, reason="freeze:over_limit")  # the update and the freeze are the first trial's too
-    # By the wall clock too, from this entry's first reading: training, update and freeze within the first limit.
-    lasted = _elapsed(measures.get("clock", wall_clock), began)
+    trained = training.charged_after(*frozen_cost)
+    kept = replace(kept, training=trained)
     if lasted is None:
-        waiting["over"] = True
         return replace(kept, reason="freeze:usage_unknown")
-    if lasted > budgets[0].cpu_seconds:
-        waiting["over"] = True
-        return replace(kept, reason="freeze:over_limit")
+    if frozen_cost[1] or frozen_cost[0] >= budgets[1].cpu_seconds * 1000:
+        return replace(kept, reason="freeze:over_limit")  # past the first limit, or all the evaluation may use: none is started
+    waiting["over"] = False
+    opened = clocks.read(wall_later)  # the evaluation's wall clock: its run, its records, the report
+    if opened is None:
+        return replace(kept, reason="freeze:usage_unknown")
     evaluation, theirs = evaluation[end], both[end]
-    opened = _first(evaluating.get("clock", wall_clock))  # the evaluation's wall clock: its run, its records, the report
     try:
         judged = evaluation.run(evaluation_plan, book, later, budgets[1], supervisor=evaluation_supervisor, **evaluating)
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")
     waiting["evaluation"] = (evaluation_plan.run_id, evaluating.get("meter", process_meter), evaluation)
+    clocks.read(wall_later)
     if not _whole(judged) or (judged.outcome.status == STOPPED and judged.outcome.code != "hand_limit"):
         return replace(kept, reason=f"evaluation:{judged.outcome.code}", evaluation=judged)
     if judged.over is not False:
@@ -427,13 +454,15 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     if sat != {frozen.id} or load_update(kept.update_text).after().id != frozen.id:
         return replace(kept, reason="report:not_the_frozen_snapshot", evaluation=judged)
     # The last thing done here: what all of that cost since the evaluation's last reading, before anything is given out.
-    lasted = _elapsed(evaluating.get("clock", wall_clock), opened)
+    lasted = clocks.since(wall_later, opened)
     late = lasted is None or lasted > budgets[1].cpu_seconds  # by the wall clock: its run, its records and the report
     waiting.pop("evaluation")  # booked here, once
-    booked = charge_after(book, evaluation_plan.run_id, evaluating.get("meter", process_meter), over=late)
+    booked = charge_after(book, evaluation_plan.run_id, evaluating.get("meter", process_meter), over=late, also=frozen_cost[0])
     if booked is None:
         return replace(kept, reason="report:usage_unknown", evaluation=judged)
     judged = evaluation.charged_after(*booked)  # the record as the book now has the run
-    if booked[1] or judged.outcome.cpu_ms + judged.outside_ms > budgets[1].cpu_seconds * 1000:
+    if lasted is None:
+        return replace(kept, reason="report:usage_unknown", evaluation=judged, pending_ms=booked[0])
+    if booked[1] or judged.outcome.cpu_ms + judged.outside_ms + frozen_cost[0] > budgets[1].cpu_seconds * 1000:
         return replace(kept, reason="report:over_limit", evaluation=judged, pending_ms=booked[0])
     return replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])

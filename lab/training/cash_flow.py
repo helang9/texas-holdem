@@ -110,6 +110,7 @@ class FullFlow:
         self._run_id, self._trial_id, self._live = run_id, trial_id, live
         self._deal, self._hands, self._at = None, [], None  # the referee, the hands dealt, and where the session stands
         self._permits, self._talks, self._built = [], [], None
+        self._held = False  # whether what it settled was held to its hands when the call's receipt was taken over
         self.result = None
         self.state = "open"  # then "short", "failed" or "settled": none of them is left again
 
@@ -265,6 +266,17 @@ class FullFlow:
         at["button"] = (at["button"] + 1) % len(at["stacks"])
         return None
 
+    def _bears_out(self, result):
+        """What is said to be settled, held to this flow's hands now and not at the end of the run: the nets and the
+        rake of these hands, at this table, with these seats and streams (`hand_evidence.run_evidence`). Raises."""
+        from .hand_evidence import run_evidence
+
+        table, funding, button, rules = self._run
+        run_evidence({"run_id": self._run_id, "trial_id": self._trial_id, "table": table, "funding": funding,
+                      "button": button, "rules": rules, "seeds": self._seeds, "lineup": self._lineup,
+                      "streams": self._streams, "hero": self._hero, "plan": self._books[0],
+                      "hero_may_bust": self._may_bust}, tuple(self._hands), tuple(self._talks), result, self.built)
+
     def _adopt(self, hands, talks, permits, busted, state, result):
         """Take over what a call of the step that ran on a copy of this flow says it did (review 8145994092): the
         hands it adds are dealt again here, from where this flow stands, with no permit asked - they were given to
@@ -275,7 +287,12 @@ class FullFlow:
                 return "receipt_differs"
             if (self.state, tuple(self._permits), busted, list(hands), [tuple(talk) for talk in talks], result) == \
                     (state, tuple(permits), self._busted, self._hands, self._talks, self.result):
-                return None  # this flow is the one that was stepped
+                # This flow is the one that was stepped. What it settled in this call is held to its hands all the
+                # same (review 8147712514): the call that settled a table wrongly is the last, on either path.
+                if state == "settled" and not self._held:
+                    self._bears_out(result)
+                    self._held = True
+                return None
             had = len(self._hands)
             # Review 8147002392: the permits are whole numbers 1..n, one a hand - True is not 1 here; and what was
             # confirmed before is there again whole, hands and talks alike.
@@ -294,16 +311,8 @@ class FullFlow:
                 return "receipt_differs"
             whole = busted is not None or len(self._hands) == len(self._seeds)
             if state == "settled" and whole and result is not None:
-                # What it says was settled is held to the hands now, not at the end of the run: the nets and the
-                # rake of these hands, at this table, with these seats and streams (`hand_evidence.run_evidence`).
-                from .hand_evidence import run_evidence
-
-                table, funding, button, rules = self._run
-                run_evidence({"run_id": self._run_id, "trial_id": self._trial_id, "table": table, "funding": funding,
-                              "button": button, "rules": rules, "seeds": self._seeds, "lineup": self._lineup,
-                              "streams": self._streams, "hero": self._hero, "plan": self._books[0],
-                              "hero_may_bust": self._may_bust}, tuple(self._hands), tuple(self._talks), result, self.built)
-                self._busted, self.state, self.result = busted, "settled", copy.deepcopy(result)
+                self._bears_out(result)
+                self._busted, self.state, self.result, self._held = busted, "settled", copy.deepcopy(result), True
             elif state == "short" and not whole:
                 self.state = "short"
             elif state != "open" or whole:
