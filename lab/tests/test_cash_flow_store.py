@@ -86,11 +86,12 @@ class Inside:
         return self.own, 0.0
 
 
-def metered(tmp_path, budget, chunk=HANDS, cost=0.25, funding=FUNDING, feed=None):
+def metered(tmp_path, budget, chunk=HANDS, cost=0.25, funding=FUNDING, feed=None, seeds=SEEDS):
     src, dst = fresh(tmp_path, "DELETE")
     store, ledger = opened(src), cl.CashLedger(dst)
     path = str(tmp_path / "t0.db")
-    step = FullFlow("T", funding, 5, RULES, ROLES, LINEUP, STREAMS, 0, feed or plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
+    roles = ROLES if seeds == SEEDS else Roles(seeds, (4, 5), (STATION.id,), ("station-b",))
+    step = FullFlow("T", funding, 5, RULES, roles, LINEUP, STREAMS, 0, feed or plan_of(6, len(seeds)), store, ledger, cl, run_id="run-1",
                     trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
     book, inside = TrialBook(path), Inside("run-1", cost)
     wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
@@ -397,3 +398,31 @@ def test_a_real_settlement_of_another_book_with_other_accounts_or_bankrolls_is_n
         assert raised.value.code == "settled_differs"
     assert run_evidence({**mine, "plan": swapped}, *b.evidence, b.result, b.built)  # each under its own plan stands
     assert run_evidence({**mine, "funding": low}, *c.evidence, c.result, c.built)
+
+
+@pytest.mark.parametrize("seeds, lost", [((28, 60), {0}), ((57, 60), {0, 1, 5})], ids=["one seat", "three seats"])
+def test_the_real_ledger_numbers_a_hand_after_a_second_buy_in_and_the_evidence_follows_it(tmp_path, seeds, lost):
+    """Review 8144974326: the real answer for a seat that bought in again is (0, .), (2, .), (4, .) - 3 is its
+    BUYIN - and was refused as settled_differs."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from training.hand_evidence import BadEvidence, run_evidence
+
+    found, step, _, _, _, _ = metered(tmp_path, Budget(60, 2), 2, seeds=seeds)
+    assert found.outcome.hands == 2 and step.state == "settled"
+    for seat, score in enumerate(step.result.scores):
+        assert [at for at, _ in score.equity_cents] == ([0, 2, 4] if seat in lost else [0, 2, 3])
+        assert score.equity_cents[1][1] == (480000 if seat in lost else 500000 + step.evidence[0][0]["report"]["net"][seat])
+    wanted = planned(tmp_path, seeds=seeds, plan=plan_of(6, 2))
+    rebuilt, totals = step.verified_evidence(wanted)
+    assert len(rebuilt) == 2 and totals["net"] == tuple(score.net_cents for score in step.result.scores)
+    # The same answer with the hands numbered in a row is not the ledger's.
+    scores = tuple(replace(score, equity_cents=tuple((min(3, n), cents) for n, cents in score.equity_cents))
+                   if seat in lost else score for seat, score in enumerate(step.result.scores))
+    forged = SimpleNamespace(ok=True, scores=scores, rake_cents=step.result.rake_cents)
+    plain = {key: value for key, value in wanted.items() if key != "entry"}
+    assert run_evidence(plain, *step.evidence, step.result, step.built)
+    with pytest.raises(BadEvidence) as raised:
+        run_evidence(plain, *step.evidence, forged, step.built)
+    assert raised.value.code == "settled_differs"

@@ -187,9 +187,15 @@ def run_evidence(expected, hands, talks, settled, built) -> tuple:
     rebuilt = rebuild_run(hands, talks)
     try:
         referee = PolicyReferee([SeatAgent(frozen, stream) for frozen, stream in zip(lineup, streams, strict=True)])
-        stacks = [pair[1] for pair in funding]
+        stacks, bank = [pair[1] for pair in funding], [pair[0] - pair[1] for pair in funding]
+        bought = []  # for every hand, the seats that bought in again for it: read from the chips, hand by hand
         for number, (hand, talk, seed) in enumerate(zip(hands, talks, seeds, strict=True), 1):
-            stacks = [buy_in if chips == 0 else chips for chips, (_, buy_in) in zip(stacks, funding, strict=True)]
+            again = [seat for seat, chips in enumerate(stacks) if chips == 0] if number > 1 else []
+            for seat in again:
+                if bank[seat] < funding[seat][1]:
+                    raise BadEvidence("hand_not_the_planned_one")  # a hand dealt on a buy-in that could not be paid
+                bank[seat], stacks[seat] = bank[seat] - funding[seat][1], funding[seat][1]
+            bought.append(frozenset(again))
             if type(hand["seed"]) is not int or (hand["table"], hand["hand_no"], hand["seed"], hand["rules"], hand["button"]) != (
                     table, number, seed, rules, (button + number - 1) % len(funding)) or list(hand["stacks"]) != stacks:
                 raise BadEvidence("hand_not_the_planned_one")
@@ -206,16 +212,21 @@ def run_evidence(expected, hands, talks, settled, built) -> tuple:
         raise BadEvidence("settled_differs")
     # Whose figures the settlement's are (review 8143915667): the same net is another result on another bankroll
     # or in another account. Seat by seat the answer names the planned seat and account, starts at the planned
-    # bankroll and stands, after every hand, where the hands rebuilt here put it.
+    # bankroll and stands, after every hand, where the hands rebuilt here put it - at the sequence number the
+    # seat's own events give that hand (review 8144974326, #20's rule): 0 opens, 1 is the first buy-in, hand 1 is
+    # at the plan's first sequence, and every later buy-in of the seat takes a number of its own before its hand.
+    # A seat that bought in again for hand 2 has its hands at 2 and 4; its neighbour, who did not, at 2 and 3.
     try:
         accounts, first = tuple(tuple(pair) for pair in expected["plan"].seats), expected["plan"].first_hand_seq
         if type(first) is not int or len(accounts) != len(funding):
             raise BadEvidence("settled_differs")
         for seat, score in enumerate(settled.scores):
-            path, stands = [(0, funding[seat][0])], funding[seat][0]
-            for number, one in enumerate(rebuilt):
+            path, stands, at = [(0, funding[seat][0])], funding[seat][0], first
+            for one, again in zip(rebuilt, bought, strict=True):
+                at += seat in again
                 stands += one.net[seat]
-                path.append((first + number, stands))
+                path.append((at, stands))
+                at += 1
             if type(score.seat) is not int or (score.seat, score.trajectory_id) != accounts[seat] or accounts[seat][0] != seat \
                     or tuple(tuple(step) for step in score.equity_cents) != tuple(path) \
                     or any(type(x) is not int for step in score.equity_cents for x in step):
@@ -274,7 +285,7 @@ def book_error(record, plan, trial_id, hands, budget):
       - no note standing.
 
     A record of another book's run of the same name is not this book's."""
-    from .t0_entry import RESERVE_SECONDS, Plan, Record, _left, _tails
+    from .t0_entry import RESERVE_SECONDS, Plan, Record, _left, _runs, _tails
     from .trial_guard import FIRST_TRIAL, Budget
 
     if type(record) is not Record or type(plan) is not Plan or record.plan != plan or type(trial_id) is not str \
@@ -285,6 +296,7 @@ def book_error(record, plan, trial_id, hands, budget):
         try:
             db.execute("BEGIN")
             runs = db.execute("SELECT * FROM run WHERE run_id = ?", (plan.run_id,)).fetchall()
+            every_run = _runs(db)
             tails = db.execute("SELECT ms, over, held FROM tail WHERE run_id = ?", (plan.run_id,)).fetchall()
             every_tail, every_left = _tails(db), _left(db)  # as the entry reads them: all of them, or nothing
             trials = db.execute("SELECT * FROM trial ORDER BY rowid").fetchall()
@@ -314,8 +326,14 @@ def book_error(record, plan, trial_id, hands, budget):
         return "book_differs"
     if open_still != [(0,)] or odd != [(0,)] or len(tails) != 1 or any(type(x) is not int for x in tails[0]):
         return "run_not_cleared"
-    if every_tail is None or every_left is None or plan.run_id not in every_tail:
-        return "run_not_cleared"  # a tail or a reading the entry itself could not use
+    if every_run is None or every_tail is None or every_left is None or plan.run_id not in every_tail:
+        return "run_not_cleared"  # a run, a tail or a reading the entry itself could not use
+    # The tables together, as the entry holds them together when it starts a run (review 8144974326): a tail for
+    # every run and for nothing else; a reading left beside exactly the runs that ended and are held as settled -
+    # of which there is at most one. A row of a run that is not there is a book the next entry stops on.
+    waiting = {run[0] for run in every_run if run[8] == "ended" and every_tail.get(run[0], (0, 0))[1] == 2}
+    if set(every_tail) != {run[0] for run in every_run} or set(every_left) != waiting or len(waiting) > 1:
+        return "run_not_cleared"
     outside, over, held = tails[0]
     mine, booked = every_left.get(plan.run_id), record.outside_ms
     if type(booked) is not int or booked < 0:

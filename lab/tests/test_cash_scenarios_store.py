@@ -164,6 +164,8 @@ FAULTS = (  # review 8144699584: one thing changed in a fresh copy of the book, 
     "UPDATE handover SET own = -1",
     "UPDATE handover SET children = -1",
     "UPDATE tail SET ms = 1",
+    "INSERT INTO handover VALUES ('run-9', 1.25, 0, 60000)",  # review 8144974326: rows of a run that is not there
+    "INSERT INTO tail VALUES ('run-9', 0, 0, 0)",
 )
 
 
