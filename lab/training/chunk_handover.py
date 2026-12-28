@@ -358,6 +358,12 @@ class Handing:
         # ... and what it is held to from its first call on (review 8164316715): the files its paths were when that
         # call was handed on, and every record its supervisor has made of a call of this run, each as it was made.
         self._pinned, self._seen = None, []
+        try:
+            # ... the files, from here: what the paths are as this supervisor is made, before any check of them
+            # and any call (review 8165272768) - a path looked up again later says what is there then.
+            self._pinned = self._on_disk()
+        except Exception:  # noqa: BLE001 - paths that lead nowhere yet: held from the first call that finds them
+            self._pinned = None
 
     def intact(self):
         """Whether what this supervisor confirmed still stands (review 8164316715): every path is the file it was
@@ -381,14 +387,20 @@ class Handing:
             return None
         return names if all(type(name) is str and name for name in names) else None
 
-    def _recorded(self):
+    def _recorded(self, said):
         """Take the supervisor's record of the call that has just come back into what is held: whether the records
-        before it are as they were, what was added is this run's, task's and version's, and the files are the files."""
+        before it are as they were, the files are the files, and the call left one record and no more (review
+        8165272768) - this run's, task's and version's, and saying of the call what the supervisor answered of it:
+        how it ended, whether its group is gone, what it used."""
         try:
             records = [dict(one) for one in self._inner.records]
             added = records[len(self._seen):]
-            if records[:len(self._seen)] != self._seen or not added or (self._pinned is not None and self._on_disk() != self._pinned) \
-                    or any(tuple(one[name] for name in ("task", "version", "run_id")) != self._named for one in added):
+            if records[:len(self._seen)] != self._seen or len(added) != 1 or (self._pinned is not None and self._on_disk() != self._pinned) \
+                    or tuple(added[0][name] for name in ("task", "version", "run_id")) != self._named:
+                return False
+            if type(said) is Supervised and (added[0]["ended"] != said.ended or added[0]["group_gone"] is not said.group_gone
+                                             or type(added[0]["cpu_us"]) is not int
+                                             or not added[0]["cpu_us"] == added[0]["least_cpu_us"] == said.cpu_us):
                 return False
             self._seen = records
             return True
@@ -463,7 +475,7 @@ class Handing:
             return real()
 
         said = self._inner.call(WORK, (text, permit), cpu_left, wall_left)
-        if not self._same(run, last=True) or not self._recorded():
+        if not self._same(run, last=True) or not self._recorded(said):
             differs.append(None)  # what comes back under another name, or to other files, is no receipt of this run's
         if differs and type(said) is Supervised:
             return dataclasses.replace(said, ended="raised", value=None) if said.ended == "returned" else said
