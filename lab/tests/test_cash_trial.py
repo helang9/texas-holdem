@@ -363,11 +363,12 @@ def test_what_the_update_and_the_freeze_cost_is_booked_to_the_training_s_run_and
     made = Made(tmp_path, name="b.db")  # 54 seconds of update and 6.5 of evaluation: more than the evaluation's 60
     slowed(made, monkeypatch, 54.0)
     found, trials = made.run()
-    assert (found.valid, found.reason, found.report) == (False, "report:over_limit", None) and trials[1][6] == 6500
-    assert booked(made.path)[0] == ("run-e", 0, 1, 2)
+    # The evaluation is started with the six seconds left (review 8148416051): no permit past them.
+    assert (found.valid, found.reason, found.report) == (False, "evaluation:cpu_limit", None)
+    assert trials[1][5] < 180 and trials[1][6] <= 6000 and len(made.watch[1].calls) < 26
     monkeypatch.undo()
     made = Made(tmp_path, name="c.db")  # all the evaluation may use, before it starts: none is started
-    slowed(made, monkeypatch, 60.0)
+    slowed(made, monkeypatch, 59.75)
     found, trials = made.run()
     assert (found.valid, found.reason) == (False, "freeze:over_limit") and made.watch[1].calls == [] and len(trials) == 1
 
@@ -1146,3 +1147,199 @@ def test_a_table_settled_a_cent_out_ends_the_run_at_that_call_on_either_path(tmp
     assert (found.valid, found.reason, found.report) == (False, "training:step_failed", None)
     assert trials[0][5] == 1 and len(made.watch[0].calls) == 1 and len(asked) == 1 and made.watch[1].calls == []
     assert made.training.state == "failed" and found.training.outcome.cpu_ms < 1250
+
+
+# --- review 8148416051 -------------------------------------------------------------------------------------------------
+
+
+def test_children_s_time_while_the_trial_is_closed_is_in_the_run_s_account(tmp_path, monkeypatch):
+    """P1: 500 ms on the children's count and the wall clock as the evaluation's trial was closed in the book. The
+    reading left for the next run moved past them and the tail did not have them: 59750 ms booked for 60250."""
+    made = Made(tmp_path)
+    after_the_report(made, monkeypatch, lambda: setattr(made.clock, "own", made.clock.own + 59.0))
+    slowed(made, monkeypatch, 0.5)
+    no_cost_before(monkeypatch)
+    real = TrialBook.settle
+
+    def settle_then(self, trial_id, *args):
+        done = real(self, trial_id, *args)
+        if trial_id != "cash:a":
+            made.clock.kids, made.clock.late = made.clock.kids + 0.5, made.clock.late + 0.5
+        return done
+
+    monkeypatch.setattr(TrialBook, "settle", settle_then)
+    found, trials = made.run(chunk=(4, 180))
+    assert (trials[0][6], trials[1][6]) == (250, 250) and booked(made.path, "run-t")[0] == ("run-t", 500, 0, 0)
+    assert booked(made.path)[0] == ("run-e", 59500, 1, 2)
+    assert (found.valid, found.reason, found.report) == (False, "report:over_limit", None)
+    assert found.evaluation.kind_left_ms == 43_139_500
+    again = Made(tmp_path).renamed()
+    again.clock.own = made.clock.own + 1.0
+    assert again.run()[0].valid is False and booked(made.path)[0] == ("run-e", 59500, 1, 2)
+
+
+@pytest.mark.parametrize("between, group_us, inside, cpu_ms", [
+    (0.5, 500_000, 0.0, 1500),  # children's time between the calls, then a group's in the second: two uses
+    (0.0, 500_000, 0.5, 1000),  # the group's time, shown by the children's count in its own call: one
+    (0.5, 0, 0.0, 1000), (0.0, 500_000, 0.0, 1000)], ids=["between and then a group", "one group seen twice", "between", "group"])
+def test_children_s_time_between_two_calls_is_not_taken_for_the_next_group_s(tmp_path, monkeypatch, between, group_us, inside, cpu_ms):
+    """P1: the first group reported nothing; the children's count and the wall clock rose 500 ms before the second
+    call, whose group then reported 500000 microseconds: 1000 ms booked for 1500."""
+    made = Made(tmp_path)
+    no_cost_before(monkeypatch)
+    real, calls, reads = made.watch[1].call, [], []
+
+    def call(*args):
+        calls.append(1)
+        if len(calls) == 2:
+            made.watch[1].group_us, made.watch[1].inside = group_us, inside
+        return real(*args)
+
+    def meter():
+        if len(calls) == 1 and made.watch[1].calls:  # the first group is back ...
+            reads.append(1)
+            if len(reads) == 2:  # ... and has been read once: the rise is seen at the next reading, before the second call
+                made.clock.kids, made.clock.late = made.clock.kids + between, made.clock.late + between
+        return made.clock.own, made.clock.kids
+
+    made.watch[1].call, made.clock.meter = call, meter
+    found, trials = made.run(chunk=(4, 90))
+    assert len(calls) == 2 and trials[1][5:7] == (180, cpu_ms) and found.valid is True
+    assert found.evaluation.kind_left_ms == 43_200_000 - 250 - cpu_ms - found.training.outside_ms - found.evaluation.outside_ms
+
+
+@pytest.mark.parametrize("which", [0, 1], ids=["own", "children"])
+def test_a_meter_that_dips_and_comes_back_does_not_bring_the_trial_back(tmp_path, monkeypatch, which):
+    """P1: 3.25 at the freeze; 1.25 at the evaluation's door and at its first reading under the lock; 3.25 again at
+    the second. 180 permits and a report - and the same with the children's count 2, 0, 2."""
+    made = Made(tmp_path)
+    slowed(made, monkeypatch, 2.0, kids=2.0 * which)
+    dip = [0]
+
+    def meter():
+        now = [made.clock.own, made.clock.kids]
+        if dip[0] > 0:
+            dip[0] -= 1
+            now[which] -= 2.0
+        return tuple(now)
+
+    made.clock.meter = meter
+    real = EvaluationRun.run
+
+    def run(self, *args, **more):
+        dip[0] = 2
+        return real(self, *args, **more)
+
+    monkeypatch.setattr(EvaluationRun, "run", run)
+    found, trials = made.run(chunk=(4, 180))
+    assert found.valid is False and found.report is None and found.reason.startswith("evaluation:")
+    assert made.watch[1].calls == [] and made.evaluation.permits == () and [row[0] for row in trials] == ["cash:a"]
+    monkeypatch.undo()
+    again = Made(tmp_path).renamed()
+    assert again.run()[0].valid is False and again.training.permits == ()
+
+
+@pytest.mark.parametrize("kind, cost, reason", [(ScenarioRun, 1.25, "freeze:usage_unknown"), (EvaluationRun, 0.25, "report:usage_unknown")],
+                         ids=["training", "evaluation"])
+def test_the_wall_clock_the_guard_read_is_the_one_this_entry_reads_next(tmp_path, monkeypatch, kind, cost, reason):
+    """P1: 2.25 at the guard's last reading of the training, 1.75 at this entry's first after it (2.50 and 2.00
+    for the evaluation): each kept its own last reading, and a report was given."""
+    made = Made(tmp_path)
+    made.watch[0].cost = cost
+    real = kind.run
+
+    def run(self, *args, **more):
+        if type(self) is not kind:
+            return real(self, *args, **more)
+        said = real(self, *args, **more)
+        made.clock.late -= 0.5
+        return said
+
+    monkeypatch.setattr(kind, "run", run)
+    found, _ = made.run(chunk=(4, 180))
+    assert (found.valid, found.reason, found.report) == (False, reason, None)
+    assert (made.watch[1].calls == []) is (kind is ScenarioRun)
+    assert booked(made.path, "run-t" if kind is ScenarioRun else "run-e")[0][2] == 1
+    monkeypatch.undo()
+    assert Made(tmp_path).renamed().run()[0].valid is False
+
+
+def test_an_evaluation_with_less_left_than_it_needs_to_close_is_not_started(tmp_path, monkeypatch):
+    """P1: 59750 ms of update, 250 ms left - and the two calls were told 59000000 and 58750000 microseconds, all
+    180 permits were given, and only then `report:over_limit`."""
+    made = Made(tmp_path)
+    slowed(made, monkeypatch, 59.75)
+    no_cost_before(monkeypatch)
+    found, trials = made.run(chunk=(4, 90))
+    assert (found.valid, found.reason, found.report) == (False, "freeze:over_limit", None)
+    assert made.watch[1].calls == [] and made.evaluation.permits == () and [row[0] for row in trials] == ["cash:a"]
+    assert booked(made.path, "run-t")[0] == ("run-t", 59750, 0, 2)  # booked, and still the last run's: none took it over
+    monkeypatch.undo()
+    assert Made(tmp_path).renamed().run()[0].valid is False
+
+
+def test_a_way_out_that_failed_is_held_to_the_same_limit(tmp_path, monkeypatch):
+    """P1: the evidence raised `settled_differs` at the end, 60250 ms used with the update's - and the evaluation's
+    tail said it was not over."""
+    from training import cash_trial
+
+    made = Made(tmp_path)
+    slowed(made, monkeypatch, 58.0)
+    no_cost_before(monkeypatch)
+
+    def failing(*args):
+        made.clock.own += 2.0
+        raise BadEvidence("settled_differs")
+
+    monkeypatch.setattr(cash_trial, "evaluated", failing)
+    found, trials = made.run(chunk=(4, 180))
+    assert (found.valid, found.reason, found.report) == (False, "evaluation:settled_differs", None)
+    assert trials[1][5:7] == (180, 250) and booked(made.path)[0] == ("run-e", 2000, 1, 2)
+    assert booked(made.path, "run-t")[0] == ("run-t", 58000, 0, 0)
+    monkeypatch.undo()
+    made = Made(tmp_path, name="b.db")  # the same with room: not over
+    slowed(made, monkeypatch, 5.0)
+    no_cost_before(monkeypatch)
+    monkeypatch.setattr(cash_trial, "evaluated", failing)
+    found, trials = made.run(chunk=(4, 180))
+    assert found.reason == "evaluation:settled_differs" and booked(made.path)[0] == ("run-e", 2000, 0, 2)
+
+
+class Held:
+    """What stands for a hand store or a ledger here: the connection it writes by."""
+
+    def __init__(self, path):
+        import sqlite3
+
+        self._db = sqlite3.connect(path)
+
+
+@pytest.mark.parametrize("how", ["one connection", "one file", "a link", "apart"])
+@pytest.mark.parametrize("end", ["trial", "parent"])
+def test_the_training_and_an_evaluation_do_not_write_one_hand_store(tmp_path, how, end):
+    """P1: the first evaluation table's source store was the first training table's; a valid report, and one file
+    with the hands of both partitions."""
+    import os
+
+    made = Made(tmp_path)
+    ours = Held(tmp_path / "s.db")
+    ours._db.execute("CREATE TABLE t (x)")
+    ours._db.commit()
+    os.link(tmp_path / "s.db", tmp_path / "l.db")
+    theirs = {"one connection": ours, "one file": Held(tmp_path / "s.db"), "a link": Held(tmp_path / "l.db"),
+              "apart": Held(tmp_path / "o.db")}[how]
+    theirs._db.execute("CREATE TABLE IF NOT EXISTS u (x)")
+    theirs._db.commit()
+    made.training._books = ((ours, None), *made.training._books[1:])
+    run = made.evaluations[end]
+    run._books = ((theirs, None), *run._books[1:])
+    found, trials = made.run()
+    try:
+        if how == "apart":
+            assert found.reason != "freeze:books_shared"
+        else:
+            nothing_begun(made, found, trials, "freeze:books_shared")
+            assert not first_mark(made.path)
+    finally:
+        ours._db.close()
+        theirs._db.close()

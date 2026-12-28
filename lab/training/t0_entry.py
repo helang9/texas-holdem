@@ -878,7 +878,7 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             # judged again, with that, against its own budget and its own kind's share.
             same = run[3] == plan.kind
             begin = theirs if same else tuple(max(mine, other) for mine, other in zip(started[0], theirs))
-            gap = _ms(begin[0], theirs[0])
+            gap = _ms(begin[0], theirs[0]) + _ms(begin[1], theirs[1])  # the children's time too (review 8148416051)
             taken_over = (db.execute("UPDATE tail SET ms = ms + ?, held = 0 WHERE run_id = ? AND held = ?", (gap, run_id, _SETTLED)).rowcount,
                           db.execute("UPDATE run SET state = ? WHERE run_id = ? AND state = ?", (_CLEARED, run_id, _ENDED)).rowcount,
                           db.execute("DELETE FROM handover WHERE run_id = ?", (run_id,)).rowcount)
@@ -997,14 +997,16 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     def stop():
         # Held, or ended and not held: never settled. What is held is no less than what the meter is known to
         # have shown since the trial - also when it then went back, or could not be read again.
-        known = max(limit - outcome.cpu_ms, _ms(meter.high[0], since[0]), 0)
+        known = max(limit - outcome.cpu_ms, _ms(meter.high[0], since[0]) + _ms(max(meter.high[1], since[1]), since[1]), 0)
         if not _change(book, ("INSERT INTO tail VALUES (?, ?, 0, 1)", (plan.run_id, known))):
             _change(book, ("UPDATE tail SET ms = max(ms, ?) WHERE run_id = ? AND held = 1", (known, plan.run_id)))
         return Record(plan, trial_id, outcome, True, None, stopped=True)
     now, wall = _reading(meter._read, since), _tick(clock._read, clock.last)
     if now is None or wall is None:
         return stop()
-    held = max(limit - outcome.cpu_ms, _ms(now[0], since[0]), 0)
+    # Own time and the children's (review 8148416051): no group's reading covers what a child used after the
+    # trial's last reading, so none of it is taken to be counted elsewhere.
+    held = max(limit - outcome.cpu_ms, _ms(now[0], since[0]) + _ms(now[1], since[1]), 0)
     if not _change(book, ("INSERT INTO tail VALUES (?, ?, 0, 1)", (plan.run_id, held))):
         return stop()
 
@@ -1017,7 +1019,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         now, wall = _reading(meter._read, now), _tick(clock._read, wall)
         if now is None or wall is None:
             return stop()
-        tail, over = _ms(now[0], since[0]), over_at(_ms(now[0], since[0]), wall)
+        tail = _ms(now[0], since[0]) + _ms(now[1], since[1])
+        over = over_at(tail, wall)
         if (tail, over) == written:
             break  # read after the writing, and nothing has moved: the book holds the last reading
         if not _change(book, ("UPDATE tail SET ms = ?, over = ? WHERE run_id = ? AND held = 1", (tail, int(over), plan.run_id))):

@@ -1439,10 +1439,12 @@ def test_the_same_reading_kept_up_gets_no_permit_either_and_is_booked_in_full(pa
 @pytest.mark.parametrize("bad, cpu_ms", [((3.501, 0.499), 2001), ((1.999, 2.001), 1501)])
 def test_when_one_number_goes_back_what_the_other_shows_is_still_booked(path, journal, steady, bad, cpu_ms):
     """From (2, 0.5), two seconds asked, the group takes 500: own 1501 and the group's 500, or the children's 1501
-    (which the group's 500 are part of) - not the second the trial was given."""
+    - not the second the trial was given. The group's 500 are part of the children's 1501 only when the count rose
+    in the group's own call; a rise read after the call is another use, 2001 in all (review 8148416051)."""
     spent = {"own": 1.0}
     settled_run(path, spent, used=0, journal=journal)
     found, late, trials = direct(path, [(2.0, 0.5)] * steady + [bad])
+    cpu_ms = 2001 if steady >= 6 else cpu_ms
     assert found.halted is True and found.stopped is True and found.outcome.cpu_ms == cpu_ms and trials[-1][6] == cpu_ms
     assert late.started() != [] and found.outcome.code == "usage_unknown"
     book = TrialBook(path)
@@ -1461,7 +1463,7 @@ def test_a_reading_that_goes_back_before_the_first_group_starts_none_and_what_it
     assert found.outcome.cpu_ms == trials[-1][6] == 1501  # one number's 1501; no group ran
 
 
-@pytest.mark.parametrize("bad, held", [((3.501, 0.499), 1501), ((1.999, 2.001), 1500)])
+@pytest.mark.parametrize("bad, held", [((3.501, 0.499), 1501), ((1.999, 2.001), 1501)])  # the children's time too (8148416051)
 def test_a_meter_that_goes_back_after_the_trial_was_settled_leaves_what_it_showed_held_against_the_run(path, bad, held):
     spent = {"own": 1.0}
     settled_run(path, spent, used=0)
