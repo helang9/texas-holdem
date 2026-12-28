@@ -289,7 +289,9 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # readers that are read ever after, not reckoned back from other readings later (review 8150191362).
     outer_wall = measures.get("outer_clock", wall)
     start = _first(measures["outer_meter"]), _first(outer_wall)
-    began = wall()  # the wall clock of the whole first trial: training, update, freeze
+    # The wall clock of the whole first trial - training, update, freeze - from the one start the training's own
+    # entry times it from (review 8151154716): not from a reading after it.
+    began = start[1] if outer_wall is wall else wall()
     if type(plan) is not Plan or plan.first is not True or plan.kind != "cash":
         return Trial(False, "training:not_first_cash")
     if type(evaluation_plan) is not Plan or evaluation_plan.first is not False or evaluation_plan.kind != "cash" \

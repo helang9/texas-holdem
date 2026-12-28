@@ -302,6 +302,9 @@ def _ms(later, earlier):
     return -(-round((later - earlier) * 1_000_000) // 1000)
 
 
+_MOST_AFTER = 366 * 24 * 3600.0  # seconds: a count that rose by more since a run's last reading is no reading of it
+
+
 def charge_after(book, run_id, meter, over=False, also=0):
     """Book to a settled run, now, what this process has spent since the reading it left - with no other run
     starting (review 8145994092): what is done with a run's results after its last reading is the run's cost, and
@@ -332,13 +335,16 @@ def charge_after(book, run_id, meter, over=False, also=0):
                 now = meter()
             except Exception:  # noqa: BLE001
                 now = None
-            if type(now) is tuple and len(now) == 2 and all(type(x) in (int, float) and math.isfinite(x) for x in now):
-                # Each count for itself (review 8150191362): one that shows less than was left does not take the
-                # other's rise with it. What rose is booked as the least that was used, the reading left is moved
-                # to the highest of each, and the step back is noted in the book: over, and no entry until it has
-                # been looked into.
-                back = now[0] < since[0] or now[1] < since[1]
-                high = (max(float(now[0]), since[0]), max(float(now[1]), since[1]))
+            if type(now) is tuple and len(now) == 2:
+                # Each count for itself (reviews 8150191362, 8151154716): one that shows less than was left, or is
+                # no number, or one no run could have reached, does not take the other's rise with it. What rose
+                # is booked as the least that was used, the reading left is moved to the highest of each that can
+                # be told, and the count that cannot is noted in the book: over, and no entry until it has been
+                # looked into.
+                sound = tuple(type(x) in (int, float) and math.isfinite(x) and _storable((x,)) and x >= was
+                              and x - was <= _MOST_AFTER for x, was in zip(now, since))
+                back = not all(sound)
+                high = tuple(float(x) if ok else was for x, was, ok in zip(now, since, sound))
                 gap = _ms(high[0], since[0]) + _ms(high[1], since[1])
                 over = over is True or back or bool(tail[0][1]) or json.loads(row[9])[3] + tail[0][0] + gap + also > limit
                 wrote = (db.execute("UPDATE tail SET ms = ms + ?, over = ? WHERE run_id = ? AND held = ?",
@@ -353,11 +359,12 @@ def charge_after(book, run_id, meter, over=False, also=0):
         if found is None:
             db.execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,))
         db.execute("COMMIT")
-    except (sqlite3.Error, ValueError, TypeError, IndexError):
+    except (sqlite3.Error, ValueError, TypeError, IndexError, OverflowError):
         found = None
         try:
             if db.in_transaction:
                 db.execute("ROLLBACK")
+            db.execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,))  # not known to be within a limit
         except sqlite3.Error:
             pass
     return found
