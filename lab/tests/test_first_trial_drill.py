@@ -1107,3 +1107,31 @@ def test_an_evaluation_crossed_by_another_entry_is_as_it_would_be_alone_and_the_
     assert found.valid and found.report is not None and len(judge.groups) == 180
     assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() == [(0,)]
     book.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("behind", [(0.001, 0.0), (0.0, 0.001), (0.0, 0.0)])
+def test_an_evaluation_whose_first_reading_is_behind_what_the_training_left_gives_no_permit_and_no_report(path, fixture, journal, behind):
+    """Review 8138399911: the training has settled; the evaluation's first reading shows a millisecond less than it
+    left, in either number, and the second has caught up. Nobody else is about."""
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    judge, lift, asked = Seen(*[hand(0.01)] * 180), [], []
+    one = continued(path, judge.meter)
+
+    def meter():
+        if not lift:
+            lift.extend(high - raw for high, raw in zip(one(), judge.meter()))
+        asked.append(1)
+        back = behind if len(asked) == 1 else (0.0, 0.0)
+        return tuple(raw + up - less for raw, up, less in zip(judge.meter(), lift, back))
+
+    found, _, _ = rehearse(path, fixture, book, judge=judge, evaluating=Raw(meter=meter, clock=judge.clock, cores=lambda: 1))
+    assert len(book.started_once()) == 1 and book.trials()[0][5] == 8  # the training and its mark, as they were
+    if behind == (0.0, 0.0):
+        assert found.valid and found.report is not None and len(judge.groups) == 180
+    else:
+        assert found.valid is False and found.report is None and found.reason == "evaluation:meter_went_back"
+        assert judge.groups == [] and len(book.trials()) == 1
+        assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() == [(1,)]
+    book.close()
