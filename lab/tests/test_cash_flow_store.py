@@ -14,7 +14,8 @@ cl = pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py
 
 from database.referee_batch import settle_run
 from training.cash_flow import FullFlow
-from training.t0_entry import Plan, run_in_progress, run_t0
+from training.t0_entry import AT_FIRST_READING, Plan, run_in_progress
+from training.t0_entry import run_t0 as entry_t0
 from training.trial_guard import Budget, Roles, Supervised, TrialBook
 
 from .test_referee_batch import RUNS
@@ -24,6 +25,14 @@ from .test_referee_rebuy_ledger_store import fresh
 from .test_referee_record import RULES
 from .test_referee_submit_store import opened, rows
 from .test_seat_table import LINEUP, table
+
+
+def run_t0(*args, **more):
+    """`run_t0` as these tests ask it: a meter of their own without an outer one is charged from its first reading, by name."""
+    if "meter" in more:
+        more.setdefault("outer_meter", AT_FIRST_READING)
+    return entry_t0(*args, **more)
+
 
 SHA = "e" * 40
 HANDS = 8

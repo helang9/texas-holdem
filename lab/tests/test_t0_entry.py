@@ -9,12 +9,20 @@ from dataclasses import replace
 
 import pytest
 
-from training.t0_entry import SHARES, Plan, run_t0
+from training.t0_entry import AT_FIRST_READING, SHARES, Plan
+from training.t0_entry import run_t0 as entry_t0
 from training.trial_guard import Budget, Outcome, TrialBook
 
 from .test_group_supervisor import ROLES, Sim, hand, supervisor
 
 SHA, OTHER = "a" * 40, "b" * 40
+def run_t0(*args, **more):
+    """`run_t0` as these tests ask it: a meter of their own without an outer one is charged from its first reading, by name."""
+    if "meter" in more:
+        more.setdefault("outer_meter", AT_FIRST_READING)
+    return entry_t0(*args, **more)
+
+
 SMALL = Budget(2, 1)
 JOURNALS = pytest.mark.parametrize("journal", ["delete", "wal"])
 
