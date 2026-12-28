@@ -1,0 +1,660 @@
+"""CASH-04B on the files of the cash-game chain: every call a worker that opens the books anew, by path.
+
+Needs `lab/database/*.py` of #20 and `cash_ledger.py` of #4, which are not part of this branch; without them this
+module is skipped. Temporary files, virtual cents, a made-up host; the worker is a thread of this process that is
+handed a text. Review 8154514861.
+"""
+
+import os
+import sqlite3
+import threading
+from dataclasses import replace
+from fractions import Fraction
+from types import SimpleNamespace
+
+import pytest
+
+hand_store = pytest.importorskip("database.hand_store", reason="database/hand_store.py of #20 is not in this branch")
+cl = pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py of #4 is not in this branch")
+pytest.importorskip("database.cash_feed", reason="database/cash_feed.py of #20 is not in this branch")
+
+from training.cash_scenarios import ScenarioRun
+from training.cgroup_system import CgroupSystem
+from training.chunk_handover import Handing, pack, unpack, work
+from training.evaluation_run import EvaluationRun, evaluated
+from training.group_supervisor import GroupSupervisor
+from training.hand_evidence import BadEvidence
+from training.t0_entry import run_in_progress
+from training.trial_guard import Budget, TrialBook
+
+from . import test_cash_scenarios_store as direct
+from . import test_evaluation_run_store as direct_evaluation
+from .test_cash_scenarios import GROUPS, ROOT, SHA, entry, expected, roles_of
+from .test_cgroup_system import ROOT as GROUP_ROOT
+from .test_cgroup_system import S
+from .test_chunk_handover import Working
+from .test_referee_rebuy_ledger_store import fresh
+from .test_referee_submit_store import opened, rows
+
+JOURNALS = pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+
+
+def chain(host, path, pairs, task="CASH-03 scenarios", run_id="run-1"):
+    return Handing(GroupSupervisor(CgroupSystem(host, root=GROUP_ROOT, run_id=run_id, enabled=True), task, SHA, run_id), path, pairs)
+
+
+def measures(host, chunk):
+    def meter():
+        return 1.0, sum(used for folder, used in host.used.items() if not host.members[folder]) / S
+
+    return {"meter": meter, "outer_meter": meter, "clock": lambda: host.now / S, "cores": lambda: 1, "chunk": chunk}
+
+
+def files_of(tmp_path, journal, count=2):
+    files = []
+    for n in range(count):
+        (tmp_path / f"books-{n}").mkdir(exist_ok=True)
+        if not (tmp_path / f"books-{n}" / "hands.db").exists():
+            fresh(tmp_path / f"books-{n}", journal)
+        files.append((str(tmp_path / f"books-{n}" / "hands.db"), str(tmp_path / f"books-{n}" / "ledger.db")))
+    return files
+
+
+def ran(tmp_path, journal, chunk=1, host=None, pairs=None):
+    """The two scenarios of test_cash_scenarios_store, every call handed to a worker by path."""
+    files = files_of(tmp_path, journal)
+    books = [(opened(src), cl.CashLedger(dst)) for src, dst in files]
+    path, scenarios, host = str(tmp_path / "t0.db"), direct.stored_plan(), host or Working()
+    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, books, cl, run_id="run-1", trial_id="cash:a",
+                       live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    book = TrialBook(path)
+    try:
+        record = made.run(entry(path), book, "a", Budget(60, 2), supervisor=chain(host, path, files if pairs is None else pairs(files)),
+                          **measures(host, chunk))
+        try:
+            found = made.verified_evidence(expected(scenarios, path=path))
+        except BadEvidence as failed:
+            found = failed.code
+        return record, made, found, host, files
+    finally:
+        book.close()
+        for store, ledger in books:
+            store.close()
+            ledger.close()
+
+
+def given(host):
+    return sum(channel.answers.count(True) for channel in host.channels)
+
+
+def hands_in(files):
+    return [len(rows(src)["hands"]) for src, _ in files]
+
+
+@JOURNALS
+@pytest.mark.parametrize("chunk", [1, 2])
+def test_two_scenarios_on_real_books_through_the_chain_are_the_two_scenarios_called_here(tmp_path, journal, chunk):
+    """P1: the first table's hand was written and its receipt - a settled table, its seats' scores, their fractions -
+    could not be put into text: `bad_receipt`, `step_failed`, the second table never begun."""
+    (tmp_path / "here").mkdir()
+    (tmp_path / "there").mkdir()
+    _, here, wanted, _ = direct.ran(tmp_path / "here", journal, chunk)
+    record, made, found, host, files = ran(tmp_path / "there", journal, chunk)
+    assert host.failures == [] and record.outcome.hands == 2 == given(host) and made.state == "settled" and made.permits == (1, 2)
+    assert found == wanted and type(found) is tuple  # every hand rebuilt, every total: the same
+    for mine, theirs in zip(made.result, here.result, strict=True):
+        assert mine.ok and mine.stored == 1 and replace(mine, path="") == replace(theirs, path="")
+        assert [(score.seat, score.net_cents, score.equity_cents) for score in mine.scores] == \
+            [(score.seat, score.net_cents, score.equity_cents) for score in theirs.scores]
+        assert [(score.bb_per_100_planned, score.max_drawdown) for score in mine.scores] == \
+            [(score.bb_per_100_planned, score.max_drawdown) for score in theirs.scores]  # exact, as fractions
+    assert hands_in(files) == [1, 1] and len(host.channels) == 2 // chunk
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", ["the other way round", "one pair of another table", "one file under two names", "none for a table",
+                                 "a path that leads nowhere"])
+def test_paths_that_are_not_the_run_s_own_books_in_order_start_nothing(tmp_path, journal, how):
+    """P1: the paths in the other order - a permit was given and the hand written into the other table's store."""
+    def pairs(files):
+        if how == "the other way round":
+            return files[::-1]
+        if how == "one pair of another table":
+            (tmp_path / "other").mkdir()
+            return [files[0], fresh(tmp_path / "other", journal)]
+        if how == "one file under two names":
+            os.symlink(files[0][0], tmp_path / "alias.db")
+            return [files[0], (str(tmp_path / "alias.db"), files[1][1])]
+        if how == "none for a table":
+            return [files[0], (None, None)]
+        return [files[0], (str(tmp_path / "nowhere.db"), files[1][1])]
+
+    record, made, _, host, files = ran(tmp_path, journal, pairs=pairs)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", 0)
+    assert host.channels == [] and given(host) == 0 and hands_in(files) == [0, 0] and made.state == "failed"
+    assert not os.path.exists(tmp_path / "nowhere.db")
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", ["paths the other way round", "files the other way round", "a file that is another"])
+def test_a_worker_whose_order_s_paths_are_not_the_files_it_names_asks_for_no_permit(tmp_path, journal, how):
+    host = Working()
+
+    def sent(text):
+        order = unpack(text)
+        if how == "paths the other way round":
+            return pack(replace(order, books=order.books[::-1]))
+        if how == "files the other way round":
+            return pack(replace(order, files=order.files[::-1]))
+        return pack(replace(order, files=(order.files[0], ((1, 2), order.files[1][1]))))
+
+    host.sent = sent
+    record, made, _, host, files = ran(tmp_path, journal, host=host)
+    assert host.failures == ["books_differ"] and given(host) == 0 and hands_in(files) == [0, 0]
+    assert (record.outcome.code, record.outcome.hands, made.state) == ("step_failed", 0, "failed")
+
+
+@JOURNALS
+def test_a_receipt_lost_after_the_hand_was_written_is_not_made_good_by_dealing_again(tmp_path, journal):
+    host = Working()
+    host.back = lambda event: ("lost",)
+    record, made, _, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", 1)
+    assert given(host) == 1 and hands_in(files) == [1, 0] and made.state == "failed" and len(host.channels) == 1
+    again, _, _, host, files = ran(tmp_path, journal, host=host)  # the same run asked again: nothing is started
+    assert again.outcome.status == "refused" and len(host.channels) == 1 and hands_in(files) == [1, 0]
+
+
+class Kept:
+    """Every store and ledger the worker opens, kept to be asked whether it was closed."""
+
+    def __init__(self, monkeypatch, failing=False):
+        self.held, real_store, real_ledger = [], hand_store.HandStore, cl.CashLedger
+        kept = self
+
+        class Store(real_store):
+            def __init__(self, path):
+                super().__init__(path)
+                kept.held.append(self)
+
+            def close(self):
+                super().close()
+                if failing and threading.current_thread() is not threading.main_thread():  # the worker's, not this test's own
+                    raise OSError("MARK-9")
+
+        class Ledger(real_ledger):
+            def __init__(self, path):
+                super().__init__(path)
+                kept.held.append(self)
+
+        monkeypatch.setattr(hand_store, "HandStore", Store)
+        monkeypatch.setattr(cl, "CashLedger", Ledger)
+
+    def still_open(self):
+        found = 0
+        for one in self.held:
+            try:
+                one._db.execute("SELECT 1")
+                found += 1
+            except sqlite3.ProgrammingError:
+                pass
+        return found
+
+
+@pytest.mark.parametrize("how, code, made", [("a receipt that is none", "bad_order", 4), ("a second pair that is none", "bad_order", 2),
+                                             ("the run is over", "run_not_live", 4), ("files that are another's", "books_differ", 0)])
+def test_whatever_the_worker_opened_is_closed_when_it_fails(tmp_path, monkeypatch, how, code, made):
+    """P2: an order with a receipt that is none: `bad_order`, and its four connections could still be asked."""
+    _, _, _, host, files = ran(tmp_path, "DELETE")
+    order, asked = unpack(host.orders[0]), []
+    if how == "a receipt that is none":
+        order = replace(order, receipts=("x",))
+    elif how == "a second pair that is none":
+        order = replace(order, books=(order.books[0], (None, 1)))
+    elif how == "files that are another's":
+        order = replace(order, files=order.files[::-1])
+    kept = Kept(monkeypatch)
+    with pytest.raises(Exception) as failed:
+        work(pack(order), lambda: asked.append(1) or True)
+    assert failed.value.code == code and asked == [] and len(kept.held) == made and kept.still_open() == 0
+    assert hands_in(files) == [1, 1]
+
+
+def test_a_store_that_does_not_close_is_a_call_that_failed(tmp_path, monkeypatch):
+    host = Working()
+    kept = Kept(monkeypatch, failing=True)
+    record, made, _, host, files = ran(tmp_path, "DELETE", host=host)
+    assert host.failures == ["close_failed"] and (record.outcome.code, record.outcome.hands) == ("step_failed", 1)
+    assert kept.still_open() == 0 and made.state == "failed" and len(host.channels) == 1 and hands_in(files) == [1, 0]
+
+
+def test_the_evaluation_on_real_books_through_the_chain_is_the_evaluation_called_here(tmp_path):
+    """P1: the first receipt, of a table not yet settled, could be read; the second hand settled the table and its
+    receipt could not be written. Ninety tables with a store and a ledger each, every call a worker of its own."""
+    from .test_evaluation_run import manifest
+
+    given_ = manifest()
+    (tmp_path / "here").mkdir()
+    _, _, wanted, _ = direct_evaluation.ran(tmp_path / "here", given_, chunk=30)
+    files = files_of(tmp_path, "DELETE", 90)
+    books = [(opened(src), cl.CashLedger(dst)) for src, dst in files]
+    path, feeds, host = str(tmp_path / "t0.db"), direct_evaluation.feed_plans(given_), Working()
+    made = EvaluationRun(given_, direct_evaluation.SNAPSHOTS, direct_evaluation.RULES, feeds, direct_evaluation.roles_of(given_), books,
+                         cl, run_id="run-e", trial_id="cash:e", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    plan = direct_evaluation.entry(path)
+    asked = {"entry": plan, "run_id": "run-e", "trial_id": "cash:e", "manifest": given_, "snapshots": direct_evaluation.SNAPSHOTS,
+             "rules": direct_evaluation.RULES, "plans": feeds}
+    book = TrialBook(path)
+    try:
+        record = made.run(plan, book, "e", Budget(60, 180), supervisor=chain(host, path, files, "CASH-03 evaluation", "run-e"),
+                          **measures(host, 30))
+        found = evaluated(made, asked)
+    finally:
+        book.close()
+        for store, ledger in books:
+            store.close()
+            ledger.close()
+    assert host.failures == [] and record.outcome.hands == 180 == given(host) and len(host.channels) == 6
+    assert found == wanted and hands_in(files) == [2] * 90
+
+
+# ------------------------------------------------------------------------------------------------- review 8155082574
+
+
+def booked_in(files):
+    found = []
+    for _, dst in files:
+        db = sqlite3.connect(dst)
+        found.append(db.execute("SELECT count(*) FROM events").fetchone()[0])
+        db.close()
+    return found
+
+
+def swapped(order, how):
+    """An order whose two tables are changed about, path and file together - by itself it is in agreement."""
+    books, files = order.books, order.files
+    if how == "both tables, whole":
+        return replace(order, books=books[::-1], files=files[::-1])
+    return replace(order, books=((books[0][0], books[1][1]), (books[1][0], books[0][1])),  # the ledgers alone
+                   files=((files[0][0], files[1][1]), (files[1][0], files[0][1])))
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", ["both tables, whole", "the ledgers alone"])
+@pytest.mark.parametrize("at", [1, 2])
+def test_an_order_whose_tables_are_changed_about_on_its_way_gets_no_permit(tmp_path, journal, how, at):
+    """P1: paths and file numbers changed about together - the worker found its order in agreement with itself, two
+    permits were given, and the first pair of books held the second table's hand. The caller gives a permit only to
+    a worker that says it read the order as written and has the caller's own files open, in the caller's order."""
+    host = Working()
+    host.sent = lambda text: pack(swapped(unpack(text), how)) if len(host.orders) == at else text
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", at - 1)
+    assert given(host) == at - 1 and hands_in(files) == [at - 1, 0] and made.state == "failed" and made.result is None
+    assert booked_in(files)[1] == 0 and len(host.channels) == at and isinstance(found, str)  # the second table: nothing, anywhere
+    if at == 2:  # what the first call wrote is the first table's, in the first table's books
+        db = sqlite3.connect(files[0][0])
+        assert [row[0] for row in db.execute("SELECT session_id FROM sessions")] == ["S-hand-63"]
+        db.close()
+    again, _, _, host, files = ran(tmp_path, journal, host=host)  # asked again: nothing started, nothing dealt again
+    assert again.outcome.status == "refused" and len(host.channels) == at and hands_in(files) == [at - 1, 0]
+
+
+@JOURNALS
+def test_a_worker_on_a_connection_of_its_own_is_given_its_permits(tmp_path, journal):
+    """The control: every worker opens the books anew, by path, and is the caller's order on the caller's files."""
+    record, made, _, host, files = ran(tmp_path, journal)
+    assert (record.outcome.hands, given(host), hands_in(files), made.state) == (2, 2, [1, 1], "settled")
+    db = [sqlite3.connect(src) for src, _ in files]
+    assert [[row[0] for row in one.execute("SELECT session_id FROM sessions")] for one in db] == [["S-hand-63"], ["S-hand-64"]]
+    for one in db:
+        one.close()
+
+
+def changed(text, field, value):
+    """A receipt's text with one figure of the first table's settlement another."""
+    receipt = unpack(text)
+    number, hands, talks, permits, busted, state, result = receipt.tables[0]
+    if field in ("ok", "stored", "booked", "code", "path", "hand_no"):
+        result = replace(result, **{field: value})
+    else:
+        result = replace(result, scores=(replace(result.scores[0], **{field: value}), *result.scores[1:]))
+    return pack(replace(receipt, tables=((number, hands, talks, permits, busted, state, result), *receipt.tables[1:])))
+
+
+FIGURES = {"the score a big blind better": ("bb_per_100_planned", Fraction(-49)),
+           "the score of another sign": ("bb_per_100_planned", Fraction(50)),
+           "a deeper fall": ("max_drawdown", Fraction(1, 2)),
+           "no fall": ("max_drawdown", Fraction(0)),
+           "the net a cent more": ("net_cents", -99),
+           "no hand stored": ("stored", 0),
+           "two hands stored": ("stored", 2),
+           "nothing booked": ("booked", 0),
+           "booked less than nothing": ("booked", -1),
+           "one entry fewer booked": ("booked", 19),
+           "one entry more booked": ("booked", 21),
+           "a hand stored that is no count": ("stored", True),
+           "another code": ("code", "ok"),
+           "at a place": ("path", "target"),
+           "at a hand": ("hand_no", 1)}
+
+
+@JOURNALS
+@pytest.mark.parametrize("what", list(FIGURES))
+def test_a_receipt_with_one_figure_of_a_seat_or_of_the_writing_changed_is_not_taken(tmp_path, journal, what):
+    """P2: seat 0 of the first table lost 100 at a big blind of 200 over one planned hand: -50 a hundred, and 1/5000
+    of its 500000 at the deepest. A receipt saying -49, or 1/2, or that no hand was stored, or nothing booked, was
+    taken, both permits given, and the figure stood in the run's result."""
+    host = Working()
+    host.back = lambda event: ("done", "returned", changed(event[2], *FIGURES[what])) if len(host.receipts) == 1 else event
+    record, made, _, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", 1)
+    assert given(host) == 1 and hands_in(files) == [1, 0] and len(host.channels) == 1  # the second table is not begun
+    assert made.state == "failed" and made.result is None
+
+
+@JOURNALS
+def test_the_figures_as_the_books_have_them_are_taken(tmp_path, journal):
+    host = Working()
+    seen = []
+
+    def back(event):
+        first = unpack(event[2]).tables[0][6]
+        seen.append((first.stored, first.booked, first.scores[0].bb_per_100_planned, first.scores[0].max_drawdown))
+        return ("done", "returned", changed(event[2], "stored", first.stored))  # written anew, the same
+    host.back = back
+    record, made, *_ = ran(tmp_path, journal, host=host)
+    assert record.outcome.hands == 2 and made.state == "settled" and seen[0] == (1, 20, Fraction(-50), Fraction(1, 5000))
+    assert [(one.stored, one.booked) for one in made.result] == [(1, 20), (1, 20)]
+
+
+@pytest.mark.parametrize("at", [1, 2])
+def test_ninety_tables_whose_first_two_are_changed_about_in_the_order_are_not_evaluated(tmp_path, at):
+    """P1: WAL, thirty hands a call, the first two tables' books and files changed about in the order - 180 permits
+    were given, the first store held the second table, and 90 records came back as scored."""
+    from .test_evaluation_run import manifest
+
+    given_ = manifest()
+    files = files_of(tmp_path, "WAL", 90)
+    books = [(opened(src), cl.CashLedger(dst)) for src, dst in files]
+    path, feeds, host = str(tmp_path / "t0.db"), direct_evaluation.feed_plans(given_), Working()
+
+    def sent(text):
+        order = unpack(text)
+        if len(host.orders) != at:
+            return text
+        return pack(replace(order, books=(order.books[1], order.books[0], *order.books[2:]),
+                            files=(order.files[1], order.files[0], *order.files[2:])))
+
+    host.sent = sent
+    made = EvaluationRun(given_, direct_evaluation.SNAPSHOTS, direct_evaluation.RULES, feeds, direct_evaluation.roles_of(given_), books,
+                         cl, run_id="run-e", trial_id="cash:e", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    plan = direct_evaluation.entry(path)
+    asked = {"entry": plan, "run_id": "run-e", "trial_id": "cash:e", "manifest": given_, "snapshots": direct_evaluation.SNAPSHOTS,
+             "rules": direct_evaluation.RULES, "plans": feeds}
+    book = TrialBook(path)
+    try:
+        record = made.run(plan, book, "e", Budget(60, 180), supervisor=chain(host, path, files, "CASH-03 evaluation", "run-e"),
+                          **measures(host, 30))
+        try:
+            found = evaluated(made, asked)
+        except Exception as failed:  # noqa: BLE001 - whatever it is called: no records to score
+            found = failed
+        started = len(host.channels)
+        again = made.run(plan, book, "e", Budget(60, 180), supervisor=chain(host, path, files, "CASH-03 evaluation", "run-e"),
+                         **measures(host, 30))
+    finally:
+        book.close()
+        for store, ledger in books:
+            store.close()
+            ledger.close()
+    done = 30 * (at - 1)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", done) and given(host) == done
+    assert hands_in(files) == [2] * (done // 2) + [0] * (90 - done // 2) and made.state == "failed" and started == at
+    assert not (type(found) is tuple and len(found) == 90) and getattr(found, "scored", False) is not True
+    assert again.outcome.status == "refused" and len(host.channels) == started
+
+
+# ------------------------------------------------------------------------------------------------- review 8156346681
+
+
+def units_in(ledger_path):
+    """What the entries called on a ledger have left there, an entry each: its table, its hands, its events - a hand's
+    results, one a seat, being the one entry that booked the hand."""
+    db = sqlite3.connect(ledger_path)
+    try:
+        return db.execute("SELECT (SELECT count(*) FROM tables) + (SELECT count(*) FROM hands)"
+                          " + (SELECT count(*) FROM events WHERE type != 'HAND_RESULT')").fetchone()[0]
+    finally:
+        db.close()
+
+
+def plain(text, **change):
+    """A receipt's text whose first table's settlement is no record of the batch path's, only something with its fields."""
+    receipt = unpack(text)
+    number, hands, talks, permits, busted, state, result = receipt.tables[0]
+    fields = {**{name: getattr(result, name) for name in ("ok", "code", "path", "hand_no", "stored", "booked", "scores", "rake_cents")},
+              **change}
+    for name in [name for name, value in fields.items() if value is plain]:
+        del fields[name]  # `plain` for a value: the field is left out
+    return pack(replace(receipt, tables=((number, hands, talks, permits, busted, state, SimpleNamespace(**fields)), *receipt.tables[1:])))
+
+
+FORMS = {"the same figures in a plain form": {},
+         "a plain form that names a refusal": {"code": "rejected"},
+         "a plain form without its code": {"code": plain},
+         "a plain form without its counts": {"stored": plain, "booked": plain},
+         "a plain form that is not ok": {"ok": False}}
+
+
+@JOURNALS
+@pytest.mark.parametrize("what", list(FORMS))
+def test_a_settlement_on_real_books_is_the_batch_path_s_own_record_or_none(tmp_path, journal, what):
+    """P2: the first table's answer written as a plain object with `code="rejected"` and `ok=True` - its type decided
+    that nothing of it was checked: two permits, settled, the evidence passed, `rejected` in the result."""
+    host = Working()
+    host.back = lambda event: ("done", "returned", plain(event[2], **FORMS[what])) if len(host.receipts) == 1 else event
+    record, made, _, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", 1)
+    assert given(host) == 1 and hands_in(files) == [1, 0] and len(host.channels) == 1 and made.state == "failed" and made.result is None
+    again, _, _, host, files = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and len(host.channels) == 1 and hands_in(files) == [1, 0]
+
+
+@JOURNALS
+@pytest.mark.parametrize("change", [{"ok": False}, {"code": "rejected"}, {"ok": False, "code": "rejected", "path": "target"}])
+def test_a_record_of_the_batch_path_that_contradicts_itself_is_not_taken(tmp_path, journal, change):
+    host = Working()
+
+    def back(event):
+        if len(host.receipts) != 1:
+            return event
+        text = event[2]
+        for field, value in change.items():
+            text = changed(text, field, value)
+        return ("done", "returned", text)
+
+    host.back = back
+    record, made, _, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.code, record.outcome.hands, given(host), hands_in(files), made.state) == ("step_failed", 1, 1, [1, 0], "failed")
+
+
+@JOURNALS
+@pytest.mark.parametrize("sent", [1, 8, 14, 19])
+def test_a_table_whose_booking_was_begun_before_is_finished_and_its_fewer_entries_are_the_ledger_s_own(tmp_path, journal, sent, monkeypatch):
+    """The lawful control: an earlier run's worker stored the first table's hand and was cut off after `sent` entries
+    of its ledger. Another run on the same books stores nothing new for that table and books the rest: 0 and
+    20 - sent, as its ledger shows - and is taken."""
+    import database.cash_rebuy_batch as batch
+
+    real, calls = batch._send, []
+
+    def cut(ledger, step):
+        if threading.current_thread() is not threading.main_thread():
+            calls.append(1)
+            if len(calls) > sent:
+                raise OSError("MARK-7")
+        return real(ledger, step)
+
+    monkeypatch.setattr(batch, "_send", cut)
+    record, made, _, _, files = ran(tmp_path, journal)
+    assert (record.outcome.status, record.outcome.hands, made.state, hands_in(files)) == ("failed", 1, "failed", [1, 0])
+    monkeypatch.setattr(batch, "_send", real)
+    os.remove(tmp_path / "t0.db")  # another trial book: another run, on the books the first left
+    seen = []
+    host = Working()
+
+    def back(event):
+        seen.append([(one[6].stored, one[6].booked) for one in unpack(event[2]).tables if one[6] is not None])
+        return event
+
+    host.back = back
+    had = units_in(files[0][1])  # what the entries that arrived left: fewer than were sent for - some went to a copy first
+    assert 0 < had < 20
+    record, made, _, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.hands, made.state, hands_in(files)) == (2, "settled", [1, 1])
+    assert seen == [[(0, 20 - had)], [(1, 20)]] and [(one.stored, one.booked) for one in made.result] == [(0, 20 - had), (1, 20)]
+    assert units_in(files[0][1]) == 20 == units_in(files[1][1])
+
+
+@JOURNALS
+def test_fewer_entries_than_the_ledger_shows_are_not_taken_after_a_lawful_start_either(tmp_path, journal, monkeypatch):
+    import database.cash_rebuy_batch as batch
+
+    real, calls = batch._send, []
+
+    def cut(ledger, step):
+        if threading.current_thread() is not threading.main_thread():
+            calls.append(1)
+            if len(calls) > 8:
+                raise OSError("MARK-7")
+        return real(ledger, step)
+
+    monkeypatch.setattr(batch, "_send", cut)
+    ran(tmp_path, journal)
+    monkeypatch.setattr(batch, "_send", real)
+    os.remove(tmp_path / "t0.db")
+    host = Working()
+    files = files_of(tmp_path, journal)
+    left = 20 - units_in(files[0][1])
+    assert 0 < left < 20
+    host.back = lambda event: ("done", "returned", changed(event[2], "booked", left - 1)) if len(host.receipts) == 1 else event
+    record, made, _, host, _ = ran(tmp_path, journal, host=host)
+    assert (record.outcome.code, record.outcome.hands, given(host), made.state) == ("step_failed", 1, 1, "failed")
+
+
+# ------------------------------------------------------------------------------------------------- review 8156797047
+
+
+@JOURNALS
+@pytest.mark.parametrize("which, change", [
+    (1, "UPDATE events SET bank_after_cents = bank_after_cents + 1 WHERE type = 'CLOSE' AND trajectory_id = (SELECT min(trajectory_id) FROM events)"),
+    (0, "UPDATE hands SET hand_no = hand_no"),  # the store: written to, and nothing in it another
+])
+def test_books_of_a_table_this_call_was_not_to_write_that_were_written_to_all_the_same(tmp_path, journal, which, change):
+    """P1: while the second table's call ran, one cent in a row of the first table's ledger was changed by another
+    connection - no row more, no row fewer. The receipt was taken, the run settled, the evidence passed."""
+    host = Working()
+    files = files_of(tmp_path, journal)
+
+    def back(event):
+        if len(host.receipts) == 2:
+            db = sqlite3.connect(files[0][which])
+            assert db.execute(change).rowcount >= 1
+            db.commit()
+            db.close()
+        return event
+
+    host.back = back
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", 2)
+    assert given(host) == 2 and hands_in(files) == [1, 1] and made.state == "failed" and made.result is None and isinstance(found, str)
+    again, _, _, host, files = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and len(host.channels) == 2 and hands_in(files) == [1, 1]
+
+
+# ------------------------------------------------------------------------------------------------- review 8157444699
+
+
+@JOURNALS
+@pytest.mark.parametrize("which, change", [
+    (1, "DELETE FROM events WHERE type = 'HAND_RESULT' AND seq = 2 AND trajectory_id = 'hand-63-P0'"),  # a seat's result gone: as many entries as before
+    (1, "UPDATE events SET bank_after_cents = bank_after_cents + 1 WHERE type = 'CLOSE' AND seq = 3 AND trajectory_id = 'hand-63-P0'"),  # no row more or fewer
+])
+def test_a_table_just_settled_whose_books_are_not_the_plan_s_is_not_taken(tmp_path, journal, which, change):
+    """P1: as the first table's receipt came back, a seat's result was taken out of that table's ledger, or its
+    closing amount moved a cent. Both permits were given, the run settled, the evidence passed."""
+    host = Working()
+    files = files_of(tmp_path, journal)
+
+    def back(event):
+        if len(host.receipts) == 1 and not host.__dict__.get("spoiled"):
+            host.spoiled = True
+            db = sqlite3.connect(files[0][which])
+            assert db.execute(change).rowcount == 1
+            db.commit()
+            db.close()
+        return event
+
+    host.back = back
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", 1)
+    assert given(host) == 1 and hands_in(files) == [1, 0] and made.state == "failed" and made.result is None and isinstance(found, str)
+    again, _, _, host, files = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and len(host.channels) == 1 and hands_in(files) == [1, 0]
+
+
+# ------------------------------------------------------------------------------------------------- review 8158505423
+
+
+def another_hand(path, scratch, journal):
+    """The one hand in the store at `path` made another, as lawful and of the same amounts: no flop was seen, so
+    the same play from another seed's deck is a hand the record's own check passes. It is written by the store
+    itself into a store of its own, and its rows are put in the place of the first's. What was changed."""
+    from database.hand_record import dumps, loads, verify
+    from tests.test_hand_record import shuffled
+
+    db = sqlite3.connect(path)
+    (session, text), = db.execute("SELECT session_id, record FROM hands").fetchall()
+    record = loads(text)
+    assert record["board"] == []
+    other = {**record, "seed": 60, "deck": shuffled(60)}
+    assert verify(other).ok and dumps(other) != text
+    scratch.mkdir()
+    fresh(scratch, journal)
+    made = opened(str(scratch / "hands.db"))
+    assert made.submit(session, other).status == "accepted"
+    made.close()
+    db.execute("ATTACH ? AS made", (str(scratch / "hands.db"),))
+    changed = 0
+    for table in ("hand_cards", "hand_steps", "hand_seats", "hands"):
+        db.execute(f"DELETE FROM main.{table}")
+    for table in ("hands", "hand_cards", "hand_steps", "hand_seats"):
+        changed += db.execute(f"INSERT INTO main.{table} SELECT * FROM made.{table}").rowcount
+    db.commit()
+    db.close()
+    check = opened(path)  # the store, opened anew, finds nothing wrong with itself
+    assert [dumps(one) for one in check.records(session)] == [dumps(other)]
+    check.close()
+    return changed
+
+
+@JOURNALS
+def test_a_table_just_settled_whose_stored_hand_is_another_of_the_same_amounts_is_not_taken(tmp_path, journal):
+    """P1: as the first table's receipt came back its stored hand was made another lawful hand of the same amounts.
+    The ledger and the receipt were as before, the sums agreed: both permits given, settled, the evidence passed."""
+    host = Working()
+    files = files_of(tmp_path, journal)
+
+    def back(event):
+        if len(host.receipts) == 1 and not host.__dict__.get("spoiled"):
+            host.spoiled = True
+            assert another_hand(files[0][0], tmp_path / "other", journal) > 50
+        return event
+
+    host.back = back
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", 1)
+    assert given(host) == 1 and hands_in(files) == [1, 0] and made.state == "failed" and made.result is None and isinstance(found, str)
+    again, _, _, host, files = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and len(host.channels) == 1 and hands_in(files) == [1, 0]

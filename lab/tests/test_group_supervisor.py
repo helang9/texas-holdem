@@ -51,7 +51,7 @@ class Group:
                 continue
             self.script.pop(0)
             if act[0] == "ask":
-                return ("ask",)
+                return act  # ("ask",), or with the worker's word (CASH-04B, review 8155082574)
             if act[0] == "child":
                 self.children, self.stubborn = self.children + 1, act[1]
             elif act[0] == "return":
