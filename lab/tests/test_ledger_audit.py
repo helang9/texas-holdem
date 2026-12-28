@@ -338,3 +338,104 @@ def test_the_run_that_waits_to_be_taken_over_is_not_a_run_left(path, journal):
         book._db.execute("ROLLBACK")
         assert found.stops != () and found.waiting is None and set(found.left_ms.values()) == {None}, change
     book.close()
+
+
+# --- review 8153982617 -------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_a_part_of_a_run_s_use_that_is_more_than_the_book_has_for_it_is_a_conflict(path, journal):
+    """P1: the book has 900 and 100; a record knows of at least 1001: only speed was unknown, cash and mtt passed."""
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    run_id = nearly_spent(book)
+    part = Earlier("speed", "t", SHA, run_id, 1001, False)
+    found = audit(book, [part])
+    assert found.stops == (("history_conflict", run_id),) and found.used_ms["speed"] == SPEED - 1999
+    assert set(found.left_ms.values()) == {None}
+    for kind in SHARES:
+        plan, budget, label = asked(path, kind=kind)
+        assert entry_error(plan, book, "n", budget, label, [part]) == "halted:history_conflict"
+    for known in (999, 1000):  # no more than the book has: the rest of it is not known, and that is speed's alone
+        found = audit(book, [replace(part, cpu_ms=known)])
+        assert found.stops == () and found.left_ms == {"speed": None, "cash": CASH, "mtt": MTT}
+    book.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("change", [{"version": "abc"}, {"depends_on": ("abc",)}, {"inputs": ("",)}, {"task": ""},
+                                    {"task": "x" * 301}, {"inputs": ("a\nb",)}], ids=str)
+def test_a_row_of_the_book_is_held_to_what_a_plan_is_held_to(path, journal, change):
+    """P1: a short version, a short dependency, an empty input or an empty task in a cleared row: the check passed."""
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    booked(book, "cash:a", 500, **{"depends_on": (OTHER,), "inputs": ("seed-60",), **change})
+    book.close()
+    book = TrialBook(path)
+    found = audit(book, ())
+    plan, budget, label = asked(path, kind="cash")
+    assert found.stops == (("book_inconsistent", "run-cash:a"),) and set(found.left_ms.values()) == {None}
+    assert entry_error(plan, book, "n", budget, label, ()) == "halted:book_inconsistent"
+    book.close()
+
+
+def test_a_whole_and_valid_row_passes(path):
+    book = TrialBook(path)
+    booked(book, "cash:a", 500, depends_on=(OTHER,), inputs=("seed-60",))
+    plan, budget, label = asked(path, kind="cash")
+    assert audit(book, ()).stops == () and entry_error(plan, book, "n", budget, label, ()) is None
+    book.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_only_the_last_run_may_wait_to_be_taken_over(path, journal):
+    """P1: two runs done; the first set back to ended and settled with the reading left to its name, the second
+    cleared: `waiting` was the first, and a new run passed."""
+    import sqlite3
+
+    from .test_t0_host import ONE, Host, entry
+
+    db = sqlite3.connect(path)
+    db.execute(f"PRAGMA journal_mode = {journal}")
+    db.close()
+    entry(path, Host(ONE, [("return", 0)]))
+    entry(path, Host(ONE, [("return", 0)]), name="b", run_id="run-2")
+    book = TrialBook(path)
+    plan = Plan("cash", "CASH-02 host", SHA, "run-3", path, enabled=True)
+    assert audit(book, ()).waiting == "run-2" and entry_error(plan, book, "c", Budget(10, 3), Label(plan), ()) is None
+    for change in ("UPDATE run SET state = 'ended' WHERE run_id = 'run-1'", "UPDATE tail SET held = 2 WHERE run_id = 'run-1'",
+                   "UPDATE run SET state = 'cleared' WHERE run_id = 'run-2'", "UPDATE tail SET held = 0 WHERE run_id = 'run-2'",
+                   "UPDATE handover SET run_id = 'run-1'"):
+        book._db.execute(change)
+    found = audit(book, ())
+    assert found.waiting is None and ("run_left", "run-1") in found.stops and set(found.left_ms.values()) == {None}
+    assert entry_error(plan, book, "c", Budget(10, 3), Label(plan), ()).startswith("halted:")
+    book.close()
+
+
+def test_the_first_start_once_used_and_a_trial_name_a_refused_run_took_are_not_free(path):
+    """P2: run-1/a first, done; run-2/b first: refused `started_before` by the entry, no trial row; run-3/b: refused
+    `trial_exists`. The check before said None to both."""
+    from .test_t0_host import ONE, Host, entry
+
+    def checked(run_id, name, first):
+        book = TrialBook(path)
+        plan = Plan("cash", "CASH-02 host", SHA, run_id, path, enabled=True, first=first)
+        try:
+            return entry_error(plan, book, name, Budget(10, 3), Label(plan), ())
+        finally:
+            book.close()
+
+    assert checked("run-1", "a", True) is None
+    done, _, _ = entry(path, Host(ONE, [("return", 0)]), first=True)
+    assert done.outcome.status == "completed"
+    assert checked("run-2", "b", True) == "started_before"
+    host = Host(ONE, [("return", 0)])
+    refused, trials, _ = entry(path, host, name="b", run_id="run-2", first=True)
+    assert (refused.outcome.status, refused.outcome.code) == ("refused", "started_before") and host.started() == []
+    assert [row[0] for row in trials] == ["cash:a"]  # no trial of that name: the run's row holds it
+    assert checked("run-3", "b", False) == "trial_on_record"
+    host = Host(ONE, [("return", 0)])
+    refused, _, _ = entry(path, host, name="b", run_id="run-3")
+    assert refused.outcome.code == "trial_exists" and host.started() == []
+    assert checked("run-4", "c", False) is None and checked("run-4", "c", True) == "started_before"
