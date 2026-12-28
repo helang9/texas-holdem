@@ -1,0 +1,204 @@
+"""CASH-04D: the fixed T0 timing case, read with made-up readings. Nothing is timed here.
+
+Issue #1, plan 8153211340. The settling is a stand-in (the real books are in test_t0_timing_store.py); the
+supervisor calls the step in this process; the meter and the clock are numbers.
+"""
+
+from dataclasses import replace
+from fractions import Fraction
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from database.referee_rebuy_deal import Rebuy, deal_rebuy_session
+from training import cash_flow
+from training.ledger_audit import ON_RECORD, audit
+from training.t0_entry import Plan, run_t0
+from training.t0_timing import ARMS, CALLER, CASE, MISSING, SHOVE, Timing, timing
+from training.trial_guard import Budget, Outcome, Roles, Supervised, TrialBook
+
+from .test_cash_scenarios import check, settle
+from .test_referee_rebuy_ledger import FUNDING, NET, RUN
+from .test_referee_record import RULES
+from .test_seat_table import table
+
+pytestmark = pytest.mark.usefixtures("stand_in_books")
+
+SHA = "f" * 40
+FEED = SimpleNamespace(session_id="S", seats=tuple((seat, f"P{seat}") for seat in range(6)), first_hand_seq=2)
+
+
+@pytest.fixture
+def path(tmp_path):
+    return str(tmp_path / "t0.db")
+
+
+class Inside:
+    """A supervisor that calls the step here; each call shows `cost` seconds more of this process on the one meter."""
+
+    def __init__(self, clock, run_id, cost):
+        self.task, self.version, self.run_id, self.clock, self.cost, self.calls = CASE.task, SHA, run_id, clock, cost, []
+
+    def ready(self):
+        return True
+
+    def call(self, step, args, cpu_left, wall_left):
+        try:
+            value = step(*args)
+        except Exception:  # noqa: BLE001
+            self.clock.own += self.cost
+            self.calls.append("raised")
+            return Supervised("raised", None, True, 0)
+        self.clock.own += self.cost
+        self.calls.append(value)
+        return Supervised("returned", value, True, 0)
+
+
+def ran(path, costs=(0.25, 0.25), chunk=1, run_ids=("speed-a", "speed-b"), settling=settle, **more):
+    clock = SimpleNamespace(own=1.0)
+    watch = tuple(Inside(clock, run_id, cost) for run_id, cost in zip(run_ids, costs, strict=True))
+    meter = lambda: (clock.own, 0.0)
+    measures = {"meter": meter, "outer_meter": meter, "clock": lambda: clock.own, "cores": lambda: 1, "chunk": chunk}
+    book = TrialBook(path)
+    try:
+        with patch.object(cash_flow, "settle_run", settling), patch.object(cash_flow, "check_session", check):
+            found = timing(book, SHA, run_ids, (FEED, FEED), ((None, None), (None, None)), None, watch, (dict(measures), dict(measures)),
+                           **{"enabled": True, "history": (), **more})
+        return found, book.trials(), watch, clock
+    finally:
+        book.close()
+
+
+def test_the_case_is_the_six_seat_run_of_seeds_60_and_61_dealt_by_the_seats_own_decisions():
+    assert (CASE.funding, CASE.rules, CASE.seeds, CASE.button, CASE.nets) == (FUNDING, RULES, (60, 61), 5, NET)
+    assert CASE.lineup == (SHOVE.id,) + (CALLER.id,) * 5 and CASE.budget == Budget(60, 2) and ARMS == ("a", "b")
+    dealt = deal_rebuy_session(CASE.table, CASE.funding, CASE.button, CASE.rules, CASE.seeds, table((SHOVE,) + (CALLER,) * 5, CASE.streams))
+    assert dealt == RUN and dealt.hands == RUN.hands  # hand for hand the scripted run: seat 0 all in, everyone calls, twice
+    assert dealt.rebuys == tuple(Rebuy(2, seat, 20000, 480000, 460000) for seat in CASE.again) and CASE.again == (0, 2, 3, 4, 5)
+    assert dealt.rake_cents == CASE.rake == 1200 and sum(CASE.nets) == -1200
+    assert not set(CASE.seeds) & set(CASE.apart)
+
+
+def test_closed_by_default_nothing_is_opened_registered_or_called(path):
+    class Untouched:
+        def __getattr__(self, name):
+            raise AssertionError(f"touched: {name}")
+
+    nothing = Untouched()
+    for more in ({}, {"enabled": False}, {"enabled": 1}, {"enabled": "yes"}):
+        assert timing(nothing, SHA, nothing, nothing, nothing, nothing, nothing, nothing, **more) == Timing(False, "closed")
+    assert Timing(False, "closed").missing == MISSING and len(MISSING) == 6
+
+
+@pytest.mark.parametrize("chunk", [1, 2])
+@pytest.mark.parametrize("costs", [(0.25, 0.25), (0.125, 0.5)])
+def test_two_arms_of_one_lineup_differ_at_no_seat_and_the_cost_read_adds_up(path, chunk, costs):
+    found, trials, watch, _ = ran(path, costs, chunk)
+    assert found.valid is True and found.reason is None and found.nets == (NET, NET) and found.difference == (0,) * 6
+    calls = 2 // chunk
+    wanted = tuple(round(cost * 1000) * calls for cost in costs)  # made-up: so many calls at so much - no machine's time
+    assert found.hands == (2, 2) and found.cost_ms == wanted == (trials[0][6], trials[1][6])
+    assert found.per_hand_ms == tuple(Fraction(ms, 2) for ms in wanted) and all(type(x) is Fraction for x in found.per_hand_ms)
+    assert [len(one.calls) for one in watch] == [calls, calls] and [row[5] for row in trials] == [2, 2]
+    assert found.used_ms == sum(wanted)  # the speed share: both trials, and nothing beside them here
+    assert [row[0] for row in trials] == ["speed:t0-a", "speed:t0-b"] and [one.plan.kind for one in found.records] == ["speed", "speed"]
+
+
+def test_a_timing_does_not_take_the_first_trial_s_start_or_the_cash_share(path):
+    found, _, _, clock = ran(path)
+    assert found.valid is True
+    book = TrialBook(path)
+    seen = audit(book, ())
+    assert seen.first_taken is False and seen.used_ms["cash"] == 0 and seen.used_ms["speed"] == 1000 and seen.stops == ()
+    assert book._db.execute("SELECT count(*) FROM once").fetchall() == [(0,)]
+    # and the first small trial can still be registered in this book afterwards
+    watch = Inside(clock, "run-1", 0.25)
+    watch.task = "CASH-03 first trial"
+    meter = lambda: (clock.own, 0.0)
+    first = run_t0(Plan("cash", watch.task, SHA, "run-1", path, enabled=True, first=True), book, "a", Budget(10, 1),
+                   Roles((1,), (2,), ("x",), ("y",)), lambda *args: 0, supervisor=watch, meter=meter, outer_meter=meter,
+                   clock=lambda: clock.own, cores=lambda: 1)
+    assert first.outcome.status == "completed" and audit(book, ()).first_taken is True
+    book.close()
+
+
+def test_bound_to_the_records_on_file_a_timing_is_refused_for_the_speed_share_is_not_known(path):
+    found, trials, watch, _ = ran(path, history=ON_RECORD)
+    assert (found.valid, found.reason, trials) == (False, "a:balance_unknown", []) and [one.calls for one in watch] == [[], []]
+    assert found.records[0].outcome == Outcome("refused", "balance_unknown")
+
+
+def test_arms_that_are_not_two_runs_of_their_own_start_nothing(path):
+    assert ran(path, run_ids=("speed-a", "speed-a"))[0] == Timing(False, "bad_arms")
+    book = TrialBook(path)
+    try:
+        shared = (object(), object())
+        assert timing(book, SHA, ("a", "b"), (FEED, FEED), (shared, shared), None, (None, None), ({}, {}), enabled=True, history=()) \
+            == Timing(False, "books_shared")
+        assert timing(book, SHA, ("a", "b"), (FEED, FEED), ((None, None), (None, None)), None, (None, None), ({"history": ()}, {}),
+                      enabled=True, history=()) == Timing(False, "bad_arms")
+        assert timing(book, SHA, ("a", "b"), (FEED, FEED), ((None, None), (None, None)), None, (None, None), ({}, {}),
+                      enabled=True, history=5) == Timing(False, "bad_history")
+        assert book.trials() == []
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("arm", [0, 1])
+def test_an_arm_that_does_not_settle_as_the_case_stops_the_timing_without_a_cost(path, arm):
+    asked = []
+
+    def settling(dealt, plan, funding, store, ledger, api):
+        asked.append(1)
+        found = settle(dealt, plan, funding, store, ledger, api)
+        if len(asked) != arm + 1:
+            return found
+        scores = (replace_net(found.scores[0], found.scores[0].net_cents + 1), *found.scores[1:])
+        return SimpleNamespace(ok=True, code="complete", scores=scores, rake_cents=found.rake_cents)
+
+    found, trials, _, _ = ran(path, settling=settling)
+    assert found.valid is False and found.reason.startswith("ab"[arm] + ":") and found.cost_ms == () and found.per_hand_ms == ()
+    assert len(trials) == arm + 1 and len(found.records) == arm + 1
+
+
+def replace_net(score, net):
+    return SimpleNamespace(**{**vars(score), "net_cents": net})
+
+
+def test_an_arm_cut_short_or_refused_is_no_timing(path):
+    found, trials, watch, _ = ran(path, costs=(40.0, 0.25))  # the first arm's second hand would pass its sixty seconds
+    assert found.valid is False and found.reason.startswith("a:") and len(found.records) == 1 and watch[1].calls == []
+    assert found.cost_ms == () and found.used_ms is None and trials[0][5] < 2
+    again, rows, _, _ = ran(path)  # the same run ids again: refused, nothing run again
+    assert again.valid is False and again.reason.startswith("a:") and rows == trials
+
+
+def test_a_record_is_a_plain_frozen_thing():
+    with pytest.raises(AttributeError):
+        Timing(False, "closed").valid = True
+    assert replace(CASE, hands=3) != CASE
+
+
+# ------------------------------------------------------------------------------------------------- #59's trial, on a temporary book
+
+
+def test_the_first_trial_of_hand_8_and_hand_28_is_the_same_whatever_the_evaluation_s_chunk(tmp_path):
+    """Four permits of training, ninety tables of evaluation: chunks (4, 7) and (4, 180) must agree on the nets, the
+    snapshot that was frozen and the report - and on what was booked, hand for hand."""
+    from training.candidate_update import load_update
+
+    from .test_cash_trial import BETTER, Made
+
+    found = {}
+    for chunk in ((4, 7), (4, 180)):
+        (tmp_path / str(chunk[1])).mkdir()
+        made = Made(tmp_path / str(chunk[1]), labels=BETTER)
+        assert BETTER == ("hand-8", "hand-28")
+        trial, rows = made.run(chunk=chunk)
+        assert trial.valid is True and (rows[0][5], rows[1][5]) == (4, 180) and len(made.training.permits) == 4
+        assert len(made.watch[0].calls) == 1 and len(made.watch[1].calls) == -(-180 // chunk[1])
+        update = load_update(trial.update_text)
+        found[chunk] = ((update.parent_net, update.trial_net), trial.update_text, trial.candidate, trial.kept, trial.report,
+                        [row[:6] for row in rows])
+    assert found[(4, 7)] == found[(4, 180)] and found[(4, 7)][0] == (3160, 14613) and found[(4, 7)][3] is True
