@@ -109,6 +109,7 @@ class EvaluationRun(ScenarioRun):
         self._run_id, self._trial_id, self._live = run_id, trial_id, live
         self._flows, self._sources, self._seeds, self._tables = None, None, None, None
         self._permits, self._done = [], 0
+        self._confirmed, self._had = (0, 0), {}
         self.result = None
         self.state = "open"
 
@@ -184,7 +185,7 @@ class EvaluationRun(ScenarioRun):
         if [type(n) for n in self._permits] != [int] * sum(had) or self._done != len(self._flows) \
                 or list(self._permits) != [number for number, count in enumerate(had, 1) for _ in range(count)]:
             raise BadEvidence("permits_differ")
-        if len(laid) != len(self._tables):
+        if len(laid) != len(self._tables) or len(self._flows) != len(self._tables):
             raise BadEvidence("plan_differs")
         records, proof = [], []
         for one, flow in zip(laid, self._flows, strict=True):

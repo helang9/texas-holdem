@@ -265,6 +265,37 @@ class FullFlow:
         at["button"] = (at["button"] + 1) % len(at["stacks"])
         return None
 
+    def _adopt(self, hands, talks, permits, busted, state, result):
+        """Take over what a call of the step that ran on a copy of this flow says it did (review 8145994092): the
+        hands it adds are dealt again here, from where this flow stands, with no permit asked - they were given to
+        that call - and must come out as it says, hand and talk. What it settled is taken as it says: the books
+        were written by that call, and the evidence is held to them later. The code of what differs, or None."""
+        try:
+            if (self.state, tuple(self._permits), busted, list(hands), [tuple(talk) for talk in talks], result) == \
+                    (state, tuple(permits), self._busted, self._hands, self._talks, self.result):
+                return None  # this flow is the one that was stepped
+            had = len(self._hands)
+            if self.state != "open" or len(hands) < had or len(talks) != len(hands) or list(hands[:had]) != self._hands:
+                return "receipt_differs"
+            for number in range(had, len(hands)):
+                if self._next(lambda: True) is not None or self._hands[-1] != hands[number] \
+                        or self._talks[-1] != tuple(talks[number]):
+                    return "receipt_differs"
+            if tuple(self._permits) != tuple(permits):
+                return "receipt_differs"
+            if busted is not None and (busted != len(self._hands) or self._next(lambda: False) != "busted"):
+                return "receipt_differs"
+            whole = busted is not None or len(self._hands) == len(self._seeds)
+            if state == "settled" and whole and result is not None:
+                self._busted, self.state, self.result = busted, "settled", copy.deepcopy(result)
+            elif state == "short" and not whole:
+                self.state = "short"
+            elif state != "open" or whole:
+                return "receipt_differs"
+            return None
+        except Exception:  # noqa: BLE001
+            return "receipt_differs"
+
     def run(self, plan, book, name, budget, **measures):
         """Run this flow as the trial `name` of `plan`, through `t0_entry.run_t0`: its record.
 

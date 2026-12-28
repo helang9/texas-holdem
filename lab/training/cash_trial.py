@@ -48,15 +48,31 @@ scenario.
 What is metered. The entry's own first readings of this process are taken
 before anything handed in is touched and given to the first run as its outer
 start, as in the rehearsal: the questions of stage 0 are the training's
-cost. The evaluation, a run of the same kind, measures from the reading the
-training left: whatever is spent between the two - update, freeze - is the
-evaluation's cost, inside its trial's budget, and an update that takes more
-than that budget is an evaluation that went over before its first hand. A
-meter that shows less than the training left starts no evaluation and
-closes the book. What is spent after the evaluation's last reading
-- its records, the report, the closing of files - is in no account until
-the next entry takes the book over; this module cannot close that, and says
-so: `Trial.unmetered` names it.
+cost. A run's account in the book ends with the reading it left there; what
+is spent after it is charged, in the book, to whoever takes the account
+over. This entry does not wait for that to judge (review 8145994092):
+
+  - before the evaluation is started the meter is read against the reading
+    the training left. The update and the freeze, with the training's own
+    use, must be within the first trial's limit - else `freeze:over_limit`
+    and no evaluation; a meter that cannot be read or shows less,
+    `freeze:usage_unknown`. The evaluation, a run of the same kind, then
+    measures from the training's reading, so that time is in its trial's
+    account too and counts against its budget: charged once, limited twice;
+  - after the evaluation's records, the report and the training's evidence
+    are taken - the last things done here - that time is booked to the
+    evaluation's run in the book (`t0_entry.charge_after`): added to what
+    it spent outside its trial, the reading it left moved on, in one
+    transaction. With it the run must be within the evaluation's budget -
+    else the run is marked over in the book and `report:over_limit`; a
+    meter that cannot be read or shows less, or a book that cannot be
+    written, `report:usage_unknown`, the run marked over where that can be
+    written. Either way there is no report and the trial is not valid.
+
+`Trial.pending_ms` is that last stretch, as booked. What is not in it: the
+return of this function and whatever its caller does with the result. A
+next entry on the book measures from the reading moved on, so that is
+charged once, to the run that takes the account over.
 
 A stage that is refused, fails, is cut short, goes over or lacks its record
 stops the trial there: `valid` is False, `reason` is "<stage>:<code>", what
@@ -85,10 +101,16 @@ from .first_trial_drill import (
 )
 from .hand_evidence import BadEvidence
 from .paired_update import paired_update
-from .t0_entry import Plan, Record, precheck, taken
-from .trial_guard import STOPPED, Budget, Roles, process_meter
-
-UNMETERED = "after_the_evaluation_s_last_reading"  # its records and the report: charged when the next entry takes over
+from .t0_entry import Plan, Record, _left, _ms, charge_after, precheck, taken
+from .trial_guard import (
+    STOPPED,
+    Allowance,
+    Budget,
+    Roles,
+    _input_error,
+    _reading,
+    process_meter,
+)
 
 
 @dataclass(frozen=True)
@@ -101,7 +123,21 @@ class Trial:
     kept: bool | None = None  # whether that is the trial version (strictly better) or the parent (a tie or a loss)
     evaluation: Record | None = None
     report: dict | None = None
-    unmetered: str = UNMETERED
+    pending_ms: int | None = None  # spent after the evaluation's last reading, as booked to its run before this is given out
+
+
+def _since(book, run_id, meter):
+    """Milliseconds of the meter since the reading the run left in the book - own and children's - or None when
+    that cannot be told: no reading left, a meter that fails, or one that shows less than was left."""
+    try:
+        left = _left(book._db)
+    except Exception:  # noqa: BLE001
+        left = None
+    if not left or run_id not in left:
+        return None
+    since = left[run_id][0]
+    now = _reading(meter, since)
+    return None if now is None else _ms(now[0], since[0])  # this process's own, as the book reckons a run's time outside its trial
 
 
 def _measures(given, phase):
@@ -190,7 +226,12 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
     if not one_design:
         return Trial(False, "freeze:another_design")
     mine, other = training._roles, evaluation["trial"]._roles
-    if type(mine) is not Roles or type(other) is not Roles or tuple(other.train_seeds) != deals \
+    for roles in (mine, other):  # every field of the roles, by the guard's own rules, before any is used (review 8145994092)
+        if type(roles) is not Roles:
+            return Trial(False, "freeze:bad_input")
+        if code := _input_error("cash:x", FIRST_BUDGET, roles, Allowance(0, 0), 1):
+            return Trial(False, f"freeze:{code}")
+    if tuple(other.train_seeds) != deals \
             or tuple(mine.eval_seeds) != deals or tuple(other.eval_seeds) != tuple(mine.train_seeds) \
             or set(mine.eval_opponents) != set(other.train_opponents) or set(other.eval_opponents) != set(mine.train_opponents) \
             or set(mine.train_opponents) != beside or set(other.train_opponents) != seated:
@@ -214,6 +255,11 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
         return Trial(False, f"training:{code}")
     if code := taken(book, evaluation_plan, later):
         return Trial(False, f"evaluation:{code}")
+    # Each run's own plan, as the run itself holds it together - sessions, accounts, files, sources, tables - now,
+    # before the first start is taken (review 8145994092): what is made here is what is dealt on.
+    for phase, run in (("training", training), ("evaluation", evaluation["trial"]), ("evaluation", evaluation["parent"])):
+        if code := run.prepared():
+            return Trial(False, f"{phase}:{code}")
     measures["outer_start"], measures["outer_seen"] = _handed(measures, received)
     try:
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
@@ -246,6 +292,11 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
     kept = Trial(False, None, trained, made.text(), frozen.id, again.kept)
     if again != made or frozen != leaves[end] or frozen.id != both[end]["manifest"]["snapshots"]["candidate"]:
         return replace(kept, reason="freeze:not_the_frozen_snapshot")
+    spent = _since(book, plan.run_id, measures.get("meter", process_meter))
+    if spent is None:
+        return replace(kept, reason="freeze:usage_unknown")
+    if trained.outcome.cpu_ms + (trained.outside_ms or 0) + spent > budgets[0].cpu_seconds * 1000:
+        return replace(kept, reason="freeze:over_limit")  # the update and the freeze are the first trial's too
     evaluation, theirs = evaluation[end], both[end]
     try:
         judged = evaluation.run(evaluation_plan, book, later, budgets[1], supervisor=evaluation_supervisor, **evaluating)
@@ -255,10 +306,24 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
         return replace(kept, reason=f"evaluation:{judged.outcome.code}", evaluation=judged)
     if judged.over is not False:
         return replace(kept, reason="evaluation:over_limit", evaluation=judged)
-    if judged.outcome.hands != played:
+    # The hands it really had (review 8145994092): every table all of its planned hands, but for those whose tested
+    # seat ran out - which the records below hold to the chips. The planned hands stay the report's denominator.
+    try:
+        flows = evaluation.flows
+        had = sum(len(flow.evidence[0]) for flow in flows) if len(flows) == len(lays[end]) else None
+        whole = had is not None and all(len(flow.evidence[0]) == (len(one["seeds"]) if flow.busted is None else flow.busted)
+                                        and flow.state == "settled" for flow, one in zip(flows, lays[end], strict=True))
+    except Exception:  # noqa: BLE001
+        had, whole = None, False
+    if judged.outcome.hands != played and not whole:
         return replace(kept, reason="evaluation:hands_short" if judged.outcome.hands < played else "evaluation:hands_over",
                        evaluation=judged)
-    if _booked(book, judged) != played:
+    if not whole or evaluation.state != "settled":
+        return replace(kept, reason="evaluation:run_not_settled", evaluation=judged)
+    if judged.outcome.hands != had or had > played:
+        return replace(kept, reason="evaluation:hands_short" if judged.outcome.hands < had else "evaluation:hands_over",
+                       evaluation=judged)
+    if _booked(book, judged) != had:
         return replace(kept, reason="evaluation:permit_not_finished", evaluation=judged)
     try:
         found, _ = evaluated(evaluation, theirs)
@@ -270,4 +335,11 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
         return replace(kept, reason=f"training:{failed.code}_at_hand_over", evaluation=judged)
     if found.get("scored") is not True:
         return replace(kept, reason=f"report:{found.get('reason')}", evaluation=judged)
-    return replace(kept, valid=True, evaluation=judged, report=found)
+    # The last thing done here: what all of that cost since the evaluation's last reading, before anything is given out.
+    booked = charge_after(book, evaluation_plan.run_id, evaluating.get("meter", process_meter))
+    if booked is None:
+        return replace(kept, reason="report:usage_unknown", evaluation=judged)
+    judged = evaluation.charged_after(*booked)  # the record as the book now has the run
+    if booked[1] or judged.outcome.cpu_ms + judged.outside_ms > budgets[1].cpu_seconds * 1000:
+        return replace(kept, reason="report:over_limit", evaluation=judged, pending_ms=booked[0])
+    return replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])

@@ -302,6 +302,49 @@ def _ms(later, earlier):
     return -(-round((later - earlier) * 1_000_000) // 1000)
 
 
+def charge_after(book, run_id, meter):
+    """Book to a settled run, now, what this process has spent since the reading it left - with no other run
+    starting (review 8145994092): what is done with a run's results after its last reading is the run's cost, and
+    is not left for a next entry that may never come. In one transaction the reading left is moved on to this one,
+    so whoever takes the account over later measures from here: nothing twice, nothing missed. A second call books
+    only what was spent since the first.
+
+    (milliseconds added, whether the run is over its budget with them) - or None when it cannot be told or booked:
+    no settled run waiting under that name, a meter that fails or shows less than was left. The run is then
+    marked over where that can be written: a use that cannot be verified is not within a limit."""
+    db, found = book._db, None
+    try:
+        if db.in_transaction:
+            return None
+        db.execute("BEGIN IMMEDIATE")
+        left, runs = _left(db), _runs(db)
+        row = next((run for run in runs or () if run[0] == run_id and run[8] == _ENDED), None)
+        tail = db.execute("SELECT ms, over FROM tail WHERE run_id = ? AND held = ?", (run_id, _SETTLED)).fetchall()
+        if left and row is not None and run_id in left and len(tail) == 1:
+            since, limit = left[run_id]
+            now = _reading(meter, since)
+            if now is not None:
+                gap = _ms(now[0], since[0])
+                over = bool(tail[0][1]) or json.loads(row[9])[3] + tail[0][0] + gap > limit
+                wrote = (db.execute("UPDATE tail SET ms = ms + ?, over = ? WHERE run_id = ? AND held = ?",
+                                    (gap, int(over), run_id, _SETTLED)).rowcount,
+                         db.execute("UPDATE handover SET own = ?, children = ? WHERE run_id = ?",
+                                    (float(now[0]), float(now[1]), run_id)).rowcount)
+                if wrote == (1, 1):
+                    found = (gap, over)
+        if found is None:
+            db.execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,))
+        db.execute("COMMIT")
+    except (sqlite3.Error, ValueError, TypeError, IndexError):
+        found = None
+        try:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+    return found
+
+
 def _elsewhere(book):
     """(runs, trials and marks) as a connection of its own finds them in the file; either is None when it cannot be read."""
     try:

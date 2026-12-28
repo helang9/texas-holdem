@@ -6,6 +6,7 @@ their own, in none of the evaluation's lineups; the settling is the stand-in
 of test_cash_scenarios.py. The figures are these fixed hands' arithmetic.
 """
 
+import copy
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,11 +15,12 @@ import pytest
 
 from agents.seat_policy import PRESSURE, snapshot
 from training import cash_flow
-from training.cash_scenarios import Scenario, ScenarioRun, scenario_sources
-from training.cash_trial import UNMETERED, first_trial
+from training.cash_scenarios import Receipt, Scenario, ScenarioRun, scenario_sources
+from training.cash_trial import first_trial
 from training.evaluation_report import LINEUPS
 from training.evaluation_run import EvaluationRun, tables
-from training.t0_entry import Plan, run_in_progress
+from training.evaluation_run import evaluated as real_evaluated
+from training.t0_entry import Plan, charge_after, run_in_progress
 from training.trial_guard import Budget, Roles, Supervised, TrialBook
 
 from .test_cash_scenarios import FUNDING, SHA, check, settle
@@ -77,22 +79,23 @@ class Watch:
             self.calls.append(getattr(failed, "code", "raised"))
             return Supervised("raised", None, True, 0)
         self.clock.own += self.cost
-        self.calls.append(value)
+        self.calls.append(len(value.permits) if type(value) is Receipt else value)  # what the entry is told
         return Supervised("returned", value, True, 0)
 
 
 class Made:
     """Everything one trial is made of, as its caller fixed it."""
 
-    def __init__(self, tmp_path, labels=BETTER, candidate=TRIAL, name="t0.db", beside=TRAINER, lined=LINED, **change):
+    def __init__(self, tmp_path, labels=BETTER, candidate=TRIAL, name="t0.db", beside=TRAINER, lined=LINED, given=None,
+                 sessions=None, watch=None, **change):
         self.path = str(tmp_path / name)
         self.clock = Clock()
         self.plan = Plan("cash", TASK, SHA, "run-t", self.path, enabled=True, first=True)
         self.evaluation_plan = Plan("cash", TASK, SHA, "run-e", self.path, enabled=True)
         self.scenarios = scenarios_of(labels, beside=beside)
-        self.manifest, self.snapshots = locked(candidate)
-        self.locked = {"trial": (self.manifest, self.snapshots), "parent": locked(PRESSURE)}
-        self.plans = plans()
+        self.manifest, self.snapshots = locked(candidate, **(given or {}))
+        self.locked = {"trial": (self.manifest, self.snapshots), "parent": locked(PRESSURE, **(given or {}))}
+        self.plans = plans() if sessions is None else sessions(plans())
         laid = tables(self.manifest, self.snapshots, RULES, self.plans)
         self.deals = tuple(dict.fromkeys(seed for one in laid for seed in one["seeds"]))
         self.train_seeds = tuple(dict.fromkeys(scenario_sources(ROOT, one)["deal"].seed for one in self.scenarios))
@@ -104,7 +107,7 @@ class Made:
                                                [(None, None)] * 90, None, run_id="run-e", trial_id="cash:a-evaluation", live=live)
                             for end in ("trial", "parent")}
         self.evaluation = self.evaluations["trial"]
-        self.watch = Watch(self.clock, "run-t"), Watch(self.clock, "run-e")
+        self.watch = (watch or Watch)(self.clock, "run-t"), (watch or Watch)(self.clock, "run-e")
         self.change = change
 
     def renamed(self, training="run-t2", evaluation="run-e2"):
@@ -149,7 +152,7 @@ def whole(tmp_path_factory):
 
 def test_the_whole_trial_is_two_runs_in_one_book_and_a_report_of_what_was_really_played(whole):
     made, found, trials = whole
-    assert found.valid is True and found.reason is None and found.candidate == TRIAL.id and found.unmetered == UNMETERED
+    assert found.valid is True and found.reason is None and found.candidate == TRIAL.id
     assert found.training.outcome.hands == 4 and found.evaluation.outcome.hands == 180
     assert [row[0] for row in trials] == ["cash:a", "cash:a-evaluation"] and [row[5] for row in trials] == [4, 180]
     assert made.training.permits == (1, 2, 3, 4) and len(made.evaluation.permits) == 180
@@ -265,8 +268,7 @@ def test_training_opponents_that_sit_in_an_evaluation_lineup_start_nothing(tmp_p
 
     made = Made(tmp_path, beside=STATION)
     found, trials = made.run()
-    assert (found.valid, found.reason) == (False, "training:opponents_shared") and found.training.outcome.status == "refused"
-    assert trials == [] and made.training.permits == () and made.evaluation.permits == () and found.report is None
+    nothing_begun(made, found, trials, "freeze:opponents_shared")  # by the guard's own rule, and before the first start is taken
     # And a placeholder name for the evaluation's opponents instead of who really sits there is no way round.
     made = Made(tmp_path, name="b.db", beside=STATION, lined=("someone-else",))
     nothing_begun(made, *made.run(), "freeze:partitions_not_apart")
@@ -351,9 +353,10 @@ def test_an_update_that_takes_more_than_the_evaluation_may_use_leaves_no_report(
     made = Made(tmp_path)
     slowed(made, monkeypatch, 2000.0)
     found, trials = made.run()
-    assert (found.valid, found.reason, found.report) == (False, "evaluation:cpu_overrun", None)
+    # Review 8145994092: the update and the freeze are held to the first trial's limit here, before an evaluation is started.
+    assert (found.valid, found.reason, found.report) == (False, "freeze:over_limit", None)
     assert found.candidate == TRIAL.id and found.update_text is not None  # what was gathered is kept
-    assert trials[1][:3] == ("cash:a-evaluation", "failed", "cpu_overrun") and trials[1][5] == 0 and made.evaluation.permits == ()
+    assert [row[0] for row in trials] == ["cash:a"] and made.evaluation.permits == () and made.watch[1].calls == []
     assert made.training.permits == (1, 2, 3, 4) and trials[0][5] == 4  # the permits used stay used
 
 
@@ -361,8 +364,8 @@ def test_a_meter_that_went_back_between_the_runs_starts_no_evaluation_and_nothin
     made = Made(tmp_path)
     slowed(made, monkeypatch, -5.0)
     found, trials = made.run()
-    assert (found.valid, found.report) == (False, None) and found.reason.startswith("evaluation:")
-    assert found.evaluation.outcome.status == "refused" and made.evaluation.permits == () and [row[0] for row in trials] == ["cash:a"]
+    assert (found.valid, found.report, found.reason) == (False, None, "freeze:usage_unknown")
+    assert found.evaluation is None and made.evaluation.permits == () and [row[0] for row in trials] == ["cash:a"]
     monkeypatch.undo()
     again = Made(tmp_path)  # new objects, new run ids, the same book: nothing starts on it
     again.renamed()
@@ -426,7 +429,7 @@ def test_a_parent_s_200_ms_and_a_group_s_500_in_the_children_s_count_are_700_of_
         value = step(*args)
         made.clock.own += 0.2
         kids[0] += 0.5
-        watch.calls.append(value)
+        watch.calls.append(len(value.permits))
         return Supervised("returned", value, True, 500)
 
     watch.call = call
@@ -435,6 +438,276 @@ def test_a_parent_s_200_ms_and_a_group_s_500_in_the_children_s_count_are_700_of_
     # 700 of the made-up meter - and, on top, what this process really spent on the questions before the start,
     # which the entry charges to the training (a few milliseconds here; not a measurement of anything).
     assert 700 <= found.training.outcome.cpu_ms == trials[0][6] < 1700 and found.training.outcome.hands == 4
-    before = found.training.outcome.cpu_ms - 700
-    plain = Made(tmp_path, name="plain.db").run()[0]
-    assert abs(plain.training.outcome.cpu_ms - 250 - before) < 1000  # the same questions, the same order of cost
+
+
+@pytest.mark.parametrize("shown", [0.5, 0.0], ids=["in the children's count too", "in the group's reading alone"])
+def test_the_parent_s_200_ms_and_the_group_s_500000_microseconds_are_exactly_700_ms(tmp_path, monkeypatch, shown):
+    """Review 8145994092 (P2): `Supervised.cpu_us` is microseconds - 500 of them is half a millisecond, and a margin
+    of a second let 500 ms be counted twice. This process's own cost before the start is held at nothing here, so
+    the account is the made-up meter's to the millisecond: 200 + 500, the group's time once, whichever shows it."""
+    from training import cash_trial, first_trial_drill
+
+    for module in (cash_trial, first_trial_drill):
+        monkeypatch.setattr(module, "process_meter", lambda: (5.0, 0.0))
+    made = Made(tmp_path)
+    kids = [0.0]
+    watch = made.watch[0]
+
+    def call(step, args, cpu_left, wall_left):
+        value = step(*args)
+        made.clock.own += 0.2
+        kids[0] += shown
+        watch.calls.append(len(value.permits))
+        return Supervised("returned", value, True, 500_000)
+
+    watch.call = call
+    made.clock.meter = lambda: (made.clock.own, kids[0])
+    found, trials = made.run(chunk=(4, 180))
+    assert found.training.outcome.cpu_ms == trials[0][6] == 700 and found.training.outcome.hands == 4 and watch.calls == [4, 0][:len(watch.calls)]
+
+
+# --- review 8145994092 -------------------------------------------------------------------------------------------------
+
+
+def booked(path):
+    """(the evaluation run's tail, the reading it left) as the book has them."""
+    import sqlite3
+
+    db = sqlite3.connect(path)
+    try:
+        return (db.execute("SELECT * FROM tail WHERE run_id LIKE 'run-e%'").fetchone(),
+                db.execute("SELECT * FROM handover WHERE run_id LIKE 'run-e%'").fetchone())
+    finally:
+        db.close()
+
+
+def after_the_report(made, monkeypatch, act):
+    """Have `act` happen when the report has been made and before the entry gives anything out."""
+    from training import cash_trial
+
+    monkeypatch.undo()  # one at a time
+    real = cash_trial.evaluated
+
+    def then(*args):
+        found = real(*args)
+        act()
+        return found
+
+    monkeypatch.setattr(cash_trial, "evaluated", then)
+
+
+def test_what_the_records_and_the_report_cost_is_read_before_anything_is_given_out(tmp_path, monkeypatch, whole):
+    """P1: 61 seconds on the meter after the report was made and before the entry returned - the account still
+    6500 ms, the reading left at 7.75 - and a valid, scored report came back."""
+    made = Made(tmp_path)
+    after_the_report(made, monkeypatch, lambda: setattr(made.clock, "own", made.clock.own + 0.3))
+    found, trials = made.run()
+    assert (found.valid, found.pending_ms) == (True, 300) and found.report == whole[1].report  # within the budget: said, and judged
+    assert booked(made.path) == (("run-e", 300, 0, 2), ("run-e", made.clock.own, 0.0, 60000))  # in the book, the reading moved on
+    assert found.evaluation.outside_ms == 300 and found.evaluation.over is False
+    with patch.object(cash_flow, "settle_run", settle), patch.object(cash_flow, "check_session", check):  # and still borne out
+        assert real_evaluated(made.evaluation, {**made.wanted()["trial"], "entry": made.evaluation_plan, "run_id": "run-e",
+                                                "trial_id": "cash:a-evaluation"})[0] == found.report
+    book = TrialBook(made.path)
+    try:  # asked again, and after 200 ms more: only what was spent since is added - nothing twice, nothing missed
+        assert charge_after(book, "run-e", made.clock.meter) == (0, False)
+        made.clock.own += 0.2
+        assert charge_after(book, "run-e", made.clock.meter) == (200, False)
+        assert charge_after(book, "run-t", made.clock.meter) is None and charge_after(book, "run-x", made.clock.meter) is None
+    finally:
+        book.close()
+    assert booked(made.path) == (("run-e", 500, 0, 2), ("run-e", made.clock.own, 0.0, 60000))
+    again = Made(tmp_path).renamed()  # the book opened again by another entry: nothing starts, and nothing is charged again
+    again.clock.own = made.clock.own + 5.0
+    assert again.run()[0].valid is False and booked(made.path)[0] == ("run-e", 500, 0, 2)
+
+    made = Made(tmp_path, name="over.db")
+    after_the_report(made, monkeypatch, lambda: setattr(made.clock, "own", made.clock.own + 61.0))
+    found, trials = made.run()
+    assert (found.valid, found.reason, found.report, found.pending_ms) == (False, "report:over_limit", None, 61000)
+    assert found.evaluation.outcome.hands == 180 and [row[5] for row in trials] == [4, 180]  # what was used stays used
+    assert booked(made.path) == (("run-e", 61000, 1, 2), ("run-e", made.clock.own, 0.0, 60000))  # charged in full, and marked over
+    # Exactly at the limit is within it; a millisecond more is not.
+    spent = found.evaluation.outcome.cpu_ms + found.evaluation.outside_ms - 61000
+    for name, more, valid in (("at.db", 60000 - spent, True), ("past.db", 60001 - spent, False)):
+        made = Made(tmp_path, name=name)
+        after_the_report(made, monkeypatch, lambda made=made, more=more: setattr(made.clock, "own", made.clock.own + more / 1000))
+        found, _ = made.run()
+        assert (found.valid, found.report is not None, found.pending_ms) == (valid, valid, more), name
+
+    made = Made(tmp_path, name="back.db")  # the meter shows less than the evaluation left
+    after_the_report(made, monkeypatch, lambda: setattr(made.clock, "own", made.clock.own - 0.5))
+    found, _ = made.run()
+    assert (found.valid, found.reason, found.report, found.pending_ms) == (False, "report:usage_unknown", None, None)
+    assert booked(made.path)[0] == ("run-e", 0, 1, 2)  # how much is not known: the run is marked over, its reading left as it was
+
+    made = Made(tmp_path, name="lost.db")  # the meter cannot be read any more
+
+    def lost():
+        made.clock.meter = lambda: (_ for _ in ()).throw(OSError("gone"))
+
+    after_the_report(made, monkeypatch, lost)
+    found, _ = made.run(evaluating={**made.measures(7), "meter": lambda: made.clock.meter()})
+    assert (found.valid, found.reason, found.report) == (False, "report:usage_unknown", None)
+
+
+def test_the_update_and_the_freeze_are_held_to_the_first_trial_s_limit(tmp_path, monkeypatch):
+    from training.first_trial_drill import FIRST_BUDGET
+
+    made = Made(tmp_path, name="b.db")
+    slowed(made, monkeypatch, float(FIRST_BUDGET.cpu_seconds))  # with the training's own 250 ms, past it
+    found, trials = made.run(evaluation_budget=Budget(FIRST_BUDGET.cpu_seconds, 180))
+    assert (found.valid, found.reason) == (False, "freeze:over_limit") and [row[0] for row in trials] == ["cash:a"]
+    assert made.evaluations["trial"].permits == () and made.watch[1].calls == []
+
+
+class Apart(Watch):
+    """A supervisor that calls the step on a copy of the run, as another process would have to: nothing the call
+    does is in the run it was asked of but what the receipt brings back."""
+
+    def call(self, step, args, cpu_left, wall_left):
+        clone = copy.deepcopy(step.__self__)
+        try:
+            value = getattr(clone, step.__name__)(*args)
+        except Exception as failed:  # noqa: BLE001
+            self.clock.own += self.cost
+            self.calls.append(getattr(failed, "code", "raised"))
+            return Supervised("raised", None, True, 0)
+        self.clock.own += self.cost
+        self.calls.append(len(value.permits))
+        return Supervised("returned", self.sent(value), True, 0)
+
+    def sent(self, receipt):
+        return copy.deepcopy(receipt)
+
+
+@pytest.mark.parametrize("chunk", [(1, 1), (4, 7), (3, 5)], ids=["hand by hand", "as before", "across tables"])
+def test_calls_made_on_copies_of_the_run_come_to_the_same_trial_as_calls_made_on_the_run(tmp_path, whole, chunk):
+    """P1: chunk 1 on copies - four calls, each the first table again, four hands booked, the run itself empty,
+    `snapshot:run_not_settled`. Every call now hands back a receipt, the run deals its hands again from what it had
+    confirmed and takes them over only when they are the same: the next call starts from there. Tables of the
+    training hand by hand (a call a table), and the evaluation's two hands a table within a call and across calls."""
+    made = Made(tmp_path, watch=Apart)
+    found, trials = made.run(chunk=chunk)
+    assert found.valid is True and [row[5] for row in trials] == [4, 180]
+    assert (found.update_text, found.report) == (whole[1].update_text, whole[1].report)
+    assert made.training.permits == (1, 2, 3, 4) and len(made.evaluation.permits) == 180
+    assert sum(made.watch[0].calls) == 4 and sum(made.watch[1].calls) == 180
+
+
+class Dropping(Apart):
+    def sent(self, receipt):
+        return len(receipt.permits)  # the number alone, as the entry is told it: no receipt
+
+
+class Stale(Apart):
+    def sent(self, receipt):
+        self.first = getattr(self, "first", receipt)
+        return self.first  # the first call's receipt, every time
+
+
+class Another(Apart):
+    def sent(self, receipt):
+        return replace(receipt, run_id="run-x")
+
+
+class Swapped(Apart):
+    def sent(self, receipt):
+        return replace(receipt, tables=tuple((n, hands[::-1], *rest) for n, hands, *rest in receipt.tables))
+
+
+class Twice(Watch):
+    def call(self, step, args, cpu_left, wall_left):
+        step(*args)  # a call nobody took the receipt of ...
+        return super().call(step, args, cpu_left, wall_left)  # ... and the run is asked to go on
+
+
+@pytest.mark.parametrize("watch, calls, hands", [(Dropping, 1, 1), (Another, 1, 1), (Stale, 2, 2), (Twice, 1, 1)],
+                         ids=["no receipt", "another run's", "out of order", "one not taken over"])
+def test_a_call_whose_receipt_is_missing_unknown_or_out_of_order_is_the_last_call(tmp_path, watch, calls, hands):
+    made = Made(tmp_path, watch=watch)
+    found, trials = made.run(chunk=(1, 1))
+    assert (found.valid, found.reason, found.update_text, found.report) == (False, "training:step_failed", None, None)
+    assert len(made.watch[0].calls) == calls and trials[0][5] == hands  # the permits given stay charged; no further one is asked
+    assert made.training.state == "failed" and made.watch[1].calls == [] and [row[0] for row in trials] == ["cash:a"]
+
+
+def test_a_receipt_whose_hands_are_not_what_the_run_deals_again_is_not_taken_over(tmp_path):
+    made = Made(tmp_path, watch=Swapped)
+    found, trials = made.run(chunk=(4, 7))  # the training's tables have one hand each: untouched by the swap
+    assert found.reason == "evaluation:step_failed" and found.report is None
+    assert len(made.watch[1].calls) == 1 and trials[1][5] == 7 and made.evaluations["trial"].state == "failed"
+
+
+def test_a_tested_seat_that_lawfully_ran_out_is_not_a_run_cut_short(tmp_path):
+    """P1: the principal 39999 in the manifest and the runs alike. Ninety tables ended, nine with the tested seat
+    out of chips after one hand: 171 permits, 171 hands in the book - and the entry said `evaluation:hands_short`."""
+    given = {"principal": 39999}
+    made = Made(tmp_path, given=given)
+    found, trials = made.run()
+    assert (found.valid, found.reason) == (True, None) and [row[5] for row in trials] == [4, 171]
+    flows = made.evaluation.flows
+    assert sum(flow.busted is not None for flow in flows) == 9 and len(made.evaluation.permits) == 171
+    for arm in found.report["arms"].values():  # the planned hands stay the denominator: 60 a version, nine tenths completed
+        assert tuple(str(arm[key]) for key in ("bb100_planned", "completion", "bust")) == ("10382/15", "9/10", "1/10")
+
+
+@pytest.mark.parametrize("fault, reason", [
+    (lambda run: setattr(run._flows[0], "_busted", 1), "evaluation:run_not_settled"),  # said to have run out, with both its hands
+    (lambda run: run._flows.pop(), "evaluation:run_not_settled"),  # a table fewer
+    (lambda run: setattr(run._flows[18], "_permits", [1, 1]), "evaluation:permits_differ"),  # a permit twice
+    (lambda run: setattr(run._flows[18], "_hands", run._flows[18]._hands[:1]), "evaluation:run_not_settled"),  # a hand gone
+], ids=["a made-up bust", "a table fewer", "a permit twice", "a hand gone"])
+def test_only_a_lawful_bust_accounts_for_fewer_hands(tmp_path, monkeypatch, fault, reason):
+    real = EvaluationRun.run
+
+    def run(self, *args, **more):
+        record = real(self, *args, **more)
+        fault(self)
+        return record
+
+    monkeypatch.setattr(EvaluationRun, "run", run)
+    made = Made(tmp_path)
+    found, trials = made.run()
+    assert (found.valid, found.reason, found.report) == (False, reason, None) and trials[1][5] == 180
+
+
+def test_an_evaluation_stopped_at_a_limit_is_cut_short_and_nothing_else(tmp_path):
+    made = Made(tmp_path)
+    made.watch[1].cost = 25.0  # seven hands a call: the third call would take it past its 60 seconds
+    found, trials = made.run()
+    assert (found.valid, found.report, found.reason) == (False, None, "evaluation:cpu_limit") and 0 < trials[1][5] < 180
+
+
+def first_mark(path):
+    import sqlite3
+
+    db = sqlite3.connect(path)
+    try:
+        return db.execute("SELECT name FROM sqlite_master WHERE name = 'once'").fetchall() and db.execute("SELECT * FROM once").fetchall()
+    finally:
+        db.close()
+
+
+def test_what_is_wrong_with_a_plan_as_it_stands_is_found_before_the_first_start_is_taken(tmp_path):
+    """P1: the last session's plan put in twice - the training took four permits before the evaluation said
+    `bad_books`; and roles whose evaluation seeds are None raised a TypeError. Both are refusals now, with nothing
+    asked of either run and the first start not used: the same book starts the trial once it is put right."""
+    made = Made(tmp_path, sessions=lambda plans: [*plans[:-1], plans[-2]])
+    found, trials = made.run()
+    nothing_begun(made, found, trials, "evaluation:bad_books")
+    assert not first_mark(made.path)
+    made = Made(tmp_path)
+    made.training._roles = Roles(made.train_seeds, None, (TRAINER.id,), LINED)
+    found, trials = made.run()
+    nothing_begun(made, found, trials, "freeze:bad_roles")
+    assert not first_mark(made.path)
+    made = Made(tmp_path)  # put right, on the same book: its first start
+    found, trials = made.run()
+    assert found.valid is True and [row[5] for row in trials] == [4, 180] and len(first_mark(made.path)) == 1
+    # Once a run was entered, what goes wrong is booked and the first start stays used.
+    made = Made(tmp_path, name="b.db", watch=Dropping)
+    assert made.run(chunk=(1, 1))[0].reason == "training:step_failed" and len(first_mark(made.path)) == 1
+    again = Made(tmp_path, name="b.db").renamed()
+    found, trials = again.run()
+    assert found.valid is False and again.training.permits == () and [row[0] for row in trials] == ["cash:a"]
