@@ -2160,3 +2160,54 @@ def test_names_of_the_two_runs_that_are_each_other_s_start_nothing_and_put_right
     again = Made(tmp_path)  # the same book, the names put right
     found, trials = again.run(chunk=(4, 180))
     assert found.valid is True and (trials[0][5], trials[1][5]) == (4, 180)
+
+
+# ------------------------------------------------------------------------------------------------- review 8158505423
+
+
+def other_readers(made, first=None, wall=None):
+    """The evaluation's readers: other callables on the same counts. `first`, `wall`: what the first reading of
+    the meter, of the wall clock, is less by than it should be - once; the next is right again."""
+    state = {"meter": 0, "wall": 0}
+
+    def meter():
+        state["meter"] += 1
+        own, kids = made.clock.meter()
+        return (own - first[0], kids - first[1]) if first and state["meter"] == 1 else (own, kids)
+
+    def clock():
+        state["wall"] += 1
+        return made.clock.wall() - (wall if wall and state["wall"] == 1 else 0)
+
+    given = made.measures(180)
+    if first is not None:
+        given["meter"] = given["outer_meter"] = meter
+    if wall is not None:
+        given["clock"] = clock
+    return given
+
+
+@pytest.mark.parametrize("fault", [{"first": (0.125, 0.0)}, {"first": (0.0, 0.125)}, {"wall": 0.125}])
+def test_a_count_that_steps_back_between_the_runs_under_another_callable_and_comes_up_again_is_a_step_back(tmp_path, fault):
+    """P1: the evaluation read the same counts through callables of its own; its first reading was 0.125 less than the
+    training's last, the second right again. 4 + 180 permits, valid, scored, nothing noted in the book."""
+    from training.ledger_audit import audit
+
+    made = Made(tmp_path)
+    found, trials = made.run(chunk=(4, 180), evaluating=other_readers(made, **fault))
+    assert found.valid is False and found.report is None and found.reason.split(":")[0] in ("freeze", "evaluation")
+    assert made.watch[0].calls != [] and made.watch[1].calls == [] and trials[0][5] == 4 and (len(trials) == 1 or trials[1][5] == 0)
+    book = TrialBook(made.path)
+    seen = audit(book, ())
+    assert seen.first_taken is True and seen.used_ms["cash"] >= 250  # the four hands and their known cost stay booked
+    book.close()
+    again, _ = Made(tmp_path).renamed().run(chunk=(4, 180))
+    assert again.valid is False and again.report is None  # the first start is not to be had again
+
+
+@pytest.mark.parametrize("fault", [{"first": (0.0, 0.0)}, {"wall": 0.0}, {"first": (0.0, 0.0), "wall": 0.0}])
+def test_other_callables_on_the_same_counts_that_show_as_much_and_then_more_are_a_trial(tmp_path, fault):
+    """The same as the training's last at first, and going up from there as the evaluation's calls are made."""
+    made = Made(tmp_path)
+    found, trials = made.run(chunk=(4, 180), evaluating=other_readers(made, **fault))
+    assert found.valid is True and (trials[0][5], trials[1][5]) == (4, 180)
