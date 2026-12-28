@@ -106,7 +106,7 @@ from .first_trial_drill import (
     wall_clock,
 )
 from .hand_evidence import BadEvidence
-from .ledger_audit import ON_RECORD
+from .ledger_audit import ON_RECORD, names_error
 from .paired_update import paired_update
 from .t0_entry import Plan, Record, _finite, _left, charge_after, precheck, taken
 from .trial_guard import (
@@ -134,7 +134,7 @@ class Trial:
 
 def _measures(given, phase):
     given = {} if given is None else given
-    if not isinstance(given, dict) or any(type(key) is not str or key not in _MEASURES for key in given):
+    if not isinstance(given, dict) or any(type(key) is not str or key not in (*_MEASURES, "history") for key in given):
         return None, f"{phase}:bad_measure"
     if any(key in given and not callable(given[key]) for key in ("meter", "clock", "cores", "outer_clock")):
         return None, f"{phase}:bad_measure"
@@ -288,9 +288,11 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return Trial(False, code)
     seen = waiting["seen"] = _Seen()
     kinds = {}
+    # CASH-04C: the project's entry is bound to what is on record beside the book, unless its caller binds others.
+    # One set of records for both runs (review 8155651642), read once, below, after the start is taken.
+    history = measures.pop("history", evaluating.pop("history", ON_RECORD))
+    evaluating.pop("history", None)
     for phase, given in (("training", measures), ("evaluation", evaluating)):  # the same reader under either name, in either run, is one reader
-        # CASH-04C: the project's entry is bound to what is on record beside the book, unless its caller binds others.
-        given.setdefault("history", ON_RECORD)
         # The default readers too (review 8149406490): the entries below are given them, not left to take their own.
         if "meter" not in given:
             given["meter"] = given["outer_meter"] = _default_meter
@@ -318,6 +320,10 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # Two readers given for it are taken to tell one time, as that entry takes them (review 8151776750): the
     # start is the outer one's, and what the other shows next may not lie before it - else nothing is registered.
     began = start[1]
+    try:  # the records, once, after the start: what reading them costs is the training's (review 8155651642)
+        history = measures["history"] = evaluating["history"] = tuple(history)
+    except Exception:  # noqa: BLE001 - records that cannot be read through are none
+        return Trial(False, "training:bad_history")
     if outer_wall is not wall:
         beside = wall()
         if began is None or beside is None or beside < began:
@@ -405,6 +411,11 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return Trial(False, f"training:{code}")
     if code := taken(book, evaluation_plan, later):
         return Trial(False, f"evaluation:{code}")
+    # Both runs' names against the records beside the book, before either is begun (review 8155651642): a trial
+    # whose evaluation cannot be registered does not take the one first start for its training.
+    for phase, wanted_plan, trial_name, budget in (("training", plan, name, budgets[0]), ("evaluation", evaluation_plan, later, budgets[1])):
+        if code := names_error(wanted_plan, book, trial_name, history):
+            return Trial(False, f"{phase}:{code}")
     # Each run's own plan, as the run itself holds it together - sessions, accounts, files, sources, tables - now,
     # before the first start is taken (review 8145994092): what is made here is what is dealt on.
     # The hand stores and ledgers of the two partitions are apart (review 8148416051): by the file each really
@@ -466,7 +477,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     waiting["training"] = (plan.run_id, meter, training)
     waiting["walls"] = {"training": (wall, began, budgets[0].cpu_seconds)}
     wall()  # where the wall clock stood when the training came back: it may not show less afterwards
-    if trained.outcome.code in ("later_run_started_before", "later_trial_exists"):
+    if trained.outcome.code in ("later_run_started_before", "later_trial_exists", "later_run_on_record", "later_trial_on_record"):
         return Trial(False, "evaluation:" + trained.outcome.code[len("later_"):])
     if not _whole(trained):
         return Trial(False, f"training:{trained.outcome.code}", trained)

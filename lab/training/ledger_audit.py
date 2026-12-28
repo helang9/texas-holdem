@@ -213,11 +213,13 @@ def audit(book, history) -> Audit:
                  waiting, names, first_taken)
 
 
-def registration_error(plan, book, name, budget, history):
+def registration_error(plan, book, name, budget, history, with_free=()):
     """For `t0_entry.run_t0`, inside the transaction that registers the run: (code, whether the book is stopped)
     when the book as it stands there and the records do not let this run start, else None. By then the entry has
-    taken over the run that waited: none may wait still."""
-    code = _judged(plan, book, name, budget, history, waiting=False)
+    taken over the run that waited: none may wait still. `with_free`: the (run, trial) names of the runs that are
+    to follow this one - held against the same records here, so that a run whose successor cannot be is not begun
+    (review 8155651642)."""
+    code = _judged(plan, book, name, budget, history, waiting=False, later=with_free)
     return None if code is None else (code, code.startswith("halted:"))
 
 
@@ -229,7 +231,18 @@ def entry_error(plan, book, name, budget, supervisor, history):
     return _judged(plan, book, name, budget, history, waiting=True)
 
 
-def _judged(plan, book, name, budget, history, waiting):
+def names_error(plan, book, name, history):
+    """Why a run of these names cannot be, by the book and the records, or None: the book stopped, or a name taken.
+    Reads only; `history` is a tuple fixed by the caller."""
+    found = audit(book, history)
+    if found.stops:
+        return "halted:" + found.stops[0][0]
+    if plan.run_id in found.names:
+        return "run_on_record"
+    return "trial_on_record" if f"{plan.kind}:{name}" in found.names else None
+
+
+def _judged(plan, book, name, budget, history, waiting, later=()):
     try:
         history = tuple(history)  # once, for the names and for the sums alike
     except TypeError:
@@ -243,6 +256,11 @@ def _judged(plan, book, name, budget, history, waiting):
         return "run_on_record"  # a run is run once: under this name one already was, in the book or beside it
     if f"{plan.kind}:{name}" in found.names:
         return "trial_on_record"
+    for run_id, trial_id in later:
+        if run_id in found.names:
+            return "later_run_on_record"
+        if trial_id in found.names:
+            return "later_trial_on_record"
     if plan.first and found.first_taken:
         return "started_before"  # the first small trial is started once
     left = found.left_ms[plan.kind]

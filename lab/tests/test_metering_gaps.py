@@ -12,7 +12,7 @@ import pytest
 
 from training.cgroup_system import CgroupSystem
 from training.group_supervisor import GroupSupervisor, Unsupervisable
-from training.ledger_audit import Earlier, audit
+from training.ledger_audit import ON_RECORD, Earlier, audit, entry_error
 from training.t0_entry import Plan, run_t0
 from training.trial_guard import Budget, Outcome, TrialBook
 
@@ -58,7 +58,7 @@ class Day:
         waited = sum(used for folder, used in self.host.used.items() if not self.host.members[folder]) if self.waits else 0
         return self.own, self.others + waited / S
 
-    def enter(self, path, name="a", run_id="run-1", budget=TWO, history=None, **plan):
+    def enter(self, path, name="a", run_id="run-1", budget=TWO, history=None, with_free=(), **plan):
         wanted = Plan(**{"kind": "cash", "task": "CASH-04 metering", "version": SHA, "run_id": run_id, "book_path": path,
                          "enabled": True, **plan})
         host = self.host
@@ -87,7 +87,7 @@ class Day:
             one = continued(path, self.meter)
             more = {} if history is None else {"history": history}
             found = run_t0(wanted, book, name, budget, ROLES, lambda *args: 0, supervisor=watcher, meter=one,
-                           outer_meter=lambda: one(), clock=lambda: host.now / S, cores=lambda: 1, **more)
+                           outer_meter=lambda: one(), clock=lambda: host.now / S, cores=lambda: 1, with_free=with_free, **more)
             return found, book.trials()
         finally:
             book.close()
@@ -278,3 +278,119 @@ def test_a_history_that_cannot_be_read_registers_nothing(path):
     day = Day(HAND)
     found, trials = day.enter(path, history=5)
     assert found.outcome == Outcome("refused", "bad_history") and trials == [] and day.host.started() == []
+
+
+# ------------------------------------------------------------------------------------------------- review 8155651642
+
+
+def after(day, journal="delete"):
+    """A later process on the one meter, where `day` left it."""
+    late = Day(HAND, [("return", 0)], journal=journal)
+    late.own, late.others = day.own, day.others + sum(day.host.used.values()) / S
+    return late
+
+
+def rows(path, table):
+    db = sqlite3.connect(path)
+    try:
+        return db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+    finally:
+        db.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("history", [None, ON_RECORD], ids=["no records bound", "the records on file"])
+def test_a_run_left_waiting_behind_a_later_one_is_not_taken_over_and_nothing_is_registered(path, journal, history):
+    """P1: run-1 and run-2 done; the first set back to ended and held with the reading left to its name, the second
+    cleared. The look before said `halted:run_left` - and the entry took the first over, cleared it, and with the
+    contradiction gone registered run-3, gave it a permit, and left a book with nothing to see."""
+    one = Day(HAND, [("return", 0)], journal=journal)
+    assert one.enter(path, history=history)[0].outcome.cpu_ms == 700
+    two = after(one, journal)
+    assert two.enter(path, run_id="run-2", name="b", history=history)[0].outcome.cpu_ms == 700
+    three = after(two, journal)
+    three.own += two.own - one.own  # (the two days' own 200 ms each are on the one meter)
+    db = sqlite3.connect(path)
+    for change in ("UPDATE run SET state = 'ended' WHERE run_id = 'run-1'", "UPDATE tail SET held = 2 WHERE run_id = 'run-1'",
+                   "UPDATE run SET state = 'cleared' WHERE run_id = 'run-2'", "UPDATE tail SET held = 0 WHERE run_id = 'run-2'",
+                   "UPDATE handover SET run_id = 'run-1'"):
+        db.execute(change)
+    db.commit()
+    db.close()
+    before = [rows(path, table) for table in ("run", "tail", "handover", "trial", "once")]
+    found, trials = three.enter(path, run_id="run-3", name="c", history=history)
+    assert found.outcome == Outcome("refused", "halted") and found.halted is True and three.host.started() == [] and len(trials) == 2
+    assert [rows(path, table) for table in ("run", "tail", "handover", "trial", "once")] == before  # as it was, to be looked at
+    book = TrialBook(path)
+    assert ("run_left", "run-1") in audit(book, history or ()).stops
+    wanted = Plan("cash", "CASH-04 metering", SHA, "run-4", path, enabled=True)
+    assert entry_error(wanted, book, "d", TWO, None, history or ()) is not None
+    book.close()
+    again, _ = after(three, journal).enter(path, run_id="run-4", name="d", history=history)
+    assert again.outcome == Outcome("refused", "halted")
+
+
+@JOURNALS
+def test_the_last_run_s_hand_over_in_order_goes_on_three_runs_2100(path, journal):
+    day, total = Day(HAND, [("return", 0)], journal=journal), 0
+    for number in (1, 2, 3):
+        found, _ = day.enter(path, run_id=f"run-{number}", name="abc"[number - 1], history=ON_RECORD)
+        assert (found.outcome.status, found.outcome.cpu_ms) == ("completed", 700)
+        total += found.outcome.cpu_ms
+        day = after(day, journal)
+    book = TrialBook(path)
+    assert total == 2100 == audit(book, ON_RECORD).used_ms["cash"] and audit(book, ON_RECORD).stops == ()
+    book.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("taken, code", [("run-old", "later_run_on_record"), ("cash:b", "later_trial_on_record")])
+def test_a_run_whose_successor_s_name_is_on_record_is_not_begun_and_takes_no_first_start(path, journal, taken, code):
+    """P1: the records hold a name of the run that is to follow - its run id, or its trial's. This one was registered,
+    dealt, and took the one first start; the follower was then refused."""
+    record = Earlier("speed", "an earlier day", SHA, taken, 5, True)
+    day = Day(HAND, [("return", 0)], journal=journal)
+    found, trials = day.enter(path, history=[record], with_free=(("run-old" if taken == "run-old" else "run-2", "cash:b"),), first=True)
+    assert found.outcome == Outcome("refused", code) and found.halted is False and day.host.started() == [] and trials == []
+    assert rows(path, "run") == [] and rows(path, "once") == []
+    book = TrialBook(path)
+    assert audit(book, [record]).first_taken is False
+    book.close()
+    late = after(day, journal)
+    found, trials = late.enter(path, history=[record], with_free=(("run-2", "cash:c"),), first=True)  # free names: begun
+    assert found.outcome.status == "completed" and len(trials) == 1
+
+
+class Slow:
+    """Records that cost their reader time: at the first of them the made-up process and clock move on."""
+
+    def __init__(self, day, seconds, records=ON_RECORD):
+        self.day, self.seconds, self.records, self.read = day, seconds, records, 0
+
+    def __iter__(self):
+        self.read += 1
+        self.day.own += self.seconds
+        self.day.host.now += round(self.seconds * S)
+        return iter(self.records)
+
+
+@JOURNALS
+@pytest.mark.parametrize("seconds, cpu_ms", [(0.0, 700), (0.125, 825)])
+def test_what_reading_the_records_costs_is_the_run_s(path, journal, seconds, cpu_ms):
+    """P1: the records were read through before the outer start was taken: 125 ms of it were nobody's."""
+    day = Day(HAND, [("return", 0)], journal=journal)
+    slow = Slow(day, seconds)
+    found, trials = day.enter(path, budget=Budget(10, 2), history=slow)
+    assert (found.outcome.status, found.outcome.cpu_ms, trials[0][6], slow.read) == ("completed", cpu_ms, cpu_ms, 1)
+
+
+@JOURNALS
+@pytest.mark.parametrize("seconds", [10.0, 9.999, 12.5])
+def test_records_that_take_the_whole_budget_to_read_leave_no_permit(path, journal, seconds):
+    """P1: ten seconds to read them, a budget of ten: one permit was given, `completed`, 700 ms booked."""
+    day = Day(HAND, [("return", 0)], journal=journal)
+    slow = Slow(day, seconds)
+    found, trials = day.enter(path, budget=Budget(10, 2), history=slow)
+    known = round(seconds * 1000)
+    assert slow.read == 1 and day.host.started() == [] and found.outcome == Outcome("failed", "cpu_overrun", 0, known)
+    assert trials[0][6] == known and found.over is (seconds > 10) and [row[1] for row in rows(path, "tail")] == [0]

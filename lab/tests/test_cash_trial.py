@@ -2028,3 +2028,56 @@ def test_a_default_reader_misused_or_one_that_cannot_be_told_registers_nothing(t
     assert found.reason in ("training:bad_measure", "evaluation:bad_measure")
     nothing_begun(made, found, trials, found.reason)
     assert not first_mark(made.path) and Made(tmp_path).run(chunk=(4, 180))[0].valid is True
+
+
+# ------------------------------------------------------------------------------------------------- review 8155651642
+
+
+@pytest.mark.parametrize("which", ["training", "evaluation"])
+def test_a_trial_one_of_whose_runs_is_on_record_takes_no_permit_and_not_the_first_start(tmp_path, which):
+    """P1: the evaluation's run id is one the records beside the book hold. Four training permits were given, then
+    `evaluation:run_on_record`: no report, the one first start used, and the same trial under another run id
+    refused `training:trial_exists`."""
+    from training.ledger_audit import ON_RECORD, audit
+
+    made = Made(tmp_path)
+    taken = ON_RECORD[0].run_id
+    made.renamed(*(("run-t", taken) if which == "evaluation" else (taken, "run-e")))
+    found, trials = made.run(chunk=(4, 180))
+    assert (found.valid, found.reason, found.report, trials) == (False, f"{which}:run_on_record", None, [])
+    assert made.watch[0].calls == [] and made.watch[1].calls == []
+    book = TrialBook(made.path)
+    assert audit(book, ON_RECORD).first_taken is False
+    book.close()
+    again = Made(tmp_path).renamed("run-t", "run-e")  # free names: the whole trial, four hands and a hundred and eighty
+    found, trials = again.run(chunk=(4, 180))
+    assert found.valid is True and (trials[0][5], trials[1][5]) == (4, 180)
+
+
+@pytest.mark.parametrize("name", ["cash:a", "cash:a-evaluation"])
+def test_a_trial_name_on_record_stops_both_runs_before_either(tmp_path, name):
+    from training.ledger_audit import Earlier
+
+    made = Made(tmp_path)
+    record = Earlier("speed", "an earlier day", SHA, name, 5, True)
+    found, trials = made.run(chunk=(4, 180), measures={**made.measures(4), "history": [record]})
+    if found.reason == "training:trial_on_record" or found.reason == "evaluation:trial_on_record":
+        assert (found.valid, found.report, trials) == (False, None, []) and made.watch[0].calls == [] and made.watch[1].calls == []
+    else:  # not the name this trial gives its evaluation: nothing in the way
+        assert found.valid is True and name != "cash:a"
+
+
+def test_records_given_for_the_trial_are_read_once_and_after_its_start(tmp_path):
+    made = Made(tmp_path)
+    read = []
+
+    class Records:
+        def __iter__(self):
+            read.append(made.clock.own)
+            made.clock.own += 0.125
+            return iter(())
+
+    found, trials = made.run(chunk=(4, 180), measures={**made.measures(4), "history": Records()})
+    (tmp_path / "plain").mkdir()
+    rows = Made(tmp_path / "plain").run(chunk=(4, 180))[1]
+    assert found.valid is True and len(read) == 1 and trials[0][6] == rows[0][6] + 125
