@@ -286,6 +286,13 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     if code:
         return Trial(False, code)
     seen = waiting["seen"] = _Seen()
+    kinds = {}
+    for phase, given in (("training", measures), ("evaluation", evaluating)):
+        # A reader is a meter or a clock, not both (review 8153211340): one handed in as the one here and the other
+        # there measures nothing that can be told, and nothing is registered.
+        for key in ("meter", "outer_meter", "clock", "outer_clock"):
+            if key in given and kinds.setdefault(given[key], key[-5:]) != key[-5:]:
+                return Trial(False, f"{phase}:bad_measure")
     for given in (measures, evaluating):  # the same reader under either name, in either run, is one reader
         # The default readers too (review 8149406490): the entries below are given them, not left to take their own.
         if "meter" not in given:
