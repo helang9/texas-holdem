@@ -48,7 +48,7 @@ from engine.game_engine import Rules
 
 from .cash_flow import FlowError
 from .cash_scenarios import Receipt, Scenario, ScenarioRun, _file_of
-from .evaluation_run import EvaluationRun
+from .evaluation_run import EvaluationRun, tables
 from .group_supervisor import Unsupervisable
 from .t0_entry import run_in_progress
 from .trial_guard import Roles, Supervised
@@ -417,6 +417,8 @@ class Handing:
                 if type(result) is not Settled:
                     return False
                 said[number] = (result.stored, result.booked)
+                if not self._reads_back(run, number, result):
+                    return False
         for number, (was, now) in enumerate(zip(before, after, strict=True)):
             if was is None:
                 continue
@@ -427,6 +429,32 @@ class Handing:
             if (stored == 0 and now[2] != was[2]) or (booked == 0 and now[3] != was[3]):
                 return False
         return True
+
+    @staticmethod
+    def _reads_back(run, number, result):
+        """Whether a table just called settled is, in its own books as they now are, the table of the parent's plan
+        (review 8157444699): the counts say how much was written and not what - a seat's result missing where
+        another row stands, an amount a cent off, are in books this call was free to write. The cash-game chain's
+        own reading of both files against the plan, which sends nothing, is done by the parent on its connections,
+        and its figures are the answer's figures or the answer is not taken."""
+        # The plan and the funding as the parent was given them - not as a worker made them.
+        if type(run) is ScenarioRun:
+            laid = [(one.plan, one.funding) for one in run._scenarios]
+        else:
+            laid = [(one["plan"], one["funding"]) for one in tables(*run._given)]
+        if not 0 <= number < len(laid) or len(laid) != len(run._books):
+            return False
+        (plan, funding), (store, ledger), api = laid[number], run._books[number], run._api
+        if not dataclasses.is_dataclass(plan):
+            return False  # books with no plan of the chain's to be read against
+        reconcile_left = importlib.import_module("database.cash_rebuy_reconcile").reconcile_left
+        read = reconcile_left(store, ledger, plan, funding, api)
+        if read.ok is not True and result.scores and type(plan.planned_hands) is int:
+            # A session a seat's running out ended early is settled as the hands it had (CASH-03C): read as that.
+            had = store._db.execute("SELECT count(*) FROM hands").fetchone()[0]
+            if 0 < had < plan.planned_hands:
+                read = reconcile_left(store, ledger, dataclasses.replace(plan, planned_hands=had), funding, api)
+        return read.ok is True and tuple(read.scores) == tuple(result.scores) and read.rake_cents == result.rake_cents
 
     def _bound(self, run):
         """What each table's files are, when the paths given are the run's own books in the run's own order; else None."""

@@ -2137,3 +2137,26 @@ def test_records_that_stand_in_nobody_s_way_from_any_side_are_the_whole_trial(tm
             "evaluating": {**made.measures(180), **({"history": records} if side in ("evaluating", "both") else {})}}
     found, trials = made.run(chunk=(4, 180), **more)
     assert found.valid is True and (trials[0][5], trials[1][5]) == (4, 180)
+
+
+# ------------------------------------------------------------------------------------------------- review 8157444699
+
+
+@pytest.mark.parametrize("training, evaluation", [("run-t", "cash:a"), ("cash:a-evaluation", "run-e"), ("run-t", "run-t"),
+                                                  ("cash:a", "run-e"), ("run-t", "cash:a-evaluation")])
+def test_names_of_the_two_runs_that_are_each_other_s_start_nothing_and_put_right_the_same_book_serves(tmp_path, training, evaluation):
+    """P1: the evaluation's run id was the name the training's trial is registered under (and the other way
+    round): the training ran - 4 permits, a trial, the first start taken - and only then was the evaluation refused."""
+    from training.ledger_audit import audit
+
+    made = Made(tmp_path).renamed(training, evaluation)
+    found, trials = made.run(chunk=(4, 180))
+    reason = "evaluation:bad_plan" if training == evaluation else "evaluation:names_cross"  # one run id for both was refused before
+    assert (found.valid, found.reason, found.report, trials) == (False, reason, None, [])
+    assert made.watch[0].calls == [] and made.watch[1].calls == []
+    book = TrialBook(made.path)
+    assert audit(book, ()).first_taken is False and audit(book, ()).names == ()
+    book.close()
+    again = Made(tmp_path)  # the same book, the names put right
+    found, trials = again.run(chunk=(4, 180))
+    assert found.valid is True and (trials[0][5], trials[1][5]) == (4, 180)

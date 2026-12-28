@@ -106,7 +106,7 @@ from .first_trial_drill import (
     wall_clock,
 )
 from .hand_evidence import BadEvidence
-from .ledger_audit import ON_RECORD, names_error
+from .ledger_audit import ON_RECORD, names_cross, names_error
 from .paired_update import paired_update
 from .t0_entry import Plan, Record, _finite, _left, charge_after, precheck, taken
 from .trial_guard import (
@@ -420,6 +420,10 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     for phase, wanted_plan, trial_name, budget in (("training", plan, name, budgets[0]), ("evaluation", evaluation_plan, later, budgets[1])):
         if code := names_error(wanted_plan, book, trial_name, history):
             return Trial(False, f"{phase}:{code}")
+    # ... and against each other (review 8157444699): the evaluation's run called as the training's trial is, or
+    # its trial as the training's run, would be found taken only once the training had been registered and run.
+    if names_cross(plan, name, ((evaluation_plan.run_id, f"{evaluation_plan.kind}:{later}"),)):
+        return Trial(False, "evaluation:names_cross")
     # Each run's own plan, as the run itself holds it together - sessions, accounts, files, sources, tables - now,
     # before the first start is taken (review 8145994092): what is made here is what is dealt on.
     # The hand stores and ledgers of the two partitions are apart (review 8148416051): by the file each really
@@ -481,7 +485,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     waiting["training"] = (plan.run_id, meter, training)
     waiting["walls"] = {"training": (wall, began, budgets[0].cpu_seconds)}
     wall()  # where the wall clock stood when the training came back: it may not show less afterwards
-    if trained.outcome.code in ("later_run_started_before", "later_trial_exists", "later_run_on_record", "later_trial_on_record"):
+    if trained.outcome.code in ("later_run_started_before", "later_trial_exists", "later_run_on_record", "later_trial_on_record",
+                                "later_names_cross"):
         return Trial(False, "evaluation:" + trained.outcome.code[len("later_"):])
     if not _whole(trained):
         return Trial(False, f"training:{trained.outcome.code}", trained)

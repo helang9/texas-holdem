@@ -956,6 +956,11 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             return back("trial_exists")  # known before anything is registered or opened; other runs are not touched
         # Runs that are to follow this one (`with_free`: their run ids and trial ids) must be free now, under the
         # same lock, or this one does not start: what is known to be refused later is not begun.
+        # Nor may any of their names be one of this run's or of each other's (review 8157444699): this run, once
+        # registered, would have taken it.
+        names = [plan.run_id, trial_id, *(one for pair in with_free for one in pair)]
+        if len(set(names)) != len(names):
+            return back("later_names_cross")
         for later_run, later_trial in with_free:
             if any(row[0] == later_run for row in runs):
                 return back("later_run_started_before")

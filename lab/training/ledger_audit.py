@@ -231,6 +231,14 @@ def entry_error(plan, book, name, budget, supervisor, history):
     return _judged(plan, book, name, budget, history, waiting=True)
 
 
+def names_cross(plan, name, later):
+    """Whether the names of a run and of those to follow it are not all different names (review 8157444699): run ids
+    and trial names are held in the one set, so a later run called as this run's trial is, or the other way round,
+    is a name taken - by this run, once it is registered. Told before it is."""
+    names = [plan.run_id, f"{plan.kind}:{name}", *(one for pair in later for one in pair)]
+    return len(set(names)) != len(names)
+
+
 def names_error(plan, book, name, history):
     """Why a run of these names cannot be, by the book and the records, or None: the book stopped, or a name taken.
     Reads only; `history` is a tuple fixed by the caller."""
@@ -256,6 +264,8 @@ def _judged(plan, book, name, budget, history, waiting, later=()):
         return "run_on_record"  # a run is run once: under this name one already was, in the book or beside it
     if f"{plan.kind}:{name}" in found.names:
         return "trial_on_record"
+    if names_cross(plan, name, later):
+        return "later_names_cross"
     for run_id, trial_id in later:
         if run_id in found.names:
             return "later_run_on_record"
