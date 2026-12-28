@@ -301,7 +301,7 @@ def test_a_run_whose_trial_the_guard_refused_is_charged_all_it_spent_since_the_d
 
 def test_a_tail_of_no_run_or_a_cleared_run_without_one_stops_the_book(path):
     for change in ("INSERT INTO tail VALUES ('run-7', 5, 0, 0)", "UPDATE tail SET over = 2", "UPDATE tail SET held = 1", "UPDATE tail SET held = 3", "UPDATE tail SET held = 0", "DELETE FROM handover",
-                   "INSERT INTO handover VALUES ('run-7', 1.0, 0.0)", "UPDATE handover SET own = -1", "DELETE FROM tail", "UPDATE tail SET ms = -1", "UPDATE tail SET ms = 'x'"):
+                   "INSERT INTO handover VALUES ('run-7', 1.0, 0.0, 5)", "UPDATE handover SET limit_ms = 0", "UPDATE handover SET own = -1", "DELETE FROM tail", "UPDATE tail SET ms = -1", "UPDATE tail SET ms = 'x'"):
         where = path + str(abs(hash(change)))
         entry(where, Host(ONE, [("return", 0)]))
         book = TrialBook(where)
@@ -514,6 +514,8 @@ def test_a_budget_that_leaves_the_trial_nothing_after_the_reserve_starts_nothing
 def stage_of(statements):
     """Which step of the end of a run a change is: the holding, a writing of the measure, or the release."""
     first = statements[0][0]
+    if "DELETE FROM handover" in statements[-1][0]:
+        return "taken back"
     return "hold" if "INSERT INTO tail" in first else "settle" if len(statements) == 2 else "measure" if "SET ms" in first else None
 
 
@@ -853,7 +855,7 @@ def test_the_last_run_stays_held_when_nobody_comes_after_it(path):
     for _ in range(2):  # also after reopening
         assert book_of(path) == ([(1000, 0, 2)], [("ended",)])
     book = TrialBook(path)
-    assert book._db.execute("SELECT * FROM handover").fetchall() == [("run-1", 2.0, 0.5)]  # the reading it left
+    assert book._db.execute("SELECT * FROM handover").fetchall() == [("run-1", 2.0, 0.5, 2000)]  # the reading it left, and its budget
     book.close()
 
 
@@ -887,9 +889,121 @@ def test_a_settling_told_as_a_stop_is_a_stop_in_the_book_too(path, read, monkeyp
 
     monkeypatch.setattr(module, "_released", lambda book: (None, None, None))
     found, (tail, state), _ = ending(path, lose="settle")
-    assert found.halted is True and tail == [(0, 0, 1)] and state == [("ended",)]  # the mark was taken back
+    assert found.halted is True and found.stopped is True and tail == [(0, 0, 1)] and state == [("ended",)]  # the mark was taken back
     again, late = next_run(path)  # reopened
     assert again.outcome == Outcome("refused", "halted") and late.started() == []
+
+
+def direct(path, readings, run_id="run-2", name="b", kind="cash"):
+    """B, asked straight with a meter that shows `readings` in turn (the last one from then on): no helper in between."""
+    late, shown = Host(ONE, [("return", 0)]), []
+    book = TrialBook(path)
+    wanted = Plan(kind, "CASH-02 host", SHA, run_id, path, enabled=True)
+    watcher = GroupSupervisor(CgroupSystem(late, root=ROOT, run_id=run_id, enabled=True), wanted.task, SHA, run_id)
+
+    def meter():
+        shown.append(readings[min(len(shown), len(readings) - 1)])
+        return shown[-1]
+
+    try:
+        found = run_t0(wanted, book, name, Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter,
+                       clock=lambda: late.now / S, cores=lambda: 1)
+        return found, late, book.trials()
+    finally:
+        book.close()
+
+
+BACK = {  # A left (2.0, 0.5). At the door, under the lock, at the first reading after the registration, and after
+    "door ahead, own": [(3.001, 0.5), (2.0, 0.5), (2.0, 0.5)],
+    "lock ahead, own": [(2.0, 0.5), (3.001, 0.5), (2.0, 0.5)],
+    "door ahead, children": [(2.0, 1.501), (2.0, 0.5), (2.0, 0.5)],
+    "lock ahead, children": [(2.0, 0.5), (2.0, 1.501), (2.0, 0.5)],
+    "lock ahead, own, and up again": [(2.0, 0.5), (3.001, 0.5), (2.0, 0.5), (3.001, 0.5)],
+    "door ahead, own, and up again": [(3.001, 0.5), (2.0, 0.5), (3.001, 0.5)],
+    "one up and the other down": [(2.0, 0.5), (2.5, 0.5), (3.0, 0.4), (3.0, 0.5)],
+}
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("how", list(BACK))
+def test_a_meter_that_goes_back_behind_anything_it_has_shown_gets_no_permit(path, journal, how):
+    """Review 8136035430: where the cost starts and what has been seen are two things."""
+    spent = {"own": 1.0}
+    settled_run(path, spent, used=0, journal=journal)
+    found, late, trials = direct(path, BACK[how])
+    assert found.outcome.hands == 0 and found.halted is True and late.started() == [] and late.channels == []  # no group, no permit
+    assert len(the_book(path)[1]) == 1  # A's mark kept
+    if how.startswith("door"):  # seen under the lock, before anything was written: A is as it was
+        assert found.outcome == Outcome("refused", "meter_went_back") and len(trials) == 2
+        assert book_of(path) == ([(1000, 0, 2)], [("ended",)])
+    else:  # seen after B was registered: B is in the book, not ended, and the book takes no more
+        assert book_of(path, "run-2")[1] == [("pending",)]
+        again, after, _ = direct(path, [(4.0, 0.5)], run_id="run-3", name="c")  # reopened, with a meter that holds
+        assert again.outcome == Outcome("refused", "halted") and after.started() == []
+
+
+def test_a_door_that_is_older_than_the_reading_left_is_lawful_when_the_meter_has_caught_up_under_the_lock(path):
+    spent = {"own": 1.0}
+    settled_run(path, spent, used=0)
+    found, late, trials = direct(path, [(1.5, 0.25), (2.0, 0.5)])  # asked at the door before A had finished
+    assert found.halted is False and late.started() != [] and trials[-1][6] == 500 and book_of(path)[1] == [("cleared",)]
+
+
+def test_a_meter_that_stays_ahead_is_measured_from_the_reading_left(path):
+    spent = {"own": 1.0}
+    settled_run(path, spent, used=0)
+    found, late, trials = direct(path, [(3.001, 0.5)])
+    # 1001 ms were gone before its trial could start, and the trial has one second: no group, no permit, and all of it booked
+    assert late.started() == [] and found.halted is False and found.outcome == Outcome("failed", "cpu_overrun", 0, 1001)
+    assert trials[-1][6] == 1001
+
+
+@pytest.mark.parametrize("used, settle_ms, gap_ms, over", [
+    (43_198_000, 1500, 1, True), (43_198_000, 1499, 1, False), (43_198_000, 1500, 0, False),  # the kind's share, to the millisecond
+    (0, 1500, 1, True), (0, 1499, 1, False)])  # the run's own two seconds, with all the share there is
+def test_what_a_run_of_another_kind_leaves_to_the_settled_run_is_judged_against_that_run_s_budget_and_share(path, used, settle_ms, gap_ms, over):
+    spent = {"own": 1.0}
+    a = settled_run(path, spent, used=used, settle_ms=settle_ms, gap_ms=gap_ms)
+    assert a.over is False and a.outside_ms == settle_ms
+    b, _, trials = follower(path, spent, kind="mtt")
+    assert book_of(path) == ([(settle_ms + gap_ms, int(over), 0)], [("cleared",)])  # in full, and marked
+    assert trials[-1][6] == 500 and b.kind_left_ms == 36_000_000 - 500 and b.over is False  # nothing of it is the tournaments'
+    assert len(the_book(path)[1]) == 1
+
+
+def test_a_settling_this_call_could_not_confirm_nor_take_back_is_told_as_such_and_the_next_entry_checks_the_book(path, monkeypatch):
+    import training.t0_entry as module
+
+    spent = {"own": 1.0}
+    real = module._change
+
+    def change(book, *statements):
+        if "DELETE FROM handover" in statements[-1][0]:
+            return False  # the taking back cannot be written
+        done = real(book, *statements)
+        return False if stage_of(statements) == "settle" else done  # the settling is written; its answer is lost
+
+    monkeypatch.setattr(module, "_change", change)
+    monkeypatch.setattr(module, "_released", lambda book: (None, None, None))
+    a, _, _ = entry(path, Host(ONE, [("return", 0)]), budget=Budget(2, 3), own=lambda: spent["own"], first=True)
+    assert a.halted is True and a.stopped is None and a.kind_left_ms is None  # not confirmed by this call; no more is claimed
+    monkeypatch.undo()
+    assert book_of(path) == ([(0, 0, 2)], [("ended",)])  # the book holds it settled, whole: run, tail and reading
+    b, late, _ = direct(path, [(0.5, 0.0)])  # reopened with a meter behind the reading left: nothing
+    assert b.outcome == Outcome("refused", "handover_unmeasured") and late.started() == []
+    for broken in ("UPDATE handover SET limit_ms = 0", "DELETE FROM handover"):  # or with one of the three not whole: nothing
+        book = TrialBook(path)
+        kept = book._db.execute("SELECT * FROM handover").fetchall()
+        book._db.execute(broken)
+        book.close()
+        c, late, _ = follower(path, spent, name="c", run_id="run-3")
+        assert c.halted is True and late.started() == []
+        book = TrialBook(path)
+        book._db.execute("DELETE FROM handover")
+        book._db.execute("INSERT INTO handover VALUES (?, ?, ?, ?)", kept[0])
+        book.close()
+    d, late, _ = follower(path, spent, name="d", run_id="run-4")  # all three whole and the meter the same: taken over
+    assert d.halted is False and late.started() != [] and book_of(path) == ([(0, 0, 0)], [("cleared",)])
 
 
 @pytest.mark.parametrize("with_free", [(("run-2",),), None, (("run-2", 3),), "ab", ((("run-2", "cash:b"), "x"))])
