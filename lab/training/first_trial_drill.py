@@ -60,7 +60,7 @@ from agents.seat_policy import SeatAgent, Snapshot
 
 from .candidate_update import Refused, update
 from .evaluation_report import LINEUPS, PURPOSES, opponents, report, source, sources
-from .t0_entry import AT_FIRST_READING, Plan, Record, precheck, run_t0, taken
+from .t0_entry import Plan, Record, precheck, run_t0, taken
 from .trial_guard import (
     COMPLETED,
     STOPPED,
@@ -224,8 +224,8 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
         return Drill(False, "evaluation:another_version")  # one task, one commit, one set of dependencies for both runs
     # How each run is measured is settled before anything else (reviews 8139405389, 8139980842): a phase either
     # leaves meter and outer meter to the entry's own - this process's - or brings both, of one source. A meter
-    # without its outer one, one that is no reader, or the wish to be charged from the first reading under the
-    # lock: the rehearsal does not begin, and the first start is not taken.
+    # without its outer one, or one that is no reader: the rehearsal does not begin, and the first start is not
+    # taken. (No run is charged from its first reading under the lock - review 8140177142.)
     measures = []
     for phase, given in (("training", training), ("evaluation", evaluating)):
         given = {} if given is None else given
@@ -234,7 +234,7 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
         if any(key in given and not callable(given[key]) for key in ("meter", "clock", "cores", "outer_clock")) or "outer_start" in given:
             return Drill(False, f"{phase}:bad_measure")
         if ("meter" in given) != ("outer_meter" in given) or (
-                "outer_meter" in given and (not callable(given["outer_meter"]) or given["outer_meter"] is AT_FIRST_READING)):
+                "outer_meter" in given and not callable(given["outer_meter"])):
             return Drill(False, f"{phase}:outer_start_missing")
         measures.append(dict(given))
     training, evaluating = measures

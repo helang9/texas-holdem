@@ -587,11 +587,9 @@ def test_the_smallest_lawful_evaluation_budget_runs_and_one_that_is_met_in_the_r
 
 def an_old_run(path, run_id, name):
     """A cash run of an earlier day, not a first one, gone through the entry and cleared."""
-    from training.t0_entry import AT_FIRST_READING
-    from training.t0_entry import run_t0 as entry_t0
-
-    def run_t0(*args, **more):
-        return entry_t0(*args, **{"outer_meter": AT_FIRST_READING, **more})
+    from .test_t0_host import (
+        run_t0,  # with an outer start of the fixture's own: where the book's meter was left
+    )
 
     sim = Seen(hand(0.5))
     old = Plan("cash", "CASH-02 first small trial", SHA, run_id, path, enabled=True)
@@ -1066,11 +1064,9 @@ def test_an_evaluation_crossed_by_another_entry_is_as_it_would_be_alone_and_the_
     """Reviews 8137424150 and 8138015175: another connection asks for another run on the same book, before the
     evaluation's first group or before it settles its trial. It is turned away before it reads its meter; the
     evaluation's own meter never goes down, and its report stands."""
-    from training.t0_entry import AT_FIRST_READING
-    from training.t0_entry import run_t0 as entry_t0
-
-    def run_t0(*args, **more):
-        return entry_t0(*args, **{"outer_meter": AT_FIRST_READING, **more})
+    from .test_t0_host import (
+        run_t0,  # with an outer start of the fixture's own: where the book's meter was left
+    )
 
     ahead = CROSSED[how]
     book = TrialBook(path)
@@ -1155,11 +1151,9 @@ def test_an_evaluation_whose_first_reading_is_behind_what_the_training_left_give
 def test_an_entry_that_comes_as_the_evaluation_takes_its_first_reading_reads_nothing_and_the_report_stands(path, fixture, kind, ahead):
     """Review 8138646088: the training has settled. As the evaluation is about to take its first reading, another
     connection asks - the training's run id, a meter that would show a millisecond more."""
-    from training.t0_entry import AT_FIRST_READING
-    from training.t0_entry import run_t0 as entry_t0
-
-    def run_t0(*args, **more):
-        return entry_t0(*args, **{"outer_meter": AT_FIRST_READING, **more})
+    from .test_t0_host import (
+        run_t0,  # with an outer start of the fixture's own: where the book's meter was left
+    )
 
     book = TrialBook(path)
     judge, lift, seen, asked = Seen(*[hand(0.01)] * 180), [], {}, []
@@ -1251,16 +1245,14 @@ def test_what_an_entry_s_look_at_the_book_costs_is_in_that_run_s_cost(path, fixt
 
 
 @pytest.mark.parametrize("phase", ["training", "evaluating"])
-@pytest.mark.parametrize("outer", ["left out", None, "from the first reading"])
+@pytest.mark.parametrize("outer", ["left out", None, "something that is no reader"])
 def test_a_phase_with_a_meter_of_its_own_and_no_outer_start_is_not_begun(path, fixture, phase, outer):
-    from training.t0_entry import AT_FIRST_READING
-
     book = TrialBook(path)
     train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
     sim = train if phase == "training" else judge
     given = Raw(meter=sim.meter, clock=sim.clock, cores=lambda: 1)
     if outer != "left out":
-        given["outer_meter"] = AT_FIRST_READING if outer else None
+        given["outer_meter"] = object() if outer else None
     rows, checked = fixture
     first, after = plans(path)
     asked = {"parent": PRESSURE, "parameter": "open_bps", "value": 5000, "schedule": SCHEDULE, "checked": checked,
@@ -1332,7 +1324,7 @@ def test_the_training_is_charged_and_timed_from_before_the_rehearsal_first_looks
 
 BAD_MEASURES = {
     "outer meter None, no meter": ({"outer_meter": None}, "outer_start_missing"),
-    "from the first reading, no meter": ({"outer_meter": "AT_FIRST"}, "outer_start_missing"),
+    "an outer meter that is no reader, no meter": ({"outer_meter": "NO_READER"}, "outer_start_missing"),
     "an outer meter, no meter": ({"outer_meter": lambda: (0.0, 0.0)}, "outer_start_missing"),
     "meter None with an outer meter": ({"meter": None, "outer_meter": lambda: (0.0, 0.0)}, "bad_measure"),
     "clock None": ({"clock": None}, "bad_measure"),
@@ -1346,11 +1338,9 @@ BAD_MEASURES = {
 @pytest.mark.parametrize("how", list(BAD_MEASURES))
 def test_a_phase_whose_measuring_is_not_valid_is_refused_before_the_first_start_is_taken(path, fixture, phase, how):
     """Review 8139980842: also where the phase gives no meter of its own. And the same book then takes a valid rehearsal."""
-    from training.t0_entry import AT_FIRST_READING
-
     given, code = BAD_MEASURES[how]
     if type(given) is dict:
-        given = Raw({key: AT_FIRST_READING if value == "AT_FIRST" else value for key, value in given.items()})
+        given = Raw({key: object() if value == "NO_READER" else value for key, value in given.items()})
     book = TrialBook(path)
     train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
     found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, **{phase: given})
