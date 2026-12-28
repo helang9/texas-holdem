@@ -521,8 +521,52 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     def refused(code, halted=False, left=None):
         return Record(plan, trial_id, Outcome(REFUSED, code), halted, left)
 
+    # Of two entries on one book only one gets as far as a reading (review 8138015175): an entry first looks -
+    # reading only - whether a run there has not settled or a note stands, and is then turned away having read
+    # neither meter nor clock and having written nothing.
+    db, before = getattr(book, "_db", None), (0.0, 0.0)
+    try:
+        there = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if {"run", "tail"} <= there:
+            runs, tails = _runs(db), _tails(db)
+            if runs is None or tails is None:
+                return refused("book_unverifiable", True)
+            if any(run[8] != _CLEARED and not (run[8] == _ENDED and tails.get(run[0], (0, 0))[1] == _SETTLED) for run in runs):
+                return refused("halted", True)
+        if "anomaly" in there and db.execute("SELECT count(*) FROM anomaly").fetchall() != [(0,)]:
+            return refused("halted", True)
+        if "highest" in there:  # what the meter had shown before this entry reads it at all
+            before = _top(db)
+            if before is None:
+                return refused("book_unverifiable", True)
+    except (sqlite3.Error, AttributeError, TypeError):
+        there = None  # not a book that can be looked at: the checks below say what is wrong with it
+
+    # The run's meter and clock start from the readings taken here, before the checks and before the book is
+    # claimed (review 8138399911): what this process spends on those is charged with the rest, by processor and
+    # by clock. The first reading stands as it was: one that failed or said nothing is not made good by asking
+    # again - that would move the start past what was spent before it (review 8133670177). Nothing starts on it,
+    # nor on one the book cannot hold. A reading of the meter that was good is not lost when the clock then fails:
+    # it goes into the book as the highest shown, for whoever comes next.
+    def keep(pair):
+        if pair is None or not _storable(pair) or there is None or precheck(plan, book, name, budget, supervisor):
+            return True
+        try:
+            db.execute(_TOP)
+        except sqlite3.Error:
+            return False
+        return _change(book, (_RAISE, (float(pair[0]), float(pair[1]))))
+
+    first = _reading(more.get("meter", process_meter))
+    try:
+        started = first, _tick(more.get("clock", time.monotonic))
+    except BaseException:
+        keep(first)
+        raise
     if code := _plan_error(plan):
         return refused(code)
+    if None in started or not _storable(started[0]):
+        return refused("quota_unknown", not keep(first))  # no group, no permit, no trial opened, the first start not taken
     # What is to stay free is fixed and judged before the lock is taken (review 8135500423).
     if type(with_free) not in (tuple, list) or any(
             type(pair) not in (tuple, list) or len(pair) != 2 or any(type(x) is not str for x in pair) for pair in with_free):
@@ -530,8 +574,6 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     with_free = tuple(tuple(pair) for pair in with_free)
     if code := precheck(plan, book, name, budget, supervisor):
         return refused(code)
-    db = book._db
-
     note = {"seq": None, "held": False}
 
     def back(code, halted=False, left=None):
@@ -560,9 +602,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     # registers this run, or after a refusal, once the reading under the lock has held; when the meter did go back it is given what the
     # meter had shown, if that can still be written, and stands as it is if not.
     #
-    # This is the first thing an entry does with the book, and it does it before it reads the meter or the clock
-    # at all (review 8138015175): of two entries on one book only one gets as far as a reading. The other - it
-    # finds this note, or a run that has not settled - is turned away having read nothing and written nothing.
+    # It is also the claim on the book: an entry that comes while it stands, or while the run it leads to has not
+    # settled, is turned away at its first look, before any reading.
     try:
         for table in (_RUN, _TAIL, _OVER, _ODD, _TOP):
             db.execute(table)
@@ -579,7 +620,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             return back("halted", True)  # told as a stop; nothing of this refusal is in the book
         if db.execute("SELECT count(*) FROM anomaly").fetchall() != [(0,)]:
             return back("halted", True)  # a meter went back on this book, or an entry never finished its check
-        made = db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, 0, 0)", (plan.run_id,))
+        made = db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)",
+                          (plan.run_id, float(started[0][0]), float(started[0][1])))
         if made.rowcount != 1:
             return back("book_unverifiable", True)
         note["seq"] = made.lastrowid
@@ -596,28 +638,19 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             pass
         raise
 
-    # The run's meter and clock start from the readings taken here: what this process spends from now on - the
-    # checks, the registration - is charged with the rest. (What it spent before, on the plan and on the note,
-    # is in a run of the same kind that takes over a settled one, which measures from the reading left there.)
-    # The first reading stands as it was: one that failed or said nothing is not made good by asking again - that
-    # would move the start past what was spent before it (review 8133670177). Nothing starts on it, nor on one
-    # the book cannot hold; the note has then done nothing and is taken out.
-    try:
-        started = _reading(more.get("meter", process_meter)), _tick(more.get("clock", time.monotonic))
-    except BaseException:
-        _change(book, ("DELETE FROM anomaly WHERE seq = ?", (note["seq"],)))
-        raise
-    if None in started or not _storable(started[0]):
-        gone = _change(book, ("DELETE FROM anomaly WHERE seq = ?", (note["seq"],)))
-        return refused("quota_unknown", not gone)  # no group, no permit, no trial opened, and the first start not taken
-    # The note is given the reading: should it be left standing, it says what the meter had shown.
-    try:
-        told = db.execute("UPDATE anomaly SET own = ?, children = ? WHERE seq = ?",
-                          (float(started[0][0]), float(started[0][1]), note["seq"])).rowcount
-    except sqlite3.Error:
-        told = 0
-    if told != 1 or db.in_transaction:
-        return back("book_unverifiable", True)
+    # The first reading is held against what the book's meter was known to have shown when this entry looked,
+    # before it read - a settled run's last reading, an earlier entry's - each number for itself (review
+    # 8138399911). Behind that, it is a step back at once: the note stands, with the highest of both, and a later
+    # reading that has caught up mends nothing. (What came into the book between the look and the claim is not
+    # known to be older than the first reading; the reading under the lock is held against that.)
+    top = before
+    if started[0][0] < top[0] or started[0][1] < top[1]:
+        try:
+            db.execute("UPDATE anomaly SET own = ?, children = ? WHERE seq = ?",
+                       (max(float(started[0][0]), top[0]), max(float(started[0][1]), top[1]), note["seq"]))
+        except sqlite3.Error:
+            pass
+        return Record(plan, trial_id, Outcome(REFUSED, "meter_went_back"), True, None, stopped=True)
     meter = more["meter"] = _Kept(more.get("meter", process_meter), started[0])
     clock = more["clock"] = _Kept(more.get("clock", time.monotonic), started[1])
     seen["meter"] = meter
