@@ -14,6 +14,7 @@ cl = pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py
 
 from agents.seat_policy import STATION
 from database.referee_batch import settle_run
+from training import cash_flow
 from training.cash_flow import FlowError, FullFlow
 from training.t0_entry import Plan, run_in_progress
 from training.t0_entry import run_t0 as entry_t0
@@ -85,12 +86,12 @@ class Inside:
         return self.own, 0.0
 
 
-def metered(tmp_path, budget, chunk=HANDS, settle=settle_run):
+def metered(tmp_path, budget, chunk=HANDS):
     src, dst = fresh(tmp_path, "DELETE")
     store, ledger = opened(src), cl.CashLedger(dst)
     path = str(tmp_path / "t0.db")
     step = FullFlow("T", FUNDING, 5, RULES, ROLES, LINEUP, STREAMS, 0, plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
-                    trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id), settle=settle)
+                    trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
     book, inside = TrialBook(path), Inside("run-1")
     wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
     try:
@@ -132,12 +133,13 @@ def test_a_run_cut_short_by_its_budget_of_hands_stores_nothing_and_has_no_result
     assert books(dst) == books(fresh(empty, "DELETE")[1])
 
 
-def test_a_flow_that_fails_while_it_settles_is_a_failed_trial_with_its_hands_counted_and_no_result(tmp_path):
+def test_a_flow_that_fails_while_it_settles_is_a_failed_trial_with_its_hands_counted_and_no_result(tmp_path, monkeypatch):
     def broken(*args):
         settle_run(*args)  # the books are written, and then the answer is lost
         raise OSError("MARK")
 
-    found, step, inside, trials, _, _ = metered(tmp_path, Budget(60, HANDS), settle=broken)
+    monkeypatch.setattr(cash_flow, "settle_run", broken)  # the module's own, replaced for this test: a flow takes none
+    found, step, inside, trials, _, _ = metered(tmp_path, Budget(60, HANDS))
     assert found.outcome.status == "failed" and found.outcome.code == "step_failed" and "MARK" not in repr(found)
     assert step.state == "failed" and step.result is None and step.permits == tuple(range(1, HANDS + 1))
     assert inside.calls == ["raised"] and trials[-1][5] == HANDS and trials[-1][6] == 250  # the hands and the time are booked
@@ -286,3 +288,25 @@ def test_a_keyword_misspelt_at_the_flow_s_way_in_registers_nothing(tmp_path, mor
         book.close()
         store.close()
         ledger.close()
+
+
+def test_the_flow_takes_no_settling_or_reading_back_from_outside(tmp_path):
+    """Review 8142318106: a settling handed in called the real one and then turned seat 0's loss of 3775 into a
+    gain of 225; another wrote the source and no ledger and answered as if it had settled. Neither can be handed in."""
+    import inspect
+
+    assert not {"settle", "check"} & set(inspect.signature(FullFlow.__init__).parameters)
+    for extra in ({"settle": settle_run}, {"check": lambda *a: None}):
+        with pytest.raises(TypeError):
+            FullFlow("T", FUNDING, 5, RULES, ROLES, LINEUP, STREAMS, 0, plan_of(6, HANDS), None, None, cl, run_id="run-1",
+                     trial_id="cash:a", live=lambda *a: True, **extra)
+    found, step, _, _, src, dst = metered(tmp_path, Budget(60, HANDS))
+    folder = tmp_path / "plain"
+    folder.mkdir()
+    plain_src, plain_dst = fresh(folder, "DELETE")
+    store, ledger = opened(plain_src), cl.CashLedger(plain_dst)
+    wanted = settle_run(RUNS[HANDS], plan_of(6, HANDS), FUNDING, store, ledger, cl)
+    store.close()
+    ledger.close()
+    assert found.outcome.hands == HANDS and step.result == wanted  # seat by seat: the batch path's own figures
+    assert rows(src) == rows(plain_src) and books(dst) == books(plain_dst)  # and its own source and ledger
