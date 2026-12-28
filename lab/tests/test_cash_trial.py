@@ -91,6 +91,7 @@ class Made:
         self.evaluation_plan = Plan("cash", TASK, SHA, "run-e", self.path, enabled=True)
         self.scenarios = scenarios_of(labels, beside=beside)
         self.manifest, self.snapshots = locked(candidate)
+        self.locked = {"trial": (self.manifest, self.snapshots), "parent": locked(PRESSURE)}
         self.plans = plans()
         laid = tables(self.manifest, self.snapshots, RULES, self.plans)
         self.deals = tuple(dict.fromkeys(seed for one in laid for seed in one["seeds"]))
@@ -99,11 +100,25 @@ class Made:
         self.training = ScenarioRun(ROOT, self.scenarios, Roles(self.train_seeds, self.deals, (beside.id,), lined),
                                     self.manifest["groups"], [(None, None)] * len(self.scenarios), None, run_id="run-t",
                                     trial_id="cash:a", live=live, evaluation_hands=2)
-        self.evaluation = EvaluationRun(self.manifest, self.snapshots, RULES, self.plans,
-                                        Roles(self.deals, self.train_seeds, lined, (beside.id,)), [(None, None)] * 90, None,
-                                        run_id="run-e", trial_id="cash:a-evaluation", live=live)
+        self.evaluations = {end: EvaluationRun(*self.locked[end], RULES, self.plans, Roles(self.deals, self.train_seeds, lined, (beside.id,)),
+                                               [(None, None)] * 90, None, run_id="run-e", trial_id="cash:a-evaluation", live=live)
+                            for end in ("trial", "parent")}
+        self.evaluation = self.evaluations["trial"]
         self.watch = Watch(self.clock, "run-t"), Watch(self.clock, "run-e")
         self.change = change
+
+    def renamed(self, training="run-t2", evaluation="run-e2"):
+        """The same trial under other run ids: plans, runs and supervisors alike."""
+        self.plan, self.evaluation_plan = replace(self.plan, run_id=training), replace(self.evaluation_plan, run_id=evaluation)
+        self.training._run_id = self.watch[0].run_id = training
+        self.watch[1].run_id = evaluation
+        for one in self.evaluations.values():
+            one._run_id = evaluation
+        return self
+
+    def wanted(self):
+        return {end: {"manifest": self.locked[end][0], "snapshots": self.locked[end][1], "rules": RULES, "plans": self.plans}
+                for end in ("trial", "parent")}
 
     def measures(self, chunk):
         return {"meter": self.clock.meter, "outer_meter": self.clock.meter, "clock": lambda: self.clock.own, "cores": lambda: 1,
@@ -115,8 +130,7 @@ class Made:
             "training": self.training, "expected": {"root": ROOT, "groups": self.manifest["groups"], "scenarios": self.scenarios,
                                                     "evaluation_hands": 2},
             "parent": PRESSURE, "parameter": "open_bps", "value": 5000, "evaluation_plan": self.evaluation_plan,
-            "evaluation": self.evaluation, "evaluation_expected": {"manifest": self.manifest, "snapshots": self.snapshots, "rules": RULES,
-                                                                   "plans": self.plans},
+            "evaluation": self.evaluations, "evaluation_expected": self.wanted(),
             "evaluation_budget": Budget(60, 180), "training_supervisor": self.watch[0], "evaluation_supervisor": self.watch[1],
             "measures": self.measures(chunk[0]), "evaluating": self.measures(chunk[1]), **self.change, **change}
         try:
@@ -170,19 +184,60 @@ def test_whatever_the_chunks_the_trial_is_the_same_trial(tmp_path, whole, chunk)
 
 
 @pytest.mark.parametrize("labels, nets", [(WORSE, (-700, -1900)), (TIE, None)], ids=["worse", "tie"])
-def test_a_trial_version_that_is_not_kept_is_not_evaluated(tmp_path, labels, nets):
+def test_a_trial_version_that_is_not_strictly_better_leaves_the_parent_and_the_parent_is_what_is_evaluated(tmp_path, labels, nets):
+    """Review 8145483454: strictly better takes the trial version on, a tie or a loss the parent - loaded from the
+    update's own text either way. The evaluation locked for the other outcome is never opened."""
+    from training.candidate_update import load_update
+
     made = Made(tmp_path, labels)
     found, trials = made.run()
-    assert (found.valid, found.reason, found.candidate) == (False, "freeze:not_the_frozen_snapshot", PRESSURE.id)
-    assert found.training.outcome.hands == 4 and found.update_text is not None and found.evaluation is None and found.report is None
-    assert [row[0] for row in trials] == ["cash:a"] and made.evaluation.permits == () and made.watch[1].calls == []
-    if nets:
-        from training.paired_update import paired_update
+    assert (found.valid, found.reason, found.candidate, found.kept) == (True, None, PRESSURE.id, False)
+    update = load_update(found.update_text)
+    assert update.kept is False and update.after() == PRESSURE and (nets is None or (update.parent_net, update.trial_net) == nets)
+    if nets is None:
+        assert update.parent_net == update.trial_net  # a tie keeps the parent
+    assert [row[0] for row in trials] == ["cash:a", "cash:a-evaluation"] and [row[5] for row in trials] == [4, 180]
+    assert made.evaluations["trial"].permits == () and made.evaluations["trial"].state == "open"
+    assert len(made.evaluations["parent"].permits) == 180
+    arms = found.report["arms"]
+    assert arms["candidate"] == arms["incumbent"] == arms["initial"]  # the parent against itself: an A/A, and said to be one
+    assert all(value == 0 for value in found.report["versus"]["incumbent"].values() if value is not None)
 
-        ours = {"root": ROOT, "groups": made.manifest["groups"], "scenarios": made.scenarios, "evaluation_hands": 2, "entry": made.plan,
-                "run_id": "run-t", "trial_id": "cash:a"}
-        update = paired_update(made.training, ours, PRESSURE, "open_bps", 5000)[0]
-        assert (update.parent_net, update.trial_net, update.kept) == (*nets, False)
+
+def test_the_snapshot_evaluated_is_the_one_loaded_from_the_update_s_text_and_no_other(tmp_path, monkeypatch):
+    """An update that cannot be read back, or that reads back as another, evaluates nothing."""
+    from training import cash_trial
+
+    made = Made(tmp_path)
+    monkeypatch.setattr(cash_trial, "load_update", lambda text: (_ for _ in ()).throw(cash_trial.Refused("bad_update")))
+    found, trials = made.run()
+    assert (found.valid, found.reason) == (False, "freeze:update_not_reloaded") and [row[0] for row in trials] == ["cash:a"]
+    assert made.evaluations["trial"].permits == () and made.evaluations["parent"].permits == () and found.report is None
+    monkeypatch.undo()
+    other = Made(tmp_path, name="b.db")
+    real = cash_trial.load_update
+    monkeypatch.setattr(cash_trial, "load_update", lambda text: replace(real(text), kept=False, after_text=real(text).before_text))
+    found, trials = other.run()  # read back as "parent kept" where the update in hand kept the trial
+    assert (found.valid, found.reason) == (False, "freeze:not_the_frozen_snapshot") and [row[0] for row in trials] == ["cash:a"]
+    assert other.evaluations["trial"].permits == () and other.evaluations["parent"].permits == ()
+
+
+def test_the_two_locked_evaluations_are_one_design_with_the_two_snapshots_the_update_may_leave(tmp_path):
+    made = Made(tmp_path)
+    wanted = made.wanted()
+    wanted["parent"] = {**wanted["parent"], "manifest": {**wanted["parent"]["manifest"], "principal": 40000}}
+    nothing_begun(made, *made.run(evaluation_expected=wanted), "freeze:another_design")
+    made = Made(tmp_path, name="b.db")
+    nothing_begun(made, *made.run(evaluation={"trial": made.evaluations["trial"], "parent": made.evaluations["trial"]}),
+                  "evaluation:not_this_run")
+    made = Made(tmp_path, name="c.db")
+    nothing_begun(made, *made.run(evaluation=made.evaluations["trial"]), "evaluation:not_this_run")
+    made = Made(tmp_path, name="d.db")
+    wanted = made.wanted()
+    nothing_begun(made, *made.run(evaluation_expected={"trial": wanted["trial"], "parent": wanted["trial"]}),
+                  "freeze:not_the_frozen_snapshot")  # the plan for a kept parent names the trial version as its candidate
+    made = Made(tmp_path, name="e.db")
+    nothing_begun(made, *made.run(evaluation_expected=made.wanted()["trial"]), "freeze:bad_input")
 
 
 def nothing_begun(made, found, trials, reason):
@@ -221,7 +276,8 @@ def test_training_opponents_that_sit_in_an_evaluation_lineup_start_nothing(tmp_p
 
 def test_the_two_partitions_must_name_each_other_and_one_design(tmp_path):
     made = Made(tmp_path)
-    made.evaluation._roles = Roles(made.deals, (4, 5), LINED, (TRAINER.id,))  # the evaluation keeps clear of other seeds than the training's
+    for one in made.evaluations.values():  # the evaluation keeps clear of other seeds than the training's
+        one._roles = Roles(made.deals, (4, 5), LINED, (TRAINER.id,))
     nothing_begun(made, *made.run(), "freeze:partitions_not_apart")
     made = Made(tmp_path, name="b.db")
     made.training._roles = Roles(made.train_seeds, made.deals[:9], (TRAINER.id,), LINED)  # the training does not know one of the deals
@@ -309,9 +365,7 @@ def test_a_meter_that_went_back_between_the_runs_starts_no_evaluation_and_nothin
     assert found.evaluation.outcome.status == "refused" and made.evaluation.permits == () and [row[0] for row in trials] == ["cash:a"]
     monkeypatch.undo()
     again = Made(tmp_path)  # new objects, new run ids, the same book: nothing starts on it
-    again.plan, again.evaluation_plan = replace(again.plan, run_id="run-t2"), replace(again.evaluation_plan, run_id="run-e2")
-    again.training._run_id = again.watch[0].run_id = "run-t2"
-    again.evaluation._run_id = again.watch[1].run_id = "run-e2"
+    again.renamed()
     found, trials = again.run()
     assert found.valid is False and again.training.permits == () and [row[0] for row in trials] == ["cash:a"]
 
@@ -338,8 +392,8 @@ def test_a_training_that_fails_on_its_way_keeps_its_permits_and_nothing_follows(
         with patch.object(cash_flow, "settle_run", failing), patch.object(cash_flow, "check_session", check):
             found = first_trial(made.plan, book, "a", training=made.training, expected={
                 "root": ROOT, "groups": made.manifest["groups"], "scenarios": made.scenarios, "evaluation_hands": 2},
-                parent=PRESSURE, parameter="open_bps", value=5000, evaluation_plan=made.evaluation_plan, evaluation=made.evaluation,
-                evaluation_expected={"manifest": made.manifest, "snapshots": made.snapshots, "rules": RULES, "plans": made.plans},
+                parent=PRESSURE, parameter="open_bps", value=5000, evaluation_plan=made.evaluation_plan, evaluation=made.evaluations,
+                evaluation_expected=made.wanted(),
                 evaluation_budget=Budget(60, 180), training_supervisor=made.watch[0], evaluation_supervisor=made.watch[1],
                 measures=made.measures(1), evaluating=made.measures(7))
         trials = book.trials()
@@ -356,9 +410,7 @@ def test_a_trial_is_not_started_again_on_its_book_under_the_same_ids_or_under_ne
     assert first.run()[0].valid is True
     again = Made(tmp_path)  # nothing of the first call's objects: new runs, new supervisors, a new connection
     if renamed:
-        again.plan, again.evaluation_plan = replace(again.plan, run_id="run-t2"), replace(again.evaluation_plan, run_id="run-e2")
-        again.training._run_id = again.watch[0].run_id = "run-t2"
-        again.evaluation._run_id = again.watch[1].run_id = "run-e2"
+        again.renamed()
     found, trials = again.run()
     assert (found.valid, found.reason) == (False, "training:trial_exists" if renamed else "training:run_started_before")
     assert again.training.permits == () and again.evaluation.permits == () and [row[5] for row in trials] == [4, 180]

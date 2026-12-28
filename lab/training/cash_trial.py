@@ -14,8 +14,9 @@ records are the runs' own:
                the two runs unopened and of those plans, the measures, the
                budgets (1800 processor-seconds or 1000 training hands - one
                permit a hand - whichever comes first), the manifest and its
-               tables, the snapshots (the incumbent is the parent, the
-               candidate the parent with the one value changed), and the two
+               tables, the snapshots of both evaluations (the incumbent is
+               the parent; the candidate the parent with the one value
+               changed, or the parent itself), and the two
                partitions held apart both ways: each run's roles name the
                other's seeds and the opponents that really sit at the
                other's tables, and the training derives its own picture of
@@ -25,10 +26,14 @@ records are the runs' own:
                the first start. The evaluation's run id and trial name are
                looked at again in the transaction that registers it.
   2 snapshot   `paired_update` on the run's own verified evidence.
-  3 freeze     the snapshot the update leaves must be the manifest's
-               candidate. A trial that was not kept leaves the parent: the
-               trial ends here, `freeze:not_the_frozen_snapshot`, with the
-               update kept and nothing evaluated.
+  3 freeze     the update is read back from its own canonical text
+               (`load_update`) and the snapshot it leaves is loaded from
+               that: the trial version when it was strictly better, the
+               parent on a tie or a loss (review 8145483454). Two
+               evaluations were locked beforehand, one for each outcome -
+               the same design, the candidate the trial version in one and
+               the parent in the other; the one whose candidate is the
+               snapshot loaded is run, the other is never opened.
   4 evaluation `EvaluationRun.run`: a second run in the same book, cash too,
                booked apart.
   5 report     `evaluated` on the run's own verified records - and the
@@ -64,7 +69,7 @@ from dataclasses import dataclass, replace
 
 from agents.seat_policy import Snapshot
 
-from .candidate_update import Refused
+from .candidate_update import Refused, load_update
 from .cash_flow import FlowError
 from .cash_scenarios import ScenarioRun
 from .cash_sources import BadSource
@@ -93,6 +98,7 @@ class Trial:
     training: Record | None = None
     update_text: str | None = None
     candidate: str | None = None  # the id of the frozen snapshot that was evaluated
+    kept: bool | None = None  # whether that is the trial version (strictly better) or the parent (a tie or a loss)
     evaluation: Record | None = None
     report: dict | None = None
     unmetered: str = UNMETERED
@@ -116,12 +122,17 @@ def _unopened(run, kind, plan, name):
         and (run._run_id, run._trial_id) == (plan.run_id, f"{plan.kind}:{name}")
 
 
+ENDS = ("trial", "parent")  # what an update may leave: the trial version, or the parent
+
+
 def first_trial(plan, book, name, *, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                 evaluation_expected, evaluation_budget, training_supervisor=None, evaluation_supervisor=None,
                 measures=None, evaluating=None) -> Trial:
     """The first small trial, whole. `expected` is the training's plan as its caller fixed it - {"root", "groups",
-    "scenarios"} and "evaluation_hands" - and `evaluation_expected` the evaluation's - {"manifest", "snapshots",
-    "rules", "plans"}; the entry plans, run ids and trial names are put to them here."""
+    "scenarios"} and "evaluation_hands". `evaluation` is {"trial": an EvaluationRun, "parent": another} and
+    `evaluation_expected` {"trial": ..., "parent": ...}, each the plan of its run - {"manifest", "snapshots",
+    "rules", "plans"}: one design, locked twice, for the two snapshots the update may leave. The entry plans, run
+    ids and trial names are put to them here."""
     received = _first(process_meter), _first(wall_clock)  # this process's own, before anything handed in is touched
     measures, code = _measures(measures, "training")
     if code:
@@ -141,31 +152,44 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
     later = name + "-evaluation"
     if not _unopened(training, ScenarioRun, plan, name):
         return Trial(False, "training:not_this_run")
-    if not _unopened(evaluation, EvaluationRun, evaluation_plan, later):
+    if type(evaluation) is not dict or tuple(evaluation) != ENDS or evaluation["trial"] is evaluation["parent"] \
+            or not all(_unopened(evaluation[end], EvaluationRun, evaluation_plan, later) for end in ENDS):
         return Trial(False, "evaluation:not_this_run")
     try:
         scenarios = list(expected["scenarios"])
         ours = {**{key: expected[key] for key in ("root", "groups", "scenarios")}, "evaluation_hands": expected["evaluation_hands"],
                 "entry": plan, "run_id": plan.run_id, "trial_id": f"cash:{name}"}
-        theirs = {**{key: evaluation_expected[key] for key in ("manifest", "snapshots", "rules", "plans")},
-                  "entry": evaluation_plan, "run_id": evaluation_plan.run_id, "trial_id": f"cash:{later}"}
-        manifest, snapshots = theirs["manifest"], theirs["snapshots"]
-        laid = tables(manifest, snapshots, theirs["rules"], theirs["plans"])
+        if type(evaluation_expected) is not dict or tuple(evaluation_expected) != ENDS:
+            raise TypeError("evaluation_expected")
+        both = {end: {**{key: evaluation_expected[end][key] for key in ("manifest", "snapshots", "rules", "plans")},
+                      "entry": evaluation_plan, "run_id": evaluation_plan.run_id, "trial_id": f"cash:{later}"} for end in ENDS}
+        lays = {end: tables(both[end]["manifest"], both[end]["snapshots"], both[end]["rules"], both[end]["plans"]) for end in ENDS}
+        manifest, laid = both["trial"]["manifest"], lays["trial"]
         played = sum(len(one["seeds"]) for one in laid)
         deals = tuple(dict.fromkeys(seed for one in laid for seed in one["seeds"]))
         if type(parent) is not Snapshot:
             raise TypeError("parent")
         tried = parent.changed(parameter, value)
+        leaves = {"trial": tried, "parent": parent}
         seated = {seat.id for one in laid for number, seat in enumerate(one["lineup"]) if number != one["hero"]}
         beside = {seat.id for one in scenarios for number, seat in enumerate(one.lineup) if number != one.hero}
+        # One design, locked twice: the two plans differ in the candidate and in nothing else.
+        one_design = all({**both["parent"]["manifest"], "snapshots": None} == {**manifest, "snapshots": None}
+                         and both[end]["rules"] == both["trial"]["rules"] and list(both[end]["plans"]) == list(both["trial"]["plans"])
+                         and evaluation[end]._roles == evaluation["trial"]._roles and type(evaluation[end]._roles) is Roles
+                         for end in ENDS)
+        frozen_before = all(both[end]["snapshots"]["incumbent"] == parent and both[end]["snapshots"]["candidate"] == leaves[end]
+                            and both[end]["snapshots"]["initial"] == both["trial"]["snapshots"]["initial"] for end in ENDS)
     except Exception:  # noqa: BLE001 - whatever is wrong with what was handed in, nothing is begun on it
         return Trial(False, "freeze:bad_input")
     wanted = len(scenarios)
     if not 0 < wanted <= FIRST_BUDGET.hands:
         return Trial(False, "training:bad_schedule")
-    if snapshots["incumbent"] != parent or snapshots["candidate"] != tried or tried == parent:
+    if not frozen_before or tried == parent:
         return Trial(False, "freeze:not_the_frozen_snapshot")  # known beforehand: what would be evaluated is not this trial's
-    mine, other = training._roles, evaluation._roles
+    if not one_design:
+        return Trial(False, "freeze:another_design")
+    mine, other = training._roles, evaluation["trial"]._roles
     if type(mine) is not Roles or type(other) is not Roles or tuple(other.train_seeds) != deals \
             or tuple(mine.eval_seeds) != deals or tuple(other.eval_seeds) != tuple(mine.train_seeds) \
             or set(mine.eval_opponents) != set(other.train_opponents) or set(other.eval_opponents) != set(mine.train_opponents) \
@@ -212,10 +236,17 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
         return Trial(False, f"snapshot:{failed.code}", trained)
     except Refused as refused:
         return Trial(False, f"snapshot:{refused}", trained)
-    frozen = made.after()
-    kept = Trial(False, None, trained, made.text(), frozen.id)
-    if frozen != tried:
-        return replace(kept, reason="freeze:not_the_frozen_snapshot")  # the parent was kept: there is no candidate to evaluate
+    # Read back from its own text, and the snapshot loaded from that: nothing is evaluated on the object in hand.
+    try:
+        again = load_update(made.text())
+        frozen = again.after()
+    except Exception:  # noqa: BLE001
+        return Trial(False, "freeze:update_not_reloaded", trained)
+    end = "trial" if again.kept is True else "parent"
+    kept = Trial(False, None, trained, made.text(), frozen.id, again.kept)
+    if again != made or frozen != leaves[end] or frozen.id != both[end]["manifest"]["snapshots"]["candidate"]:
+        return replace(kept, reason="freeze:not_the_frozen_snapshot")
+    evaluation, theirs = evaluation[end], both[end]
     try:
         judged = evaluation.run(evaluation_plan, book, later, budgets[1], supervisor=evaluation_supervisor, **evaluating)
     except FlowError as failed:
