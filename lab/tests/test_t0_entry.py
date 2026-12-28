@@ -346,7 +346,9 @@ def test_a_registration_that_is_not_confirmed_starts_nothing(path, tmp_path, jou
     sim = Sim(hand(0.5))
     found = run(wanted, book, sim)
     # (with the plan pointing at another file, the meter of this test is not this book's: that is found first)
-    assert found.outcome == Outcome("refused", "handover_unmeasured" if fault == "another file" else "run_unregistered")
+    # A commit that is ignored is met first where the entry notes that it is about to read the meter.
+    assert found.outcome == Outcome("refused", {"another file": "handover_unmeasured", "commit ignored": "book_unverifiable"}.get(
+        fault, "run_unregistered"))
     assert found.halted and sim.groups == []
     assert len(book.trials()) == 1
     book.close()

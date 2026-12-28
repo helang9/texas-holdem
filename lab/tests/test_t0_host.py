@@ -545,7 +545,7 @@ def ending(path, costs=None, wall=None, fail_after=None, at=None, used=43_197_50
         spent["made"].append(stage)
         spent["own"] += costs.get(stage, 0) / 1000
         spent["wall"] += wall.get(stage, 0.0)
-        spent["broken"] = spent["broken"] or stage == fail_after
+        spent["broken"] = spent["broken"] or (stage is not None and stage == fail_after)
         if stage in at:
             at[stage]()
         return False if stage == lose else done
@@ -974,6 +974,7 @@ def test_between_the_reading_under_the_lock_and_the_note_in_the_book_nobody_else
                    cores=lambda: 1)
     book.close()
     assert seen["mine"] == (True, [("run-2", *door)]) and seen["could write"] is False  # noted first, and under the lock
+    assert seen["theirs"] == [(1,)]  # and the note was committed before: every other connection has it already
     assert found.outcome == Outcome("refused", "meter_went_back") and found.stopped is True and len(shown) == 2
     after, c, trials = direct(path, [(2.0, 0.5), (2.0, 0.5), (2.0, 0.5), (2.0, 1.0)], run_id="run-3", name="c", kind=kind)
     assert after.outcome == Outcome("refused", "halted") and c.started() == [] and c.channels == [] and len(trials) == 2
@@ -1004,6 +1005,91 @@ def test_an_entry_that_cannot_make_the_note_does_not_read_under_the_lock_and_sta
     assert len(shown) == 1 and book._db.in_transaction is False  # the meter was not read again: no step back was seen
     book.close()
     assert book_of(path) == ([(1000, 0, 2)], [("ended",)])
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("fault", ["the reading cannot be added", "the commit fails", "interrupted"])
+@pytest.mark.parametrize("kind", ["cash", "mtt"])
+def test_the_note_outlives_whatever_fails_after_the_meter_went_back(path, journal, fault, kind):
+    """Review 8136641248: A left (2, 0.5). B shows (3.001, 0.5) at the door and (2, 0.5) under the lock, and then one
+    thing fails on B's connection. The note was committed before the reading: C gets nothing, then and after."""
+    import sqlite3
+
+    spent, shown, commits = {"own": 1.0}, [], []
+    settled_run(path, spent, journal=journal)
+    late = Host(ONE, [("return", 0)])
+    book = TrialBook(path)
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-2", path, enabled=True)
+    watcher = GroupSupervisor(CgroupSystem(late, root=ROOT, run_id="run-2", enabled=True), wanted.task, SHA, "run-2")
+
+    def refuse(action, one, two, *rest):
+        if fault == "the reading cannot be added" and (action, one) == (sqlite3.SQLITE_UPDATE, "anomaly"):
+            return sqlite3.SQLITE_DENY
+        if fault == "the commit fails" and (action, one) == (sqlite3.SQLITE_TRANSACTION, "COMMIT"):
+            commits.append(1)
+            return sqlite3.SQLITE_DENY if len(commits) > 1 else sqlite3.SQLITE_OK  # the note's own commit goes through
+        return sqlite3.SQLITE_OK
+
+    book._db.set_authorizer(refuse)
+
+    def meter():
+        shown.append((3.001, 0.5) if not shown else (2.0, 0.5))
+        if len(shown) == 2 and fault == "interrupted":
+            raise KeyboardInterrupt
+        return shown[-1]
+
+    def ask():
+        return run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=lambda: late.now / S,
+                      cores=lambda: 1)
+
+    if fault == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            ask()
+    else:
+        found = ask()
+        assert found.outcome == Outcome("refused", "meter_went_back") and found.halted is True and found.stopped is True
+    assert book._db.in_transaction is False and late.started() == []
+    book._db.set_authorizer(None)
+    assert book._db.execute("SELECT run_id, own, children FROM anomaly").fetchall() == [("run-2", 3.001, 0.5)]
+    book.close()
+    for _ in range(2):  # at once, and after reopening
+        after, c, trials = direct(path, [(2.0, 0.5)] * 5 + [(2.0, 1.0)], run_id="run-3", name="c", kind=kind)
+        assert after.outcome == Outcome("refused", "halted") and after.halted is True and c.started() == [] and c.channels == []
+        assert len(trials) == 2
+    assert book_of(path) == ([(1000, 0, 2)], [("ended",)]) and len(the_book(path)[1]) == 1  # A and its mark, kept
+
+
+BEFORE_THE_FIRST_GROUP = {  # door, under the lock, after the registration, and the guard's own first reading
+    "own back by a millisecond": ([(2.0, 0.5), (2.0, 0.5), (2.001, 0.5), (2.0, 0.5)], 1000),
+    "children back by a millisecond": ([(2.0, 0.5), (2.0, 0.5), (2.0, 0.501), (2.0, 0.5)], 1000),
+    "own back, children up": ([(2.0, 0.5), (2.0, 0.5), (2.501, 0.5), (2.0, 2.001)], 2002),  # 501 and 1501
+    "children back, own up": ([(2.0, 0.5), (2.0, 0.5), (2.0, 1.001), (3.501, 0.5)], 2002),
+}
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("how", list(BEFORE_THE_FIRST_GROUP))
+def test_a_step_back_at_the_guard_s_first_reading_is_seen_there_and_then_with_all_that_was_shown_before(path, journal, how):
+    """Review 8136641248: no group is made on a reading that is behind what the entry itself has read."""
+    readings, cpu_ms = BEFORE_THE_FIRST_GROUP[how]
+    spent = {"own": 1.0}
+    settled_run(path, spent, used=0, journal=journal)
+    found, late, trials = direct(path, readings)
+    assert late.started() == [] and late.channels == [] and found.halted is True  # no mkdir, no start, no permit
+    assert found.outcome.cpu_ms == trials[-1][6] == cpu_ms  # the trial's second, or more when more is known
+    book = TrialBook(path)
+    high = tuple(max(pair[i] for pair in readings) for i in (0, 1))
+    assert book._db.execute("SELECT own, children FROM anomaly").fetchall() == [high]
+    book.close()
+    after, c, _ = direct(path, [(4.0, 3.0)], run_id="run-3", name="c")
+    assert after.outcome == Outcome("refused", "halted") and c.started() == []
+
+
+def test_a_reading_that_holds_after_the_registration_is_part_of_the_trial_once(path):
+    spent = {"own": 1.0}
+    settled_run(path, spent, used=0)
+    found, late, trials = direct(path, [(2.0, 0.5), (2.0, 0.5), (2.3, 0.5)])  # 300 ms before the trial is opened, and it stays
+    assert late.started() != [] and found.halted is False and trials[-1][6] == 800 and found.outcome.hands == 1
 
 
 COSTLY = {  # what the step before the first group does to the meter's own number (it stood at 1.0)
