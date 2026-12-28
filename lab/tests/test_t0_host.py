@@ -942,6 +942,119 @@ def test_a_meter_that_goes_back_behind_anything_it_has_shown_gets_no_permit(path
         assert again.outcome == Outcome("refused", "halted") and after.started() == []
 
 
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("door", [(3.001, 0.5), (2.0, 1.501)])
+@pytest.mark.parametrize("kind", ["cash", "mtt"])
+def test_between_the_reading_under_the_lock_and_the_note_in_the_book_nobody_else_can_be_registered(path, journal, door, kind):
+    """Review 8136438798: the note is made before the reading and committed with it; the lock is never let go."""
+    import sqlite3
+
+    spent, seen, shown = {"own": 1.0}, {}, []
+    settled_run(path, spent, journal=journal)
+    late = Host(ONE, [("return", 0)])
+    book = TrialBook(path)
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-2", path, enabled=True)
+    watcher = GroupSupervisor(CgroupSystem(late, root=ROOT, run_id="run-2", enabled=True), wanted.task, SHA, "run-2")
+
+    def meter():
+        shown.append(door if not shown else (2.0, 0.5))
+        if len(shown) == 2:  # the reading under the lock: what can another connection do at this moment?
+            seen["mine"] = book._db.in_transaction, book._db.execute("SELECT run_id, own, children FROM anomaly").fetchall()
+            other = sqlite3.connect(path, timeout=0, isolation_level=None)
+            seen["theirs"] = other.execute("SELECT count(*) FROM anomaly").fetchall()
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                seen["could write"] = True
+            except sqlite3.OperationalError:
+                seen["could write"] = False
+            other.close()
+        return shown[-1]
+
+    found = run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=lambda: late.now / S,
+                   cores=lambda: 1)
+    book.close()
+    assert seen["mine"] == (True, [("run-2", *door)]) and seen["could write"] is False  # noted first, and under the lock
+    assert found.outcome == Outcome("refused", "meter_went_back") and found.stopped is True and len(shown) == 2
+    after, c, trials = direct(path, [(2.0, 0.5), (2.0, 0.5), (2.0, 0.5), (2.0, 1.0)], run_id="run-3", name="c", kind=kind)
+    assert after.outcome == Outcome("refused", "halted") and c.started() == [] and c.channels == [] and len(trials) == 2
+    assert book_of(path) == ([(1000, 0, 2)], [("ended",)]) and len(the_book(path)[1]) == 1
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_an_entry_that_cannot_make_the_note_does_not_read_under_the_lock_and_starts_nothing(path, journal):
+    import sqlite3
+
+    spent, shown = {"own": 1.0}, []
+    settled_run(path, spent, journal=journal)
+    late = Host(ONE, [("return", 0)])
+    book = TrialBook(path)
+    book._db.execute("CREATE TABLE IF NOT EXISTS anomaly (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, own REAL NOT NULL, children REAL NOT NULL)")
+    book._db.set_authorizer(lambda action, one, *rest: sqlite3.SQLITE_IGNORE if (action, one) == (sqlite3.SQLITE_INSERT, "anomaly")
+                            else sqlite3.SQLITE_OK)
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-2", path, enabled=True)
+    watcher = GroupSupervisor(CgroupSystem(late, root=ROOT, run_id="run-2", enabled=True), wanted.task, SHA, "run-2")
+
+    def meter():
+        shown.append((3.001, 0.5) if not shown else (2.0, 0.5))
+        return shown[-1]
+
+    found = run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=lambda: late.now / S,
+                   cores=lambda: 1)
+    assert found.outcome == Outcome("refused", "book_unverifiable") and found.halted is True and late.started() == []
+    assert len(shown) == 1 and book._db.in_transaction is False  # the meter was not read again: no step back was seen
+    book.close()
+    assert book_of(path) == ([(1000, 0, 2)], [("ended",)])
+
+
+COSTLY = {  # what the step before the first group does to the meter's own number (it stood at 1.0)
+    "a second": (lambda spent: spent.update(own=2.0), "cpu_limit", 1000),
+    "2001 ms": (lambda spent: spent.update(own=3.001), "cpu_overrun", 2001),
+    "a step back": (lambda spent: spent.update(own=0.5), None, None),
+    "a failure": (lambda spent: spent.update(fail=True), None, None),
+}
+
+
+@pytest.mark.parametrize("where", ["cores", "open"])
+@pytest.mark.parametrize("how", list(COSTLY))
+def test_what_the_checks_and_the_opening_of_the_trial_cost_is_counted_before_the_first_group(path, where, how):
+    """Review 8136438798: a new book, a first run of two seconds (one of them the trial's), a worker that asks nothing."""
+    change, code, cpu_ms = COSTLY[how]
+    spent = {"own": 1.0, "fail": False}
+    host = Host([("return", 0)])
+    book = TrialBook(path)
+    real = book.open
+
+    def open_(*args, **more):
+        done = real(*args, **more)
+        if where == "open":
+            change(spent)
+        return done
+
+    book.open = open_
+
+    def cores():
+        if where == "cores":
+            change(spent)
+        return 1
+
+    def meter():
+        if spent["fail"]:
+            raise OSError
+        return spent["own"], 0.0
+
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True, first=True)
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
+    found = run_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=lambda: host.now / S,
+                   cores=cores)
+    trials = book.trials()
+    book.close()
+    assert host.started() == [] and host.channels == [] and found.outcome.hands == 0  # no group, no permit
+    if code:
+        assert (found.outcome.code, found.outcome.cpu_ms) == (code, cpu_ms) and trials[-1][6] == cpu_ms and found.halted is False
+    else:
+        assert found.halted is True and found.kind_left_ms is None
+
+
 REOPENED = {"the same run": {}, "another run": {"run_id": "run-3", "name": "c"}, "another kind": {"run_id": "run-3", "name": "c", "kind": "mtt"}}
 
 
@@ -972,7 +1085,7 @@ def test_the_same_reading_kept_up_gets_no_permit_either_and_is_booked_in_full(pa
 
 
 @pytest.mark.parametrize("journal", ["delete", "wal"])
-@pytest.mark.parametrize("steady", [3, 4, 5, 6])  # the reading that goes back comes before the permit, or after it
+@pytest.mark.parametrize("steady", [4, 5, 6, 7])  # the reading that goes back comes before the permit, or after it
 @pytest.mark.parametrize("bad, cpu_ms", [((3.501, 0.499), 2001), ((1.999, 2.001), 1501)])
 def test_when_one_number_goes_back_what_the_other_shows_is_still_booked(path, journal, steady, bad, cpu_ms):
     """From (2, 0.5), two seconds asked, the group takes 500: own 1501 and the group's 500, or the children's 1501
@@ -989,11 +1102,20 @@ def test_when_one_number_goes_back_what_the_other_shows_is_still_booked(path, jo
     assert after.outcome == Outcome("refused", "halted") and late.started() == []
 
 
+@pytest.mark.parametrize("bad", [(3.501, 0.499), (1.999, 2.001)])
+def test_a_reading_that_goes_back_before_the_first_group_starts_none_and_what_it_showed_is_booked(path, bad):
+    spent = {"own": 1.0}
+    settled_run(path, spent, used=0)
+    found, late, trials = direct(path, [(2.0, 0.5)] * 3 + [bad])  # the guard's first reading of its own
+    assert late.started() == [] and late.channels == [] and found.halted is True
+    assert found.outcome.cpu_ms == trials[-1][6] == 1501  # one number's 1501; no group ran
+
+
 @pytest.mark.parametrize("bad, held", [((3.501, 0.499), 1501), ((1.999, 2.001), 1500)])
 def test_a_meter_that_goes_back_after_the_trial_was_settled_leaves_what_it_showed_held_against_the_run(path, bad, held):
     spent = {"own": 1.0}
     settled_run(path, spent, used=0)
-    found, _, trials = direct(path, [(2.0, 0.5)] * 7 + [bad])
+    found, _, trials = direct(path, [(2.0, 0.5)] * 8 + [bad])
     assert trials[-1][6] == 500 and found.halted is True and found.kind_left_ms is None
     assert book_of(path, "run-2") == ([(held, 0, 1)], [("ended",)])  # no less than the rest of its two seconds, nor than was seen
     after, late, _ = direct(path, [(4.0, 3.0)], run_id="run-3", name="c")
