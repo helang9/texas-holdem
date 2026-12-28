@@ -2091,3 +2091,26 @@ def test_a_clock_that_was_late_or_goes_back_after_the_lock_starts_no_group(path,
     book.close()
     assert (late.started() != []) is runs and found.outcome.hands == 0 and found.halted is ("back" in how)  # gone back: stopped
     # (the control's group is started; this clock is not the host's, so the hand itself is not finished here)
+
+
+@pytest.mark.parametrize("handed, cpu_ms", [(((0.7, 0.0), "now"), 800), (((1.0, 0.0), "now"), 500), (((1.1, 0.0), "now"), None),
+                                            (((0.7, 0.0), 9e9), None), ((0.7, 0.0), None), ("x", None), (((0.7,), "now"), None)])
+def test_an_outer_start_handed_over_is_taken_as_it_is_and_judged_like_the_entry_s_own(path, handed, cpu_ms):
+    """Review 8139980842: the caller read its start before it first looked at the book; the entry reads none of its own."""
+    asked = []
+    host = Host(ONE, [("return", 0)])
+    book = TrialBook(path)
+    if type(handed) is tuple and handed[1] == "now":
+        handed = (handed[0], host.now / S)
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True, first=True)
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
+    found = run_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: (1.0, 0.0),
+                   outer_meter=lambda: asked.append("meter"), outer_clock=lambda: asked.append("clock"), outer_start=handed,
+                   clock=lambda: host.now / S, cores=lambda: 1)
+    trials = book.trials()
+    book.close()
+    assert asked == []
+    if cpu_ms is None:
+        assert found.outcome == Outcome("refused", "quota_unknown") and host.started() == [] and trials == []
+    else:
+        assert host.started() != [] and trials[-1][6] == cpu_ms

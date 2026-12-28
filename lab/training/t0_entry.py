@@ -559,7 +559,16 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     if outer_meter is None:
         return refused("quota_unknown")
     at_first = outer_meter is AT_FIRST_READING
-    outer = (None if at_first else _reading(outer_meter)), _tick(outer_clock)
+    # A caller that has looked at the book before it came here - a rehearsal that asks first whether its runs can
+    # be - took these two readings before that look and hands them over as `outer_start`: they are taken once
+    # (review 8139980842). They are judged here like readings of this entry's own.
+    handed = more.pop("outer_start", None)
+    if handed is None:
+        outer = (None if at_first else _reading(outer_meter)), _tick(outer_clock)
+    elif type(handed) is tuple and len(handed) == 2:
+        outer = (None if at_first else _reading(lambda: handed[0])), _tick(lambda: handed[1])
+    else:
+        return refused("quota_unknown")
 
     if code := _plan_error(plan):
         return refused(code)
