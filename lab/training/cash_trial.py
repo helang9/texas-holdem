@@ -290,7 +290,11 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     kinds = {}
     # CASH-04C: the project's entry is bound to what is on record beside the book, unless its caller binds others.
     # One set of records for both runs (review 8155651642), read once, below, after the start is taken.
-    history = measures.pop("history", evaluating.pop("history", ON_RECORD))
+    # Given for both runs, they are one and the same thing or the trial is refused (review 8156346681): neither side's
+    # records are dropped for the other's.
+    if "history" in measures and "history" in evaluating and measures["history"] is not evaluating["history"]:
+        return Trial(False, "evaluation:history_differs")
+    history = measures.pop("history", evaluating.get("history", ON_RECORD))
     evaluating.pop("history", None)
     for phase, given in (("training", measures), ("evaluation", evaluating)):  # the same reader under either name, in either run, is one reader
         # The default readers too (review 8149406490): the entries below are given them, not left to take their own.

@@ -2081,3 +2081,59 @@ def test_records_given_for_the_trial_are_read_once_and_after_its_start(tmp_path)
     (tmp_path / "plain").mkdir()
     rows = Made(tmp_path / "plain").run(chunk=(4, 180))[1]
     assert found.valid is True and len(read) == 1 and trials[0][6] == rows[0][6] + 125
+
+
+# ------------------------------------------------------------------------------------------------- review 8156346681
+
+
+def _records(what):
+    from training.ledger_audit import ON_RECORD, Earlier
+
+    return {"none": (), "on file": ON_RECORD, "the evaluation's run": (Earlier("cash", "earlier", SHA, "run-e", 5, True),),
+            "the share used up": (Earlier("cash", "earlier", SHA, "old", 43_200_000, True),),
+            "a use not known whole": (Earlier("cash", "earlier", SHA, "old", 5, False),)}[what]
+
+
+def not_even_registered(made, found, trials, reason):
+    from training.ledger_audit import audit
+
+    assert (found.valid, found.reason, found.report, trials) == (False, reason, None, [])
+    assert made.watch[0].calls == [] and made.watch[1].calls == []
+    book = TrialBook(made.path)
+    assert audit(book, ()).first_taken is False and audit(book, ()).names == ()  # no run, no trial, no first start
+    book.close()
+
+
+@pytest.mark.parametrize("theirs", ["the evaluation's run", "the share used up", "a use not known whole"])
+@pytest.mark.parametrize("side", ["the evaluation's, the training's none", "the training's, the evaluation's none"])
+def test_records_given_to_both_runs_that_are_not_one_thing_start_nothing(tmp_path, theirs, side):
+    """P1: the evaluation's records named its run id, or showed the share used up; the training's were empty and
+    took their place: 4 + 180 permits, a report, the first start used."""
+    made = Made(tmp_path)
+    given = (_records("none"), _records(theirs)) if side.startswith("the evaluation") else (_records(theirs), _records("none"))
+    found, trials = made.run(chunk=(4, 180), measures={**made.measures(4), "history": given[0]},
+                             evaluating={**made.measures(180), "history": given[1]})
+    not_even_registered(made, found, trials, "evaluation:history_differs")
+
+
+@pytest.mark.parametrize("theirs, reason", [("the evaluation's run", "evaluation:run_on_record"),
+                                            ("the share used up", "training:share_exhausted"),
+                                            ("a use not known whole", "training:balance_unknown")])
+@pytest.mark.parametrize("side", ["measures", "evaluating", "both"])
+def test_one_set_of_records_from_either_side_or_the_same_from_both_is_held_to_before_anything(tmp_path, theirs, reason, side):
+    made = Made(tmp_path)
+    records = _records(theirs)
+    more = {"measures": {**made.measures(4), **({"history": records} if side != "evaluating" else {})},
+            "evaluating": {**made.measures(180), **({"history": records} if side != "measures" else {})}}
+    found, trials = made.run(chunk=(4, 180), **more)
+    not_even_registered(made, found, trials, reason)
+
+
+@pytest.mark.parametrize("side", ["measures", "evaluating", "both", "neither"])
+def test_records_that_stand_in_nobody_s_way_from_any_side_are_the_whole_trial(tmp_path, side):
+    made = Made(tmp_path)
+    records = _records("none")
+    more = {"measures": {**made.measures(4), **({"history": records} if side in ("measures", "both") else {})},
+            "evaluating": {**made.measures(180), **({"history": records} if side in ("evaluating", "both") else {})}}
+    found, trials = made.run(chunk=(4, 180), **more)
+    assert found.valid is True and (trials[0][5], trials[1][5]) == (4, 180)

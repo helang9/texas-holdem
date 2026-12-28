@@ -28,6 +28,7 @@ from fractions import Fraction
 
 from agents.seat_policy import SeatAgent
 from agents.seat_table import VIEW_KEYS, PolicyReferee, read_reply, view_of
+from database.referee_rebuy_ledger import Settled
 from database.referee_record import audit_record
 from engine.game_engine import Hand
 
@@ -256,10 +257,17 @@ def run_evidence(expected, hands, talks, settled, built) -> tuple:
                 if (type(score.bb_per_100_planned), type(score.max_drawdown)) != (Fraction, Fraction) \
                         or (score.bb_per_100_planned, score.max_drawdown) != wanted or type(score.net_cents) is not int:
                     raise BadEvidence("settled_differs")
-        # The answer itself is the whole one: complete, at no place, at no hand - and its counts are counts.
-        if is_dataclass(settled) and ((settled.code, settled.path, settled.hand_no) != ("complete", "", None) or any(
+        # The answer itself is the whole one: complete, at no place, at no hand - and its counts are counts. Under a
+        # plan of the ledger's own kind it is the batch path's own record and nothing else (review 8156346681):
+        # the plan held here decides what an answer is held to, not the type the answer came in.
+        real = is_dataclass(expected["plan"]) and not isinstance(expected["plan"], type)
+        if real and type(settled) is not Settled:
+            raise BadEvidence("settled_differs")
+        if type(settled) is Settled and ((settled.ok, settled.code, settled.path, settled.hand_no) != (True, "complete", "", None) or any(
                 type(n) is not int or n < 0 for n in (settled.stored, settled.booked)) or settled.stored > len(hands)):
             raise BadEvidence("settled_differs")
+        if getattr(settled, "code", "complete") != "complete":
+            raise BadEvidence("settled_differs")  # whatever it is made of: an answer that names a failure is none
     except BadEvidence:
         raise
     except Exception:  # noqa: BLE001
