@@ -89,7 +89,7 @@ def metered(tmp_path, budget, chunk=HANDS, settle=settle_run):
     src, dst = fresh(tmp_path, "DELETE")
     store, ledger = opened(src), cl.CashLedger(dst)
     path = str(tmp_path / "t0.db")
-    step = FullFlow("T", FUNDING, 5, RULES, SEEDS, LINEUP, STREAMS, 0, plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
+    step = FullFlow("T", FUNDING, 5, RULES, ROLES, LINEUP, STREAMS, 0, plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
                     trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id), settle=settle)
     book, inside = TrialBook(path), Inside("run-1")
     wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
@@ -171,7 +171,7 @@ def test_the_public_permit_record_cleared_between_two_calls_changes_nothing(tmp_
     src, dst = fresh(tmp_path, "DELETE")
     store, ledger = opened(src), cl.CashLedger(dst)
     try:
-        step = FullFlow("T", FUNDING, 5, RULES, SEEDS, LINEUP, STREAMS, 0, plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
+        step = FullFlow("T", FUNDING, 5, RULES, ROLES, LINEUP, STREAMS, 0, plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
                         trial_id="cash:a", live=lambda run_id, trial_id: True)
         assert step(1, SEEDS, ROLES.train_opponents, lambda: True) == 1
         shown = step.permits
