@@ -91,7 +91,7 @@ class FullFlow:
         self._books = (plan, store, ledger, api)
         self._run_id, self._trial_id, self._live = run_id, trial_id, live
         self._deal, self._hands, self._at = None, [], None  # the referee, the hands dealt, and where the session stands
-        self._permits, self._talks = [], []
+        self._permits, self._talks, self._built = [], [], None
         self.result = None
         self.state = "open"  # then "short", "failed" or "settled": none of them is left again
 
@@ -105,21 +105,34 @@ class FullFlow:
         """(the hands dealt and checked so far, the talk of each): copies. `hand_evidence.rebuild_run` plays them again."""
         return copy.deepcopy((tuple(self._hands), tuple(self._talks)))
 
-    def verified_evidence(self):
-        """(every hand rebuilt, the totals) of this flow's run - only when it is settled, and only as planned and
-        settled: `hand_evidence.run_evidence` against the schedule, seats and streams fixed here and the batch
-        path's own answer. BadEvidence otherwise."""
+    @property
+    def built(self):
+        """What this flow made its table with, noted before its first permit: a copy; None before that."""
+        return copy.deepcopy(self._built)
+
+    def verified_evidence(self, expected, record, book):
+        """(every hand rebuilt, the totals) of this flow's run, for whoever fixed `expected` before the run.
+
+        Only when the flow is settled; only when the entry's `record` of this run and the `book` say it ended
+        whole, within its budget, with every hand done (`hand_evidence.entry_error`); and only as planned and
+        settled (`hand_evidence.run_evidence`): `expected` is the caller's own plan - not this flow's word for it -
+        held against what the flow noted when it made its table, against every hand and its talk, and against the
+        batch path's answer. BadEvidence otherwise."""
         from .hand_evidence import (  # it reads this module's flows; not the other way round
             BadEvidence,
+            entry_error,
             run_evidence,
         )
 
-        if self.state != "settled" or self.result is None:
+        if self.state != "settled" or self.result is None or self._built is None:
             raise BadEvidence("run_not_settled")
-        table, funding, button, rules = self._run
-        expected = {"table": table, "funding": funding, "button": button, "rules": rules, "seeds": self._seeds,
-                    "lineup": self._lineup, "streams": self._streams}
-        return run_evidence(expected, *self.evidence, self.result)
+        try:
+            rows = book.trials()
+        except Exception:  # noqa: BLE001
+            raise BadEvidence("book_differs") from None
+        if code := entry_error(record, rows, self._run_id, self._trial_id, len(self._seeds)):
+            raise BadEvidence(code)
+        return run_evidence(expected, *self.evidence, self.result, self.built)
 
     @property
     def run_id(self):
@@ -166,6 +179,11 @@ class FullFlow:
         if _plan_error(table, buyin, button, rules, self._seeds, deal):
             return "deal_failed"  # a seed, the rules, the button or the table's name: nothing of this run may be dealt
         self._deal = deal
+        plan = self._books[0]
+        self._built = copy.deepcopy({  # what this table and its settling are made with, as they are now (CASH-03A)
+            "run_id": self._run_id, "trial_id": self._trial_id, "table": table,
+            "funding": tuple(tuple(pair) for pair in funding), "button": button, "rules": rules, "seeds": self._seeds,
+            "lineup": tuple(seat.id for seat in self._lineup), "streams": self._streams, "hero": self._hero, "plan": plan})
         self._at = {"stacks": list(buyin), "bank": [pair[0] - pair[1] for pair in funding], "rake": 0, "rebuys": [],
                     "button": button, "total": sum(pair[0] for pair in funding), "buyin": buyin}
         return None

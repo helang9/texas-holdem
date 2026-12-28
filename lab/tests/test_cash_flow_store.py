@@ -86,13 +86,13 @@ class Inside:
         return self.own, 0.0
 
 
-def metered(tmp_path, budget, chunk=HANDS):
+def metered(tmp_path, budget, chunk=HANDS, cost=0.25):
     src, dst = fresh(tmp_path, "DELETE")
     store, ledger = opened(src), cl.CashLedger(dst)
     path = str(tmp_path / "t0.db")
     step = FullFlow("T", FUNDING, 5, RULES, ROLES, LINEUP, STREAMS, 0, plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
                     trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
-    book, inside = TrialBook(path), Inside("run-1")
+    book, inside = TrialBook(path), Inside("run-1", cost)
     wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
     try:
         found = step.run(wanted, book, "a", budget, supervisor=inside, meter=inside.meter, outer_meter=lambda: (inside.own, 0.0),
@@ -312,14 +312,44 @@ def test_the_flow_takes_no_settling_or_reading_back_from_outside(tmp_path):
     assert rows(src) == rows(plain_src) and books(dst) == books(plain_dst)  # and its own source and ledger
 
 
-def test_a_settled_flow_s_evidence_is_verified_against_its_plan_and_the_batch_path_s_answer(tmp_path):
+def planned(**change):
+    return {"run_id": "run-1", "trial_id": "cash:a", "table": "T", "funding": FUNDING, "button": 5, "rules": RULES, "seeds": SEEDS,
+            "lineup": LINEUP, "streams": STREAMS, "hero": 0, "plan": plan_of(6, HANDS), **change}
+
+
+def test_a_settled_flow_s_evidence_is_verified_against_its_plan_the_entry_s_record_and_the_batch_path_s_answer(tmp_path):
     """CASH-03A: the eight hands rebuilt on the engine alone give, seat by seat, the nets the batch path booked."""
     from training.hand_evidence import BadEvidence
 
     found, step, _, _, _, _ = metered(tmp_path, Budget(60, HANDS), 3)
-    rebuilt, totals = step.verified_evidence()
-    assert found.outcome.hands == HANDS == len(rebuilt) and totals["net"] == tuple(score.net_cents for score in step.result.scores)
-    assert totals["rake"] == step.result.rake_cents and sum(totals["net"]) == -totals["rake"]
-    step._talks[3] = step._talks[4]  # damaged inside: no evidence
-    with pytest.raises(BadEvidence):
-        step.verified_evidence()
+    book = TrialBook(str(tmp_path / "t0.db"))
+    try:
+        rebuilt, totals = step.verified_evidence(planned(), found, book)
+        assert found.outcome.hands == HANDS == len(rebuilt) and totals["net"] == tuple(score.net_cents for score in step.result.scores)
+        assert totals["rake"] == step.result.rake_cents and sum(totals["net"]) == -totals["rake"]
+        for change in ({"funding": ((20000, 20000), *FUNDING[1:])}, {"streams": (8, *STREAMS[1:])}, {"run_id": "run-2"},
+                       {"plan": plan_of(6, HANDS + 1)}, {"hero": 1}):
+            with pytest.raises(BadEvidence) as raised:
+                step.verified_evidence(planned(**change), found, book)
+            assert raised.value.code == "run_differs"
+        step._talks[3] = step._talks[4]  # damaged inside: no evidence
+        with pytest.raises(BadEvidence):
+            step.verified_evidence(planned(), found, book)
+    finally:
+        book.close()
+
+
+def test_a_flow_that_settled_under_a_run_that_went_over_gives_no_evidence(tmp_path):
+    """Review 8143441762: `Inside(cost=61.0)` - the entry answers failed/cpu_overrun, the hands and 61000 ms are booked."""
+    from training.hand_evidence import BadEvidence
+
+    found, step, _, trials, _, _ = metered(tmp_path, Budget(60, HANDS), cost=61.0)
+    assert (found.outcome.status, found.outcome.code) == ("failed", "cpu_overrun") and trials[-1][5] == HANDS and trials[-1][6] == 61000
+    assert step.state == "settled" and step.result.ok  # the books are written: kept for the accounts
+    book = TrialBook(str(tmp_path / "t0.db"))
+    try:
+        with pytest.raises(BadEvidence) as raised:
+            step.verified_evidence(planned(), found, book)
+        assert raised.value.code == "run_not_whole"
+    finally:
+        book.close()

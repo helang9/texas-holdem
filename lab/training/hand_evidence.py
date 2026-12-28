@@ -26,6 +26,7 @@ from dataclasses import dataclass
 
 from agents.seat_policy import SeatAgent
 from agents.seat_table import VIEW_KEYS, PolicyReferee, read_reply, view_of
+from database.referee_record import audit_record
 from engine.game_engine import Hand
 
 from .candidate_update import digest
@@ -60,6 +61,12 @@ def rebuild(hand, talk) -> Rebuilt:
         raise BadEvidence("bad_talk")
     if type(hand.get("hand_no")) is not int:  # a whole number: True is not hand 1
         raise BadEvidence("bad_hand")
+    try:  # the record itself, whole, by the check that passed it when it was dealt: it may have been stored and read again since
+        whole = audit_record(hand["table"], hand["hand_no"], list(stacks), hand["button"], hand["rules"], hand["seed"], report).ok
+    except Exception:  # noqa: BLE001
+        whole = False
+    if not whole:
+        raise BadEvidence("record_differs")
     could, did, said = [0 for _ in seats], [0 for _ in seats], [[] for _ in seats]
     for asked, answer in talk:
         seat = engine.actor
@@ -112,7 +119,27 @@ def totals(rebuilt) -> dict:
             "rake": sum(one.rake for one in rebuilt)}
 
 
-def run_evidence(expected, hands, talks, settled) -> tuple:
+BUILT_KEYS = ("run_id", "trial_id", "table", "funding", "button", "rules", "seeds", "lineup", "streams", "hero", "plan")
+
+
+def _same_run(expected, built):
+    """Whether what the flow built its table and its settling with is, item by item, what was planned."""
+    if type(built) is not dict or tuple(built) != BUILT_KEYS or any(key not in expected for key in BUILT_KEYS):
+        return False
+    for key in BUILT_KEYS:
+        planned, was = expected[key], built[key]
+        if key == "lineup":
+            planned = tuple(seat.id for seat in planned)
+        elif key in ("funding", "seeds", "streams"):
+            planned = tuple(tuple(x) if type(x) in (list, tuple) else x for x in planned)
+            if any(type(x) is not int for x in (planned if key != "funding" else [n for pair in planned for n in pair])):
+                return False
+        if type(planned) is not type(was) or planned != was:
+            return False
+    return True
+
+
+def run_evidence(expected, hands, talks, settled, built) -> tuple:
     """The evidence of one whole run, held against what was fixed before it and what was settled: (rebuilt, totals).
 
     `rebuild_run` alone takes any hands and talks that agree with each other - the first hand of two, or another
@@ -126,6 +153,12 @@ def run_evidence(expected, hands, talks, settled) -> tuple:
     every opening stack is what the hands before and the buy-ins make it; the talk is, to the byte, what new agents
     of the fixed snapshots on the fixed streams say when the hands are played again in order - so each seat's
     stream was the one fixed; and seat by seat the nets rebuilt are the nets settled, and the rake the rake.
+    `built` is what the flow itself noted when it made its table, before its first permit: the run and trial, the
+    funding, the plan it settles under, the snapshot at every seat, every stream, the hero's seat. It must be the
+    plan, item for item (review 8143441762): hands and nets cannot show that - a bankroll of 20000 for 500000
+    plays the same two hands, another player's account takes the same net, the stream 8 draws like 101 here, and
+    a parent and its trial version may answer alike. The same cards and the same actions are not the same run.
+
     Anything else: BadEvidence, and nothing to build an update or a score on."""
     try:
         seeds, funding = tuple(expected["seeds"]), tuple(expected["funding"])
@@ -137,6 +170,12 @@ def run_evidence(expected, hands, talks, settled) -> tuple:
         raise BadEvidence("bad_expectation") from None
     if not ok or not seeds or not len(lineup) == len(streams) == len(funding) == len(scores):
         raise BadEvidence("bad_expectation")
+    try:
+        same = _same_run(expected, built)
+    except Exception:  # noqa: BLE001
+        same = False
+    if not same:
+        raise BadEvidence("run_differs")
     if type(hands) not in (tuple, list) or type(talks) not in (tuple, list) or len(hands) != len(seeds) or len(talks) != len(seeds):
         raise BadEvidence("run_not_whole")
     rebuilt = rebuild_run(hands, talks)
@@ -160,3 +199,28 @@ def run_evidence(expected, hands, talks, settled) -> tuple:
     if found["net"] != scores or found["rake"] != rake:
         raise BadEvidence("settled_differs")
     return rebuilt, found
+
+
+def entry_error(record, rows, run_id, trial_id, hands):
+    """Why the entry's own end of the run does not allow its evidence to be used, or None (review 8143441762).
+
+    `record` is what `flow.run` returned, `rows` the book's trial rows. The run is this one; it ended whole - completed,
+    or stopped at its limit of hands and at nothing else; it is not over its budget or its share; the book is not
+    halted; every hand was done; and the book's own row says the same. A run that settled and then went over is
+    kept for the accounts, and builds nothing."""
+    try:
+        outcome = record.outcome
+        if record.plan.run_id != run_id or record.trial_id != trial_id:
+            return "another_run"
+        if outcome.status != "completed" and (outcome.status, outcome.code) != ("stopped", "hand_limit"):
+            return "run_not_whole"
+        if record.over is not False or record.halted is not False:
+            return "run_over_or_halted"
+        if type(outcome.hands) is not int or outcome.hands != hands:
+            return "hands_differ"
+        mine = [row for row in rows if row[0] == trial_id]
+        if len(mine) != 1 or tuple(mine[0][1:3]) != (outcome.status, outcome.code) or mine[0][5] != hands or mine[0][6] != outcome.cpu_ms:
+            return "book_differs"
+    except Exception:  # noqa: BLE001
+        return "bad_record"
+    return None

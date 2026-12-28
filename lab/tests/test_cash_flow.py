@@ -424,4 +424,4 @@ def test_a_flow_is_not_a_step_to_hand_to_an_entry_with_roles_of_one_s_own():
 
     made = flow()[0].made
     assert not callable(made) and "roles" not in inspect.signature(FullFlow.run).parameters
-    assert [name for name in vars(FullFlow) if not name.startswith("_")] == ["permits", "evidence", "verified_evidence", "run_id", "trial_id", "seeds", "opponents", "run"]
+    assert [name for name in vars(FullFlow) if not name.startswith("_")] == ["permits", "evidence", "built", "verified_evidence", "run_id", "trial_id", "seeds", "opponents", "run"]

@@ -10,7 +10,9 @@ import pytest
 
 from agents.seat_table import VIEW_KEYS
 from training.hand_evidence import (
+    BUILT_KEYS,
     BadEvidence,
+    entry_error,
     rebuild,
     rebuild_run,
     run_evidence,
@@ -159,9 +161,24 @@ def test_the_rebuilding_asks_no_agent_and_no_referee(evidence, monkeypatch):
 
 
 def expected(seeds=TWO, **change):
-    from .test_cash_flow import FUNDING, LINEUP, RULES, STREAMS
+    from .test_cash_flow import FUNDING, LINEUP, PLAN, RULES, STREAMS
 
-    return {"table": "T", "funding": FUNDING, "button": 5, "rules": RULES, "seeds": seeds, "lineup": LINEUP, "streams": STREAMS, **change}
+    return {"run_id": "run-1", "trial_id": "cash:a", "table": "T", "funding": FUNDING, "button": 5, "rules": RULES, "seeds": seeds,
+            "lineup": LINEUP, "streams": STREAMS, "hero": 0, "plan": PLAN, **change}
+
+
+def as_built(plan):
+    """What a flow that made its table exactly as `plan` says would have noted."""
+    return {**{key: plan[key] for key in BUILT_KEYS}, "funding": tuple(tuple(pair) for pair in plan["funding"]),
+            "seeds": tuple(plan["seeds"]), "streams": tuple(plan["streams"]), "lineup": tuple(seat.id for seat in plan["lineup"])}
+
+
+def judged(plan, hands, talks, answer, built=None):
+    try:
+        built = as_built(plan) if built is None else built
+    except Exception:  # noqa: BLE001 - a plan too broken to copy: the judgement itself says so
+        built = {}
+    return run_evidence(plan, hands, talks, answer, built)
 
 
 def settled(net=NET, rake=409, ok=True):
@@ -185,7 +202,7 @@ def another():
 
 
 def test_the_whole_run_as_planned_and_settled_gives_the_reviewed_figures(evidence):
-    rebuilt, found = run_evidence(expected(), *evidence, settled())
+    rebuilt, found = judged(expected(), *evidence, settled())
     assert found["net"] == NET and found["rake"] == 409 and [one.rake for one in rebuilt] == [312, 97]
     assert found["raises"][0] == 4 and found["raise_opportunities"][0] == 8
 
@@ -197,10 +214,10 @@ def test_the_last_hand_left_out_of_both_rebuilds_alone_and_is_not_the_run(eviden
     assert alone["net"][0] == -3125 and alone["rake"] == 312
     for given in ((hands[:1], talks[:1]), (hands[1:], talks[1:]), (hands[:1], talks), (hands, talks[:1])):
         with pytest.raises(BadEvidence) as raised:
-            run_evidence(expected(), *given, settled())
+            judged(expected(), *given, settled())
         assert raised.value.code == "run_not_whole"
     with pytest.raises(BadEvidence):  # nor against a settlement of that one hand's figures: the plan has two
-        run_evidence(expected(), hands[:1], talks[:1], settled(alone["net"], 312))
+        judged(expected(), hands[:1], talks[:1], settled(alone["net"], 312))
 
 
 def test_another_run_s_hand_with_its_own_talk_is_not_this_run_s(evidence, another):
@@ -211,9 +228,9 @@ def test_another_run_s_hand_with_its_own_talk_is_not_this_run_s(evidence, anothe
     assert alone["net"][0] == 6087 and alone["rake"] == 912
     for given_settled in (settled(), settled(alone["net"], 912)):
         with pytest.raises(BadEvidence) as raised:
-            run_evidence(expected(), *swapped, given_settled)
+            judged(expected(), *swapped, given_settled)
         assert raised.value.code == "hand_not_the_planned_one"
-    assert run_evidence(expected((60, 62)), *another, settled(totals(rebuild_run(*another))["net"], totals(rebuild_run(*another))["rake"]))
+    assert judged(expected((60, 62)), *another, settled(totals(rebuild_run(*another))["net"], totals(rebuild_run(*another))["rake"]))
 
 
 RUN_CHANGES = {
@@ -229,7 +246,7 @@ RUN_CHANGES = {
 def test_a_run_that_is_not_the_planned_one_in_order_gives_no_evidence(evidence, how):
     hands, talks = copy.deepcopy(evidence)
     with pytest.raises(BadEvidence):
-        run_evidence(expected(), *RUN_CHANGES[how](list(hands), list(talks)), settled())
+        judged(expected(), *RUN_CHANGES[how](list(hands), list(talks)), settled())
 
 
 PLAN_CHANGES = {
@@ -247,7 +264,7 @@ PLAN_CHANGES = {
 def test_evidence_held_against_another_plan_is_refused(evidence, how):
     change, code = PLAN_CHANGES[how]
     with pytest.raises(BadEvidence) as raised:
-        run_evidence(expected(**change), *evidence, settled())
+        judged(expected(**change), *evidence, settled())
     assert raised.value.code == code
 
 
@@ -256,7 +273,7 @@ def test_the_seats_swapped_in_the_plan_are_not_the_seats_that_played(evidence):
 
     lineup = (LINEUP[1], LINEUP[0], *LINEUP[2:])
     with pytest.raises(BadEvidence) as raised:
-        run_evidence(expected(lineup=lineup), *evidence, settled())
+        judged(expected(lineup=lineup), *evidence, settled())
     assert raised.value.code == "stream_differs"
 
 
@@ -273,7 +290,7 @@ SETTLED_CHANGES = {
 def test_evidence_that_is_not_what_was_settled_seat_by_seat_is_refused(evidence, how):
     """Review 8142318106's figures: seat 0 at +225 for -3775 with the total still -409."""
     with pytest.raises(BadEvidence) as raised:
-        run_evidence(expected(), *evidence, SETTLED_CHANGES[how])
+        judged(expected(), *evidence, SETTLED_CHANGES[how])
     assert raised.value.code in ("settled_differs", "bad_expectation")
 
 
@@ -281,12 +298,14 @@ def test_a_flow_gives_verified_evidence_only_when_it_is_settled():
     from .test_cash_flow import flow as made
 
     step, _ = made(seeds=TWO)
+    assert step.built is None
     with pytest.raises(BadEvidence) as raised:
-        step.verified_evidence()
+        step.verified_evidence(expected(), None, None)
     assert raised.value.code == "run_not_settled"
     step(1, TWO, OPPONENTS, permits()[0])
+    assert step.built == as_built(expected()) and tuple(step.built) == BUILT_KEYS
     with pytest.raises(BadEvidence):
-        step.verified_evidence()  # one hand of two: open
+        step.verified_evidence(expected(), None, None)  # one hand of two: open
 
 
 def test_the_digest_of_a_seat_s_decisions_is_the_update_s_own(evidence):
@@ -306,4 +325,113 @@ def test_a_stream_no_answer_of_these_hands_drew_on_cannot_be_told_apart_by_them(
     """What the replay shows is what was said: the stations of these two hands answer without drawing a number, so
     another stream at such a seat plays the same run. The streams are the flow's by construction - it makes the
     agents itself; the replay proves it for every stream that an answer depended on."""
-    assert run_evidence(expected(streams=(101, 102, 103, 104, 105, 999)), *evidence, settled())[1]["net"] == NET
+    assert judged(expected(streams=(101, 102, 103, 104, 105, 999)), *evidence, settled())[1]["net"] == NET
+
+
+# ------------------------------- review 8143441762: whose run it was; a record read again; how the entry ended
+
+OTHER_PARENT = None
+
+
+def other_runs():
+    """Runs that play the same two hands with the same talk and nets, and are not the planned run."""
+    from types import SimpleNamespace
+
+    from agents.seat_policy import PRESSURE
+
+    from .test_cash_flow import FUNDING, LINEUP, PLAN
+
+    return {
+        "the hero's bankroll 20000 for 500000": {"funding": ((20000, 20000), *FUNDING[1:])},
+        "the accounts of two players exchanged in the plan settled under": {"plan": SimpleNamespace(session_id=PLAN.session_id, swapped=True)},
+        "the hero on the stream 8": {"streams": (8, 102, 103, 104, 105, 106)},
+        "the hero another version: open_bps 5000 for 5200": {"lineup": (PRESSURE.changed("open_bps", 5000), *LINEUP[1:])},
+        "another run": {"run_id": "run-2"},
+        "another trial": {"trial_id": "cash:b"},
+        "another seat the hero's": {"hero": 1},
+    }
+
+
+@pytest.mark.parametrize("how", ["the hero's bankroll 20000 for 500000", "the accounts of two players exchanged in the plan settled under",
+                                 "the hero on the stream 8", "the hero another version: open_bps 5000 for 5200", "another run",
+                                 "another trial", "another seat the hero's"])
+def test_the_same_hands_and_nets_of_a_run_made_otherwise_are_not_the_planned_run_s_evidence(evidence, how):
+    """Review 8143441762: each of these played the two hands to the same talk and the same nets - and each for
+    itself is a run; handed in for the planned one it is refused, by what the flow noted when it made its table."""
+    theirs = expected(**other_runs()[how])
+    assert judged(theirs, *evidence, settled())[1]["net"] == NET  # by its own plan it stands: the talk and the nets are the same
+    with pytest.raises(BadEvidence) as raised:
+        run_evidence(expected(), *evidence, settled(), as_built(theirs))
+    assert raised.value.code == "run_differs"
+    with pytest.raises(BadEvidence):
+        run_evidence(theirs, *evidence, settled(), as_built(expected()))  # nor the planned run's under theirs
+
+
+def test_the_stream_8_and_the_version_5000_do_play_these_two_hands_like_the_planned_run(evidence):
+    """The reason the talk alone cannot tell them apart - measured here, not assumed."""
+    from agents.seat_policy import PRESSURE
+
+    from .test_cash_flow import LINEUP
+
+    for change in ({"streams": (8, 102, 103, 104, 105, 106)}, {"lineup": (PRESSURE.changed("open_bps", 5000), *LINEUP[1:])}):
+        step = played(**change)
+        assert step.evidence == evidence and step.built != as_built(expected())
+        assert step.built == as_built(expected(**change))
+    assert played(streams=(999, 102, 103, 104, 105, 106)).evidence != evidence
+
+
+@pytest.mark.parametrize("built", [None, {}, [], "built", {"run_id": "run-1"}])
+def test_without_what_the_flow_noted_there_is_no_evidence(evidence, built):
+    with pytest.raises(BadEvidence) as raised:
+        run_evidence(expected(), *evidence, settled(), built)
+    assert raised.value.code == "run_differs"
+    extra = {**as_built(expected()), "more": 1}
+    with pytest.raises(BadEvidence):
+        run_evidence(expected(), *evidence, settled(), extra)
+
+
+@pytest.mark.parametrize("field", ["board", "awards", "refunds", "history", "rake", "net", "stacks", "raises", "raise_opportunities"])
+def test_a_record_read_again_with_a_field_gone_is_no_record(evidence, field):
+    """Review 8143441762: without `board`, `awards` or `refunds` the audit says missing_field, and the rebuild passed."""
+    hands, talks = copy.deepcopy(evidence)
+    hands = list(hands)
+    hands[0]["report"] = {key: value for key, value in hands[0]["report"].items() if key != field}
+    for check in (lambda: rebuild(hands[0], talks[0]), lambda: rebuild_run(hands, talks), lambda: judged(expected(), hands, talks, settled())):
+        with pytest.raises(BadEvidence) as raised:
+            check()
+        assert raised.value.code == "record_differs"
+
+
+def ended(status="completed", code="completed", hands=2, cpu_ms=500, over=False, halted=False, run_id="run-1", trial_id="cash:a"):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(plan=SimpleNamespace(run_id=run_id), trial_id=trial_id, over=over, halted=halted,
+                           outcome=SimpleNamespace(status=status, code=code, hands=hands, cpu_ms=cpu_ms))
+
+
+ROW = ("cash:a", "completed", "completed", 60, 2, 2, 500)
+ENDS = {
+    "completed": (ended(), [ROW], None),
+    "stopped at its limit of hands": (ended("stopped", "hand_limit"), [("cash:a", "stopped", "hand_limit", 60, 2, 2, 500)], None),
+    "over its budget of processor time": (ended("failed", "cpu_overrun", cpu_ms=61000), [("cash:a", "failed", "cpu_overrun", 60, 2, 2, 61000)],
+                                          "run_not_whole"),
+    "stopped by the clock": (ended("stopped", "wall_limit"), [("cash:a", "stopped", "wall_limit", 60, 2, 2, 500)], "run_not_whole"),
+    "whole, and the run over its share": (ended(over=True), [ROW], "run_over_or_halted"),
+    "whole, and nothing known of over": (ended(over=None), [ROW], "run_over_or_halted"),
+    "the book halted": (ended(halted=True), [ROW], "run_over_or_halted"),
+    "a hand short": (ended(hands=1), [("cash:a", "completed", "completed", 60, 2, 1, 500)], "hands_differ"),
+    "another run's record": (ended(run_id="run-2"), [ROW], "another_run"),
+    "another trial's record": (ended(trial_id="cash:b"), [ROW], "another_run"),
+    "the book says otherwise": (ended(), [("cash:a", "failed", "step_failed", 60, 2, 2, 500)], "book_differs"),
+    "the book has more time": (ended(), [("cash:a", "completed", "completed", 60, 2, 2, 501)], "book_differs"),
+    "the book has no such trial": (ended(), [], "book_differs"),
+    "no record": (None, [ROW], "bad_record"),
+}
+
+
+@pytest.mark.parametrize("how", list(ENDS))
+def test_only_a_run_the_entry_and_the_book_show_whole_and_within_its_budget_gives_evidence(how):
+    """Review 8143441762: a flow that settled and whose run then went over - failed/cpu_overrun, 61000 ms booked -
+    still gave the evidence of a normal run."""
+    record, rows, code = ENDS[how]
+    assert entry_error(record, rows, "run-1", "cash:a", 2) == code
