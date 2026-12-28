@@ -27,6 +27,8 @@ from training.trial_guard import Budget, Roles, Supervised, TrialBook
 from .test_referee_record import RULES
 from .test_seat_table import FUNDING, LINEUP
 
+pytestmark = pytest.mark.usefixtures("stand_in_books")
+
 SHA, ROOT = "e" * 40, 1
 LABELS = ("hand-63", "hand-64")
 GROUPS = {lineup: [0] for lineup in LINEUPS}  # the fixed design: every lineup, one group
@@ -447,7 +449,15 @@ def test_a_book_changed_after_the_run_does_not_bear_it_out(tmp_path):
                       ("UPDATE tail SET held = 1", "run_not_cleared"),
                       ("UPDATE handover SET limit_ms = 120000", "run_not_cleared"),
                       ("UPDATE once SET version = 'd'", "book_differs"),
-                      ("DELETE FROM tail", "run_not_cleared")):
+                      ("DELETE FROM tail", "run_not_cleared"),
+                      # review 8144699584 - what the next entry stops on, and the record's own reading:
+                      ("UPDATE once SET name = 'other'", "book_differs"),
+                      ("UPDATE handover SET own = -1", "run_not_cleared"),
+                      ("UPDATE handover SET children = -1", "run_not_cleared"),
+                      ("UPDATE handover SET own = 'x'", "run_not_cleared"),
+                      ("UPDATE tail SET ms = 1", "run_not_cleared"),  # the record says 0 outside the trial
+                      ("INSERT INTO once VALUES ('other', 'cash:z', 't', 'v', 'run-9')", "book_differs"),
+                      ("INSERT INTO handover VALUES ('run-9', -1, 0, 1000)", "run_not_cleared")):
         db = sqlite3.connect(path)
         kept = "\n".join(db.iterdump())
         db.execute(sql)

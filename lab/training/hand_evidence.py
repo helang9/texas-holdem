@@ -260,17 +260,22 @@ def book_error(record, plan, trial_id, hands, budget):
     connection of its own, everything in one read transaction, and must hold, without a contradiction:
 
       - this run's registration as that plan, ended as the record says;
-      - the first-trial mark of this run when the plan is a first one, and none of it otherwise;
+      - the first-trial mark, whole and under its own name, of this run when the plan is a first one - the one
+        mark of the book - and none of this run or trial otherwise (review 8144699584: the entry reads the
+        mark by its name, and a mark under another name is a book the next entry calls inconsistent);
       - the trial's row as `entry_error` wants it, opened under this budget less the reserve, not unconfirmed;
       - the whole-run account in one of its two lawful states: ended, held as settled, with the reading it left
         and its budget beside it - or, once a later run has taken it over, cleared, no longer held, with nothing
         left beside it. In both: not over, and the trial's time and the run's time outside it within the budget
-        (a hand-over adds what was spent in between, and may find the run over);
+        (a hand-over adds what was spent in between, and may find the run over). The readings are read as the
+        entry reads them - every row of them, by the entry's own rules: a reading it cannot use is a book it
+        stops on. Before a hand-over the time outside the trial is the record's own, to the millisecond; after
+        one it is no less;
       - no note standing.
 
     A record of another book's run of the same name is not this book's."""
-    from .t0_entry import RESERVE_SECONDS, Plan, Record
-    from .trial_guard import Budget
+    from .t0_entry import RESERVE_SECONDS, Plan, Record, _left, _tails
+    from .trial_guard import FIRST_TRIAL, Budget
 
     if type(record) is not Record or type(plan) is not Plan or record.plan != plan or type(trial_id) is not str \
             or type(budget) is not Budget:
@@ -281,10 +286,9 @@ def book_error(record, plan, trial_id, hands, budget):
             db.execute("BEGIN")
             runs = db.execute("SELECT * FROM run WHERE run_id = ?", (plan.run_id,)).fetchall()
             tails = db.execute("SELECT ms, over, held FROM tail WHERE run_id = ?", (plan.run_id,)).fetchall()
-            left = db.execute("SELECT limit_ms FROM handover WHERE run_id = ?", (plan.run_id,)).fetchall()
+            every_tail, every_left = _tails(db), _left(db)  # as the entry reads them: all of them, or nothing
             trials = db.execute("SELECT * FROM trial ORDER BY rowid").fetchall()
-            marks = db.execute("SELECT trial_id, task, version, run_id FROM once WHERE run_id = ? OR trial_id = ?",
-                               (plan.run_id, trial_id)).fetchall()
+            marks = db.execute("SELECT name, trial_id, task, version, run_id FROM once").fetchall()
             open_still = db.execute("SELECT count(*) FROM unconfirmed").fetchall()
             odd = db.execute("SELECT count(*) FROM anomaly").fetchall()
             db.execute("COMMIT")
@@ -300,15 +304,26 @@ def book_error(record, plan, trial_id, hands, budget):
     ended = json.dumps([outcome.status, outcome.code, outcome.hands, outcome.cpu_ms, hands])
     if len(runs) != 1 or tuple(runs[0][:8]) != registered or runs[0][9] != ended:
         return "book_differs"
-    if marks != ([(trial_id, plan.task, plan.version, plan.run_id)] if plan.first else []):
+    if plan.first:
+        if marks != [(FIRST_TRIAL, trial_id, plan.task, plan.version, plan.run_id)]:
+            return "book_differs"
+    elif len(marks) > 1 or any(plan.run_id in (mark[4],) or trial_id in (mark[1],) or mark[0] != FIRST_TRIAL for mark in marks):
         return "book_differs"
-    mine = [row for row in trials if row[0] == trial_id]
-    if len(mine) != 1 or tuple(mine[0][3:5]) != (budget.cpu_seconds - RESERVE_SECONDS, budget.hands):
+    own = [row for row in trials if row[0] == trial_id]
+    if len(own) != 1 or tuple(own[0][3:5]) != (budget.cpu_seconds - RESERVE_SECONDS, budget.hands):
         return "book_differs"
     if open_still != [(0,)] or odd != [(0,)] or len(tails) != 1 or any(type(x) is not int for x in tails[0]):
         return "run_not_cleared"
+    if every_tail is None or every_left is None or plan.run_id not in every_tail:
+        return "run_not_cleared"  # a tail or a reading the entry itself could not use
     outside, over, held = tails[0]
-    lawful = (runs[0][8], held, left) in (("ended", 2, [(limit,)]), ("cleared", 0, []))  # before a hand-over, and after one
-    if not lawful or over != 0 or outside < 0 or outcome.cpu_ms + outside > limit:
+    mine, booked = every_left.get(plan.run_id), record.outside_ms
+    if type(booked) is not int or booked < 0:
+        return "run_not_cleared"
+    if (runs[0][8], held) == ("ended", 2):  # before a hand-over: the reading it left and its budget beside it
+        lawful = mine is not None and mine[1] == limit and outside == booked
+    else:  # after one: cleared, nothing beside it, and no less spent than the record says
+        lawful = (runs[0][8], held) == ("cleared", 0) and mine is None and outside >= booked
+    if not lawful or over != 0 or outcome.cpu_ms + outside > limit:
         return "run_not_cleared"
     return None
