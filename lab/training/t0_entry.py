@@ -541,6 +541,9 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
     return found
 
 
+_GUARD_KEYWORDS = ("meter", "clock", "cores", "chunk")  # what a caller may set of the guard's; the rest the entry sets
+
+
 def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, more) -> Record:
     trial_id = f"{getattr(plan, 'kind', '')}:{name}"
     more = dict(more)
@@ -562,6 +565,12 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     outer_meter = more.pop("outer_meter", None if "meter" in more else process_meter)
     outer_clock = more.pop("outer_clock", more.get("clock", time.monotonic))
     handed = more.pop("outer_start", None)
+    shown = more.pop("outer_seen", None)
+    # What is left is the guard's, and only what a caller may set of it: a keyword that is none of these - one
+    # misspelt, or one the entry sets itself - is known now, before anything is claimed or registered, and not
+    # when the guard is called under a run that is already in the book (review 8141967673).
+    if any(type(key) is not str or key not in _GUARD_KEYWORDS for key in more):
+        return refused("bad_keyword")
     if not callable(outer_meter) or not callable(outer_clock):
         return refused("quota_unknown")
     if handed is None:
@@ -570,6 +579,17 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         outer = _reading(lambda: handed[0]), _tick(lambda: handed[1])
     else:
         return refused("quota_unknown")
+    # A caller that hands over a start it reckoned back from later readings hands those over too, as they were
+    # read (`outer_seen`, review 8141967673): the start says from where the run is charged; what was seen since is
+    # a floor the first readings under the lock are held against, each of processor, children and clock for
+    # itself - a reckoned start must not hide a meter or a clock that has gone back since it was read.
+    floor = None
+    if shown is not None:
+        if handed is None or type(shown) is not tuple or len(shown) != 2:
+            return refused("quota_unknown")
+        floor = _reading(lambda: shown[0]), _tick(lambda: shown[1])
+        if None in floor or None in outer or not _storable(floor[0]) or outer[1] > floor[1] or outer[0][0] > floor[0][0] or outer[0][1] > floor[0][1]:
+            return refused("quota_unknown")
     if code := _plan_error(plan):
         return refused(code)
     if None in outer:
@@ -707,10 +727,11 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         if first is None or not _storable(first):
             # Nothing is known of the meter by this: the note goes out as it came in, or stays.
             return refused("quota_unknown", not settle(top))  # no group, no permit, no trial opened, the first start not taken
-        if first[0] < top[0] or first[1] < top[1]:
+        low = top if floor is None else (max(top[0], float(floor[0][0])), max(top[1], float(floor[0][1])))
+        if first[0] < low[0] or first[1] < low[1]:  # behind the book, or behind what the caller saw of this meter
             try:
                 db.execute("UPDATE anomaly SET own = ?, children = ? WHERE seq = ?",
-                           (max(float(first[0]), top[0]), max(float(first[1]), top[1]), note["seq"]))
+                           (max(float(first[0]), low[0]), max(float(first[1]), low[1]), note["seq"]))
                 db.execute("COMMIT")
             except sqlite3.Error:
                 pass  # then the note stands as it was put: with the highest the book had
@@ -723,7 +744,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             raise
         # Where the run is charged and timed from: the outer start, which must lie before the first readings - a
         # start that cannot be so placed is none, and nothing begins (the reading taken is kept all the same).
-        if ticked is None or outer[1] > ticked or outer[0][0] > first[0] or outer[0][1] > first[1]:
+        if ticked is None or outer[1] > ticked or outer[0][0] > first[0] or outer[0][1] > first[1] \
+                or (floor is not None and floor[1] > ticked):  # the clock behind what the caller saw of it
             return refused("quota_unknown", not settle(first))
         started = outer
         if db.execute("UPDATE anomaly SET own = ?, children = ? WHERE seq = ?",

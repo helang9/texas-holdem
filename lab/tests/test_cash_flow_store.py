@@ -261,3 +261,28 @@ def test_a_flow_whose_own_partitions_and_streams_meet_is_started_and_deals_nothi
         book.close()
         store.close()
         ledger.close()
+
+
+@pytest.mark.parametrize("more", [{"chunks": 1}, {"once": None}])
+def test_a_keyword_misspelt_at_the_flow_s_way_in_registers_nothing(tmp_path, more):
+    """Review 8141967673: `chunks=1` left run-1 pending and the whole book halted."""
+    src, dst = fresh(tmp_path, "DELETE")
+    store, ledger = opened(src), cl.CashLedger(dst)
+    path = str(tmp_path / "t0.db")
+    step = FullFlow("T", FUNDING, 5, RULES, ROLES, LINEUP, STREAMS, 0, plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
+                    trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    book, inside = TrialBook(path), Inside("run-1")
+    wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
+    measures = {"supervisor": inside, "meter": inside.meter, "outer_meter": lambda: (inside.own, 0.0), "clock": lambda: inside.own,
+                "cores": lambda: 1}
+    try:
+        found = step.run(wanted, book, "a", Budget(60, HANDS), **measures, **more)
+        assert (found.outcome.status, found.outcome.code) == ("refused", "bad_keyword") and found.halted is False
+        assert inside.calls == [] and step.permits == () and book.trials() == [] and book.started_once() == []
+        assert book._db.execute("SELECT name FROM sqlite_master WHERE name = 'run'").fetchall() == []
+        lawful = step.run(wanted, book, "a", Budget(60, HANDS), **measures, chunk=1)
+        assert lawful.outcome.hands == HANDS and step.state == "settled" and step.result.ok
+    finally:
+        book.close()
+        store.close()
+        ledger.close()
