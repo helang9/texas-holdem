@@ -10,14 +10,18 @@ training records, the manifest and the evaluation's evidence are copied when
 the rehearsal is entered, and only the copies are used - for the freeze as
 for the report. What a caller changes afterwards changes nothing.
 
+  0 sources     every scheduled training hand's deal and stream must be the
+                ones `training_sources` derives from the first training
+                seed; none of them, and no seed of either stage, may be a
+                source that the manifest's root gives any partition.
   1 training    `run_t0` with the first small trial's plan (cash, started
-                once), 1800 processor-seconds of one core or 1000 hands,
-                whichever comes first; every hand asks for a permit first. A
-                hand is one arm's play of one scheduled hand, so a schedule
-                of n hands is 2n hands, in the order parent, trial for each.
-                The run must have completed exactly those 2n - the hands
-                done, not the hands booked: none, fewer or more, and nothing
-                is updated and nothing is evaluated.
+                once), 1800 processor-seconds of one core and - at most
+                1000 - as many hands as the schedule has: the guard gives no
+                permit beyond the frozen schedule. A hand is one arm's play
+                of one scheduled hand, so a schedule of n hands is 2n hands,
+                in the order parent, trial for each. The run must have
+                completed exactly those 2n - the hands done, not the hands
+                booked - and the book must show no permit beyond them.
   2 snapshot    `update` on the fixed schedule, the rows checked
                 independently of the seat's own records - handed in from the
                 referee's side, never derived here from the records under
@@ -27,7 +31,10 @@ for the report. What a caller changes afterwards changes nothing.
                 candidate and the update's parent as its incumbent, and its
                 root must be one of the evaluation's seeds and none of the
                 training's.
-  4 evaluation  a run of its own (`run_t0`, cash, another run id, the same
+  4 evaluation  the five opponents of every run in the evidence are made
+                (`opponents`) and must be new: no object twice, no memory,
+                no seat, the lineup's snapshots on the run's own streams.
+                Then a run of its own (`run_t0`, cash, another run id, the same
                 task, version and dependencies as the training), so that its
                 cost is booked apart. It is given the evaluation's seeds and
                 opponents and none of the training's. It must end by itself
@@ -48,12 +55,12 @@ trial's mark, the run ids and the uncleared runs are all in the book.
 import copy
 from dataclasses import dataclass, replace
 
-from agents.seat_policy import Snapshot
+from agents.seat_policy import SeatAgent, Snapshot
 
 from .candidate_update import Refused, update
-from .evaluation_report import report
+from .evaluation_report import LINEUPS, PURPOSES, opponents, report, source, sources
 from .t0_entry import Plan, Record, run_t0
-from .trial_guard import COMPLETED, STOPPED, Budget, Roles
+from .trial_guard import COMPLETED, STOPPED, Allowance, Budget, Roles, _input_error
 
 FIRST_BUDGET = Budget(1800, 1000)  # one core: 1800 processor-seconds or 1000 training hands, whichever comes first
 
@@ -94,6 +101,12 @@ def _fixed(schedule, checked, partitions, manifest, evaluation):
         return None
 
 
+def _booked(book, record):
+    """The hands the book has charged the run's trial: the permits it was given. None when the row is not there."""
+    rows = [row for row in book.trials() if row[0] == record.trial_id]
+    return rows[0][5] if len(rows) == 1 else None
+
+
 def _in_order(schedule, records):
     """Whether the records are one for each permit, in the order the permits were given."""
     try:
@@ -101,6 +114,59 @@ def _in_order(schedule, records):
         return [(record["schedule"], record["arm"]) for record in records] == wanted
     except (TypeError, KeyError):
         return False
+
+
+def training_sources(root: int, label: str) -> dict:
+    """The deal and the tested seat's stream of one scheduled training hand, from the training's own root."""
+    return {"deal": str(source(root, "training", label, "deal")), "stream_seed": source(root, "training", label, "tested")}
+
+
+def _sources_error(roles, schedule, manifest):
+    """Why the random sources are not each stage's own, or None.
+
+    The training's come from the first training seed and from nothing else; no seed of one stage is a source
+    the other derives, in any partition of the manifest's root.
+    """
+    try:
+        root = roles.train_seeds[0]
+        mine = set()
+        for row in schedule:
+            wanted = training_sources(root, row["schedule"])
+            if any(type(row[key]) is not type(value) or row[key] != value for key, value in wanted.items()):
+                return "source_not_training"
+            mine |= {int(wanted["deal"]), wanted["stream_seed"]}
+        theirs = set()
+        for purpose in PURPOSES:
+            for lineup in LINEUPS:
+                for group in manifest["groups"][lineup]:
+                    for seat in range(6):
+                        made = sources(manifest["root"], purpose, lineup, group, seat)
+                        theirs |= {made["deal_source"], made["tested_stream"], *made["opponent_streams"]}
+    except (TypeError, KeyError, IndexError, ValueError):
+        return "bad_sources"
+    if mine & theirs or mine & set(roles.eval_seeds) or theirs & set(roles.train_seeds):
+        return "source_shared"
+    return None
+
+
+def _opponents_error(manifest, runs, make):
+    """Why the opponents made for the evaluation's runs are not new for each, or None. They are made here, not declared."""
+    seen, held = set(), []  # held to the end, so that no two runs can be handed the same object again
+    try:
+        for run in runs:
+            five = make(manifest["root"], "evaluation", run["lineup"], run["group"], run["start_seat"])
+            if type(five) is not list or len(five) != 5 or [agent.snapshot for agent in five] != list(LINEUPS[run["lineup"]]):
+                return "opponents_not_the_lineup"
+            held.append(five)
+            for agent, stream in zip(five, run["opponent_streams"], strict=True):
+                new = SeatAgent(agent.snapshot, stream)
+                if id(agent) in seen or agent.memory() != {} or agent.seat is not None \
+                        or agent._stream.getstate() != new._stream.getstate():
+                    return "opponents_not_new"
+                seen.add(id(agent))
+    except Exception:  # noqa: BLE001 - an allocation that fails gives no opponents
+        return "opponents_not_made"
+    return None
 
 
 def _played(evaluation):
@@ -114,7 +180,7 @@ def _played(evaluation):
 
 def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checked, partitions, manifest, evaluation_plan,
           evaluation_budget, evaluation, training_supervisor=None, evaluation_supervisor=None, training=None,
-          evaluating=None, step=empty_training, evaluation_step=empty_training) -> Drill:
+          evaluating=None, step=empty_training, evaluation_step=empty_training, make_opponents=opponents) -> Drill:
     """One rehearsal. `evaluation` is {"run_id": the evaluation run's, "runs": its run records}; `training` and
     `evaluating` are the guard's keywords for each run (meter, clock, cores)."""
     if type(plan) is not Plan or plan.first is not True or plan.kind != "cash":
@@ -127,6 +193,10 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     fixed = _fixed(schedule, checked, partitions, manifest, evaluation)
     if fixed is None or type(roles) is not Roles:
         return Drill(False, "freeze:bad_input")
+    if code := _input_error("cash:x", FIRST_BUDGET, roles, Allowance(0, 0), 1):  # every field of the roles, before any is used
+        return Drill(False, f"freeze:{code}")
+    if type(evaluation_budget) is not Budget:
+        return Drill(False, "evaluation:bad_budget")
     schedule, checked, partitions, manifest, evaluation = fixed
     if type(parent) is not Snapshot or type(manifest) is not dict or type(manifest.get("snapshots")) is not dict:
         return Drill(False, "freeze:bad_manifest")
@@ -137,11 +207,17 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     wanted = len(ARMS) * len(schedule)
     if not 0 < wanted <= FIRST_BUDGET.hands:
         return Drill(False, "training:bad_schedule")
-    trained = run_t0(plan, book, name, FIRST_BUDGET, roles, step, supervisor=training_supervisor, **(training or {}))
+    if code := _sources_error(roles, schedule, manifest):
+        return Drill(False, f"freeze:{code}")
+    # Permits end with the frozen schedule: the guard gives out as many as the schedule has hands and no more.
+    trained = run_t0(plan, book, name, Budget(FIRST_BUDGET.cpu_seconds, wanted), roles, step, supervisor=training_supervisor,
+                     **(training or {}))
     if not _whole(trained):
         return Drill(False, f"training:{trained.outcome.code}", trained)
     if trained.outcome.hands != wanted:  # the hands done, not the hands booked: none, fewer or more is not this schedule
         return Drill(False, "training:hands_short" if trained.outcome.hands < wanted else "training:hands_over", trained)
+    if _booked(book, trained) != wanted:  # a permit given beyond the hands that were done: something was begun and not ended
+        return Drill(False, "training:permit_not_finished", trained)
     if not _in_order(schedule, partitions["training"] or []):
         return Drill(False, "snapshot:records_not_in_permit_order", trained)
     try:
@@ -155,15 +231,21 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     played = _played(evaluation)
     if played is None or not 0 < played:
         return replace(kept, reason="evaluation:evidence_unreadable")
+    if code := _opponents_error(manifest, evaluation["runs"], make_opponents):
+        return replace(kept, reason=f"evaluation:{code}")
     # The guard hands a step the first seeds and opponents of its roles: for the evaluation those are the evaluation's.
     apart = Roles(roles.eval_seeds, roles.train_seeds, roles.eval_opponents, roles.train_opponents)
-    judged = run_t0(evaluation_plan, book, name + "-evaluation", evaluation_budget, apart, evaluation_step,
+    judged = run_t0(evaluation_plan, book, name + "-evaluation", Budget(evaluation_budget.cpu_seconds, played), apart, evaluation_step,
                     supervisor=evaluation_supervisor, **(evaluating or {}))
-    if not _whole(judged, (COMPLETED,)):  # training stops at its limits by design; an evaluation stopped at one is cut short
+    # Its permits end with the hands the evidence shows, so it may end at that count - and at no other limit: an
+    # evaluation stopped by the processor or the clock was cut short.
+    if not _whole(judged) or (judged.outcome.status == STOPPED and judged.outcome.code != "hand_limit"):
         return replace(kept, reason=f"evaluation:{judged.outcome.code}", evaluation=judged)
     if judged.outcome.hands != played:
         return replace(kept, reason="evaluation:hands_short" if judged.outcome.hands < played else "evaluation:hands_over",
                        evaluation=judged)
+    if _booked(book, judged) != played:
+        return replace(kept, reason="evaluation:permit_not_finished", evaluation=judged)
     found = report(manifest, evaluation["runs"])
     if found.get("scored") is not True:
         return replace(kept, reason=f"report:{found.get('reason')}", evaluation=judged)

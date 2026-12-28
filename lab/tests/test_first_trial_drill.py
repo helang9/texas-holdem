@@ -11,11 +11,18 @@ import pytest
 from agents.seat_policy import PRESSURE, STATION, SeatAgent
 from agents.seat_table import PolicyReferee
 from training.candidate_update import digest
-from training.first_trial_drill import FIRST_BUDGET, Drill, drill, empty_training
+from training.evaluation_report import opponents, sources
+from training.first_trial_drill import (
+    FIRST_BUDGET,
+    Drill,
+    drill,
+    empty_training,
+    training_sources,
+)
 from training.t0_entry import Plan
 from training.trial_guard import Budget, Outcome, Roles, TrialBook
 
-from .test_candidate_update import SCHEDULE, SEAT, SEEDS, TRIAL, record
+from .test_candidate_update import SEAT, TRIAL
 from .test_evaluation_report import ROOT, H, manifest, runs
 from .test_group_supervisor import Sim, hand, supervisor
 from .test_referee_record import RULES
@@ -27,24 +34,36 @@ IDS = {"initial": PRESSURE.changed("open_bps", 5600).id, "incumbent": PRESSURE.i
 PLANNED = 2  # hands of an evaluation run in this fixture: 90 runs, 180 hands
 
 
-def seat_records():
-    """The seat's own records of the four scheduled hands, in the order the permits are given: parent, trial, hand by hand."""
-    return [record(arm, seed, NETS[arm][n]) for n, seed in enumerate(SEEDS) for arm in ("parent", "trial")]
+LABELS = ("hand-60", "hand-61", "hand-62", "hand-63")
+SCHEDULE = [{"schedule": label, "partition": "training", "seat": SEAT, **training_sources(ROLES.train_seeds[0], label)}
+            for label in LABELS]  # every deal and stream from the training's first seed, and from nothing else
 
 
-def referee_rows():
-    """The referee's rows of the same hands. They are made here from a table of the referee's own, replayed by the
-    referee, and from the fixed table of nets - not from the seat's records, which a test may spoil."""
+def table(frozen, row):
+    """One scheduled hand played at a table of its own; what the tested seat was shown and answered."""
+    agents = [SeatAgent(STATION, 900 + k) for k in range(6)]
+    agents[SEAT] = SeatAgent(frozen, row["stream_seed"])
+    referee = PolicyReferee(agents)
+    referee(int(row["deal"]) % 2**32, [20000] * 6, 5, rules=RULES, deal_seed=int(row["deal"]) % 2**32)
+    return [[asked, answer] for asked, answer in referee.talk if json.loads(asked)["seat"] == SEAT]
+
+
+def seat_records(schedule=None):
+    """The seat's own records of the scheduled hands, in the order the permits are given: parent, trial, hand by hand."""
+    return [{"partition": "training", "schedule": row["schedule"], "arm": arm, "snapshot": frozen.id, "deal": row["deal"],
+             "seat": SEAT, "stream_seed": row["stream_seed"], "decisions": table(frozen, row), "net": NETS[arm][n], "checked": True}
+            for n, row in enumerate(schedule or SCHEDULE) for arm, frozen in (("parent", PRESSURE), ("trial", TRIAL))]
+
+
+def referee_rows(schedule=None):
+    """The referee's rows of the same hands. They are made here from tables of the referee's own, played again, and from
+    the fixed table of nets - not from the seat's records, which a test may spoil."""
     rows = []
-    for n, seed in enumerate(SEEDS):
+    for n, row in enumerate(schedule or SCHEDULE):
         for arm, frozen in (("parent", PRESSURE), ("trial", TRIAL)):
-            agents = [SeatAgent(STATION, 900 + k) for k in range(6)]
-            agents[SEAT] = SeatAgent(frozen, 7000 + seed)
-            table = PolicyReferee(agents)
-            table(seed, [20000] * 6, 5, rules=RULES, deal_seed=seed)
-            seen = [[asked, answer] for asked, answer in table.talk if json.loads(asked)["seat"] == SEAT]
-            rows.append({"schedule": f"hand-{seed}", "arm": arm, "deal": f"deal-{seed}", "seat": SEAT, "stream_seed": 7000 + seed,
-                         "decisions": len(seen), "digest": digest(seen), "net": NETS[arm][n]})
+            seen = table(frozen, row)
+            rows.append({"schedule": row["schedule"], "arm": arm, "deal": row["deal"], "seat": SEAT,
+                         "stream_seed": row["stream_seed"], "decisions": len(seen), "digest": digest(seen), "net": NETS[arm][n]})
     return rows
 
 
@@ -119,15 +138,15 @@ def test_a_whole_rehearsal_can_be_followed_from_the_training_to_the_report(path,
     book = TrialBook(path)
     found, train, judge = rehearse(path, fixture, book)
     assert found.valid and found.reason is None
-    assert found.training.outcome == Outcome("completed", "completed", 8, 2000) and found.training.trial_id == "cash:a"
+    assert found.training.outcome == Outcome("stopped", "hand_limit", 8, 2000) and found.training.trial_id == "cash:a"
     assert found.candidate == TRIAL.id and '"kept":true' in found.update_text and PRESSURE.id in found.update_text
-    assert found.evaluation.outcome == Outcome("completed", "completed", 180, 1800)
+    assert found.evaluation.outcome == Outcome("stopped", "hand_limit", 180, 1800)
     assert found.report["versus"]["incumbent"]["bb100_planned"] == 150 and found.report["verdict"] == "insufficient_evidence"
     # eight permits for four scheduled hands by two arms; 180 for the 180 hands the evidence shows as played
-    assert len(train.groups) == 9 and len(judge.groups) == 181
+    assert len(train.groups) == 8 and len(judge.groups) == 180  # and no group is started beyond them
     # training and evaluation are two runs, both cash, each with its own cost, and one first-trial mark
-    assert [(row[0], row[1], row[5], row[6]) for row in book.trials()] == [("cash:a", "completed", 8, 2000),
-                                                                           ("cash:a-evaluation", "completed", 180, 1800)]
+    assert [(row[0], row[1], row[5], row[6]) for row in book.trials()] == [("cash:a", "stopped", 8, 2000),
+                                                                           ("cash:a-evaluation", "stopped", 180, 1800)]
     assert [row[:5] for row in book._db.execute("SELECT * FROM run")] == [
         ("run-1", "CASH-02 first small trial", SHA, "cash", 1), ("run-1-evaluation", "CASH-02 first small trial", SHA, "cash", 0)]
     assert len(book.started_once()) == 1 and found.evaluation.kind_left_ms == 43_200_000 - 3800
@@ -143,9 +162,7 @@ NOT_DONE = {
     "no hand judged": ({"judge": Seen()}, "evaluation:hands_short"),
     "the limit before the first permit": ({"train": Seen([("spend", 1801.0, 1801.0), ("ask",), ("return", 0)])}, None),
     "one hand short": ({"train": Seen(*[hand(0.25)] * 7)}, "training:hands_short"),
-    "one hand more": ({"train": Seen(*[hand(0.25)] * 9)}, "training:hands_over"),
     "one hand short in the evaluation": ({"judge": Seen(*[hand(0.01)] * 179)}, "evaluation:hands_short"),
-    "one hand more in the evaluation": ({"judge": Seen(*[hand(0.01)] * 181)}, "evaluation:hands_over"),
 }
 
 
@@ -157,8 +174,8 @@ def test_hands_that_were_not_done_as_scheduled_update_nothing_and_score_nothing(
     assert found.valid is False and found.report is None and (reason is None or found.reason == reason)
     if found.reason.startswith("training:"):
         assert found.update_text is None and found.candidate is None and judge.groups == []  # no update, and no evaluation
-    if how == "the limit before the first permit":  # booked a thousand hands for safety; done: none. The booking is no count.
-        assert found.reason == "training:hands_short" and found.training.outcome.hands == 0 and book.trials()[0][5] == 1000
+    if how == "the limit before the first permit":  # booked the whole schedule for safety; done: none. The booking is no count.
+        assert found.reason == "training:hands_short" and found.training.outcome.hands == 0 and book.trials()[0][5] == 8
     book.close()
 
 
@@ -204,7 +221,7 @@ def test_an_evaluation_run_that_ran_out_early_is_counted_by_the_hands_it_played(
             row.update(status="busted", hands=H([-20000]))  # one hand, and nothing left for the second
     played = sum(len(row["hands"]) for row in rows)
     assert played == 180 - 5
-    for groups, reason in ((played, None), (180, "evaluation:hands_over"), (played - 1, "evaluation:hands_short")):
+    for groups, reason in ((played, None), (180, None), (played - 1, "evaluation:hands_short")):  # a 176th is not started
         book = TrialBook(path + str(groups))
         after = plans(path + str(groups))[1]
         found, _, _ = rehearse(path + str(groups), fixture, book, judge=Seen(*[hand(0.01)] * groups), manifest=wanted,
@@ -233,22 +250,180 @@ def test_the_training_is_given_the_training_s_seeds_and_opponents_and_the_evalua
     book = TrialBook(path)
     found, train, judge = rehearse(path, fixture, book)
     assert found.valid
-    assert set(train.given) == {((1, 2, 3), ("station-a",))} and len(train.given) == 9
-    assert set(judge.given) == {((ROOT, 102), ("station-b",))} and len(judge.given) == 181  # none of the training's
+    assert set(train.given) == {((1, 2, 3), ("station-a",))} and len(train.given) == 8
+    assert set(judge.given) == {((ROOT, 102), ("station-b",))} and len(judge.given) == 180  # none of the training's
     book.close()
 
 
 @pytest.mark.parametrize("roles, reason", [
     (Roles((1, 2, ROOT), (102,), ("station-a",), ("station-b",)), "freeze:root_not_an_evaluation_seed"),
     (Roles((1, 2, 3), (101, 102), ("station-a",), ("station-b",)), "freeze:root_not_an_evaluation_seed"),
-    (Roles((1, ROOT), (ROOT, 102), ("station-a",), ("station-b",)), "freeze:root_not_an_evaluation_seed"),
-    (Roles((1, 2, 3), (ROOT,), ("station-a",), ("station-a",)), "training:opponents_shared"),
+    (Roles((1, ROOT), (ROOT, 102), ("station-a",), ("station-b",)), "freeze:seeds_shared"),
+    (Roles((1, 2, 3), (ROOT,), ("station-a",), ("station-a",)), "freeze:opponents_shared"),
+    (Roles((1, 2, 3), None, ("station-a",), ("station-b",)), "freeze:bad_roles"),
+    (Roles(None, (ROOT,), ("station-a",), ("station-b",)), "freeze:bad_roles"),
+    (Roles((1, 2, 3), (ROOT,), None, ("station-b",)), "freeze:bad_roles"),
+    (Roles((1, 2, 3), (ROOT,), ("station-a",), 7), "freeze:bad_roles"),
+    (Roles((1, 2.0), (ROOT,), ("station-a",), ("station-b",)), "freeze:bad_roles"),
+    (Roles((), (ROOT,), ("station-a",), ("station-b",)), None),
+    (Roles((1, 2, 3), (ROOT, 1), ("station-a",), ("station-b",)), "freeze:seeds_shared"),
     (((1,), (ROOT,), ("a",), ("b",)), "freeze:bad_input"),
 ])
 def test_seeds_or_opponents_that_the_stages_would_share_start_nothing(path, fixture, roles, reason):
     book = TrialBook(path)
     found, train, judge = rehearse(path, fixture, book, roles=roles)
-    assert found.valid is False and found.reason == reason and train.groups == [] and judge.groups == [] and book.trials() == []
+    assert found.valid is False and train.groups == [] and judge.groups == [] and book.trials() == []
+    assert found.report is None and (found.reason == reason if reason else found.reason.startswith("freeze:"))
+    book.close()
+
+
+# ---------------------------------------------- review 8133670177: sources, permits beyond the schedule
+
+
+def test_a_training_hand_on_a_stream_or_deal_that_is_not_the_training_s_own_updates_nothing(path):
+    theirs = sources(ROOT, "evaluation", "tight_weak", 0, 2)
+    assert theirs["tested_stream"] == 13436146485002677336  # the review's
+    for change in ({"stream_seed": theirs["tested_stream"]}, {"deal": str(theirs["deal_source"])},
+                   {"stream_seed": theirs["opponent_streams"][3]}, {"stream_seed": 7060}, {"deal": "deal-60"},
+                   {"stream_seed": float(SCHEDULE[0]["stream_seed"])},
+                   training_sources(ROLES.train_seeds[1], "hand-60"), training_sources(ROLES.train_seeds[0], "hand-61")):
+        schedule = [{**SCHEDULE[0], **change}, *SCHEDULE[1:]]
+        try:
+            given = seat_records(schedule), referee_rows(schedule)  # records and checked rows changed with it: they replay
+        except (TypeError, ValueError):
+            given = seat_records(), referee_rows()
+        book = TrialBook(path + str(len(str(change))) + str(abs(hash(str(change)))))
+        found, train, judge = rehearse(path, given, book, schedule=schedule)
+        assert found == Drill(False, "freeze:source_not_training") and train.groups == [] and judge.groups == []
+        assert book.trials() == []
+        book.close()
+
+
+@pytest.mark.parametrize("which", ["deal_source", "tested_stream", "opponent"])
+@pytest.mark.parametrize("purpose", ["evaluation", "screening", "sealed", "training"])
+def test_a_seed_of_the_training_that_is_a_source_of_the_manifest_s_root_starts_nothing(path, fixture, which, purpose):
+    made = sources(ROOT, purpose, "tight_weak", 0, 2)
+    seed = made["opponent_streams"][4] if which == "opponent" else made[which]
+    book = TrialBook(path)
+    found, train, judge = rehearse(path, fixture, book, roles=Roles((1, 2, seed), (ROOT, 102), ("station-a",), ("station-b",)))
+    # the guard takes no seed beyond 63 bits: such a source is no seed at all, which refuses it as well
+    assert found == Drill(False, "freeze:source_shared" if seed < 2**63 else "freeze:bad_roles")
+    assert train.groups == [] and judge.groups == [] and book.trials() == []
+    book.close()
+
+
+def test_the_deal_source_of_the_review_as_a_training_seed_starts_nothing(path, fixture):
+    seed = 6019190987083193905
+    assert seed in {row["deal_source"] for row in judged()}
+    book = TrialBook(path)
+    found, train, _ = rehearse(path, fixture, book, roles=Roles((seed, 2, 3), (ROOT, 102), ("station-a",), ("station-b",)))
+    assert found.valid is False and found.reason.startswith("freeze:") and train.groups == [] and book.trials() == []
+    book.close()
+
+
+def test_a_seed_of_the_evaluation_that_is_a_training_source_starts_nothing(path, fixture):
+    for seed in (SCHEDULE[2]["stream_seed"], int(SCHEDULE[1]["deal"])):
+        book = TrialBook(path + str(seed))
+        found, train, _ = rehearse(path, fixture, book, roles=Roles((1, 2, 3), (ROOT, seed), ("station-a",), ("station-b",)))
+        assert found == Drill(False, "freeze:source_shared" if seed < 2**63 else "freeze:bad_roles")
+        assert train.groups == [] and book.trials() == []
+        book.close()
+
+
+def test_hands_paired_by_the_schedule_within_the_training_s_own_sources_go_through(path, fixture):
+    assert len({row["stream_seed"] for row in SCHEDULE} | {row["deal"] for row in SCHEDULE}) == 8
+    rows = fixture[0]
+    assert all(rows[2 * n]["stream_seed"] == rows[2 * n + 1]["stream_seed"] == SCHEDULE[n]["stream_seed"] for n in range(4))
+    book = TrialBook(path)
+    assert rehearse(path, fixture, book)[0].valid
+    book.close()
+
+
+LATE = {"the processor's limit": ("spend", 1801.0, 1801.0), "the wall clock's limit": ("spend", 0.0, 1801.0)}
+
+
+@pytest.mark.parametrize("how", list(LATE))
+def test_no_ninth_permit_is_given_so_no_hand_beyond_the_schedule_is_begun(path, fixture, how):
+    """The review's case: eight hands, then a ninth that would ask, run into a limit and say it was done. With the
+    permits ending at the schedule the ninth group is never started: nothing was begun that was not ended."""
+    train = Seen(*[hand(0.25)] * 8, [("ask",), LATE[how], ("return", 1)])
+    book = TrialBook(path)
+    found, _, _ = rehearse(path, fixture, book, train=train)
+    assert len(train.groups) == 8 and len(train.scripts) == 1  # the ninth script was never played
+    assert found.training.outcome == Outcome("stopped", "hand_limit", 8, 2000) and book.trials()[0][5] == 8
+    assert found.valid and found.reason is None
+    book.close()
+
+
+@pytest.mark.parametrize("how", list(LATE))
+def test_a_limit_met_inside_a_scheduled_hand_leaves_a_permit_that_was_not_finished(path, fixture, how):
+    train = Seen(*[hand(0.25)] * 7, [("ask",), LATE[how], ("return", 1)])
+    book = TrialBook(path)
+    found, _, judge = rehearse(path, fixture, book, train=train)
+    assert found.valid is False and found.reason.startswith("training:") and found.update_text is None and judge.groups == []
+    assert found.training.outcome.hands == 7 and book.trials()[0][5] == 8  # seven done, eight permitted
+    book.close()
+
+
+def test_a_run_that_meets_its_limit_exactly_when_the_schedule_is_done_is_whole(path, fixture):
+    book = TrialBook(path)
+    found, train, _ = rehearse(path, fixture, book, train=Seen(*[hand(225.0)] * 8))  # 8 x 225 s: the 1800 seconds to the last
+    assert found.training.outcome.hands == 8 and book.trials()[0][5] == 8 and book.trials()[0][6] == 1_800_000
+    assert found.training.outcome.status in ("completed", "stopped") and found.valid and found.reason is None
+    assert all(group.answers == [True] for group in train.groups[:8])
+    book.close()
+
+
+# ------------------------------------------------- the evaluation's opponents are made, and must be new
+
+
+def test_the_opponents_of_every_evaluation_run_are_made_and_checked_before_the_evaluation_starts(path, fixture):
+    made = []
+
+    def counting(*where):
+        made.append(where)
+        return opponents(*where)
+
+    book = TrialBook(path)
+    found, _, _ = rehearse(path, fixture, book, make_opponents=counting)
+    # ninety runs: three arms at each of thirty places. The arms share the places' streams - that is the pairing -
+    # and each run is still given five agents of its own.
+    assert found.valid and len(made) == 90 and len(set(made)) == 30 and all(where[:2] == (ROOT, "evaluation") for where in made)
+    book.close()
+
+
+def _kept():
+    cache = {}
+    return lambda *where: cache.setdefault(where[2], opponents(*where))  # one set a lineup, handed to every run of it
+
+
+def _remembering(*where):
+    five = opponents(*where)
+    from .test_evaluation_report import a_view
+    five[2].act(a_view(4))
+    return five
+
+
+NOT_NEW = {
+    "kept and handed out again": (_kept, "evaluation:opponents_not_new"),
+    "one that has seen a table": (lambda: _remembering, "evaluation:opponents_not_new"),
+    "the streams of the training partition": (lambda: lambda root, purpose, *rest: opponents(root, "training", *rest),
+                                              "evaluation:opponents_not_new"),
+    "another lineup's": (lambda: lambda root, purpose, lineup, *rest: opponents(root, purpose, "strong_baseline", *rest),
+                         "evaluation:opponents_not_the_lineup"),
+    "four of them": (lambda: lambda *where: opponents(*where)[:4], "evaluation:opponents_not_the_lineup"),
+    "none": (lambda: lambda *where: None, "evaluation:opponents_not_the_lineup"),
+    "an allocation that fails": (lambda: lambda *where: 1 / 0, "evaluation:opponents_not_made"),
+}
+
+
+@pytest.mark.parametrize("how", list(NOT_NEW))
+def test_opponents_that_are_not_new_for_each_run_stop_the_rehearsal_before_any_evaluation(path, fixture, how):
+    make, reason = NOT_NEW[how]
+    book = TrialBook(path)
+    found, _, judge = rehearse(path, fixture, book, make_opponents=make())
+    assert found.valid is False and found.reason == reason and found.report is None and judge.groups == []
+    assert found.update_text is not None and len(book.trials()) == 1  # the training was whole; only it is in the book
     book.close()
 
 
