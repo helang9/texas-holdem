@@ -276,6 +276,123 @@ def _released(book):
         other.close()
 
 
+def note_back(book, run_id, high):
+    """Write into the book that the meter went back while `run_id` was this process's run, with the highest of each
+    count it had shown (review 8159595669) - for a caller that saw the step back in readings of its own, between
+    the entry's: a count that shows less once and more again at the next reading leaves `charge_after` nothing to
+    see. One note a run. While it is there no entry of any kind starts anything on this book, and what is left of
+    any share is not known. False when it could not be written."""
+    db = book._db
+    try:
+        own, children = (float(x) for x in high)
+        if db.in_transaction or not _storable((own, children)):
+            return False
+        db.execute(_ODD)
+        db.execute("BEGIN IMMEDIATE")
+        wrote = db.execute("UPDATE anomaly SET own = max(own, ?), children = max(children, ?) WHERE run_id = ?",
+                           (own, children, run_id)).rowcount \
+            or db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)", (run_id, own, children)).rowcount
+        db.execute("COMMIT")
+        # ... and read again (review 8160068315): a write that was let pass and left nothing is no note
+        return wrote == 1 and db.execute("SELECT count(*) FROM anomaly WHERE run_id = ?", (run_id,)).fetchall() == [(1,)]
+    except (sqlite3.Error, TypeError, ValueError, OverflowError):
+        try:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        return False
+
+
+def _marked(book, change, trial_id, then):
+    """One change of the marks and the reading of them again, in one transaction (review 8160330965): what is
+    answered is what is in the book. The marks are read before the change is committed; if they are not `then`,
+    or anything fails, the change is taken back - a mark that could not be seen gone is still there. A commit that
+    fails leaves it for the rollback, and False."""
+    db = book._db
+    try:
+        if db.in_transaction:
+            return False
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute(change, (trial_id,)).rowcount == 1 and book.unconfirmed(db) == then:
+            db.execute("COMMIT")
+            return True
+        db.execute("ROLLBACK")
+    except Exception:  # noqa: BLE001
+        try:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+    return False
+
+
+def _whole(plan):
+    """What a plan is, beside its name: as its run is registered (review 8162225121)."""
+    return [plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on), json.dumps(plan.inputs)]
+
+
+def pair_mark(book, run_id, trial_id, plan, next_trial):
+    """The mark by which the settled run `run_id` is handed to one run and no other (review 8161661525): both runs'
+    names and trials, the plan of the run that is to take over - task, version, kind, what it depends on and is
+    given (review 8162225121) - and the reading the settled run has left as it stands now. None when that cannot
+    be read."""
+    try:
+        left = _left(book._db)
+        if not left or run_id not in left:
+            return None
+        return json.dumps([trial_id, run_id, plan.run_id, next_trial, _whole(plan), *left[run_id][0]])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _paired(mark, plan, trial_id, waiting, left):
+    """Whether `mark` is `pair_mark`'s for exactly this take-over: the run that waits, as it was left, to this run."""
+    try:
+        a_trial, a_run, b_run, b_trial, whole, own, children = json.loads(mark)
+        return (len(waiting) == 1 and (waiting[0][0], waiting[0][7], waiting[0][3]) == (a_run, a_trial, plan.kind)
+                and (b_run, b_trial) == (plan.run_id, trial_id) and whole == _whole(plan) and left[a_run][0] == (own, children))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_BEGUN = "CREATE TABLE IF NOT EXISTS begun (run_id TEXT PRIMARY KEY, own REAL NOT NULL, children REAL NOT NULL) STRICT"
+
+
+def _begun_unsettled(db, runs, opened):
+    """{kind: milliseconds} known to be used by runs that took a settled run of their kind over, were registered,
+    and have no trial in the book (review 8161661525): from the reading they start at to the highest the book has
+    been shown, each count for itself. Cut off there, that much is known of them and no more. None: not readable."""
+    try:
+        if db.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'begun'").fetchall() == [(0,)]:
+            return {}
+        rows, top = {row[0]: row[1:] for row in db.execute("SELECT run_id, own, children FROM begun").fetchall()}, _top(db)
+    except sqlite3.Error:
+        return None
+    if top is None:
+        return None
+    found = {}
+    for run in runs:
+        if run[8] == _PENDING and run[0] in rows and run[7] not in opened:
+            if _reading(lambda pair=tuple(rows[run[0]]): pair) is None:
+                return None
+            found[run[3]] = found.get(run[3], 0) + sum(_ms(max(high, was), was) for high, was in zip(top, rows[run[0]]))
+    return found
+
+
+def hold_open(book, trial_id):
+    """Mark `trial_id`'s closing as not confirmed, before a step whose failing must leave the book stopped (review
+    8160068315): a stop that is only written once something has gone wrong is not written when that write is what
+    goes wrong. While the mark is there no entry starts anything on this book; `let_go` takes it away when the
+    step has gone well. True when the mark is there, read again."""
+    return _marked(book, "INSERT INTO unconfirmed VALUES (?)", trial_id, [trial_id])
+
+
+def let_go(book, trial_id):
+    """Take `hold_open`'s mark away. True when it is gone, read again; else the book stays stopped."""
+    return _marked(book, "DELETE FROM unconfirmed WHERE trial_id = ?", trial_id, [])
+
+
 def _change(book, *statements):
     """Statements that each change one row, in one transaction of their own. False when any did not, or it is not known."""
     db = book._db
@@ -508,7 +625,10 @@ def _used(book, kind):
     runs, tails = _runs(book._db), _tails(book._db)
     if own is None or every is None or runs is None or tails is None:
         return None
-    outside = sum(tails.get(run[0], (0, 0))[0] for run in runs if run[3] == kind)
+    begun = _begun_unsettled(book._db, runs, {row[0] for row in read[0]})
+    if begun is None:
+        return None
+    outside = sum(tails.get(run[0], (0, 0))[0] for run in runs if run[3] == kind) + begun.get(kind, 0)
     return own[0] + outside, every[0] - own[0], every[1], outside
 
 
@@ -525,6 +645,7 @@ class _Kept:
     def __init__(self, read, first, shown=None):
         self._raw, self._first, self.last = read, [first], first
         self.high, self.broken, self.floor = (first if type(first) is tuple else None), False, None
+        self.since = self.high  # where a rise is reckoned from: the first reading, or what a settled run left
         self.shown = shown  # a clock: the latest it has shown, which is not where the time starts
 
     def _read(self):
@@ -545,9 +666,15 @@ class _Kept:
                 self.broken = True
                 raise OSError("the clock went back")
             self.shown = got
-        if self.high is not None and type(got) is tuple and len(got) == 2 and all(_finite(x) for x in got):
-            self.broken = self.broken or got[0] < self.high[0] or got[1] < self.high[1]
-            self.high = (max(got[0], self.high[0]), max(got[1], self.high[1]))
+        if self.high is not None and type(got) is tuple and len(got) == 2:
+            # Each count for itself (review 8160918635): one that is no number, or one no book could hold, is
+            # not the highest shown - and does not take the other's rise with it, nor what was shown before.
+            # Nor is one that rose by more than a run can be charged (review 8161661525): what `charge_after` would
+            # not book must not stand here in place of what it would.
+            # - reckoned from where it would be charged from, not from the highest so far (review 8162225121).
+            sound = tuple(_finite(x) and _storable((x,)) and x - since <= _MOST_AFTER for x, since in zip(got, self.since))
+            self.broken = self.broken or any(ok and x < high for x, high, ok in zip(got, self.high, sound))
+            self.high = tuple(max(x, high) if ok else high for x, high, ok in zip(got, self.high, sound))
         return got
 
     def __call__(self):
@@ -651,6 +778,13 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     # this run's, like every other question asked before its first permit.
     history = more.pop("history", None)
     shown = more.pop("outer_seen", None)
+    # A caller that stopped the book with a mark of its own (`hold_open`) between two runs of one measurement
+    # names it here (review 8160918635): the mark is taken away by this entry, in the transaction that takes the
+    # waiting run over and registers this one - gone with the registration, or there. No moment between the two
+    # in which the book is open to another run.
+    releasing = more.pop("releasing", None)
+    if releasing is not None and (type(releasing) is not str or not releasing):
+        return refused("bad_keyword")
     # What is left is the guard's, and only what a caller may set of it: a keyword that is none of these - one
     # misspelt, or one the entry sets itself - is known now, before anything is claimed or registered, and not
     # when the guard is called under a run that is already in the book (review 8141967673).
@@ -875,6 +1009,11 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         runs, tails, left = _runs(db), _tails(db), _left(db)
         if runs is None or tails is None or left is None:
             return back("book_unverifiable", True)
+        # A closing that is not confirmed stops the book here, under the lock, before the run that waits is taken
+        # over and before this one is registered (review 8160330965) - with or without records bound: found only
+        # when the trial is opened, it had cleared the one and left the other pending.
+        if book.unconfirmed(db) != ([] if releasing is None else [releasing]):
+            return back("settle_unconfirmed", True)
         # A run that settled and stayed held is taken over here, under the lock and together with this run's
         # registration: at most one, whole and consistent - ended, held as settled, its last reading beside it -
         # and by a the meter that left that reading. From that reading on, this run measures.
@@ -886,10 +1025,16 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         # changed - the book is left as it is, for whoever settles it, and takes no run.
         if waiting and waiting[0][0] != runs[-1][0]:
             return back(_contradiction(book, runs, waiting[0][0]) or "halted", True)
+        # The mark is taken away only by the run it names, for the run it names, left as it names it (review
+        # 8161661525): a text that matches is no leave to clear another run's unconfirmed closing.
+        if releasing is not None and not _paired(releasing, plan, trial_id, waiting, left):
+            return back("settle_unconfirmed", True)
         # The meter is read here, under the lock, and must be behind neither this entry's reading at the door nor
         # the reading a settled run left - each of its two numbers for itself. What it shows here is kept: no
         # later reading may be behind it either.
         door = first
+        if waiting and meter.since is not None:
+            meter.since = tuple(min(mine, theirs) for mine, theirs in zip(meter.since, left[waiting[0][0]][0]))
         if db.execute("SELECT seq FROM anomaly").fetchall() != [(note["seq"],)]:
             return back("halted", True)
         note["held"] = False  # from here until the reading has held, the note stands whatever happens
@@ -934,6 +1079,12 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
                           db.execute("DELETE FROM handover WHERE run_id = ?", (run_id,)).rowcount)
             if taken_over != (1, 1, 1):
                 return back("halted", True)
+            if same:
+                # Where this run starts is written down with its registration: cut off before its trial is in
+                # the book, what the meter was shown to have reached since is known to be its kind's.
+                db.execute(_BEGUN)
+                if db.execute("INSERT INTO begun VALUES (?, ?, ?)", (plan.run_id, float(begin[0]), float(begin[1]))).rowcount != 1:
+                    return back("halted", True)
             if gap:
                 theirs_used = _used(book, run[3])
                 if theirs_used is None:
@@ -974,6 +1125,9 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         share = SHARES[plan.kind] * 1000
         if own + budget.cpu_seconds * 1000 > share:
             return back("share_exhausted", False, share - own)
+        if releasing is not None and (db.execute("DELETE FROM unconfirmed WHERE trial_id = ?", (releasing,)).rowcount != 1
+                                      or book.unconfirmed(db) != []):
+            return back("settle_unconfirmed", True)  # rolled back: the mark is there
         if history is not None:
             # Once more, here: the book as it stands under this lock against the records - the order of its
             # runs, what each is, the names that are taken, the first start, and what is left of this kind's
