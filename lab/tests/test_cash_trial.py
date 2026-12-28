@@ -7,7 +7,7 @@ of test_cash_scenarios.py. The figures are these fixed hands' arithmetic.
 """
 
 import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1946,3 +1946,80 @@ def test_two_readers_of_one_clock_are_held_to_one_order_at_the_evaluation_s_door
     assert found.valid is False and found.report is None and trials[0][5] == 4
     assert made.watch[1].calls == [] and made.evaluation.permits == () and [row[5] for row in trials][1:] in ([], [0])
     assert Made(tmp_path).renamed().run()[0].valid is False
+
+
+# --- review 8153211340 -------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("phase, as_meter", [("evaluation", True), ("evaluation", False), ("training", True), ("training", False)],
+                         ids=["a clock as the evaluation's meter", "a meter as the evaluation's clock",
+                              "a clock as the training's meter", "a meter as the training's clock"])
+def test_a_reader_handed_in_as_a_meter_here_and_a_clock_there_registers_nothing(tmp_path, phase, as_meter):
+    """P2: the evaluation's `meter` and `outer_meter` set to the training's clock: KeyError('high') before the
+    registration. Refused by name."""
+    made = Made(tmp_path)
+    plain = made.measures
+
+    def measures(chunk):
+        given = plain(chunk)
+        if (chunk == 180) is (phase == "evaluation"):
+            if as_meter:
+                given["meter"] = given["outer_meter"] = made.clock.wall
+            else:
+                given["clock"] = made.clock.meter
+        return given
+
+    made.measures = measures
+    found, trials = made.run(chunk=(4, 180))
+    assert found.reason in ("training:bad_measure", "evaluation:bad_measure")  # the phase whose readers show it first
+    nothing_begun(made, found, trials, found.reason)
+    assert not first_mark(made.path)
+    assert Made(tmp_path).run(chunk=(4, 180))[0].valid is True  # put right, on the same book
+
+
+# --- review 8153667372 -------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Reader:
+    """A reader that can be called and cannot be hashed."""
+
+    clock: object
+
+    def __call__(self):
+        return self.clock.wall()
+
+
+@pytest.mark.parametrize("how", ["the default clock as a meter", "the default meter as a clock", "a reader that cannot be told"])
+def test_a_default_reader_misused_or_one_that_cannot_be_told_registers_nothing(tmp_path, how):
+    """P2: the training's clock left out and the evaluation's meters set to the default clock: KeyError('high');
+    one reader, a dataclass that cannot be hashed, as the training's clock and the evaluation's meters: TypeError."""
+    from training import cash_trial
+
+    made = Made(tmp_path)
+    plain = made.measures
+    odd = Reader(made.clock)
+
+    def measures(chunk):
+        given = plain(chunk)
+        if how == "the default clock as a meter":
+            if chunk == 4:
+                del given["clock"]
+            else:
+                given["meter"] = given["outer_meter"] = cash_trial._default_clock
+        elif how == "the default meter as a clock":
+            if chunk == 4:
+                del given["meter"], given["outer_meter"]
+            else:
+                given["clock"] = cash_trial._default_meter
+        elif chunk == 4:
+            given["clock"] = odd
+        else:
+            given["meter"] = given["outer_meter"] = odd
+        return given
+
+    made.measures = measures
+    found, trials = made.run(chunk=(4, 180))
+    assert found.reason in ("training:bad_measure", "evaluation:bad_measure")
+    nothing_begun(made, found, trials, found.reason)
+    assert not first_mark(made.path) and Made(tmp_path).run(chunk=(4, 180))[0].valid is True
