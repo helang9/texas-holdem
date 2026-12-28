@@ -230,7 +230,7 @@ def test_what_this_process_spends_after_the_trial_is_settled_comes_off_the_share
     assert own() == 1.2 and trials[0][6] == 500  # the trial: the group's 500
     assert found.outside_ms == 200 and found.kind_left_ms == 43_200_000 - 700 and found.halted is False
     book = TrialBook(path)
-    assert book._db.execute("SELECT * FROM tail").fetchall() == [("run-1", 200, 0)]
+    assert book._db.execute("SELECT * FROM tail").fetchall() == [("run-1", 200, 0, 0)]
     book.close()
     # 300 at the door, 500 in the group, 200 after the settling: 1000 of the share
     spent = {"own": 1.0}
@@ -299,7 +299,7 @@ def test_a_run_whose_trial_the_guard_refused_is_charged_all_it_spent_since_the_d
 
 
 def test_a_tail_of_no_run_or_a_cleared_run_without_one_stops_the_book(path):
-    for change in ("INSERT INTO tail VALUES ('run-7', 5, 0)", "UPDATE tail SET over = 2", "DELETE FROM tail", "UPDATE tail SET ms = -1", "UPDATE tail SET ms = 'x'"):
+    for change in ("INSERT INTO tail VALUES ('run-7', 5, 0, 0)", "UPDATE tail SET over = 2", "UPDATE tail SET held = 1", "UPDATE tail SET held = 2", "DELETE FROM tail", "UPDATE tail SET ms = -1", "UPDATE tail SET ms = 'x'"):
         where = path + str(abs(hash(change)))
         entry(where, Host(ONE, [("return", 0)]))
         book = TrialBook(where)
@@ -506,35 +506,138 @@ def test_a_budget_that_leaves_the_trial_nothing_after_the_reserve_starts_nothing
     assert found.outcome == Outcome("refused", "bad_budget") and host.started() == [] and trials == []
 
 
-def test_a_clearing_that_takes_the_run_over_is_reported_as_over(path):
-    """What the clearing itself costs is read after it: it is in no book, and it is told."""
-    spent = {"own": 1.0}
-    host = Host(ONE, [("return", 0)])
-    book = TrialBook(path)
-    wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True)
-    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
-    readings = []
+# ------------------------------------- review 8134448417: the clearing's own cost, in the book
 
-    def meter():
-        readings.append(1)
-        return spent["own"], 0.0
 
+def clearing(path, cpu_ms=0, wall_s=0.0, fail=None, during=None, used=43_197_500, budget=None, first=False, on="clear"):
+    """One cash run (a group of 500 ms, nothing after the settling) whose holding or clearing transaction costs
+    `cpu_ms` of this process and `wall_s` of the clock; `fail` makes the meter fail from then on; `during` is called
+    in the window between the holding and the clearing."""
     import training.t0_entry as module
 
-    real = module._write
+    from .test_t0_entry import earlier
 
-    def write(book_, sql, args, wanted_, confirm=True, also=None):
-        done = real(book_, sql, args, wanted_, confirm, also)
-        if also is not None:
-            spent["own"] += 1.6  # the clearing took 1.6 s of this process
+    book = TrialBook(path)
+    earlier(book, "cash:old", used)
+    book.close()
+    spent = {"own": 1.0, "wall": 0.0, "broken": False}
+    host = Host(ONE, [("return", 0)])
+    real = module._change
+
+    def change(book_, *statements):
+        clears = len(statements) == 2
+        if clears and during:
+            during()
+        done = real(book_, *statements)
+        if (on == "clear" and clears) or (on == "hold" and "INSERT INTO tail" in statements[0][0]):
+            spent["own"] += cpu_ms / 1000
+            spent["wall"] += wall_s
+            spent["broken"] = fail is not None
         return done
 
-    module._write = write
+    def own():
+        if spent["broken"]:
+            raise fail
+        return spent["own"]
+
+    module._change = change
     try:
-        found = run_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter,
-                       clock=lambda: host.now / S, cores=lambda: 1)
+        found, _, _ = entry(path, host, budget=budget or Budget(2, 3), own=own, first=first,
+                              clock=lambda: host.now / S + spent["wall"])
     finally:
-        module._write = real
-    assert found.outside_ms == 0 and found.unbooked_ms == 1600 and found.over is True and found.halted is False
-    assert book._db.execute("SELECT ms, over FROM tail").fetchall() == [(0, 0)]  # the book has what was known when it was written
+        module._change = real
+    book = TrialBook(path)
+    tail = book._db.execute("SELECT ms, over, held FROM tail WHERE run_id = 'run-1'").fetchall()
+    state = book._db.execute("SELECT state FROM run WHERE run_id = 'run-1'").fetchall()
     book.close()
+    return found, tail, state
+
+
+def next_run(path, budget=None):
+    late = Host(ONE, [("return", 0)])
+    found, _, _ = entry(path, late, name="b", run_id="run-2", budget=budget or Budget(2, 3))
+    return found, late
+
+
+@pytest.mark.parametrize("cpu_ms, left", [(0, 2000), (1, 1999), (700, 1300)])
+def test_what_the_clearing_itself_costs_is_in_the_book_before_the_next_run_asks(path, cpu_ms, left):
+    """The review's case: 43197500 used, two seconds asked, the group takes 500; the clearing alone costs `cpu_ms`."""
+    found, tail, state = clearing(path, cpu_ms)
+    assert found.kind_left_ms == left and found.outside_ms == cpu_ms and found.over is False and found.halted is False
+    assert tail == [(cpu_ms, 0, 0)] and state == [("cleared",)]
+    again, late = next_run(path)  # reopened: two seconds are there only when the clearing cost nothing
+    if cpu_ms == 0:
+        assert again.outcome.status == "completed" and late.started() != []
+    else:
+        assert again.outcome == Outcome("refused", "share_exhausted") and again.kind_left_ms == left and late.started() == []
+
+
+def test_the_cost_of_the_holding_is_put_by_for_the_clearing_and_a_clearing_within_it_raises_nothing(path):
+    found, tail, _ = clearing(path, 3, on="hold")  # the holding cost 3 ms; the clearing, a like transaction, is charged 3 too
+    assert tail == [(6, 0, 0)] and found.outside_ms == 6 and found.kind_left_ms == 2000 - 6
+
+
+@pytest.mark.parametrize("fail", [OSError, ValueError])
+def test_a_clearing_after_which_the_meter_cannot_be_read_stops_the_book(path, fail):
+    found, tail, _ = clearing(path, 1, fail=fail)
+    assert found.halted is True and found.kind_left_ms is None and found.outside_ms is None
+    assert tail == [(0, 0, 1)]  # held again: what the run cost in the end is not known
+    again, late = next_run(path)
+    assert again.outcome == Outcome("refused", "halted") and again.halted is True and late.started() == []
+
+
+@pytest.mark.parametrize("wall_s, over", [(1.4, False), (1.6, True)])
+def test_the_clock_is_read_again_after_the_clearing(path, wall_s, over):
+    found, tail, state = clearing(path, 0, wall_s=wall_s, used=0)  # no processor time: only the clock goes on meanwhile
+    assert found.over is over and tail == [(0, int(over), 0)] and state == [("cleared",)] and found.halted is False
+
+
+def test_the_clearing_s_cost_can_take_the_run_over_and_then_it_is_marked_in_the_book(path):
+    found, tail, _ = clearing(path, 1501, used=0)
+    assert found.over is True and tail == [(1501, 1, 0)] and found.kind_left_ms == 43_200_000 - 500 - 1501
+
+
+def test_another_connection_that_asks_between_the_holding_and_the_clearing_is_stopped(path):
+    seen = {}
+
+    def during():
+        other = Host(ONE)
+        seen["b"], _, _ = entry(path, other, name="b", run_id="run-2")
+        seen["started"] = other.started()
+        book = TrialBook(path)
+        seen["tail"] = book._db.execute("SELECT ms, over, held FROM tail WHERE run_id = 'run-1'").fetchall()
+        book.close()
+
+    found, tail, state = clearing(path, 0, during=during)
+    assert seen["b"].outcome == Outcome("refused", "halted") and seen["started"] == []
+    assert seen["tail"] == [(1500, 0, 1)]  # all that was left of the run's two seconds, held
+    assert found.halted is False and tail == [(0, 0, 0)] and state == [("cleared",)]  # and A, settled, gives it back
+
+
+def test_a_run_left_between_the_holding_and_the_clearing_stops_the_book_after_reopening(path):
+    def during():
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        clearing(path, 0, during=during)
+    book = TrialBook(path)
+    assert book._db.execute("SELECT ms, over, held FROM tail WHERE run_id = 'run-1'").fetchall() == [(1500, 0, 1)]
+    assert book._db.execute("SELECT state FROM run WHERE run_id = 'run-1'").fetchall() == [("ended",)]
+    book.close()
+    again, late = next_run(path)
+    assert again.outcome == Outcome("refused", "halted") and late.started() == []
+
+
+@pytest.mark.parametrize("first", [False, True])
+@pytest.mark.parametrize("budget, code", [(Budget(1801, 3), "over_limit"), (Budget(1800, 1001), "over_limit"),
+                                          (Budget(1800, 3, 2), "over_limit"), (Budget(1, 3), "bad_budget")])
+def test_the_limits_hold_for_the_budget_as_asked_before_anything_is_registered(path, first, budget, code):
+    host = Host([("ask",), ("spend", 1800 * S), ("return", 1)])
+    found, trials, _ = entry(path, host, budget=budget, first=first)
+    assert found.outcome == Outcome("refused", code) and host.started() == [] and trials == [] and the_book(path) == ([], [], [])
+
+
+def test_the_largest_lawful_budget_gives_the_trial_1799_seconds(path):
+    host = Host([("ask",), ("spend", 1799 * S), ("return", 1)], [("return", 0)])
+    found, trials, _ = entry(path, host, budget=Budget(1800, 3), first=True)
+    assert trials[0][3] == 1799 and trials[0][6] == 1_799_000 and found.over is False
