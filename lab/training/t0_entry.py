@@ -314,6 +314,23 @@ def _elsewhere(book):
         other.close()
 
 
+def run_in_progress(book_path, run_id):
+    """Whether `run_id` is registered in the book at `book_path` and has not ended, and no other run stands
+    unfinished beside it. Read by a connection of its own; anything unreadable is a no."""
+    try:
+        other = sqlite3.connect(f"file:{book_path}?mode=ro", uri=True, isolation_level=None)
+    except (sqlite3.Error, TypeError, ValueError):
+        return False
+    try:
+        runs = _runs(other)
+        return bool(runs) and [row[0] for row in runs if row[8] == _PENDING] == [run_id] and all(
+            row[8] in (_PENDING, _CLEARED) for row in runs)
+    except sqlite3.Error:
+        return False
+    finally:
+        other.close()
+
+
 def _other(book, *statements):
     """The statements as one transaction of a connection of its own; whether it was committed."""
     try:
