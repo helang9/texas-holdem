@@ -37,6 +37,31 @@ def earlier(book, trial_id, cpu_ms, ended=None):
                       json.dumps(ended or ["stopped", "cpu_limit", 0, cpu_ms, 0])))
 
 
+def continued(path, meter):
+    """`meter` as a stretch of the one cumulative meter of the book at `path`: it is never behind the reading the
+    last settled run left there. (The sims of these tests each count from nothing; a book is measured by one meter.)"""
+    import sqlite3
+
+    base = [0.0, 0.0]
+
+    def read():
+        got = meter()
+        if type(got) is not tuple or len(got) != 2 or any(type(x) not in (int, float) or not 0 <= x < float("inf") for x in got):
+            return got  # no reading: it is passed on as it is
+        try:
+            db = sqlite3.connect(path)
+            left = db.execute("SELECT max(own), max(children) FROM handover").fetchone()
+            db.close()
+        except sqlite3.Error:
+            left = (None, None)
+        if None not in left:
+            for i in (0, 1):
+                base[i] = max(base[i], left[i] - got[i])
+        return got[0] + base[0], got[1] + base[1]
+
+    return read
+
+
 def plan(path, **more):
     return Plan(**{"kind": "cash", "task": "CASH-02 T0", "version": SHA, "run_id": "run-1", "book_path": path,
                    "depends_on": (OTHER,), "inputs": ("fixture-60-61",), "enabled": True, **more})
@@ -44,8 +69,8 @@ def plan(path, **more):
 
 def run(plan_, book, sim, name="a", budget=SMALL, meter=None, **labels):
     watcher = supervisor(sim, **{"task": plan_.task, "version": plan_.version, "run_id": plan_.run_id, **labels})
-    return run_t0(plan_, book, name, budget, ROLES, lambda *args: 0, supervisor=watcher, meter=meter or sim.meter, clock=sim.clock,
-                  cores=lambda: 1)
+    return run_t0(plan_, book, name, budget, ROLES, lambda *args: 0, supervisor=watcher,
+                  meter=continued(plan_.book_path, meter or sim.meter), clock=sim.clock, cores=lambda: 1)
 
 
 def test_it_is_off_unless_the_plan_says_so_and_a_plan_that_is_not_one_starts_nothing(path):
@@ -246,8 +271,8 @@ def test_the_registered_run_holds_the_task_version_run_kind_flag_dependencies_in
     book = TrialBook(path)
     run(plan(path, first=True), book, Sim(hand(0.5)))
     assert book._db.execute("SELECT * FROM run").fetchall() == [
-        ("run-1", "CASH-02 T0", SHA, "cash", 1, json.dumps([OTHER]), json.dumps(["fixture-60-61"]), "cash:a", "cleared",
-         json.dumps(["stopped", "hand_limit", 1, 500, 1]))]
+        ("run-1", "CASH-02 T0", SHA, "cash", 1, json.dumps([OTHER]), json.dumps(["fixture-60-61"]), "cash:a", "ended",
+         json.dumps(["stopped", "hand_limit", 1, 500, 1]))]  # settled, and held until the next entry takes it over
     book.close()
 
 
@@ -320,7 +345,9 @@ def test_a_registration_that_is_not_confirmed_starts_nothing(path, tmp_path, jou
         book._db.set_authorizer(lambda action, one, two, *rest: sqlite3.SQLITE_IGNORE if (action, one) == hit else sqlite3.SQLITE_OK)
     sim = Sim(hand(0.5))
     found = run(wanted, book, sim)
-    assert found.outcome == Outcome("refused", "run_unregistered") and found.halted and sim.groups == []
+    # (with the plan pointing at another file, the meter of this test is not this book's: that is found first)
+    assert found.outcome == Outcome("refused", "handover_unmeasured" if fault == "another file" else "run_unregistered")
+    assert found.halted and sim.groups == []
     assert len(book.trials()) == 1
     book.close()
 
@@ -492,13 +519,14 @@ def test_a_first_trial_whose_run_trial_and_mark_do_not_agree_stops_everything(pa
 
 def test_a_second_first_run_or_a_mark_of_no_run_stops_everything(path):
     for change in ("INSERT INTO once VALUES ('another', 'cash:q', 't', '" + SHA + "', 'run-q')",
-                   "INSERT INTO run SELECT 'run-9', task, version, kind, 1, depends_on, inputs, 'cash:q', state, ended FROM run"):
+                   "INSERT INTO run SELECT 'run-9', task, version, kind, 1, depends_on, inputs, 'cash:q', 'cleared', ended FROM run"):
         book = TrialBook(path)
         book._db.execute("DELETE FROM run") if book._db.execute("SELECT count(*) FROM sqlite_master WHERE name = 'run'").fetchone()[0] \
             else None
         book._db.execute("DELETE FROM trial")
         book._db.execute("DELETE FROM once")
         book._db.execute("DROP TABLE IF EXISTS tail")
+        book._db.execute("DROP TABLE IF EXISTS handover")
         assert run(plan(path, first=True), book, Sim(hand(0.5))).halted is False
         book._db.execute(change)
         if "run-9" in change:
@@ -595,7 +623,7 @@ def test_a_name_another_connection_took_first_is_refused_and_leaves_no_registrat
     book, found, sim, b = interleaved(path, lambda other: run(plan(path, run_id="run-b"), other, Sim(hand(0.5)), name="a"),
                                       {"name": "a"})
     assert b.halted is False and found.outcome == Outcome("refused", "trial_exists") and found.halted is False and sim.groups == []
-    assert [(row[0], row[8]) for row in book._db.execute("SELECT * FROM run")] == [("run-b", "cleared")]  # no second, pending row
+    assert [(row[0], row[8]) for row in book._db.execute("SELECT * FROM run")] == [("run-b", "ended")]  # no second, pending row; B as it settled
     book.close()
     book = TrialBook(path)  # and after reopening the book goes on
     assert run(plan(path, run_id="run-a"), book, Sim(hand(0.5)), name="c").outcome == Outcome("stopped", "hand_limit", 1, 500)
@@ -635,7 +663,7 @@ def test_one_failed_reading_of_the_book_after_the_trial_never_clears_a_run_on_a_
     if found.halted:
         assert found.kind_left_ms is None and state != "cleared"
     else:  # the reading that failed was not one the clearing rests on: then what was written is what the trial's row says
-        assert state == "cleared" and json.loads(ended) == ["stopped", "hand_limit", 1, 500, 1]
+        assert state == "ended" and json.loads(ended) == ["stopped", "hand_limit", 1, 500, 1]
     assert len(count) >= nth or not found.halted
     book.close()
     book = TrialBook(path)
