@@ -343,6 +343,26 @@ class _Kept:
         return got
 
 
+def precheck(plan, book, name, budget, supervisor):
+    """Why this run cannot be started whatever the book holds, or None: the plan, the name, the book's file, the
+    supervisor's labels and the budget as it was asked. Nothing is read from the book and nothing is written."""
+    if code := _plan_error(plan):
+        return code
+    if type(name) is not str or not _NAME.fullmatch(name):
+        return "bad_name"
+    if os.path.realpath(getattr(book, "_path", "")) != os.path.realpath(plan.book_path):
+        return "book_mismatch"
+    if tuple(getattr(supervisor, key, None) for key in ("task", "version", "run_id")) != (plan.task, plan.version, plan.run_id):
+        return "version_mismatch"
+    if type(budget) is not Budget or any(type(x) is not int or x < 1 for x in (budget.cpu_seconds, budget.hands)):
+        return "bad_budget"
+    if budget.cpu_seconds <= RESERVE_SECONDS:
+        return "bad_budget"  # nothing would be left for the trial once the end of the run is provided for
+    if budget.cpu_seconds > CPU_LIMIT_SECONDS or budget.hands > HAND_LIMIT or budget.cores != CORES or type(budget.cores) is not int:
+        return "over_limit"  # the limits hold for the run as it was asked, not for what is left after the reserve
+    return None
+
+
 def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) -> Record:
     """One measured run of `plan`, booked as `<kind>:<name>` in `book`. See the module."""
     trial_id = f"{getattr(plan, 'kind', '')}:{name}"
@@ -363,18 +383,8 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) ->
         return refused(code)
     if None in started:
         return refused("quota_unknown")  # no group, no permit, no trial opened, and the first start not taken
-    if type(name) is not str or not _NAME.fullmatch(name):
-        return refused("bad_name")
-    if os.path.realpath(getattr(book, "_path", "")) != os.path.realpath(plan.book_path):
-        return refused("book_mismatch")
-    if tuple(getattr(supervisor, key, None) for key in ("task", "version", "run_id")) != (plan.task, plan.version, plan.run_id):
-        return refused("version_mismatch")
-    if type(budget) is not Budget or any(type(x) is not int or x < 1 for x in (budget.cpu_seconds, budget.hands)):
-        return refused("bad_budget")
-    if budget.cpu_seconds <= RESERVE_SECONDS:
-        return refused("bad_budget")  # nothing would be left for the trial once the end of the run is provided for
-    if budget.cpu_seconds > CPU_LIMIT_SECONDS or budget.hands > HAND_LIMIT or budget.cores != CORES or type(budget.cores) is not int:
-        return refused("over_limit")  # the limits hold for the run as it was asked, not for what is left after the reserve
+    if code := precheck(plan, book, name, budget, supervisor):
+        return refused(code)
     db = book._db
 
     def back(code, halted=False, left=None):
