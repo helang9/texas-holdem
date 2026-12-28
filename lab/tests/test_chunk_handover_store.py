@@ -660,3 +660,105 @@ def test_a_table_just_settled_whose_stored_hand_is_another_of_the_same_amounts_i
     assert given(host) == 1 and hands_in(files) == [1, 0] and made.state == "failed" and made.result is None and isinstance(found, str)
     again, _, _, host, files = ran(tmp_path, journal, host=host)
     assert again.outcome.status == "refused" and len(host.channels) == 1 and hands_in(files) == [1, 0]
+
+
+# ------------------------------------------------------------------------------------------------- CASH-05B
+
+
+def evaluation_through_the_chain(tmp_path, chunk, host=None):
+    """Ninety tables of two hands on real books, `chunk` hands a call, every call a worker of its own: counted."""
+    from training import cash_flow
+
+    from .test_evaluation_run import manifest
+
+    given_ = manifest()
+    files = files_of(tmp_path, "DELETE", 90)
+    books = [(opened(src), cl.CashLedger(dst)) for src, dst in files]
+    path, feeds, host = str(tmp_path / "t0.db"), direct_evaluation.feed_plans(given_), host or Working()
+    made = EvaluationRun(given_, direct_evaluation.SNAPSHOTS, direct_evaluation.RULES, feeds, direct_evaluation.roles_of(given_), books,
+                         cl, run_id="run-e", trial_id="cash:e", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    plan = direct_evaluation.entry(path)
+    asked = {"entry": plan, "run_id": "run-e", "trial_id": "cash:e", "manifest": given_, "snapshots": direct_evaluation.SNAPSHOTS,
+             "rules": direct_evaluation.RULES, "plans": feeds}
+    counts = {"taken": 0, "read back": 0, "dealt again by the parent": 0, "dealt again by workers": 0, "dealt": 0}
+    parent = threading.get_ident()
+    real = (EvaluationRun._take, Handing._reads_back, cash_flow.FullFlow._next)
+
+    def take(self, receipt):
+        counts["taken"] += threading.get_ident() == parent
+        return real[0](self, receipt)
+
+    def reads_back(run, number, result):
+        counts["read back"] += 1
+        return real[1](run, number, result)
+
+    def deal(self, permit):
+        code = real[2](self, permit)
+        # a hand dealt with leave asked of nobody is one dealt again (`_adopt`); with the guard's, one dealt anew
+        again = getattr(permit, "__name__", "") == "<lambda>"
+        if code is None:
+            counts["dealt" if not again else "dealt again by the parent" if threading.get_ident() == parent else "dealt again by workers"] += 1
+        return code
+
+    EvaluationRun._take, Handing._reads_back, cash_flow.FullFlow._next = take, staticmethod(reads_back), deal
+    book = TrialBook(path)
+    try:
+        record = made.run(plan, book, "e", Budget(60, 180), supervisor=chain(host, path, files, "CASH-03 evaluation", "run-e"),
+                          **measures(host, chunk))
+        try:
+            found = evaluated(made, asked)
+        except BadEvidence as failed:
+            found = failed.code
+    finally:
+        EvaluationRun._take, Handing._reads_back, cash_flow.FullFlow._next = real[0], staticmethod(real[1]), real[2]
+        book.close()
+        for store, ledger in books:
+            store.close()
+            ledger.close()
+    return record, made, found, host, files, counts
+
+
+def test_a_worker_is_sent_and_deals_again_only_what_reaches_a_table_not_yet_settled(tmp_path):
+    """Review 8162722153: 180 hands, seven a call, 26 calls. Every order carried every receipt before it - 325 of them,
+    2275 hands dealt again by workers that had nothing to deal but seven new ones. Counted, not timed."""
+    from .test_evaluation_run import manifest
+
+    (tmp_path / "here").mkdir()
+    _, _, wanted, _ = direct_evaluation.ran(tmp_path / "here", manifest(), chunk=30)
+    record, made, found, host, files, counts = evaluation_through_the_chain(tmp_path, 7)
+    orders = [unpack(text) for text in host.orders]
+    assert host.failures == [] and record.outcome.hands == 180 == given(host) and len(orders) == 26 == len(host.channels)
+    assert found == wanted and hands_in(files) == [2] * 90 and made.state == "settled"  # the whole evaluation, verified whole
+    # Sent: a call that left a table with one hand of two is followed by an order with that one receipt - 13 of the 26.
+    assert [len(order.receipts) for order in orders] == [0, 1] * 13
+    assert [order.resume[0] for order in orders] == [(7 * n) // 2 - 3 * (n % 2) for n in range(26)]
+    # Dealt again by workers: the one receipt's seven hands, 13 times - and not 2275 hands.
+    assert counts["dealt again by workers"] == 13 * 7 and counts["dealt"] == 180
+    # The parent: every receipt taken over, in order, every hand of it dealt again once; every table read back once.
+    assert counts["taken"] == 26 and counts["dealt again by the parent"] == 180 and counts["read back"] == 90
+
+
+@pytest.mark.parametrize("how, at", [("said to stand further on", 2), ("said to stand further on", 3), ("said to stand further back", 2),
+                                     ("said to stand further back", 3), ("a permit more", 2), ("a permit more", 3),
+                                     ("the receipt left out", 2)])  # (the third order has none: it starts between two tables)
+def test_an_order_that_says_another_place_to_start_from_gets_no_permit(tmp_path, how, at):
+    host = Working()
+
+    def sent(text):
+        if len(host.orders) != at:
+            return text
+        order = unpack(text)
+        done, permits = order.resume
+        if how == "said to stand further on":
+            return pack(replace(order, resume=(done + 1, (*permits, done + 1, done + 1)), receipts=()))
+        if how == "said to stand further back":
+            return pack(replace(order, resume=(done - 1, tuple(n for n in permits if n < done))))
+        if how == "the receipt left out":
+            return pack(replace(order, receipts=()))
+        return pack(replace(order, resume=(done, (*permits, done + 1))))
+
+    host.sent = sent
+    record, made, found, host, files, _ = evaluation_through_the_chain(tmp_path, 7, host)
+    done = 7 * (at - 1)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", done) and given(host) == done
+    assert made.state == "failed" and len(host.channels) == at and isinstance(found, str) and sum(hands_in(files)) == done - done % 2

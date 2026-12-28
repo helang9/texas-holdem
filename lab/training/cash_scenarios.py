@@ -203,6 +203,7 @@ class ScenarioRun:
         self._flows, self._sources, self._seeds = None, None, None
         self._permits, self._done = [], 0
         self._confirmed, self._had = (0, 0), {}  # the progress the receipts taken over bear out; hands a table had then
+        self._skipped = 0  # CASH-05B: the tables a run made from an order stands after without dealing them (`_resume`)
         self.result = None
         self.state = "open"  # then "short", "failed" or "settled": none of them is left again
 
@@ -375,6 +376,34 @@ class ScenarioRun:
                        for number in range(before[0], last + 1) for flow in (self._flows[number],))
         return Receipt(self._run_id, self._trial_id, before, tuple(self._permits[before[1]:]), self.state, tables)
 
+    def _resume(self, done, permits):
+        """CASH-05B: stand where the caller's confirmed progress is, the tables settled before it left as they are -
+        not dealt again here, not opened, not written. For a run made anew from an order, before any receipt is
+        taken over: `done` tables settled, `permits` the table of each permit given for them, in order. The code of
+        why it cannot be, or None. What is said here is the caller's own word for what it has confirmed - every
+        receipt of those tables taken over by it, dealt again by it and read back from its books; this run deals
+        only what comes after."""
+        try:
+            if self.state != "open" or self._permits or self._done or self._confirmed != (0, 0) or self._had:
+                return "order_differs"
+            if self._flows is None and self._plan():
+                return "order_differs"
+            if type(done) is not int or not 0 <= done <= len(self._flows) or type(permits) is not tuple \
+                    or any(type(n) is not int for n in permits) or list(permits) != sorted(permits) \
+                    or set(permits) - {done + 1} != set(range(1, done + 1)):
+                return "order_differs"
+            # The table that was begun and is not settled: the permits given for it so far are counted, and its
+            # hands are dealt here from the receipts that follow - all of them, the first too.
+            begun = permits.count(done + 1)
+            if begun and done == len(self._flows):
+                return "order_differs"
+            self._done, self._permits, self._confirmed, self._skipped = done, list(permits), (done, len(permits)), done
+            if begun:
+                self._had[done] = begun
+            return None
+        except Exception:  # noqa: BLE001
+            return "order_differs"
+
     def _take(self, receipt):
         """Take a call's receipt over: the code of why it cannot be, or None. In order, of this run, and every hand
         it adds dealt again here from the confirmed progress and found the same (`FullFlow._adopt`)."""
@@ -398,7 +427,9 @@ class ScenarioRun:
                     return code
                 added += [number + 1] * (len(flow.permits) - had)
                 self._had[number] = len(flow.permits)
-            done = next((number for number, flow in enumerate(self._flows) if flow.state != "settled"), len(self._flows))
+            # (the tables a resumed run stands after are the caller's: settled, and not this run's to look at)
+            done = next((number for number in range(self._skipped, len(self._flows)) if self._flows[number].state != "settled"),
+                        len(self._flows))
             if added != list(receipt.permits) or (receipt.state == "settled") != (done == len(self._flows)) \
                     or any(type(n) is not int for n in receipt.permits):
                 return "receipt_differs"

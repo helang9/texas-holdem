@@ -77,6 +77,9 @@ class Order:
     request: int
     train_seeds: tuple
     train_opponents: tuple
+    # CASH-05B: (tables settled, the table of each permit given for them) the receipts start from. The tables before
+    # that are the caller's, confirmed by it; the worker does not deal them again.
+    resume: tuple = (0, ())
 
 
 _RECORDS = {one.__name__: one for one in (Rules, Snapshot, Scenario, Roles, Receipt, Order, Settled)}
@@ -268,6 +271,10 @@ def _run_of(order, opened):
                             run_id=order.run_id, trial_id=order.trial_id, live=live)
     if code := run.prepared():
         raise FlowError(code)
+    if type(order.resume) is not tuple or len(order.resume) != 2:
+        raise FlowError("bad_order")
+    if order.resume != (0, ()) and run._resume(*order.resume) is not None:
+        raise FlowError("order_differs")
     for text in order.receipts:  # in order; each hand dealt again here and found the same, nothing written again
         try:
             receipt = unpack(text)
@@ -355,8 +362,9 @@ class Handing:
             return Supervised("raised", None, True, 0)  # nothing was started: no group, no time, no permit
         try:
             kind, made = made_of(run)
+            resume, receipts = self._needed(run)
             text = pack(Order(kind, made, run._run_id, run._trial_id, self._book_path, self._books, files,
-                              tuple(self._receipts), args[0], tuple(args[1]), tuple(args[2])))
+                              receipts, args[0], tuple(args[1]), tuple(args[2]), resume))
         except Exception:  # noqa: BLE001 - nothing was started on an order that cannot be written
             raise Unsupervisable("bad_order") from None
         # Every permit is asked with the worker's word for what it read and what it has open, and given only when
@@ -388,8 +396,25 @@ class Handing:
             return dataclasses.replace(said, value=None)  # no receipt: the run's relay fails the run on it
         except Exception:  # noqa: BLE001 - a receipt that cannot be held to the books is none
             return dataclasses.replace(said, value=None)
-        self._receipts.append(said.value)
+        # ... with where it started from and the last table it dealt a hand at
+        self._receipts.append((said.value, receipt.before, max((table[0] for table in receipt.tables if table[1]), default=-1)))
         return dataclasses.replace(said, value=receipt)
+
+    def _needed(self, run):
+        """((tables settled, their permits) to start from, the receipts from there on): what a worker must be told
+        to stand where the run stands (CASH-05B). A table that is settled - its every receipt taken over by the run,
+        its hands dealt again by the run and read back from its books - is not sent again, and not dealt again by
+        the worker: only the receipts that reach a table not yet settled are, from the first of them."""
+        done, count = run._confirmed
+        kept = [one for one in self._receipts if one[2] >= done]
+        if kept and kept != self._receipts[-len(kept):]:
+            raise BadWire("not_plain")  # receipts are in the order of the tables: what is needed is the last of them
+        if kept:
+            done, count = kept[0][1]
+        permits = tuple(run._permits[:count])
+        if len(permits) != count:
+            raise BadWire("not_plain")
+        return (done, permits), tuple(text for text, _, _ in kept)
 
     @staticmethod
     def _counts(run):

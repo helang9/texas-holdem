@@ -80,6 +80,14 @@ class TableRun:
         table = (0, *flow.evidence, flow.permits, flow.busted, flow.state, copy.deepcopy(flow.result))
         return Receipt(self._run_id, self._trial_id, before, (1,) * (len(flow.permits) - before[1]), flow.state, (table,))
 
+    @property
+    def _permits(self):
+        return [1] * len(self._flow.permits)
+
+    def _resume(self, done, permits):
+        """One table is taken over from its first hand: there is nothing settled before it to stand after."""
+        return None if (done, permits) == (0, ()) and self._confirmed == (0, 0) else "order_differs"
+
     def _take(self, receipt):
         """Take a call's receipt over: the code of why it cannot be, or None."""
         try:

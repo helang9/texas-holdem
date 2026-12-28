@@ -109,7 +109,7 @@ class EvaluationRun(ScenarioRun):
         self._run_id, self._trial_id, self._live = run_id, trial_id, live
         self._flows, self._sources, self._seeds, self._tables = None, None, None, None
         self._permits, self._done = [], 0
-        self._confirmed, self._had = (0, 0), {}
+        self._confirmed, self._had, self._skipped = (0, 0), {}, 0
         self.result = None
         self.state = "open"
 
