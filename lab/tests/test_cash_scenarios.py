@@ -18,7 +18,8 @@ from agents.seat_policy import PRESSURE, STATION
 from training import cash_flow, cash_sources
 from training.cash_flow import FlowError
 from training.cash_scenarios import Scenario, ScenarioRun, scenario_sources
-from training.cash_sources import derive, evaluation_sources, flat
+from training.cash_sources import derive
+from training.evaluation_report import LINEUPS
 from training.hand_evidence import BadEvidence
 from training.t0_entry import Plan, run_in_progress
 from training.trial_guard import Budget, Roles, Supervised, TrialBook
@@ -28,12 +29,13 @@ from .test_seat_table import FUNDING, LINEUP
 
 SHA, ROOT = "e" * 40, 1
 LABELS = ("hand-63", "hand-64")
-OTHERS = evaluation_sources(ROOT, {"tight_weak": [0]})
+GROUPS = {lineup: [0] for lineup in LINEUPS}  # the fixed design: every lineup, one group
 EVAL = (4, 5)
 
 
 def scenario(label, **change):
-    return replace(Scenario(label, "T-" + label, FUNDING, 5, RULES, tuple(LINEUP), 0, SimpleNamespace(session_id="S-" + label)), **change)
+    accounts = SimpleNamespace(session_id="S-" + label, seats=tuple((seat, f"{label}-P{seat}") for seat in range(6)), first_hand_seq=2)
+    return replace(Scenario(label, "T-" + label, FUNDING, 5, RULES, tuple(LINEUP), 0, accounts), **change)
 
 
 def planned(labels=LABELS, **change):
@@ -49,9 +51,15 @@ def roles_of(scenarios, root=ROOT):
 
 
 def settle(dealt, plan, funding, store, ledger, api):
-    net = tuple(away + table - pair[0] for away, table, pair in zip(dealt.bank_cents, dealt.table_cents, funding, strict=True))
-    return SimpleNamespace(ok=True, code="complete", scores=tuple(SimpleNamespace(net_cents=cents) for cents in net),
-                           rake_cents=dealt.rake_cents)
+    """The figures of the run handed in, as the batch path gives them: seat, account, equity after every hand, net."""
+    scores = []
+    for seat, (bankroll, _) in enumerate(funding):
+        path, stands = [(0, bankroll)], bankroll
+        for number, hand in enumerate(dealt.hands):
+            stands += hand["report"]["net"][seat]
+            path.append((plan.first_hand_seq + number, stands))
+        scores.append(SimpleNamespace(seat=seat, trajectory_id=plan.seats[seat][1], equity_cents=tuple(path), net_cents=stands - bankroll))
+    return SimpleNamespace(ok=True, code="complete", scores=tuple(scores), rake_cents=dealt.rake_cents)
 
 
 def check(store, session_id, hands):
@@ -81,33 +89,33 @@ class Inside:
         return self.own, 0.0
 
 
-def ran(tmp_path, scenarios=None, roles=None, others=OTHERS, root=ROOT, budget=None, chunk=1, cost=0.25, name="t0.db"):
+def entry(path):
+    return Plan("cash", "CASH-03 scenarios", SHA, "run-1", path, enabled=True, first=True)
+
+
+def ran(tmp_path, scenarios=None, roles=None, groups=GROUPS, root=ROOT, budget=None, chunk=1, cost=0.25, name="t0.db", settling=None):
     """One run of the scenarios through the entry: (record, the run, the supervisor, the book's path)."""
     scenarios = planned() if scenarios is None else scenarios
     path = str(tmp_path / name)
-    made = ScenarioRun(root, scenarios, roles_of(scenarios, root) if roles is None else roles, others, [(None, None)] * len(scenarios), None,
-                       run_id="run-1", trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    made = ScenarioRun(root, scenarios, roles_of(scenarios, root) if roles is None else roles, groups, [(None, None)] * len(scenarios),
+                       None, run_id="run-1", trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
     book, inside = TrialBook(path), Inside(cost)
-    wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
     try:
-        with patch.object(cash_flow, "settle_run", settle), patch.object(cash_flow, "check_session", check):
-            record = made.run(wanted, book, "a", budget or Budget(60, len(scenarios)), supervisor=inside, meter=inside.meter,
+        with patch.object(cash_flow, "settle_run", settling or settle), patch.object(cash_flow, "check_session", check):
+            record = made.run(entry(path), book, "a", budget or Budget(60, len(scenarios)), supervisor=inside, meter=inside.meter,
                               outer_meter=lambda: (inside.own, 0.0), clock=lambda: inside.own, cores=lambda: 1, chunk=chunk)
     finally:
         book.close()
     return record, made, inside, path
 
 
-def expected(scenarios=None, root=ROOT, **change):
-    return {"run_id": "run-1", "trial_id": "cash:a", "root": root, "scenarios": planned() if scenarios is None else scenarios, **change}
+def expected(scenarios=None, root=ROOT, path=None, **change):
+    return {"entry": entry(path), "run_id": "run-1", "trial_id": "cash:a", "root": root, "groups": GROUPS,
+            "scenarios": planned() if scenarios is None else scenarios, **change}
 
 
 def evidence(made, record, path, plan=None):
-    book = TrialBook(path)
-    try:
-        return made.verified_evidence(expected() if plan is None else plan, record, book)
-    finally:
-        book.close()
+    return made.verified_evidence(expected(path=path) if plan is None else {**plan, "entry": plan["entry"] if plan["entry"].book_path else entry(path)})
 
 
 def refused(tmp_path, code, **how):
@@ -168,7 +176,7 @@ def test_a_scenario_does_not_carry_stacks_or_memory_into_the_next(tmp_path):
 
 
 def collide(monkeypatch, pairs):
-    real = cash_sources.source
+    real = cash_sources.source  # the derivation that `evaluation_sources` and `hand_sources` both go through
     monkeypatch.setattr(cash_sources, "source", lambda root, purpose, *path: pairs.get((purpose, path), real(root, purpose, *path)))
 
 
@@ -189,7 +197,7 @@ def test_seeds_really_used_that_fall_together_refuse_the_run_before_its_first_pe
     """The derived values differ; `>> 1` gives one seed. Nothing is drawn again and nothing is dealt."""
     pairs, code = COLLISIONS[how]
     collide(monkeypatch, pairs)
-    made = refused(tmp_path, code, others=evaluation_sources(ROOT, {"tight_weak": [0]}))
+    made = refused(tmp_path, code)
     assert made.flows is None and made.sources is None
 
 
@@ -199,13 +207,30 @@ def test_a_seed_of_the_roles_evaluation_that_a_stream_uses_refuses_the_run(tmp_p
     refused(tmp_path, "source_shared", roles=Roles(seeds_of(scenarios), (4, stream), (STATION.id,), ("station-b",)))
 
 
-def test_an_evaluation_source_handed_in_as_a_scenario_s_own_is_refused(tmp_path):
-    """Mixing in the evaluation's: its source among the others, and the same seed as a training deal."""
-    scenarios = planned()
-    mine = scenario_sources(ROOT, scenarios[0])
-    refused(tmp_path, "source_shared", others=[*OTHERS, *flat([mine])], name="a.db")
-    refused(tmp_path, "source_not_derived", others=[replace(OTHERS[0], seed=OTHERS[0].seed + 1)], name="b.db")
-    refused(tmp_path, "bad_container", others=iter(OTHERS), name="c.db")
+DESIGNS = {
+    "the sealed partition's lineup left out": {lineup: [0] for lineup in LINEUPS if lineup != "tight_weak"},
+    "no design": None,
+    "an empty one": {},
+    "a lineup with no group": {**GROUPS, "tight_weak": []},
+    "groups that can be read once": {**GROUPS, "tight_weak": iter([0])},
+    "a lineup that is none": {**GROUPS, "another": [0]},
+    "a group twice": {**GROUPS, "tight_weak": [0, 0]},
+}
+
+
+@pytest.mark.parametrize("how", list(DESIGNS))
+def test_a_design_that_does_not_name_every_lineup_starts_nothing(tmp_path, monkeypatch, how):
+    """Review 8143915667: with the sealed sources left out of a list handed in, a training deal that falls on a
+    sealed opponent's seed was dealt and settled. The other partitions are derived here, from a whole design."""
+    collide(monkeypatch, {("training", ("hand-63", "deal")): 2, ("sealed", ("tight_weak", 0, "opponent", 2, 3)): 3})
+    refused(tmp_path, "bad_design", groups=DESIGNS[how], name="a.db")
+    refused(tmp_path, "source_shared", name="b.db")  # the whole design: the collision is seen
+
+
+def test_a_group_the_design_adds_is_held_against_the_training_too(tmp_path, monkeypatch):
+    collide(monkeypatch, {("training", ("hand-64", "seat", 2)): 2, ("screening", ("strong_baseline", 7, "tested", 4)): 3})
+    assert ran(tmp_path, name="a.db")[1].state == "settled"  # group 7 is not in the design: nothing falls together
+    refused(tmp_path, "source_shared", groups={**GROUPS, "strong_baseline": [0, 7]}, name="b.db")
 
 
 @pytest.mark.parametrize("how", ["the other way round", "one twice", "one short", "a seed of another root", "a seed one off"])
@@ -224,7 +249,7 @@ def test_roles_whose_training_seeds_are_not_the_scenarios_deals_in_order_refuse_
 def test_scenarios_that_cannot_be_told_apart_or_are_not_scenarios_refuse_the_run(tmp_path):
     for n, bad in enumerate((planned(("hand-63", "hand-63")), [scenario("hand-63"), scenario("hand-64", plan=SimpleNamespace(session_id="S-hand-63"))],
                              [scenario("hand-63", hero=6)], [scenario("hand-63", lineup=tuple(LINEUP[:5]))], iter(planned()))):
-        made = ScenarioRun(ROOT, bad, Roles((1,), EVAL, (STATION.id,), ("b",)), OTHERS, [(None, None)], None, run_id="run-1", trial_id="cash:a",
+        made = ScenarioRun(ROOT, bad, Roles((1,), EVAL, (STATION.id,), ("b",)), GROUPS, [(None, None)], None, run_id="run-1", trial_id="cash:a",
                            live=lambda *_: True)
         with pytest.raises(FlowError) as raised:
             made._step(1, (1,), (STATION.id,), lambda: True)
@@ -254,6 +279,9 @@ def test_a_run_that_went_over_its_budget_gives_no_evidence_though_every_scenario
 
 
 PLANS = {
+    "another entry plan": (lambda: {**expected(), "entry": Plan("cash", "CASH-03 scenarios", "d" * 40, "run-1", "x", enabled=True, first=True)},
+                           "another_run"),
+    "another design": (lambda: expected(groups={**GROUPS, "tight_weak": [0, 1]}), "design_differs"),
     "the scenarios the other way round": (lambda: expected(planned(LABELS[::-1])), "sources_differ"),
     "another root": (lambda: expected(root=2), "sources_differ"),
     "another label": (lambda: expected(planned(("hand-63", "hand-65"))), "sources_differ"),
@@ -299,7 +327,7 @@ def test_a_scenario_s_hand_or_talk_changed_after_the_run_gives_no_evidence(tmp_p
 
 def test_the_run_is_not_started_under_another_plan_or_name(tmp_path):
     scenarios = planned()
-    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), OTHERS, [(None, None)] * 2, None, run_id="run-1", trial_id="cash:a", live=lambda *_: True)
+    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, [(None, None)] * 2, None, run_id="run-1", trial_id="cash:a", live=lambda *_: True)
     path = str(tmp_path / "t0.db")
     for plan, name in ((Plan("cash", "t", SHA, "run-2", path, enabled=True, first=True), "a"),
                        (Plan("cash", "t", SHA, "run-1", path, enabled=True, first=True), "b")):
@@ -312,7 +340,7 @@ def test_a_plan_that_is_not_enabled_starts_nothing(tmp_path):
     """Closed unless opened: the plan's own default."""
     scenarios = planned()
     path = str(tmp_path / "t0.db")
-    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), OTHERS, [(None, None)] * 2, None, run_id="run-1", trial_id="cash:a",
+    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, [(None, None)] * 2, None, run_id="run-1", trial_id="cash:a",
                        live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
     book, inside = TrialBook(path), Inside()
     try:
@@ -327,7 +355,7 @@ def test_two_deals_that_fall_together_are_refused_by_the_step_too(monkeypatch):
     """Without the entry's own check of the roles: the plan itself says source_collision."""
     collide(monkeypatch, {("training", ("hand-63", "deal")): 2, ("training", ("hand-64", "deal")): 3})
     asked = []
-    made = ScenarioRun(ROOT, planned(), Roles((1, 1), EVAL, (STATION.id,), ("b",)), OTHERS, [(None, None)] * 2, None, run_id="run-1",
+    made = ScenarioRun(ROOT, planned(), Roles((1, 1), EVAL, (STATION.id,), ("b",)), GROUPS, [(None, None)] * 2, None, run_id="run-1",
                        trial_id="cash:a", live=lambda *_: True)
     with pytest.raises(FlowError) as raised:
         made._step(2, (1, 1), (STATION.id,), lambda: asked.append(1) or True)
@@ -337,7 +365,7 @@ def test_two_deals_that_fall_together_are_refused_by_the_step_too(monkeypatch):
 @pytest.mark.parametrize("books", [[(None, None)], [(None, None)] * 3, None, iter([(None, None)] * 2), [(None,), (None, None)]])
 def test_books_that_are_not_a_pair_for_each_scenario_refuse_the_run(books):
     scenarios = planned()
-    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), OTHERS, books, None, run_id="run-1", trial_id="cash:a", live=lambda *_: True)
+    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, books, None, run_id="run-1", trial_id="cash:a", live=lambda *_: True)
     with pytest.raises(FlowError) as raised:
         made._step(1, seeds_of(scenarios), (STATION.id,), lambda: True)
     assert raised.value.code == "bad_books" and made.flows is None
@@ -347,7 +375,174 @@ def test_one_store_or_one_ledger_for_two_scenarios_refuses_the_run():
     scenarios, store, ledger = planned(), object(), object()
     for books in ([(store, ledger), (store, object())], [(store, ledger), (object(), ledger)], [(store, store), (object(), object())],
                   [(store, ledger), (ledger, object())]):
-        made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), OTHERS, books, None, run_id="run-1", trial_id="cash:a", live=lambda *_: True)
+        made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, books, None, run_id="run-1", trial_id="cash:a", live=lambda *_: True)
         with pytest.raises(FlowError) as raised:
             made._step(1, seeds_of(scenarios), (STATION.id,), lambda: True)
         assert raised.value.code == "bad_books"
+
+
+# ------------------------------------------------------------------------------------ review 8143915667
+
+def test_a_run_that_went_over_cannot_borrow_the_whole_run_of_the_same_name_in_another_book(tmp_path):
+    """Two books, both run-1 / cash:a: A whole, B over. Nothing of A's is taken in for B - the record is B's own,
+    the book is the one B was registered in - and B naming A's entry plan is another run."""
+    from training.hand_evidence import book_error
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    a_record, a, _, a_path = ran(tmp_path / "a", chunk=2)
+    b_record, b, _, b_path = ran(tmp_path / "b", chunk=2, cost=61.0)
+    assert len(a.verified_evidence(expected(path=a_path))) == 2
+    for plan, code in ((expected(path=b_path), "run_not_whole"), (expected(path=a_path), "another_run")):
+        with pytest.raises(BadEvidence) as raised:
+            b.verified_evidence(plan)
+        assert raised.value.code == code
+    with pytest.raises(BadEvidence) as raised:
+        a.verified_evidence(expected(path=b_path))
+    assert raised.value.code == "another_run"
+    # The check itself, with what could be put together by hand:
+    assert book_error(a_record, entry(a_path), "cash:a", 2) is None
+    assert book_error(a_record, entry(b_path), "cash:a", 2) == "another_run"  # A's record is not of B's plan
+    as_b = replace(a_record, plan=entry(b_path))  # A's success, said to be of B's book
+    assert book_error(as_b, entry(b_path), "cash:a", 2) == "book_differs"
+    assert book_error(b_record, entry(b_path), "cash:a", 2) == "run_not_whole"
+    other = replace(entry(a_path), version="d" * 40)  # the successful record with another version
+    assert book_error(replace(a_record, plan=other), other, "cash:a", 2) == "book_differs"
+    assert book_error(replace(a_record, plan=other), entry(a_path), "cash:a", 2) == "another_run"
+    assert book_error(a_record, replace(entry(a_path), inputs=("seeds",)), "cash:a", 2) == "another_run"
+    assert book_error(a_record, entry(a_path), "cash:b", 2) == "another_run"
+    assert book_error(a_record, entry(a_path), "cash:a", 3) == "hands_differ"
+    assert book_error(a_record, entry(str(tmp_path / "none.db")), "cash:a", 2) == "another_run"
+
+
+def test_the_same_book_opened_again_bears_the_run_out_and_a_later_refusal_is_not_its_record(tmp_path):
+    record, made, _, path = ran(tmp_path)
+    book = TrialBook(path)
+    book.close()
+    assert len(evidence(made, record, path)) == 2 and len(evidence(made, record, path)) == 2
+    book = TrialBook(path)
+    try:
+        again = made.run(entry(path), book, "a", Budget(60, 2))  # asked again: refused, and its refusal is not the run's record
+    finally:
+        book.close()
+    assert again.outcome.status == "refused" and made._entry[1] is record and len(evidence(made, record, path)) == 2
+
+
+def test_a_book_changed_after_the_run_does_not_bear_it_out(tmp_path):
+    import sqlite3
+
+    record, made, _, path = ran(tmp_path)
+    for sql, code in (("UPDATE run SET version = 'd'", "book_differs"), ("UPDATE tail SET over = 1", "run_not_cleared"),
+                      ("INSERT INTO anomaly (run_id, own, children) VALUES ('run-1', 1.0, 0.0)", "run_not_cleared"),
+                      ("UPDATE trial SET hands = 1", "book_differs")):
+        db = sqlite3.connect(path)
+        kept = "\n".join(db.iterdump())
+        db.execute(sql)
+        db.commit()
+        db.close()
+        with pytest.raises(BadEvidence) as raised:
+            evidence(made, record, path)
+        assert raised.value.code == code, sql
+        (tmp_path / "t0.db").unlink()
+        db = sqlite3.connect(path)
+        db.executescript(kept)
+        db.close()
+    assert len(evidence(made, record, path)) == 2
+
+
+def test_rows_given_as_lists_are_refused_and_what_is_changed_outside_later_is_not_played(tmp_path):
+    """Review 8143915667: the second scenario's funding rows were lists, and its hero's bankroll was changed from
+    500000 to 20000 after the first call returned."""
+    listed = [scenario("hand-63"), scenario("hand-64", funding=tuple([500000, 20000] for _ in range(6)))]
+    refused(tmp_path, "bad_scenarios", scenarios=listed, name="a.db")
+    given = planned()
+    path = str(tmp_path / "b.db")
+    made = ScenarioRun(ROOT, given, roles_of(given), GROUPS, [(None, None)] * 2, None, run_id="run-1", trial_id="cash:a",
+                       live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    given[1] = scenario("hand-64", funding=((20000, 20000), *FUNDING[1:]))  # the caller's list, after the run was made
+    book, inside = TrialBook(path), Inside()
+    try:
+        with patch.object(cash_flow, "settle_run", settle), patch.object(cash_flow, "check_session", check):
+            record = made.run(entry(path), book, "a", Budget(60, 2), supervisor=inside, meter=inside.meter,
+                              outer_meter=lambda: (inside.own, 0.0), clock=lambda: inside.own, cores=lambda: 1, chunk=1)
+    finally:
+        book.close()
+    assert record.outcome.hands == 2 and made.flows[1].built["funding"] == FUNDING
+    assert len(made.verified_evidence(expected(path=path))) == 2  # under the plan as it was fixed
+    with pytest.raises(BadEvidence):
+        made.verified_evidence(expected(given, path=path))
+
+
+def test_a_design_changed_after_the_run_was_made_is_not_the_run_s(tmp_path):
+    groups = {lineup: [0] for lineup in LINEUPS}
+    scenarios = planned()
+    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), groups, [(None, None)] * 2, None, run_id="run-1", trial_id="cash:a",
+                       live=lambda *_: True)
+    groups["tight_weak"].append(1)
+    del groups["strong_baseline"]
+    assert made._groups == {lineup: (0,) for lineup in LINEUPS}
+
+
+@pytest.mark.parametrize("change", [{"button": 6}, {"button": -1}, {"table": ""}])
+def test_a_second_table_that_cannot_be_dealt_stops_the_run_before_the_first_writes(tmp_path, change):
+    """Review 8143915667: the second scenario's button 6."""
+    asked = []
+
+    def settling(*args):
+        asked.append(1)
+        return settle(*args)
+
+    scenarios = [scenario("hand-63"), scenario("hand-64", **change)]
+    record, made, inside, _ = ran(tmp_path, scenarios, settling=settling)
+    assert made.permits == () and made.done == 0 and asked == [] and record.outcome.hands == 0
+    assert inside.calls in (["deal_failed"], ["bad_table"], ["bad_scenarios"]) and made.state == "failed"
+
+
+def test_a_permit_is_counted_when_it_is_given_though_the_scenario_then_fails_to_settle(tmp_path):
+    """Review 8143915667: the second settling fails - two hands in the trial's row, and two permits, one scenario done."""
+    asked = []
+
+    def settling(*args):
+        asked.append(1)
+        return settle(*args) if len(asked) == 1 else SimpleNamespace(ok=False, code="target_closed")
+
+    record, made, inside, path = ran(tmp_path, chunk=2, settling=settling)
+    assert made.permits == (1, 2) and made.done == 1 and made.state == "failed" and made.result is None
+    assert record.outcome.status == "failed" and record.outcome.hands == 2 and inside.calls == ["settle_failed"]
+    with pytest.raises(BadEvidence) as raised:
+        evidence(made, record, path)
+    assert raised.value.code == "run_not_settled"
+
+
+class Held:
+    """Something with a connection of its own to a file, as a store or a ledger has."""
+
+    def __init__(self, path):
+        import sqlite3
+
+        self._db = sqlite3.connect(str(path))
+
+
+def test_two_connections_to_one_file_are_one_book_and_refuse_the_run_with_no_permit(tmp_path):
+    """Review 8143915667: one source opened twice passed, and one target for both failed only at the second scenario."""
+    scenarios = planned()
+
+    def made_with(books):
+        made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, books, None, run_id="run-1", trial_id="cash:a", live=lambda *_: True)
+        asked = []
+        try:
+            with patch.object(cash_flow, "settle_run", settle), patch.object(cash_flow, "check_session", check):
+                made._step(2, seeds_of(scenarios), (STATION.id,), lambda: asked.append(1) or True)
+        except FlowError as failed:
+            return failed.code, asked
+        return made.state, asked
+
+    file = {name: tmp_path / f"{name}.db" for name in "abcd"}
+    assert made_with([(Held(file["a"]), Held(file["b"])), (Held(file["c"]), Held(file["d"]))]) == ("settled", [1, 1])
+    for books in ([(Held(file["a"]), Held(file["b"])), (Held(file["a"]), Held(file["d"]))],  # one source, two connections
+                  [(Held(file["a"]), Held(file["b"])), (Held(file["c"]), Held(file["b"]))],  # one target
+                  [(Held(file["a"]), Held(file["a"])), (Held(file["c"]), Held(file["d"]))],  # a store that is its own ledger
+                  [(Held(file["a"]), Held(file["b"])), (Held(file["b"]), Held(file["d"]))]):
+        assert made_with(books) == ("bad_books", [])
+    (tmp_path / "link.db").symlink_to(file["a"])
+    assert made_with([(Held(file["a"]), Held(file["b"])), (Held(tmp_path / "link.db"), Held(file["d"]))]) == ("bad_books", [])

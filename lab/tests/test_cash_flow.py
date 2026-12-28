@@ -23,7 +23,7 @@ from .test_referee_record import RULES
 from .test_seat_table import LINEUP, table
 
 SEEDS = tuple(range(60, 66))
-PLAN = SimpleNamespace(session_id="S")
+PLAN = SimpleNamespace(session_id="S", seats=tuple((seat, f"P{seat}") for seat in range(6)), first_hand_seq=2)
 
 
 class Books:
@@ -425,3 +425,16 @@ def test_a_flow_is_not_a_step_to_hand_to_an_entry_with_roles_of_one_s_own():
     made = flow()[0].made
     assert not callable(made) and "roles" not in inspect.signature(FullFlow.run).parameters
     assert [name for name in vars(FullFlow) if not name.startswith("_")] == ["permits", "evidence", "built", "verified_evidence", "run_id", "trial_id", "seeds", "opponents", "run"]
+
+
+def test_funding_given_in_lists_is_held_as_it_was_when_the_flow_was_made():
+    """Review 8143915667: a row changed outside between two calls is not what the next hand is dealt or settled on."""
+    given = [list(pair) for pair in FUNDING]
+    made = FullFlow("T", given, 5, RULES, Roles(SEEDS, EVAL, OPPONENTS, ("another",)), LINEUP, STREAMS, 0, PLAN, None, None, None,
+                    run_id="run-1", trial_id="cash:a", live=lambda *_: True)
+    step, permit = Asked(made, Books()), permits()[0]
+    assert step(1, SEEDS, OPPONENTS, permit) == 1
+    given[0][0], given[0][1] = 20000, 1
+    given.append([1, 1])
+    assert step(5, SEEDS, OPPONENTS, permit) == 5 and step.state == "settled"
+    assert tuple(step._hands) == whole().hands and step.built["funding"] == FUNDING

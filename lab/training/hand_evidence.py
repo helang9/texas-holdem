@@ -22,6 +22,7 @@ when the totals still add up.
 """
 
 import json
+import sqlite3
 from dataclasses import dataclass
 
 from agents.seat_policy import SeatAgent
@@ -202,6 +203,26 @@ def run_evidence(expected, hands, talks, settled, built) -> tuple:
     found = totals(rebuilt)
     if found["net"] != scores or found["rake"] != rake:
         raise BadEvidence("settled_differs")
+    # Whose figures the settlement's are (review 8143915667): the same net is another result on another bankroll
+    # or in another account. Seat by seat the answer names the planned seat and account, starts at the planned
+    # bankroll and stands, after every hand, where the hands rebuilt here put it.
+    try:
+        accounts, first = tuple(tuple(pair) for pair in expected["plan"].seats), expected["plan"].first_hand_seq
+        if type(first) is not int or len(accounts) != len(funding):
+            raise BadEvidence("settled_differs")
+        for seat, score in enumerate(settled.scores):
+            path, stands = [(0, funding[seat][0])], funding[seat][0]
+            for number, one in enumerate(rebuilt):
+                stands += one.net[seat]
+                path.append((first + number, stands))
+            if type(score.seat) is not int or (score.seat, score.trajectory_id) != accounts[seat] or accounts[seat][0] != seat \
+                    or tuple(tuple(step) for step in score.equity_cents) != tuple(path) \
+                    or any(type(x) is not int for step in score.equity_cents for x in step):
+                raise BadEvidence("settled_differs")
+    except BadEvidence:
+        raise
+    except Exception:  # noqa: BLE001
+        raise BadEvidence("settled_differs") from None
     return rebuilt, found
 
 
@@ -227,4 +248,40 @@ def entry_error(record, rows, run_id, trial_id, hands):
             return "book_differs"
     except Exception:  # noqa: BLE001
         return "bad_record"
+    return None
+
+
+def book_error(record, plan, trial_id, hands):
+    """Why the book this run was registered in does not bear its record out, or None (review 8143915667).
+
+    `record` is the entry's own answer to the run, `plan` the entry plan fixed beforehand. The record is of that
+    plan - task, version, inputs, book and all; and the book at the plan's path, read here by a connection of its
+    own, holds this run's registration as that plan, ended as the record says, its whole-run account settled and
+    not over, no note standing, and the trial's row as `entry_error` wants it. A record of another book's run of
+    the same name is not this book's."""
+    from .t0_entry import Plan, Record
+
+    if type(record) is not Record or type(plan) is not Plan or record.plan != plan or type(trial_id) is not str:
+        return "another_run"
+    try:
+        db = sqlite3.connect(f"file:{plan.book_path}?mode=ro", uri=True, isolation_level=None)
+        try:
+            runs = db.execute("SELECT * FROM run WHERE run_id = ?", (plan.run_id,)).fetchall()
+            tails = db.execute("SELECT over, held FROM tail WHERE run_id = ?", (plan.run_id,)).fetchall()
+            trials = db.execute("SELECT * FROM trial ORDER BY rowid").fetchall()
+            odd = db.execute("SELECT count(*) FROM anomaly").fetchall()
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001
+        return "book_differs"
+    if code := entry_error(record, trials, plan.run_id, trial_id, hands):
+        return code
+    outcome = record.outcome
+    registered = (plan.run_id, plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on), json.dumps(plan.inputs),
+                  trial_id)
+    ended = json.dumps([outcome.status, outcome.code, outcome.hands, outcome.cpu_ms, hands])
+    if len(runs) != 1 or tuple(runs[0][:8]) != registered or runs[0][8] not in ("ended", "cleared") or runs[0][9] != ended:
+        return "book_differs"
+    if tails != [(0, 2)] or odd != [(0,)]:
+        return "run_not_cleared"
     return None

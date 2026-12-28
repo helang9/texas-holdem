@@ -18,12 +18,21 @@ Before the first permit the whole plan is held together:
 
   - every source is derived anew from its name, and no two of the run give
     one seed, deal or stream (`source_collision`);
-  - none is a seed of the three other partitions, whose sources are handed in
-    as `others`, or of the roles' evaluation seeds (`source_shared`);
+  - none is a seed of the three other partitions or of the roles' evaluation
+    seeds (`source_shared`). The other partitions' sources are not handed
+    in - a list can be short (review 8143915667): they are derived here from
+    the root and the fixed design `groups`, which must name every lineup;
   - the training seeds of the roles are the scenarios' deal seeds, in the
     scenarios' order (`schedule_differs`), and the training opponents are who
     sits beside the heroes (`opponents_differ`);
-  - no two scenarios have one label or one session.
+  - no two scenarios have one label or one session, and no two of the books
+    are one file;
+  - every scenario's table is made and its whole deal checked - a button that
+    does not exist at the second table stops the run before the first writes.
+
+Everything handed in is copied to the bottom when the run is made, and rows
+given as lists are refused: what is changed outside between two calls is not
+what the next scenario plays.
 
 A plan that fails is not mended by drawing again: the run is refused whole,
 with no permit asked and nothing dealt.
@@ -33,21 +42,27 @@ of its own, made here - the batch path and its books as they are. A scenario
 that is dealt is settled at once; the run is whole when the last is. A run
 stopped short keeps what it wrote for the accounts and gives no evidence.
 
-`verified_evidence(expected, record, book)` is for whoever fixed the plan:
-`expected` is their plan, not this object's word for it. The entry's record
-and the book must show the run whole and within its budget
-(`hand_evidence.entry_error`); the sources are derived again from the
+`permits` are the scenarios a permit was given for, noted as it is given;
+`done` those that settled - a scenario whose settling failed has its permit.
+
+`verified_evidence(expected)` is for whoever fixed the plan: `expected` is
+their plan, not this object's word for it. The record is the one the entry
+gave this run, and the book the one it was registered in, read again at its
+path (`hand_evidence.book_error`) - not a record or a book handed in; the sources are derived again from the
 expected root and labels and must be the ones this run noted; and each
 scenario is held, by `hand_evidence.run_evidence`, against what its flow
 noted of the agents it seated, its hand and talk, and its settlement.
 """
 
+import copy
+import os
 from dataclasses import dataclass
 
 from agents.seat_policy import Snapshot
 
 from .cash_flow import FlowError, FullFlow, _fixed
-from .cash_sources import BadSource, Source, flat, hand_sources, plan_error
+from .cash_sources import BadSource, evaluation_sources, flat, hand_sources, plan_error
+from .evaluation_report import LINEUPS
 from .trial_guard import Roles
 
 
@@ -57,7 +72,7 @@ class Scenario:
     table: str
     funding: tuple  # ((bankroll, buy-in), ...) seat by seat
     button: int
-    rules: dict
+    rules: object  # the table's rules, as the referee takes them
     lineup: tuple  # a snapshot for each seat
     hero: int
     plan: object  # the feed plan of its own session
@@ -77,31 +92,62 @@ def _whole(scenarios):
             if type(one.label) is not str or not one.label or type(one.table) is not str \
                     or type(one.lineup) is not tuple or any(type(seat) is not Snapshot for seat in one.lineup) \
                     or type(one.funding) is not tuple or len(one.funding) != len(one.lineup) or len(one.lineup) < 2 \
+                    or any(type(pair) is not tuple or len(pair) != 2 or any(type(x) is not int for x in pair) for pair in one.funding) \
+                    or type(one.button) is not int \
                     or type(one.hero) is not int or not 0 <= one.hero < len(one.lineup) or type(one.plan.session_id) is not str:
                 return None
         if len({one.label for one in scenarios}) != len(scenarios) or len({one.plan.session_id for one in scenarios}) != len(scenarios):
             return None
     except Exception:  # noqa: BLE001
         return None
-    return tuple(scenarios)
+    try:
+        return copy.deepcopy(tuple(scenarios))  # the caller's objects are not these: a later change there is not seen here
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _design(groups):
+    """The fixed design as {lineup: (group, ...)} when it names every lineup with whole-numbered groups, else None."""
+    if type(groups) is not dict or set(groups) != set(LINEUPS):
+        return None
+    for numbers in groups.values():
+        if type(numbers) not in (list, tuple) or not numbers or any(type(n) is not int for n in numbers) or len(set(numbers)) != len(numbers):
+            return None
+    return {lineup: tuple(groups[lineup]) for lineup in sorted(groups)}
+
+
+def _file_of(held):
+    """The file a store or ledger really writes, when it can be told; else the thing itself."""
+    try:
+        files = [os.path.realpath(path) for _, name, path in held._db.execute("PRAGMA database_list").fetchall() if name == "main" and path]
+    except Exception:  # noqa: BLE001
+        files = []
+    return files[0] if files else id(held)
 
 
 class ScenarioRun:
-    def __init__(self, root, scenarios, roles, others, books, api, *, run_id, trial_id, live):
+    def __init__(self, root, scenarios, roles, groups, books, api, *, run_id, trial_id, live):
         self._root, self._scenarios = root, _whole(scenarios)
-        self._roles = roles
-        self._others = others
-        self._books, self._api = books, api
+        self._roles = copy.deepcopy(roles) if type(roles) is Roles else roles
+        self._groups = _design(groups)
+        self._books = tuple(books) if type(books) in (list, tuple) else None
+        self._entry = None
+        self._api = api
         self._run_id, self._trial_id, self._live = run_id, trial_id, live
         self._flows, self._sources, self._seeds = None, None, None
-        self._permits = []
+        self._permits, self._done = [], 0
         self.result = None
         self.state = "open"  # then "short", "failed" or "settled": none of them is left again
 
     @property
     def permits(self):
-        """The number of the scenario each permit was used for, in order."""
+        """The number of the scenario each permit was given for, in order - noted when it is given."""
         return tuple(self._permits)
+
+    @property
+    def done(self):
+        """How many scenarios were dealt, settled and read again."""
+        return self._done
 
     @property
     def sources(self):
@@ -130,14 +176,18 @@ class ScenarioRun:
         except BadSource:
             return "source_not_derived"
         books = self._books
-        if type(books) not in (list, tuple) or len(books) != len(scenarios) or any(type(pair) is not tuple or len(pair) != 2 for pair in books):
+        if books is None or len(books) != len(scenarios) or any(type(pair) is not tuple or len(pair) != 2 for pair in books):
             return "bad_books"
-        held = [id(one) for pair in books for one in pair if one is not None]
+        held = [_file_of(one) for pair in books for one in pair if one is not None]
         if len(set(held)) != len(held):
-            return "bad_books"  # one store or one ledger for two scenarios, or one thing for both
-        if type(self._others) not in (list, tuple) or any(type(one) is not Source for one in self._others):
-            return "bad_container"
-        if code := plan_error(flat(sources), list(self._others), list(roles.eval_seeds)):
+            return "bad_books"  # one file for two scenarios, or for a store and a ledger - whatever connection holds it
+        if self._groups is None:
+            return "bad_design"
+        try:
+            others = evaluation_sources(self._root, {lineup: list(numbers) for lineup, numbers in self._groups.items()})
+        except BadSource:
+            return "bad_design"
+        if code := plan_error(flat(sources), others, list(roles.eval_seeds)):
             return code  # a collision or a shared seed: refused, not drawn again
         seeds = tuple(one["deal"].seed for one in sources)
         if tuple(roles.train_seeds) != seeds:
@@ -152,6 +202,9 @@ class ScenarioRun:
         sitting = {name for flow in flows for name in flow.opponents}
         if set(roles.train_opponents) != sitting:
             return "opponents_differ"
+        for flow in flows:  # every table made and every deal checked now: nothing of the run is written before the last is known good
+            if code := flow._start():
+                return code
         self._flows, self._sources, self._seeds = flows, sources, seeds
         return None
 
@@ -170,7 +223,7 @@ class ScenarioRun:
             return "opponents_differ"
         if type(request) is not int or request < 1 or not callable(permit):
             return "bad_request"
-        if len(self._permits) == len(self._flows):
+        if self._done == len(self._flows):
             return "run_empty"
         return None
 
@@ -182,12 +235,14 @@ class ScenarioRun:
         if code := self._enter(request, train_seeds, train_opponents, permit):
             self._fail(code)
         granted = 0
-        for _ in range(min(request, len(self._flows) - len(self._permits))):
-            number = len(self._permits) + 1
+        for _ in range(min(request, len(self._flows) - self._done)):
+            number = self._done + 1
             flow, asked = self._flows[number - 1], []
 
-            def once(asked=asked):
+            def once(asked=asked, number=number):
                 asked.append(permit() is True)
+                if asked[-1]:
+                    self._permits.append(number)  # noted as it is given: it stays given if what follows fails
                 return asked[-1]
 
             code = None
@@ -204,9 +259,9 @@ class ScenarioRun:
                 return granted
             if asked != [True] or dealt != 1 or flow.state != "settled" or flow.result is None:
                 self._fail("scenario_not_settled")
-            self._permits.append(number)
+            self._done += 1
             granted += 1
-        if len(self._permits) == len(self._flows):
+        if self._done == len(self._flows):
             self.state, self.result = "settled", tuple(flow.result for flow in self._flows)
         return granted
 
@@ -220,22 +275,34 @@ class ScenarioRun:
         if type(plan) is not Plan or plan.run_id != self._run_id or type(name) is not str \
                 or f"{plan.kind}:{name}" != self._trial_id or type(self._roles) is not Roles:
             raise FlowError("run_differs")
-        return run_t0(plan, book, name, budget, self._roles, self._step, **measures)
+        fresh = self.state == "open" and not self._permits
+        if fresh:
+            self._entry = (plan, None)
+        record = run_t0(plan, book, name, budget, self._roles, self._step, **measures)
+        if fresh:  # the record of the run that dealt: an entry asked again later does not put its answer in its place
+            self._entry = (plan, record)
+        return record
 
-    def verified_evidence(self, expected, record, book):
+    def verified_evidence(self, expected):
         """Scenario by scenario, ({"deal": Source, "streams": (...)}, every hand rebuilt, the totals) - or BadEvidence.
 
-        `expected` is the caller's plan: {"run_id", "trial_id", "root", "scenarios": [Scenario, ...]}."""
-        from .hand_evidence import BadEvidence, entry_error, run_evidence
+        `expected` is the caller's plan: {"entry": the entry plan, "run_id", "trial_id", "root", "groups",
+        "scenarios": [Scenario, ...]}."""
+        from .hand_evidence import BadEvidence, book_error, run_evidence
 
-        if self.state != "settled" or self.result is None:
+        if self.state != "settled" or self.result is None or self._entry is None:
             raise BadEvidence("run_not_settled")
+        plan, record = self._entry
         try:
-            rows = book.trials()
+            same = expected["entry"] == plan and type(expected["entry"]) is type(plan)
         except Exception:  # noqa: BLE001
-            raise BadEvidence("book_differs") from None
-        if code := entry_error(record, rows, self._run_id, self._trial_id, len(self._flows)):
+            same = False
+        if not same:
+            raise BadEvidence("another_run")
+        if code := book_error(record, plan, self._trial_id, len(self._flows)):
             raise BadEvidence(code)
+        if list(self._permits) != list(range(1, len(self._flows) + 1)):
+            raise BadEvidence("permits_differ")
         try:
             planned = _whole(expected["scenarios"])
             root, run_id, trial_id = expected["root"], expected["run_id"], expected["trial_id"]
@@ -244,6 +311,12 @@ class ScenarioRun:
             raise BadEvidence("bad_expectation") from None
         if planned is None or type(root) is not int or len(planned) != len(self._flows):
             raise BadEvidence("bad_expectation")
+        try:
+            design = _design(expected["groups"])
+        except Exception:  # noqa: BLE001
+            design = None
+        if design is None or design != self._groups:
+            raise BadEvidence("design_differs")
         if derived != self.sources:
             raise BadEvidence("sources_differ")  # another root, another label, or the scenarios in another order
         found = []

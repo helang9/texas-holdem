@@ -184,10 +184,33 @@ def judged(plan, hands, talks, answer, built=None):
     return run_evidence(plan, hands, talks, answer, built)
 
 
-def settled(net=NET, rake=409, ok=True):
+def per_hand(seeds):
+    """Seat by seat, what each hand of the table's run on `seeds` nets - dealt here without a gate."""
+    from database.referee_rebuy_deal import deal_rebuy_session
+
+    from .test_cash_flow import FUNDING, LINEUP, RULES
+    from .test_seat_table import table
+
+    return [hand["report"]["net"] for hand in deal_rebuy_session("T", FUNDING, 5, RULES, seeds, table(LINEUP)).hands]
+
+
+def settled(net=None, rake=409, ok=True, seeds=TWO, bankroll=500000, accounts=None, first=2):
+    """The batch path's answer as it is for the run on `seeds`: seat, account, equity after every hand, net, rake."""
     from types import SimpleNamespace
 
-    return SimpleNamespace(ok=ok, scores=tuple(SimpleNamespace(net_cents=cents) for cents in net), rake_cents=rake)
+    hands = per_hand(seeds)
+    scores = []
+    for seat in range(6):
+        path, stands = [(0, bankroll)], bankroll
+        for number, one in enumerate(hands):
+            stands += one[seat]
+            path.append((first + number, stands))
+        name = f"P{seat}" if accounts is None else accounts[seat]
+        scores.append(SimpleNamespace(seat=seat, trajectory_id=name, equity_cents=tuple(path),
+                                      net_cents=stands - bankroll if net is None else net[seat] if seat < len(net) else 0))
+    if net is not None and len(net) != 6:
+        scores = scores[:len(net)]
+    return SimpleNamespace(ok=ok, scores=tuple(scores), rake_cents=rake)
 
 
 @pytest.fixture(scope="module")
@@ -220,7 +243,7 @@ def test_the_last_hand_left_out_of_both_rebuilds_alone_and_is_not_the_run(eviden
             judged(expected(), *given, settled())
         assert raised.value.code == "run_not_whole"
     with pytest.raises(BadEvidence):  # nor against a settlement of that one hand's figures: the plan has two
-        judged(expected(), hands[:1], talks[:1], settled(alone["net"], 312))
+        judged(expected(), hands[:1], talks[:1], settled(rake=312, seeds=TWO[:1]))
 
 
 def test_another_run_s_hand_with_its_own_talk_is_not_this_run_s(evidence, another):
@@ -229,11 +252,11 @@ def test_another_run_s_hand_with_its_own_talk_is_not_this_run_s(evidence, anothe
     swapped = ([hands[0], another[0][1]], [talks[0], another[1][1]])
     alone = totals(rebuild_run(*swapped))
     assert alone["net"][0] == 6087 and alone["rake"] == 912
-    for given_settled in (settled(), settled(alone["net"], 912)):
+    for given_settled in (settled(), settled(rake=912, seeds=(60, 62))):
         with pytest.raises(BadEvidence) as raised:
             judged(expected(), *swapped, given_settled)
         assert raised.value.code == "hand_not_the_planned_one"
-    assert judged(expected((60, 62)), *another, settled(totals(rebuild_run(*another))["net"], totals(rebuild_run(*another))["rake"]))
+    assert judged(expected((60, 62)), *another, settled(rake=totals(rebuild_run(*another))["rake"], seeds=(60, 62)))
 
 
 RUN_CHANGES = {
@@ -303,12 +326,12 @@ def test_a_flow_gives_verified_evidence_only_when_it_is_settled():
     step, _ = made(seeds=TWO)
     assert step.built is None
     with pytest.raises(BadEvidence) as raised:
-        step.verified_evidence(expected(), None, None)
+        step.verified_evidence(expected())
     assert raised.value.code == "run_not_settled"
     step(1, TWO, OPPONENTS, permits()[0])
     assert step.built == as_built(expected()) and tuple(step.built) == BUILT_KEYS
     with pytest.raises(BadEvidence):
-        step.verified_evidence(expected(), None, None)  # one hand of two: open
+        step.verified_evidence(expected())  # one hand of two: open
 
 
 def test_the_digest_of_a_seat_s_decisions_is_the_update_s_own(evidence):
@@ -347,7 +370,8 @@ def other_runs():
 
     return {
         "the hero's bankroll 20000 for 500000": {"funding": ((20000, 20000), *FUNDING[1:])},
-        "the accounts of two players exchanged in the plan settled under": {"plan": SimpleNamespace(session_id=PLAN.session_id, swapped=True)},
+        "the accounts of two players exchanged in the plan settled under": {"plan": SimpleNamespace(
+            session_id=PLAN.session_id, seats=((0, "P1"), (1, "P0"), *PLAN.seats[2:]), first_hand_seq=2)},
         "the hero on the stream 8": {"streams": (8, 102, 103, 104, 105, 106)},
         "the hero another version: open_bps 5000 for 5200": {"lineup": (PRESSURE.changed("open_bps", 5000), *LINEUP[1:])},
         "another run": {"run_id": "run-2"},
@@ -363,7 +387,8 @@ def test_the_same_hands_and_nets_of_a_run_made_otherwise_are_not_the_planned_run
     """Review 8143441762: each of these played the two hands to the same talk and the same nets - and each for
     itself is a run; handed in for the planned one it is refused, by what the flow noted when it made its table."""
     theirs = expected(**other_runs()[how])
-    assert judged(theirs, *evidence, settled())[1]["net"] == NET  # by its own plan it stands: the talk and the nets are the same
+    if theirs["funding"][0][0] == 500000:  # by its own plan and its own settlement it stands: the talk and the nets are the same
+        assert judged(theirs, *evidence, settled(accounts=[name for _, name in theirs["plan"].seats]))[1]["net"] == NET
     with pytest.raises(BadEvidence) as raised:
         run_evidence(expected(), *evidence, settled(), as_built(theirs))
     assert raised.value.code == "run_differs"
@@ -460,3 +485,46 @@ def test_the_stream_a_seated_agent_is_really_on_is_read_from_the_agent(evidence,
     with pytest.raises(BadEvidence) as raised:
         run_evidence(expected(), *step.evidence, settled(), step.built)
     assert raised.value.code == "run_differs"
+
+
+# --------------------------------------- review 8143915667: whose settlement it is
+
+def test_the_stand_in_settlement_is_the_one_these_hands_give(evidence):
+    answer = settled()
+    assert tuple(score.net_cents for score in answer.scores) == NET
+    assert answer.scores[0].equity_cents == ((0, 500000), (2, 496875), (3, 496225))
+
+
+ANSWERS = {
+    "the accounts of seats 0 and 1 exchanged": lambda: settled(accounts=["P1", "P0", "P2", "P3", "P4", "P5"]),
+    "every bankroll 20000": lambda: settled(bankroll=20000),
+    "the sequence begun elsewhere": lambda: settled(first=3),
+    "another account at one seat": lambda: settled(accounts=["P0", "P1", "P2", "P3", "P4", "Q5"]),
+}
+
+
+@pytest.mark.parametrize("how", list(ANSWERS))
+def test_another_run_s_settlement_with_the_same_nets_is_not_this_run_s(evidence, how):
+    """Review 8143915667: plan, built, hands and talk the planned run's, and only the settlement another book's -
+    seat 0 is at -3775 in both, a drawdown of 0.755% on 500000 and of 18.875% on 20000."""
+    other = ANSWERS[how]()
+    assert tuple(score.net_cents for score in other.scores) == NET and other.rake_cents == 409
+    with pytest.raises(BadEvidence) as raised:
+        judged(expected(), *evidence, other)
+    assert raised.value.code == "settled_differs"
+
+
+def test_a_settlement_whose_equity_goes_another_way_to_the_same_net_is_refused(evidence):
+    from types import SimpleNamespace
+
+    answer = settled()
+    first = answer.scores[0]
+    moved = SimpleNamespace(seat=0, trajectory_id="P0", net_cents=first.net_cents,
+                            equity_cents=((0, 500000), (2, 499000), (3, 496225)))
+    flag = SimpleNamespace(seat=True, trajectory_id="P0", net_cents=first.net_cents, equity_cents=first.equity_cents)
+    for scores in ((moved, *answer.scores[1:]), (answer.scores[1], flag, *answer.scores[2:])):
+        with pytest.raises(BadEvidence) as raised:
+            judged(expected(), *evidence, SimpleNamespace(ok=True, scores=scores, rake_cents=409))
+        assert raised.value.code == "settled_differs"
+    with pytest.raises(BadEvidence):
+        judged(expected(plan=SimpleNamespace(session_id="S")), *evidence, answer)  # a plan that names no accounts

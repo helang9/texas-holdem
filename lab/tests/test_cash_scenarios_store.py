@@ -11,24 +11,31 @@ import pytest
 hand_store = pytest.importorskip("database.hand_store", reason="database/hand_store.py of #20 is not in this branch")
 chain = pytest.importorskip("database.cash_rebuy_resume", reason="the cash-game chain of #20 is not in this branch")
 cl = pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py of #4 is not in this branch")
+FeedPlan = pytest.importorskip("database.cash_feed", reason="database/cash_feed.py of #20 is not in this branch").FeedPlan
 
 from dataclasses import replace
 
-from database.cash_feed import FeedPlan
-
 from training.cash_scenarios import ScenarioRun
 from training.hand_evidence import BadEvidence
-from training.t0_entry import Plan, run_in_progress
+from training.t0_entry import run_in_progress
 from training.trial_guard import Budget, TrialBook
 
-from .test_cash_scenarios import OTHERS, ROOT, SHA, Inside, expected, planned, roles_of
+from .test_cash_scenarios import (
+    GROUPS,
+    ROOT,
+    Inside,
+    entry,
+    expected,
+    planned,
+    roles_of,
+)
 from .test_referee_ledger_store import RULES as FEED_RULES
 from .test_referee_rebuy_ledger_store import fresh
 from .test_referee_submit_store import opened, rows
 
 
 def stored_plan(journal="DELETE"):
-    return [replace(one, plan=FeedPlan("S-" + one.label, one.table, 1, FEED_RULES, tuple((i, f"{one.label}-P{i}") for i in range(6)), 2)) for one in planned()]
+    return [replace(one, plan=FeedPlan("S-" + one.label, one.table, 1, FEED_RULES, one.plan.seats, 2)) for one in planned()]
 
 
 def ran(tmp_path, journal, chunk=1, cost=0.25):
@@ -39,15 +46,15 @@ def ran(tmp_path, journal, chunk=1, cost=0.25):
     books = [(opened(src), cl.CashLedger(dst)) for src, dst in files]
     path = str(tmp_path / "t0.db")
     scenarios = stored_plan()
-    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), OTHERS, books, cl, run_id="run-1", trial_id="cash:a",
+    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, books, cl, run_id="run-1", trial_id="cash:a",
                        live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
     book, inside = TrialBook(path), Inside(cost)
     try:
-        record = made.run(Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True), book, "a", Budget(60, 2),
+        record = made.run(entry(path), book, "a", Budget(60, 2),
                           supervisor=inside, meter=inside.meter, outer_meter=lambda: (inside.own, 0.0), clock=lambda: inside.own,
                           cores=lambda: 1, chunk=chunk)
         try:
-            found = made.verified_evidence(expected(scenarios), record, book)
+            found = made.verified_evidence(expected(scenarios, path=path))
         except BadEvidence as failed:
             found = failed.code
         return record, made, found, [src for src, _ in files]
@@ -82,3 +89,30 @@ def test_scenarios_settled_under_a_run_that_went_over_give_no_evidence(tmp_path)
     record, made, found, _ = ran(tmp_path, "DELETE", 2, cost=61.0)
     assert (record.outcome.status, record.outcome.code) == ("failed", "cpu_overrun") and made.state == "settled"
     assert found == "run_not_whole"
+
+
+def test_one_source_file_opened_twice_refuses_the_run_before_anything_is_dealt(tmp_path):
+    """Review 8143915667: the real stores - two connections to one source, and one target for both."""
+    from training.cash_flow import FlowError
+
+    files = []
+    for n in range(2):
+        (tmp_path / f"books-{n}").mkdir()
+        files.append(fresh(tmp_path / f"books-{n}", "DELETE"))
+    scenarios = stored_plan()
+    for same in ("source", "target"):
+        if same == "source":
+            books = [(opened(files[0][0]), cl.CashLedger(files[0][1])), (opened(files[0][0]), cl.CashLedger(files[1][1]))]
+        else:
+            books = [(opened(files[0][0]), cl.CashLedger(files[0][1])), (opened(files[1][0]), cl.CashLedger(files[0][1]))]
+        made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, books, cl, run_id="run-1", trial_id="cash:a", live=lambda *_: True)
+        asked = []
+        try:
+            with pytest.raises(FlowError) as raised:
+                made._step(2, roles_of(scenarios).train_seeds, roles_of(scenarios).train_opponents, lambda asked=asked: asked.append(1) or True)
+            assert raised.value.code == "bad_books" and asked == [] and made.permits == ()
+            assert all(rows(src)["hands"] == [] for src, _ in files)
+        finally:
+            for store, ledger in books:
+                store.close()
+                ledger.close()

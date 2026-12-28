@@ -80,7 +80,17 @@ def _fixed(names, kind):
 class FullFlow:
     def __init__(self, table, funding, button, rules, roles, lineup, streams, hero, plan, store, ledger, api, *, run_id, trial_id,
                  live):
+        # Held as given at this moment, to the bottom: what is changed outside afterwards is not what is dealt
+        # or settled (review 8143915667). Rows of the funding given as lists are taken as the tuples they were.
+        if type(funding) in (tuple, list) and all(type(pair) in (tuple, list) for pair in funding):
+            funding = tuple(tuple(pair) for pair in funding)
+        try:
+            held = copy.deepcopy((funding, rules, plan))
+        except Exception:  # noqa: BLE001 - what cannot be copied is left; the checks before the first permit judge it
+            held = (funding, rules, plan)
+        funding, rules, plan = held
         self._run = (table, funding, button, rules)
+        self._entry = None  # (the entry plan, the entry's record) of this flow's own run, once it has run
         known = type(roles) is Roles
         self._roles = roles
         self._seeds = _fixed(roles.train_seeds, int) if known else None  # taken once; None when it is no schedule
@@ -111,27 +121,31 @@ class FullFlow:
         """What this flow made its table with, noted before its first permit: a copy; None before that."""
         return copy.deepcopy(self._built)
 
-    def verified_evidence(self, expected, record, book):
+    def verified_evidence(self, expected):
         """(every hand rebuilt, the totals) of this flow's run, for whoever fixed `expected` before the run.
 
-        Only when the flow is settled; only when the entry's `record` of this run and the `book` say it ended
-        whole, within its budget, with every hand done (`hand_evidence.entry_error`); and only as planned and
-        settled (`hand_evidence.run_evidence`): `expected` is the caller's own plan - not this flow's word for it -
-        held against what the flow noted when it made its table, against every hand and its talk, and against the
-        batch path's answer. BadEvidence otherwise."""
+        Only when the flow is settled. The record is the one the entry gave this flow's own `run` - none is taken
+        from outside - and the book is the one that run was registered in, read again at its path
+        (`hand_evidence.book_error`): `expected["entry"]`, the caller's entry plan, must be the plan it ran under,
+        and the book must show the run whole, within its budget, with every hand done. Then
+        `hand_evidence.run_evidence`: `expected` - not this flow's word for it - against what the flow noted when
+        it made its table, every hand and its talk, and the batch path's answer. BadEvidence otherwise."""
         from .hand_evidence import (  # it reads this module's flows; not the other way round
             BadEvidence,
-            entry_error,
+            book_error,
             run_evidence,
         )
 
-        if self.state != "settled" or self.result is None or self._built is None:
+        if self.state != "settled" or self.result is None or self._built is None or self._entry is None:
             raise BadEvidence("run_not_settled")
+        plan, record = self._entry
         try:
-            rows = book.trials()
+            same = expected["entry"] == plan and type(expected["entry"]) is type(plan)
         except Exception:  # noqa: BLE001
-            raise BadEvidence("book_differs") from None
-        if code := entry_error(record, rows, self._run_id, self._trial_id, len(self._seeds)):
+            same = False
+        if not same:
+            raise BadEvidence("another_run")
+        if code := book_error(record, plan, self._trial_id, len(self._seeds)):
             raise BadEvidence(code)
         return run_evidence(expected, *self.evidence, self.result, self.built)
 
@@ -230,7 +244,13 @@ class FullFlow:
         if type(plan) is not Plan or plan.run_id != self._run_id or type(name) is not str \
                 or f"{plan.kind}:{name}" != self._trial_id or type(self._roles) is not Roles:
             raise FlowError("run_differs")
-        return run_t0(plan, book, name, budget, self._roles, self._step, **measures)
+        fresh = self.state == "open" and not self._permits
+        if fresh:
+            self._entry = (plan, None)
+        record = run_t0(plan, book, name, budget, self._roles, self._step, **measures)
+        if fresh:  # the record of the run that dealt: an entry asked again later does not put its answer in its place
+            self._entry = (plan, record)
+        return record
 
     def _step(self, request, train_seeds, train_opponents, permit):
         if self.state != "open":
