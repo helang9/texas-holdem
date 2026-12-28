@@ -12,9 +12,11 @@ The flow is made for one run and one trial of the trial book: `run_id`,
 `trial_id`, and `live(run_id, trial_id)` that says whether that run is the one
 in progress and that trial is open in it (`t0_entry.run_in_progress` reads
 both from the book). With it are fixed the whole schedule - `seeds`, the
-training seeds the guard hands over - and who sits: `lineup`, a snapshot for
+training seeds of `roles`, which the guard hands over - and who sits: `lineup`, a snapshot for
 each seat, `streams`, a random stream for each, and `hero`, the seat of the
-one that is trained. The flow seats them itself (review 8139590773): the
+one that is trained. The flow seats them itself, with a referee it makes
+itself (reviews 8139590773, 8141363693); no stream is a seed of the training
+or of the evaluation, which `roles` shows it and no agent is told: the
 snapshots at the other seats are the opponents, and their ids must be the
 `train_opponents` the guard hands over - not only names that agree.
 
@@ -51,6 +53,8 @@ from database.referee_deal import COMPLETE, _one_hand, _plan_error
 from database.referee_rebuy_deal import Rebuy, RebuyDealt, _funding_error
 from database.referee_session import MATCHED, check_session
 
+from .trial_guard import Roles
+
 
 class FlowError(Exception):
     """The run cannot go on; `code` says why."""
@@ -68,14 +72,17 @@ def _fixed(names, kind):
 
 
 class FullFlow:
-    def __init__(self, table, funding, button, rules, seeds, lineup, streams, hero, plan, store, ledger, api, *, run_id, trial_id,
-                 live, settle=settle_run, check=check_session, referee=PolicyReferee):
+    def __init__(self, table, funding, button, rules, roles, lineup, streams, hero, plan, store, ledger, api, *, run_id, trial_id,
+                 live, settle=settle_run, check=check_session):
         self._run = (table, funding, button, rules)
-        self._seeds = _fixed(seeds, int)  # taken once; None when it is no schedule
+        known = type(roles) is Roles
+        self._seeds = _fixed(roles.train_seeds, int) if known else None  # taken once; None when it is no schedule
+        self._apart = _fixed(roles.eval_seeds, int) if known else None  # the other partition: held to keep clear of, never handed on
+        self._named = _fixed(roles.train_opponents, str) if known else None
         self._lineup = tuple(lineup) if type(lineup) in (tuple, list) and all(type(seat) is Snapshot for seat in lineup) else None
         self._streams = _fixed(streams, int)
         self._hero = hero
-        self._referee, self._books = referee, (plan, store, ledger, api)
+        self._books = (plan, store, ledger, api)
         self._settle, self._check = settle, check
         self._run_id, self._trial_id, self._live = run_id, trial_id, live
         self._deal, self._hands, self._at = None, [], None  # the referee, the hands dealt, and where the session stands
@@ -118,9 +125,16 @@ class FullFlow:
         if _funding_error(funding) is not None or self._streams is None or len(self._streams) != len(funding) \
                 or len(self._lineup) != len(funding):
             return "bad_table"
+        # Each seat's stream is its own and the training's: a whole number that is not negative (a stream and its
+        # negative start the same generator), no two alike, and none of them a seed of either partition - the
+        # evaluation's are known here, where both are seen, and are handed to no agent (review 8141363693).
+        if self._apart is None or any(stream < 0 for stream in self._streams) \
+                or set(self._streams) & (set(self._seeds) | set(self._apart)) or set(self._seeds) & set(self._apart):
+            return "source_shared"
         buyin = [pair[1] for pair in funding]
         try:
-            deal = self._referee([SeatAgent(frozen, stream) for frozen, stream in zip(self._lineup, self._streams, strict=True)])
+            # The referee is made here, of the snapshots and streams that were checked, and of nothing handed in.
+            deal = PolicyReferee([SeatAgent(frozen, stream) for frozen, stream in zip(self._lineup, self._streams, strict=True)])
         except Exception:  # noqa: BLE001 - its text is not passed on
             return "deal_failed"
         if _plan_error(table, buyin, button, rules, self._seeds, deal):
@@ -197,7 +211,8 @@ class FullFlow:
         if self._seeds is None or _fixed(train_seeds, int) != self._seeds:
             return "schedule_differs"
         sitting = self.opponents
-        if sitting is None or not sitting or _fixed(train_opponents, str) is None or set(train_opponents) != set(sitting):
+        if sitting is None or not sitting or _fixed(train_opponents, str) is None or set(train_opponents) != set(sitting) \
+                or self._named is None or set(self._named) != set(sitting):
             return "opponents_differ"
         if type(request) is not int or request < 1 or not callable(permit):
             return "bad_request"
