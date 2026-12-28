@@ -167,7 +167,7 @@ def _mark(pair):
     if tuple(pair) == (None, None) or not all(hasattr(held, "_db") for held in pair):
         return None  # a stand-in: nothing to read
     try:
-        # Each file as it is on disk, byte for byte - not as a connection held since before sees it (review
+        # Each file as it is on disk and holds now - not as a connection held since before sees it (review
         # 8166177579) - and what the connection has itself changed (review 8164316715).
         return tuple((_raw(_path_of(held)), held._db.total_changes) for held in pair)
     except Exception:  # noqa: BLE001 - files that are there and cannot be read: not the same as none to read
