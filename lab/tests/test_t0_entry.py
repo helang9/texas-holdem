@@ -30,7 +30,7 @@ def earlier(book, trial_id, cpu_ms, ended=None):
 
     book._db.execute(_RUN)
     book._db.execute(_TAIL)
-    book._db.execute("INSERT INTO tail VALUES (?, 0)", ("old-" + trial_id,))
+    book._db.execute("INSERT INTO tail VALUES (?, 0, 0)", ("old-" + trial_id,))
     book._db.execute("INSERT INTO trial VALUES (?, 'stopped', 'cpu_limit', 1800, 1000, 0, ?)", (trial_id, cpu_ms))
     book._db.execute("INSERT INTO run VALUES (?, 't', ?, ?, 0, '[]', '[]', ?, 'cleared', ?)",
                      ("old-" + trial_id, SHA, trial_id.split(":")[0], trial_id,
@@ -87,10 +87,10 @@ def test_a_parent_s_200_ms_and_a_group_s_500_that_the_children_s_count_shows_too
         own, kids = sim.meter()
         return own + (0.2 if sim.groups and sim.groups[0].cpu else 0.0), kids
 
-    found = run(plan(path), book, sim, meter=meter)
+    found = run(plan(path), book, sim, meter=meter, budget=Budget(3, 1))
     assert found.outcome == Outcome(status, code, 0, 700) and found.halted is False
     assert found.kind_left_ms == SHARES["cash"] * 1000 - 700 and found.trial_id == "cash:a" and found.plan == plan(path)
-    assert book.trials() == [("cash:a", status, code, 2, 1, 0, 700)]
+    assert book.trials() == [("cash:a", status, code, 2, 1, 0, 700)]  # the trial has the budget less the reserved second
     book.close()
 
 
@@ -101,10 +101,11 @@ def test_the_three_shares_are_two_twelve_and_ten_hours_and_none_lends_to_another
     for n in range(4):  # four half hours of speed tests: the two hours are gone
         sim = Sim([("spend", 5000.0, 5000.0)])
         found = run(plan(path, kind="speed", run_id=f"run-s{n}"), book, sim, name=f"s{n}", budget=full)
-        assert found.outcome == Outcome("stopped", "cpu_limit", 0, 1_800_000) and found.kind_left_ms == (3 - n) * 1_800_000
+        # the trial stops a reserved second before the run's limit: 1799 of each half hour
+        assert found.outcome == Outcome("stopped", "cpu_limit", 0, 1_799_000) and found.kind_left_ms == 7_200_000 - (n + 1) * 1_799_000
     sim = Sim(hand(0.5))
-    found = run(plan(path, kind="speed", run_id="run-s4"), book, sim, name="s4", budget=SMALL)
-    assert found.outcome == Outcome("refused", "share_exhausted") and found.kind_left_ms == 0 and sim.groups == []  # not from cash
+    found = run(plan(path, kind="speed", run_id="run-s4"), book, sim, name="s4", budget=Budget(5, 1))
+    assert found.outcome == Outcome("refused", "share_exhausted") and found.kind_left_ms == 4000 and sim.groups == []  # not from cash
     for kind in ("cash", "mtt"):  # and the others have all of theirs
         sim = Sim(hand(0.5))
         found = run(plan(path, kind=kind, run_id="run-" + kind), book, sim, name="x")
@@ -161,7 +162,7 @@ def test_a_run_that_leaves_anything_not_known_halts_the_book_for_every_kind_acro
     assert found.outcome.code == code and found.halted is True and found.kind_left_ms is None
     kept = TrialBook(path).trials()
     if how == "the last answer of a sound closing lost":
-        assert kept == [("cash:a", "stopped", "hand_limit", 2, 1, 1, 500)] and book.unconfirmed() == []  # the book itself is sound
+        assert kept == [("cash:a", "stopped", "hand_limit", 1, 1, 1, 500)] and book.unconfirmed() == []  # the book itself is sound
     book.close()
     book = TrialBook(path)  # a new process
     late = Sim(hand(0.5))
@@ -237,7 +238,7 @@ def test_a_run_that_was_started_is_not_started_again_under_another_name_flag_or_
         assert found.outcome == Outcome("refused", "run_started_before") and sim.groups == [] and book.trials() == kept
     sim = Sim(hand(0.5))  # an independent ordinary run has a run id of its own
     assert run(plan(path, run_id="run-2"), book, sim, name="b").outcome == Outcome("stopped", "hand_limit", 1, 500)
-    assert book.trials() == [*kept, ("cash:b", "stopped", "hand_limit", 2, 1, 1, 500)]  # the failed run is still on record
+    assert book.trials() == [*kept, ("cash:b", "stopped", "hand_limit", 1, 1, 1, 500)]  # the failed run is still on record
     book.close()
 
 
@@ -295,7 +296,7 @@ def test_a_run_that_is_not_cleared_stays_pending_and_stops_every_kind_after_reop
     book.close()
     book = TrialBook(path)  # a new process
     kept = book.trials()
-    assert kept == [("cash:a", "stopped", "hand_limit", 2, 1, 1, 500)]  # A's own record is whole
+    assert kept == [("cash:a", "stopped", "hand_limit", 1, 1, 1, 500)]  # A's own record is whole
     assert [row[8] for row in book._db.execute("SELECT * FROM run")] == ["pending"]
     late = Sim(hand(0.5))
     again = run(plan(path, kind=next_kind, run_id="run-2"), book, late, name="b")
@@ -371,7 +372,7 @@ def test_an_end_that_is_not_read_back_is_not_cleared_in_the_file_either(path, jo
     book.close()
     book = TrialBook(path)
     kept = book.trials()
-    assert kept == [("cash:a", "stopped", "hand_limit", 2, 1, 1, 500)]
+    assert kept == [("cash:a", "stopped", "hand_limit", 1, 1, 1, 500)]
     assert [row[8] for row in book._db.execute("SELECT * FROM run")] == ["ended"]  # the file agrees with what was returned
     late = Sim(hand(0.5))
     again = run(plan(path, kind=next_kind, run_id="run-2"), book, late, name="b")
@@ -524,7 +525,7 @@ def test_a_first_request_that_was_refused_with_no_trial_does_not_take_the_first_
 
 def test_hands_done_and_hands_booked_are_two_numbers_and_a_trial_stopped_before_its_first_hand_is_a_lawful_record(path):
     book = TrialBook(path)
-    found = run(plan(path), book, Sim([("spend", 5.0, 5.0)]), budget=Budget(2, 3))  # the processor limit before the first hand
+    found = run(plan(path), book, Sim([("spend", 5.0, 5.0)]), budget=Budget(3, 3))  # the processor limit before the first hand
     assert found.outcome == Outcome("stopped", "cpu_limit", 0, 2000) and found.halted is False
     assert book.trials() == [("cash:a", "stopped", "cpu_limit", 2, 3, 3, 2000)]  # none done, three booked
     assert json.loads(book._db.execute("SELECT ended FROM run").fetchone()[0]) == ["stopped", "cpu_limit", 0, 2000, 3]
@@ -552,7 +553,7 @@ def interleaved(path, b_run, a_kwargs):
                 other.close()
 
     book._db.set_trace_callback(trace)
-    sim = Sim(hand(1.75))
+    sim = Sim(hand(0.75))
     found = run(plan(path, run_id="run-a"), book, sim, **a_kwargs)
     book._db.set_trace_callback(None)
     return book, found, sim, seen["b"]
@@ -606,8 +607,8 @@ def test_with_room_left_and_the_other_run_cleared_both_runs_go_through(path, jou
     journal_of(path, journal)
     book, found, sim, b = interleaved(path, lambda other: run(plan(path, run_id="run-b"), other, Sim(hand(0.5)), name="b"),
                                       {"name": "a"})
-    assert b.kind_left_ms == 43_200_000 - 500 and (found.outcome.status, found.outcome.hands, found.outcome.cpu_ms) == ("stopped", 1, 1750) and len(sim.groups) == 1
-    assert found.halted is False and found.kind_left_ms == 43_200_000 - 2250 and len(book.started_once()) == 0
+    assert b.kind_left_ms == 43_200_000 - 500 and (found.outcome.status, found.outcome.hands, found.outcome.cpu_ms) == ("stopped", 1, 750) and len(sim.groups) == 1
+    assert found.halted is False and found.kind_left_ms == 43_200_000 - 1250 and len(book.started_once()) == 0
     book.close()
 
 
@@ -638,7 +639,7 @@ def test_one_failed_reading_of_the_book_after_the_trial_never_clears_a_run_on_a_
     assert len(count) >= nth or not found.halted
     book.close()
     book = TrialBook(path)
-    assert book.trials() == [("cash:a", "stopped", "hand_limit", 2, 1, 1, 500)]
+    assert book.trials() == [("cash:a", "stopped", "hand_limit", 1, 1, 1, 500)]
     late = Sim(hand(0.5))
     again = run(plan(path, run_id="run-2"), book, late, name="b")
     assert (again.outcome == Outcome("refused", "halted") and late.groups == []) if found.halted else again.halted is False
