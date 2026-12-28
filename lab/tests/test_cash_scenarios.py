@@ -546,3 +546,10 @@ def test_two_connections_to_one_file_are_one_book_and_refuse_the_run_with_no_per
         assert made_with(books) == ("bad_books", [])
     (tmp_path / "link.db").symlink_to(file["a"])
     assert made_with([(Held(file["a"]), Held(file["b"])), (Held(tmp_path / "link.db"), Held(file["d"]))]) == ("bad_books", [])
+
+
+def test_scenarios_that_share_a_label_without_being_arms_of_it_are_refused(tmp_path):
+    """CASH-03B: one label twice is one deal twice - allowed only as named arms of one table."""
+    refused(tmp_path, "bad_scenarios", scenarios=[scenario("hand-63"), scenario("hand-63", table="U", plan=SimpleNamespace(
+        session_id="X", seats=tuple((seat, f"x-P{seat}") for seat in range(6)), first_hand_seq=2))], roles=Roles(
+            seeds_of(planned(LABELS[:1])), EVAL, (STATION.id,), ("station-b",)))

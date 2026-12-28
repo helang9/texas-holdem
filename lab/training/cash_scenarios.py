@@ -76,6 +76,9 @@ class Scenario:
     lineup: tuple  # a snapshot for each seat
     hero: int
     plan: object  # the feed plan of its own session
+    # CASH-03B: one scenario may be played by several arms - the same label, so the same deal and the same streams,
+    # at tables and in books of their own - that differ in nothing but the snapshot at the hero's seat.
+    arm: str = ""
 
 
 def scenario_sources(root, scenario) -> dict:
@@ -96,8 +99,19 @@ def _whole(scenarios):
                     or type(one.button) is not int \
                     or type(one.hero) is not int or not 0 <= one.hero < len(one.lineup) or type(one.plan.session_id) is not str:
                 return None
-        if len({one.label for one in scenarios}) != len(scenarios) or len({one.plan.session_id for one in scenarios}) != len(scenarios):
+        if len({(one.label, one.arm) for one in scenarios}) != len(scenarios) \
+                or len({one.plan.session_id for one in scenarios}) != len(scenarios) or any(type(one.arm) is not str for one in scenarios):
             return None
+        first = {}
+        for number, one in enumerate(scenarios):
+            head = first.setdefault(one.label, (number, one))
+            if head[1] is one:
+                continue
+            # The arms of a scenario stand together, and are one table but for who the hero is.
+            if scenarios[number - 1].label != one.label or (one.funding, one.button, one.rules, one.hero, len(one.lineup)) != (
+                    head[1].funding, head[1].button, head[1].rules, head[1].hero, len(head[1].lineup)) \
+                    or any(a != b for seat, (a, b) in enumerate(zip(one.lineup, head[1].lineup, strict=True)) if seat != one.hero):
+                return None
     except Exception:  # noqa: BLE001
         return None
     try:
@@ -187,9 +201,10 @@ class ScenarioRun:
             others = evaluation_sources(self._root, {lineup: list(numbers) for lineup, numbers in self._groups.items()})
         except BadSource:
             return "bad_design"
-        if code := plan_error(flat(sources), others, list(roles.eval_seeds)):
+        once = list({one.label: mine for one, mine in zip(scenarios, sources, strict=True)}.values())  # arms share their scenario's
+        if code := plan_error(flat(once), others, list(roles.eval_seeds)):
             return code  # a collision or a shared seed: refused, not drawn again
-        seeds = tuple(one["deal"].seed for one in sources)
+        seeds = tuple(one["deal"].seed for one in once)
         if tuple(roles.train_seeds) != seeds:
             return "schedule_differs"  # the same seeds in another order are another schedule
         flows = []
