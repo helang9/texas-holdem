@@ -59,6 +59,7 @@ from dataclasses import dataclass, replace
 from agents.seat_policy import SeatAgent, Snapshot
 
 from .candidate_update import Refused, update
+from .cash_flow import FullFlow
 from .evaluation_report import LINEUPS, PURPOSES, opponents, report, source, sources
 from .t0_entry import Plan, Record, precheck, run_t0, taken
 from .trial_guard import (
@@ -238,6 +239,11 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
             return Drill(False, f"{phase}:outer_start_missing")
         if not callable(call):
             return Drill(False, f"{phase}:bad_step")
+        if isinstance(call, FullFlow):
+            # The rehearsal's update reads the paired records it was handed, not what a full flow deals and settles:
+            # the two are not connected yet, so a flow's hands could be permitted here and a report made that
+            # rests on none of them (reviews 8138265718, 8139590773). Refused, until the records come from the flow.
+            return Drill(False, f"{phase}:flow_not_connected")
         measures.append(dict(given))
     training, evaluating = measures
     # The training is charged and timed from here: before this rehearsal fixes what it was given, checks it, or

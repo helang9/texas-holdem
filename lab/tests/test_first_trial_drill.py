@@ -1424,3 +1424,32 @@ def test_what_the_rehearsal_s_own_checks_cost_before_it_looks_at_the_book_is_the
         assert not found.valid and found.reason == "training:wall_overrun" and found.candidate is None and found.report is None
         assert train.groups == [] and judge.groups == []
     book.close()
+
+
+@pytest.mark.parametrize("phase", ["step", "evaluation_step"])
+@pytest.mark.parametrize("seeds", [(1, *range(60, 68)), (1, *range(60, 67)), (1, *range(60, 66))])
+def test_a_full_flow_is_not_yet_a_step_of_the_rehearsal(path, fixture, phase, seeds):
+    """Review 8139590773: with a flow of nine seeds the training's eight permits were all given, the flow stayed
+    open with nothing stored, and a report was made; with eight seeds that are not the schedule's, likewise."""
+    from agents.seat_table import PolicyReferee
+    from training.cash_flow import FullFlow
+
+    from .test_cash_flow import FUNDING, LINEUP, PLAN, STREAMS
+
+    asked = []
+
+    def referee(agents):
+        asked.append(1)
+        return PolicyReferee(agents)
+
+    flow = FullFlow("T", FUNDING, 5, RULES, seeds, LINEUP, STREAMS, 0, PLAN, None, None, None, run_id="run-1", trial_id="cash:first",
+                    live=lambda run_id, trial_id: asked.append(2) or True, referee=referee)
+    book = TrialBook(path)
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, **{phase: flow})
+    assert found == Drill(False, ("training" if phase == "step" else "evaluation") + ":flow_not_connected")
+    assert asked == [] and flow.permits == () and flow.state == "open" and train.groups == [] and judge.groups == []
+    assert book.started_once() == [] and book._db.execute("SELECT name FROM sqlite_master WHERE name = 'run'").fetchall() == []
+    again, _, _ = rehearse(path, fixture, book)
+    assert again.valid
+    book.close()
