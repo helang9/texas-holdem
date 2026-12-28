@@ -54,12 +54,14 @@ def roles_of(scenarios, root=ROOT):
 
 def settle(dealt, plan, funding, store, ledger, api):
     """The figures of the run handed in, as the batch path gives them: seat, account, equity after every hand, net."""
-    scores = []
+    scores, again = [], {(rebuy.hand_no, rebuy.seat) for rebuy in dealt.rebuys}
     for seat, (bankroll, _) in enumerate(funding):
-        path, stands = [(0, bankroll)], bankroll
-        for number, hand in enumerate(dealt.hands):
+        path, stands, at = [(0, bankroll)], bankroll, plan.first_hand_seq
+        for hand in dealt.hands:
+            at += (hand["hand_no"], seat) in again  # a buy-in before the hand takes a sequence number of the seat's own
             stands += hand["report"]["net"][seat]
-            path.append((plan.first_hand_seq + number, stands))
+            path.append((at, stands))
+            at += 1
         scores.append(SimpleNamespace(seat=seat, trajectory_id=plan.seats[seat][1], equity_cents=tuple(path), net_cents=stands - bankroll))
     return SimpleNamespace(ok=True, code="complete", scores=tuple(scores), rake_cents=dealt.rake_cents)
 
@@ -457,7 +459,10 @@ def test_a_book_changed_after_the_run_does_not_bear_it_out(tmp_path):
                       ("UPDATE handover SET own = 'x'", "run_not_cleared"),
                       ("UPDATE tail SET ms = 1", "run_not_cleared"),  # the record says 0 outside the trial
                       ("INSERT INTO once VALUES ('other', 'cash:z', 't', 'v', 'run-9')", "book_differs"),
-                      ("INSERT INTO handover VALUES ('run-9', -1, 0, 1000)", "run_not_cleared")):
+                      ("INSERT INTO handover VALUES ('run-9', -1, 0, 1000)", "run_not_cleared"),
+                      # review 8144974326 - rows of a run that is not there: the next entry stops on them
+                      ("INSERT INTO handover VALUES ('run-9', 1.25, 0, 60000)", "run_not_cleared"),
+                      ("INSERT INTO tail VALUES ('run-9', 0, 0, 0)", "run_not_cleared")):
         db = sqlite3.connect(path)
         kept = "\n".join(db.iterdump())
         db.execute(sql)
