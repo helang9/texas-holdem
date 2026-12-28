@@ -394,3 +394,18 @@ def test_records_that_take_the_whole_budget_to_read_leave_no_permit(path, journa
     known = round(seconds * 1000)
     assert slow.read == 1 and day.host.started() == [] and found.outcome == Outcome("failed", "cpu_overrun", 0, known)
     assert trials[0][6] == known and found.over is (seconds > 10) and [row[1] for row in rows(path, "tail")] == [0]
+
+
+# ------------------------------------------------------------------------------------------------- review 8157444699
+
+
+@pytest.mark.parametrize("with_free", [(("run-1", "cash:x"),), (("run-9", "cash:a"),), (("cash:a", "cash:x"),),
+                                       (("run-9", "run-1"),), (("run-9", "run-9"),), (("run-9", "cash:x"), ("run-8", "cash:x"))])
+@pytest.mark.parametrize("history", [None, ()])
+def test_a_run_whose_successor_bears_one_of_its_own_names_is_not_begun(path, with_free, history):
+    day = Day(HAND, [("return", 0)])
+    record, trials = day.enter(path, "a", "run-1", history=history, with_free=with_free)
+    assert (record.outcome.status, record.outcome.code, trials) == ("refused", "later_names_cross", [])
+    assert rows(path, "run") == [] and rows(path, "once") == []
+    free, trials = day.enter(path, "a", "run-1", history=history, with_free=(("run-9", "cash:x"),))
+    assert free.outcome.cpu_ms == 700 and len(trials) == 1
