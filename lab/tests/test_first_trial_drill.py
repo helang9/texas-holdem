@@ -116,6 +116,11 @@ def rehearse(path, fixture, book, *, train=None, judge=None, name="a", run="run-
     for half in ("training", "evaluating"):  # the two sims are stretches of the one meter the book is measured by
         if type(given[half]) is dict and "meter" in given[half]:
             given[half] = {**given[half], "meter": continued(path, given[half]["meter"])}
+            given[half].setdefault("outer_meter", given[half]["meter"])  # the same source, asked before the entry's look
+        elif isinstance(given[half], Raw) and "meter" in given[half]:
+            # a meter that is to be asked by the entry only: the outer start is given apart (both runs are cash,
+            # so the evaluation is charged from where the training stopped whatever this says)
+            given[half] = {"outer_meter": lambda: (0.0, 0.0), **given[half]}
     return drill(first, book, name, roles, **given), train, judge
 
 
@@ -582,7 +587,11 @@ def test_the_smallest_lawful_evaluation_budget_runs_and_one_that_is_met_in_the_r
 
 def an_old_run(path, run_id, name):
     """A cash run of an earlier day, not a first one, gone through the entry and cleared."""
-    from training.t0_entry import run_t0
+    from training.t0_entry import AT_FIRST_READING
+    from training.t0_entry import run_t0 as entry_t0
+
+    def run_t0(*args, **more):
+        return entry_t0(*args, **{"outer_meter": AT_FIRST_READING, **more})
 
     sim = Seen(hand(0.5))
     old = Plan("cash", "CASH-02 first small trial", SHA, run_id, path, enabled=True)
@@ -1057,7 +1066,11 @@ def test_an_evaluation_crossed_by_another_entry_is_as_it_would_be_alone_and_the_
     """Reviews 8137424150 and 8138015175: another connection asks for another run on the same book, before the
     evaluation's first group or before it settles its trial. It is turned away before it reads its meter; the
     evaluation's own meter never goes down, and its report stands."""
-    from training.t0_entry import run_t0
+    from training.t0_entry import AT_FIRST_READING
+    from training.t0_entry import run_t0 as entry_t0
+
+    def run_t0(*args, **more):
+        return entry_t0(*args, **{"outer_meter": AT_FIRST_READING, **more})
 
     ahead = CROSSED[how]
     book = TrialBook(path)
@@ -1142,7 +1155,11 @@ def test_an_evaluation_whose_first_reading_is_behind_what_the_training_left_give
 def test_an_entry_that_comes_as_the_evaluation_takes_its_first_reading_reads_nothing_and_the_report_stands(path, fixture, kind, ahead):
     """Review 8138646088: the training has settled. As the evaluation is about to take its first reading, another
     connection asks - the training's run id, a meter that would show a millisecond more."""
-    from training.t0_entry import run_t0
+    from training.t0_entry import AT_FIRST_READING
+    from training.t0_entry import run_t0 as entry_t0
+
+    def run_t0(*args, **more):
+        return entry_t0(*args, **{"outer_meter": AT_FIRST_READING, **more})
 
     book = TrialBook(path)
     judge, lift, seen, asked = Seen(*[hand(0.01)] * 180), [], {}, []
@@ -1199,4 +1216,81 @@ def test_an_evaluation_that_is_over_its_time_while_it_looks_at_the_book_gets_no_
         assert not found.valid and found.report is None and judge.groups == [] and found.reason == "evaluation:wall_overrun"
     else:
         assert found.valid and found.report is not None and len(judge.groups) == 180
+    book.close()
+
+
+@pytest.mark.parametrize("phase", ["training", "evaluating"])
+def test_what_an_entry_s_look_at_the_book_costs_is_in_that_run_s_cost(path, fixture, phase):
+    """Review 8139405389: at the entry's first query of the runs its process has used 300 ms more, and the clock
+    shows as much. Eight groups of 250 ms in the training: 2300, not 2000."""
+    book = TrialBook(path)
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    seen = {"gain": 0.0, "stage": "training"}
+
+    def traced(sql):
+        if sql.startswith("INSERT INTO handover"):
+            seen["stage"] = "evaluating"
+            seen.pop("locked", None)
+        elif sql.startswith("BEGIN IMMEDIATE") and seen["stage"] == phase and "done" not in seen:
+            seen["locked"] = True
+        elif seen.get("locked") and sql.startswith("SELECT * FROM run ORDER BY rowid") and "done" not in seen:
+            seen["done"], seen["gain"] = True, 0.3
+
+    def of(sim):
+        return {"meter": lambda: (sim.meter()[0] + seen["gain"], sim.meter()[1]), "clock": lambda: sim.clock() + seen["gain"],
+                "cores": lambda: 1}
+
+    book._db.set_trace_callback(traced)
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, training=of(train), evaluating=of(judge))
+    book._db.set_trace_callback(None)
+    assert seen.get("done") and found.valid and found.report is not None
+    plain = {"training": 2000, "evaluating": 1800}
+    cost = {"training": found.training.outcome.cpu_ms, "evaluating": found.evaluation.outcome.cpu_ms}
+    assert cost[phase] == plain[phase] + 300 and all(cost[other] == plain[other] for other in plain if other != phase)
+    book.close()
+
+
+@pytest.mark.parametrize("phase", ["training", "evaluating"])
+@pytest.mark.parametrize("outer", ["left out", None, "from the first reading"])
+def test_a_phase_with_a_meter_of_its_own_and_no_outer_start_is_not_begun(path, fixture, phase, outer):
+    from training.t0_entry import AT_FIRST_READING
+
+    book = TrialBook(path)
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    sim = train if phase == "training" else judge
+    given = Raw(meter=sim.meter, clock=sim.clock, cores=lambda: 1)
+    if outer != "left out":
+        given["outer_meter"] = AT_FIRST_READING if outer else None
+    rows, checked = fixture
+    first, after = plans(path)
+    asked = {"parent": PRESSURE, "parameter": "open_bps", "value": 5000, "schedule": SCHEDULE, "checked": checked,
+             "partitions": {"training": rows}, "manifest": manifest(planned=PLANNED, ids=IDS), "evaluation_plan": after,
+             "evaluation_budget": Budget(600, 500), "evaluation": {"run_id": after.run_id, "runs": judged()},
+             "training_supervisor": supervisor(train, task=first.task, version=first.version, run_id=first.run_id),
+             "evaluation_supervisor": supervisor(judge, task=after.task, version=after.version, run_id=after.run_id),
+             "training": {"meter": train.meter, "outer_meter": train.meter, "clock": train.clock, "cores": lambda: 1},
+             "evaluating": {"meter": judge.meter, "outer_meter": judge.meter, "clock": judge.clock, "cores": lambda: 1}}
+    asked[phase] = dict(given)
+    found = drill(first, book, "a", ROLES, **asked)
+    assert not found.valid and found.report is None and train.groups == [] and judge.groups == [] and book.started_once() == []
+    assert found.reason == ("training" if phase == "training" else "evaluation") + ":outer_start_missing"
+    book.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("ahead, valid", [(3.1, False), (0.5, False), (0.0, True)])
+def test_an_evaluation_whose_clock_was_ahead_under_the_lock_and_then_shows_less_gets_no_permit(path, fixture, journal, ahead, valid):
+    """Review 8139405389: an evaluation of three seconds. Its clock shows `ahead` seconds more under the lock than
+    before the entry and after: over its time, or not - it has gone back."""
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    judge, calls = Seen(*[hand(0.01)] * 180), []
+
+    def clock():
+        calls.append(1)
+        return judge.clock() + (ahead if len(calls) == 2 else 0.0)
+
+    found, _, _ = rehearse(path, fixture, book, judge=judge, evaluation_budget=Budget(3, 180),
+                           evaluating={"meter": judge.meter, "clock": clock, "cores": lambda: 1})
+    assert found.valid is valid and (found.report is not None) is valid and len(judge.groups) == (180 if valid else 0)
     book.close()

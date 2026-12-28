@@ -59,7 +59,7 @@ from agents.seat_policy import SeatAgent, Snapshot
 
 from .candidate_update import Refused, update
 from .evaluation_report import LINEUPS, PURPOSES, opponents, report, source, sources
-from .t0_entry import Plan, Record, precheck, run_t0, taken
+from .t0_entry import AT_FIRST_READING, Plan, Record, precheck, run_t0, taken
 from .trial_guard import COMPLETED, STOPPED, Allowance, Budget, Roles, _input_error
 
 FIRST_BUDGET = Budget(1800, 1000)  # one core: 1800 processor-seconds or 1000 training hands, whichever comes first
@@ -205,6 +205,13 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
         return Drill(False, "evaluation:bad_plan")  # its cost is cash too, in the same book, and a run of its own
     if (evaluation_plan.task, evaluation_plan.version, evaluation_plan.depends_on) != (plan.task, plan.version, plan.depends_on):
         return Drill(False, "evaluation:another_version")  # one task, one commit, one set of dependencies for both runs
+    # Each run is charged from before its entry looks at the book (review 8139405389): a phase that brings its own
+    # meter brings the outer one of the same source with it. Without it - or told to count from the first reading -
+    # the rehearsal does not begin: it is not measured short.
+    for phase, given in (("training", training), ("evaluation", evaluating)):
+        if given is not None and (not isinstance(given, dict) or ("meter" in given and (
+                not callable(given.get("outer_meter")) or given.get("outer_meter") is AT_FIRST_READING))):
+            return Drill(False, f"{phase}:outer_start_missing")
     fixed = _fixed(schedule, checked, partitions, manifest, evaluation)
     if fixed is None or type(roles) is not Roles:
         return Drill(False, "freeze:bad_input")
