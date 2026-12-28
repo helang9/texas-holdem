@@ -424,14 +424,27 @@ class _Kept:
 
     def __init__(self, read, first):
         self._raw, self._first, self.last = read, [first], first
-        self.high, self.broken = (first if type(first) is tuple else None), False
+        self.high, self.broken, self.floor = (first if type(first) is tuple else None), False, None
 
     def _read(self):
         if self.broken:
             raise OSError("the meter went back")
         got = self._raw()
+        if self.floor is not None and self.high is not None:
+            # What the book says by now counts as seen (review 8137424150): a stop noted there by anyone, or a
+            # higher reading kept there, is this meter's step back as well.
+            kept = self.floor()
+            if kept is None:
+                self.broken = True
+                raise OSError("the book is stopped, or cannot say what its meter has shown")
+            behind = type(got) is tuple and len(got) == 2 and all(type(x) in (int, float) for x in got) and (
+                got[0] < kept[0] or got[1] < kept[1]) and got[0] >= self.high[0] and got[1] >= self.high[1]
+            self.high = (max(kept[0], self.high[0]), max(kept[1], self.high[1]))
+            if behind:  # behind the book only: whoever measures by this meter has not seen what it is behind, and is not given it
+                self.broken = True
+                raise OSError("the meter is behind what the book has kept")
         if self.high is not None and type(got) is tuple and len(got) == 2 and all(type(x) in (int, float) and math.isfinite(x) for x in got):
-            self.broken = got[0] < self.high[0] or got[1] < self.high[1]
+            self.broken = self.broken or got[0] < self.high[0] or got[1] < self.high[1]
             self.high = (max(got[0], self.high[0]), max(got[1], self.high[1]))
         return got
 
@@ -564,11 +577,23 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     if not _storable(started[0]):
         return refused("quota_unknown")  # a reading the book cannot hold: nothing is begun on it
     try:
-        db.execute(_ODD)
-        db.execute(_TOP)
+        for table in (_RUN, _TAIL, _OVER, _ODD, _TOP):
+            db.execute(table)
         if db.in_transaction:
             return refused("book_unverifiable", True)
         db.execute("BEGIN IMMEDIATE")
+        # An entry that finds a run on this book which has not settled yet - registered, running, or ending - is
+        # turned away here, before it reads the meter under the lock or writes anything (review 8137424150):
+        # between a run's registration and its settling nobody else puts a reading or a note into its book.
+        runs, tails = _runs(db), _tails(db)
+        if runs is None or tails is None:
+            return back("book_unverifiable", True)
+        if any(run[8] != _CLEARED and not (run[8] == _ENDED and tails.get(run[0], (0, 0))[1] == _SETTLED) for run in runs):
+            # Told as a stop; of this refusal nothing is in the book but what this entry's meter showed at the
+            # door. If the run there has the same meter and is shown less after this, it will know.
+            db.execute(_RAISE, (float(started[0][0]), float(started[0][1])))
+            db.execute("COMMIT")
+            return back("halted", True)
         if db.execute("SELECT count(*) FROM anomaly").fetchall() != [(0,)]:
             return back("halted", True)  # a meter went back on this book, or an entry never finished its check
         made = db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)",
@@ -706,6 +731,17 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         back("interrupted")  # the transaction this entry opened is not left open
         raise
     note["held"] = False  # registered: the note went out with the registration
+
+    def floor():
+        try:
+            if db.execute("SELECT count(*) FROM anomaly").fetchall() != [(0,)]:
+                return None
+        except sqlite3.Error:
+            return None
+        return _top(db)
+
+    # From here to the settling, every reading of the meter is held against the book as it then is as well.
+    meter.floor = floor
     if db.in_transaction:
         return back("run_unregistered", True)
     if row not in (_elsewhere(book)[0] or []):
