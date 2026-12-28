@@ -2164,3 +2164,81 @@ def test_no_run_is_charged_from_its_first_reading_under_the_lock(path, journal, 
     trials = book.trials()
     book.close()
     assert asked == [] and host.started() != [] and trials[-1][6] == 800 and again.kind_left_ms == 43_199_200  # the lawful hand-over
+
+
+# ------------------------------------------------------ review 8141967673: keywords before registration; what was seen
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("more", [{"chunks": 1}, {"once": None}, {"seen": {}}, {"allowance": None}])
+def test_a_keyword_that_is_not_the_guard_s_to_set_is_refused_before_anything_is_registered(path, journal, more):
+    """Review 8141967673: `chunks=1` raised a TypeError under a run already registered, and the book was halted."""
+    host = Host(ONE, [("return", 0)], [("return", 0)])
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True, first=True)
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
+    asked = []
+    found = entry_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: asked.append(1) or (1.0, 0.0),
+                     outer_meter=lambda: (0.7, 0.0), clock=lambda: host.now / S, cores=lambda: 1, **more)
+    assert found.outcome == Outcome("refused", "bad_keyword") and found.halted is False
+    assert asked == [] and host.started() == [] and book.trials() == [] and book.started_once() == []
+    assert book._db.execute("SELECT name FROM sqlite_master WHERE name IN ('run', 'anomaly')").fetchall() == []
+    again = entry_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: (1.0, 0.0),
+                     outer_meter=lambda: (0.7, 0.0), clock=lambda: host.now / S, cores=lambda: 1, chunk=1)
+    book.close()
+    assert again.outcome.status in ("completed", "stopped") and host.started() != []  # the same run, the same book
+
+
+SEEN = {  # (the start handed in, what was seen after it, the first reading under the lock, the clock's lag) -> the code
+    "seen and then the same": (((0.7, 0.0), (1.0, 0.0)), (1.0, 0.0), 0.0, None),
+    "seen and then more": (((0.7, 0.0), (0.9, 0.0)), (1.0, 0.0), 0.0, None),
+    "own time gone back since it was seen": (((0.7, 0.0), (1.3, 0.0)), (1.0, 0.0), 0.0, "meter_went_back"),
+    "children gone back since they were seen": (((0.7, 0.0), (1.0, 0.5)), (1.0, 0.0), 0.0, "meter_went_back"),
+    "the clock gone back since it was seen": (((0.7, 0.0), (1.0, 0.0)), (1.0, 0.0), 5.0, "quota_unknown"),
+    "seen before the start": (((0.7, 0.0), (0.6, 0.0)), (1.0, 0.0), 0.0, "quota_unknown"),
+    "seen as a list": (((0.7, 0.0), [1.0, 0.0]), (1.0, 0.0), 0.0, "quota_unknown"),
+    "seen with a flag": (((0.7, 0.0), (True, 0.0)), (1.0, 0.0), 0.0, "quota_unknown"),
+    "seen and not a pair": (((0.7, 0.0), (1.0,)), (1.0, 0.0), 0.0, "quota_unknown"),
+}
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("how", list(SEEN))
+def test_a_start_reckoned_back_does_not_hide_a_reading_gone_back_since(path, journal, how):
+    """Review 8141967673: the caller hands over the start and, as they were read, the readings it has seen since."""
+    (start, seen), first, lag, code = SEEN[how]
+    host = Host(ONE, [("return", 0)], [("return", 0)])
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True, first=True)
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
+    now = host.now / S
+    found = entry_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: first,
+                     outer_meter=lambda: 1 / 0, outer_start=(start, now - 0.3), outer_seen=(seen, now + lag),
+                     clock=lambda: host.now / S, cores=lambda: 1)
+    if code is None:
+        trials = book.trials()
+        assert found.outcome.status in ("completed", "stopped") and trials[-1][6] == 800  # charged from the start, as before
+    else:
+        assert found.outcome == Outcome("refused", code) and host.started() == [] and book.trials() == [] and book.started_once() == []
+        assert found.halted is (code == "meter_went_back")  # a meter gone back is kept in the book, with the highest it showed
+        if code == "meter_went_back":
+            import sqlite3
+
+            check = sqlite3.connect(path)
+            assert check.execute("SELECT run_id, own, children FROM anomaly").fetchall() == [
+                ("run-1", max(first[0], seen[0]), max(first[1], seen[1]))]
+            check.close()
+    book.close()
+
+
+def test_what_was_seen_is_handed_over_with_a_start_or_not_at_all(path):
+    host = Host(ONE, [("return", 0)])
+    book = TrialBook(path)
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True, first=True)
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
+    found = entry_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: (1.0, 0.0),
+                     outer_meter=lambda: (0.7, 0.0), outer_seen=((1.0, 0.0), host.now / S), clock=lambda: host.now / S, cores=lambda: 1)
+    assert found.outcome == Outcome("refused", "quota_unknown") and host.started() == [] and book.trials() == []
+    book.close()
