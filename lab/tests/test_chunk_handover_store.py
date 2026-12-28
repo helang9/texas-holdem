@@ -573,3 +573,34 @@ def test_books_of_a_table_this_call_was_not_to_write_that_were_written_to_all_th
     assert given(host) == 2 and hands_in(files) == [1, 1] and made.state == "failed" and made.result is None and isinstance(found, str)
     again, _, _, host, files = ran(tmp_path, journal, host=host)
     assert again.outcome.status == "refused" and len(host.channels) == 2 and hands_in(files) == [1, 1]
+
+
+# ------------------------------------------------------------------------------------------------- review 8157444699
+
+
+@JOURNALS
+@pytest.mark.parametrize("which, change", [
+    (1, "DELETE FROM events WHERE type = 'HAND_RESULT' AND seq = 2 AND trajectory_id = 'hand-63-P0'"),  # a seat's result gone: as many entries as before
+    (1, "UPDATE events SET bank_after_cents = bank_after_cents + 1 WHERE type = 'CLOSE' AND seq = 3 AND trajectory_id = 'hand-63-P0'"),  # no row more or fewer
+])
+def test_a_table_just_settled_whose_books_are_not_the_plan_s_is_not_taken(tmp_path, journal, which, change):
+    """P1: as the first table's receipt came back, a seat's result was taken out of that table's ledger, or its
+    closing amount moved a cent. Both permits were given, the run settled, the evidence passed."""
+    host = Working()
+    files = files_of(tmp_path, journal)
+
+    def back(event):
+        if len(host.receipts) == 1 and not host.__dict__.get("spoiled"):
+            host.spoiled = True
+            db = sqlite3.connect(files[0][which])
+            assert db.execute(change).rowcount == 1
+            db.commit()
+            db.close()
+        return event
+
+    host.back = back
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", 1)
+    assert given(host) == 1 and hands_in(files) == [1, 0] and made.state == "failed" and made.result is None and isinstance(found, str)
+    again, _, _, host, files = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and len(host.channels) == 1 and hands_in(files) == [1, 0]
