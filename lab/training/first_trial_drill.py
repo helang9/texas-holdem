@@ -59,7 +59,7 @@ from agents.seat_policy import SeatAgent, Snapshot
 
 from .candidate_update import Refused, update
 from .evaluation_report import LINEUPS, PURPOSES, opponents, report, source, sources
-from .t0_entry import Plan, Record, precheck, run_t0
+from .t0_entry import Plan, Record, precheck, run_t0, taken
 from .trial_guard import COMPLETED, STOPPED, Allowance, Budget, Roles, _input_error
 
 FIRST_BUDGET = Budget(1800, 1000)  # one core: 1800 processor-seconds or 1000 training hands, whichever comes first
@@ -234,7 +234,15 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     budgets = Budget(FIRST_BUDGET.cpu_seconds, wanted), Budget(evaluation_budget.cpu_seconds, played)
     if code := precheck(plan, book, name, budgets[0], training_supervisor):
         return Drill(False, f"training:{code}")
-    if type(name) is not str or (code := precheck(evaluation_plan, book, name + "-evaluation", budgets[1], evaluation_supervisor)):
+    for budget in (evaluation_budget, budgets[1]):  # as it was asked, by the entry's own rules; then as it is drawn in
+        if code := precheck(evaluation_plan, book, name + "-evaluation", budget, evaluation_supervisor):
+            return Drill(False, f"evaluation:{code}")
+    # And the book is asked whether either run's id or either trial's name is taken already. The entry asks again,
+    # under its lock, when each run starts; this look is what keeps the first start from being spent on a
+    # rehearsal whose evaluation the book is known to refuse.
+    if code := taken(book, plan, name):
+        return Drill(False, f"training:{code}")
+    if code := taken(book, evaluation_plan, name + "-evaluation"):
         return Drill(False, f"evaluation:{code}")
     if code := _sources_error(roles, schedule, manifest):
         return Drill(False, f"freeze:{code}")

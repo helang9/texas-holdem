@@ -149,7 +149,7 @@ def test_a_whole_rehearsal_can_be_followed_from_the_training_to_the_report(path,
                                                                            ("cash:a-evaluation", "stopped", 180, 1800)]
     assert [row[:5] for row in book._db.execute("SELECT * FROM run")] == [
         ("run-1", "CASH-02 first small trial", SHA, "cash", 1), ("run-1-evaluation", "CASH-02 first small trial", SHA, "cash", 0)]
-    assert len(book.started_once()) == 1 and found.evaluation.kind_left_ms == 43_200_000 - 3800
+    assert len(book.started_once()) == 1 and found.evaluation.kind_left_ms == 43_200_000 - 3800 - 2000  # and a reserved second each
     book.close()
 
 
@@ -453,6 +453,7 @@ NOT_TO_RUN = {
     "one second for the evaluation": ({"evaluation_budget": Budget(1, 180)}, "evaluation:bad_budget"),
     "1802 seconds for the evaluation": ({"evaluation_budget": Budget(1802, 180)}, "evaluation:over_limit"),
     "1801 seconds for the evaluation": ({"evaluation_budget": Budget(1801, 180)}, "evaluation:over_limit"),
+    "1001 hands for the evaluation": ({"evaluation_budget": Budget(600, 1001)}, "evaluation:over_limit"),
     "the evaluation's plan not enabled": ({"second": {"enabled": False}}, None),
     "the evaluation's run without an id": ({"second": {"run_id": ""}}, None),
     "the evaluation's supervisor labelled for another run": ({"judge_label": "run-7"}, "evaluation:version_mismatch"),
@@ -492,6 +493,64 @@ def test_the_smallest_lawful_evaluation_budget_runs_and_one_that_is_met_in_the_r
     found, _, _ = rehearse(path + "2", fixture, book, evaluation_budget=Budget(2, 180))  # lawful to ask; met while running
     assert found.valid is False and found.reason.startswith("evaluation:") and found.training is not None
     assert len(book.started_once()) == 1 and found.report is None  # started in earnest: the first start is taken
+    book.close()
+
+
+def an_old_run(path, run_id, name):
+    """A cash run of an earlier day, not a first one, gone through the entry and cleared."""
+    from training.t0_entry import run_t0
+
+    sim = Seen(hand(0.5))
+    old = Plan("cash", "CASH-02 first small trial", SHA, run_id, path, enabled=True)
+    book = TrialBook(path)
+    found = run_t0(old, book, name, Budget(3, 1), ROLES, empty_training, supervisor=supervisor(sim, task=old.task, version=SHA, run_id=run_id),
+                   meter=sim.meter, clock=sim.clock, cores=lambda: 1)
+    kept = book.trials()
+    book.close()
+    assert found.halted is False and len(kept) == 1
+    return kept
+
+
+TAKEN = {
+    "the evaluation's run id": (("run-1-evaluation", "old"), "evaluation:run_started_before"),
+    "the evaluation's trial name": (("run-old", "a-evaluation"), "evaluation:trial_exists"),
+    "the training's run id": (("run-1", "old"), "training:run_started_before"),
+    "the training's trial name": (("run-old", "a"), "training:trial_exists"),
+}
+
+
+@pytest.mark.parametrize("how", list(TAKEN))
+def test_a_run_id_or_trial_name_the_book_has_already_stops_both_halves_before_the_first_start(path, fixture, how):
+    (run_id, name), reason = TAKEN[how]
+    kept = an_old_run(path, run_id, name)
+    book = TrialBook(path)
+    found, train, judge = rehearse(path, fixture, book)
+    assert found == Drill(False, reason) and train.groups == [] and judge.groups == []
+    assert book.trials() == kept and book.started_once() == []  # the old record as it was, and no mark
+    book.close()
+    book = TrialBook(path)  # reopened and put right - other names, other ids - the first trial can still be run
+    found, _, _ = rehearse(path, fixture, book, name="b", run="run-2", evaluation={"run_id": "run-2-evaluation", "runs": judged()})
+    assert found.valid and len(book.started_once()) == 1
+    book.close()
+
+
+def test_an_old_run_of_other_names_is_in_nobody_s_way(path, fixture):
+    kept = an_old_run(path, "run-old", "old")
+    book = TrialBook(path)
+    found, _, _ = rehearse(path, fixture, book)
+    assert found.valid and book.trials()[0] == kept[0] and len(book.trials()) == 3
+    book.close()
+
+
+def test_once_it_has_run_in_earnest_the_rehearsal_is_not_started_again_whatever_the_names(path, fixture):
+    book = TrialBook(path)
+    assert rehearse(path, fixture, book)[0].valid
+    kept = book.trials()
+    for again in ({}, {"name": "b"}, {"run": "run-2", "evaluation": {"run_id": "run-2-evaluation", "runs": judged()}},
+                  {"name": "b", "run": "run-2", "evaluation": {"run_id": "run-2-evaluation", "runs": judged()}}):
+        found, train, judge = rehearse(path, fixture, book, **again)
+        assert found.valid is False and found.reason.startswith("training:") and train.groups == [] and judge.groups == []
+    assert book.trials() == kept and len(book.started_once()) == 1
     book.close()
 
 
@@ -596,6 +655,20 @@ def _left_over(keep):
     return factory
 
 
+def _marked(count):
+    """New opponents of which one has `count` at one and is new in all else."""
+    def factory():
+        def make(*where):
+            five = opponents(*where)
+            assert getattr(five[3], count) == 0
+            setattr(five[3], count, 1)
+            return five
+
+        return make
+
+    return factory
+
+
 def test_what_an_opponent_keeps_of_a_hand_shows_in_what_it_remembers_next():
     """The review's observation, on a fixed view: an agent left with the history of a hand counts the next one short."""
     from .test_evaluation_report import a_view
@@ -609,6 +682,8 @@ def test_what_an_opponent_keeps_of_a_hand_shows_in_what_it_remembers_next():
 NOT_NEW = {
     "only the history of a hand left": (_left_over(("_seen",)), "evaluation:opponents_not_new"),
     "only the counts left": (_left_over(("_acts",)), "evaluation:opponents_not_new"),
+    "only one chance to raise left": (_marked("raise_opportunities"), "evaluation:opponents_not_new"),
+    "only one raise left": (_marked("raises"), "evaluation:opponents_not_new"),
     "only the seat left": (_left_over(("seat",)), "evaluation:opponents_not_new"),
     "only the stream drawn from": (_left_over(("_stream",)), "evaluation:opponents_not_new"),
     "shallow copies of one set for the three arms": (_shallow, "evaluation:opponents_not_new"),
