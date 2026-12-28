@@ -199,16 +199,18 @@ def test_a_host_that_keeps_no_such_count_is_charged_the_group_when_the_children_
 # ------------------------------------------------------------------------------------------------- before a permit
 
 
+@pytest.mark.parametrize("word", [(), ("word",)], ids=["a plain question", "a question with the worker's word"])
 @pytest.mark.parametrize("which", ["cpu", "wall"])
 @pytest.mark.parametrize("short_by, permits", [(0, 0), (1, 1)], ids=["at the limit", "a microsecond short of it"])
-def test_a_group_that_reaches_a_limit_while_it_waits_for_its_permit_gets_none(which, short_by, permits):
+def test_a_group_that_reaches_a_limit_while_it_waits_for_its_permit_gets_none(which, short_by, permits, word):
     """The group has used, or has run for, exactly what is left when it asks: stopped, no permit. A microsecond
     less, and it is asked for and given."""
     spend = (0.5, 0.0) if which == "cpu" else (0.0, 0.5)
-    sim = Sim([("spend", *spend), ("ask",), ("return", 1)])
+    sim = Sim([("spend", *spend), ("ask", *word), ("return", 1)])
     asked = []
 
-    def permit():
+    def permit(*said):
+        assert said == word
         asked.append(1)
         return True
 
