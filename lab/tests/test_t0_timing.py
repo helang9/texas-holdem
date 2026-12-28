@@ -58,7 +58,13 @@ class Inside:
 def ran(path, costs=(0.25, 0.25), chunk=1, run_ids=("speed-a", "speed-b"), settling=settle, before=None, **more):
     clock = SimpleNamespace(own=1.0, kids=0.0, late=0.0)  # `late`: what the wall clock is ahead of the processor
     watch = tuple(Inside(clock, run_id, cost) for run_id, cost in zip(run_ids, costs, strict=True))
-    meter = lambda: (clock.own, clock.kids)
+    clock.counted, clock.less = 0, {}  # the meter's readings, counted; `less`: what a test has one of them show less by
+
+    def meter():
+        clock.counted += 1
+        own, kids = clock.less.get(clock.counted, (0.0, 0.0))
+        return clock.own - own, clock.kids - kids
+
     clock.reads, clock.said = 0, {}  # the wall clock's readings, counted; `said`: what a test has one of them answer
 
     def wall():
@@ -395,22 +401,24 @@ def test_one_arm_s_run_called_as_a_trial_of_the_timing_is_begins_neither(path, r
     assert (found.valid, found.reason, found.records, trials) == (False, reason, (), []) and [one.calls for one in watch] == [[], []]
 
 
-def b_starts_at(path, monkeypatch):
+def b_starts_at(path, monkeypatch, what="wall"):
     """Arm b's first reading of the wall clock: the one after arm a is closed."""
     import training.t0_timing as module
 
     real, at, state = module.charge_after, [], {}
+    counted = state.setdefault("counted", [])
 
     def charged(book, run_id, meter, **more):
         found = real(book, run_id, meter, **more)
         at.append(state["clock"].reads + 1)
+        counted.append(state["clock"].counted + 1)
         return found
 
     monkeypatch.setattr(module, "charge_after", charged)
     found, _, _, _ = ran(path, before=lambda clock, book: state.update(clock=clock))
     monkeypatch.setattr(module, "charge_after", real)
     assert found.valid is True
-    return at[0]
+    return at[0] if what == "wall" else counted[0]
 
 
 @pytest.mark.parametrize("more", [60.0, 61.0])
@@ -505,3 +513,38 @@ def test_a_last_look_that_fails_is_still_charged_to_arm_b(path, monkeypatch):
 
     found, _, _, _ = ran(path, before=last_look(monkeypatch, then))
     assert (found.valid, found.reason, found.cost_ms) == (False, "b:book_differs", ()) and used(path) == 1125
+
+
+# ------------------------------------------------------------------------------------------------- review 8158505423
+
+
+@pytest.mark.parametrize("less", [(0.125, 0.0), (0.0, 0.125)])
+def test_a_count_that_steps_back_between_the_arms_and_comes_up_again_begins_no_arm_b(tmp_path, monkeypatch, less):
+    """P1: arm a's last reading (1.5, 0); arm b's first 0.125 less in one count, the next right again. Both arms'
+    permits were given: valid, 1000 ms, nothing noted in the book."""
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch, "meter")
+    path = str(tmp_path / "t0.db")
+    found, trials, watch, _ = ran(path, before=lambda clock, book: clock.less.update({first: less}))
+    assert (found.valid, found.reason, found.cost_ms, found.used_ms) == (False, "a:usage_unknown", (), None)
+    assert len(watch[0].calls) == 2 and watch[1].calls == [] and len(trials) == 1 and trials[0][6] == 500
+    book = TrialBook(path)
+    assert book._db.execute("SELECT ms, over FROM tail WHERE run_id = 'speed-a'").fetchall() == [(0, 1)]  # a's 500 kept, and marked
+    assert audit(book, ()).used_ms["speed"] == 500
+    book.close()
+
+
+def test_counts_that_stand_still_between_the_arms_are_a_timing(tmp_path, monkeypatch):
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch, "meter")
+    found, _, _, _ = ran(str(tmp_path / "t0.db"), before=lambda clock, book: clock.less.update({first: (0.0, 0.0)}))
+    assert found.valid is True and found.used_ms == 1000
+
+
+@pytest.mark.parametrize("bad", ["", None, ["speed-b"], 5, True])
+@pytest.mark.parametrize("side", [0, 1])
+def test_a_run_id_no_plan_can_be_made_of_on_either_side_begins_neither_arm(path, bad, side):
+    """P2: arm b's run id empty or none: arm a's two permits were given and 500 ms booked before `b:bad_plan`; a
+    list raised."""
+    run_ids = ("speed-a", bad) if side else (bad, "speed-b")
+    found, trials, watch, _ = ran(path, run_ids=run_ids)
+    assert (found.valid, found.reason, found.records, trials) == (False, f"{'ab'[side]}:bad_plan", (), [])
+    assert [one.calls for one in watch] == [[], []]

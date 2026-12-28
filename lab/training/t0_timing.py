@@ -38,7 +38,7 @@ from .cash_flow import FlowError, FullFlow
 from .cash_scenarios import _file_of
 from .hand_evidence import BadEvidence
 from .ledger_audit import ON_RECORD, audit, names_cross
-from .t0_entry import Plan, charge_after, run_in_progress
+from .t0_entry import Plan, _plan_error, charge_after, run_in_progress
 from .trial_guard import Budget, Roles, _reading, _tick
 
 SHOVE = snapshot("pressure", open_bps=0, reraise_bps=0, multiway_bps=0, versus_raiser_bps=0, bluff_bps=0, call_margin_bps=0,
@@ -148,6 +148,28 @@ def _since(clock, start):
     return None if now is None or start is None or now < start else now - start
 
 
+class _OrderedCounts:
+    """The readings of one process's meter - (own, children's) - in the order they are taken, whoever takes them."""
+
+    def __init__(self):
+        self.high, self.back = [None, None], False
+
+    def of(self, meter):
+        def read():
+            now = meter()  # one that raises, raises to whoever asked
+            if type(now) is not tuple or len(now) != 2:
+                self.back = True
+                return now
+            for i in (0, 1):
+                if type(now[i]) not in (int, float) or now[i] != now[i] or (self.high[i] is not None and now[i] < self.high[i]):
+                    self.back = True
+                else:
+                    self.high[i] = now[i]
+            return now
+
+        return read
+
+
 class _Ordered:
     """The readings of one wall clock, in the order they are taken, whoever takes them."""
 
@@ -198,17 +220,31 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
     # One wall clock for the whole timing, read in one order (review 8157444699): the arms' clocks are that clock,
     # and every reading of it - this entry's, the run's entry's, the guard's - is held to the one before, across the
     # arms too. A reading that is none, or less than the last, is remembered: nothing is begun or given out after it.
-    order = _Ordered()
+    # Both arms' plans, by the entry's own rules for a plan, before anything is read or looked up (review
+    # 8158505423): an arm b that cannot be is known before arm a is begun.
+    path = getattr(book, "_path", None)
+    plans = []
+    for number, arm in enumerate(ARMS):
+        try:
+            plans.append(Plan("speed", CASE.task, version, run_ids[number], path, enabled=True))
+            bad = _plan_error(plans[-1])
+        except Exception:  # noqa: BLE001 - a run id no plan can be made of
+            bad = "bad_plan"
+        if bad:
+            return Timing(False, f"{arm}:{bad}")
+    order, counts = _Ordered(), _OrderedCounts()
     walls = [order.of(given.get("outer_clock", given["clock"])) for given in measures]
+    # The same for the processor's counts: the two arms' meters are one process's, read in one order - own time
+    # and children's each for itself. One that shows less than it showed, though it shows more again at the next
+    # reading, has been back.
+    measures = [{**given, "meter": counts.of(given["meter"]), "outer_meter": counts.of(given["outer_meter"])} for given in measures]
     start = _reading(measures[0]["outer_meter"]), walls[0]()  # arm a's start: before anything else is done
-    if None in start or order.back:
+    if None in start or order.back or counts.back:
         return Timing(False, "a:quota_unknown")
     try:
         history = tuple(history)  # once; what reading them costs is arm a's
     except Exception:  # noqa: BLE001 - records that cannot be read through are none
         return Timing(False, "bad_history")
-    path = getattr(book, "_path", None)
-    plans = [Plan("speed", CASE.task, version, run_ids[number], path, enabled=True) for number in range(2)]
     try:
         seen = audit(book, history)
         before = seen.used_ms["speed"]
@@ -237,8 +273,8 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
         # Each arm's start is read here, once, and handed to its entry: the entry and the guard time the arm from
         # it, and hold their first readings against it. Arm b's is read when arm a has been closed.
         began = start if number == 0 else (_reading(given["outer_meter"]), walls[number]())
-        if None in began or order.back:
-            if number:  # the clock went back between the arms: arm a, begun, is marked for it where that is kept
+        if None in began or order.back or counts.back:
+            if number:  # a clock or a count went back between the arms: arm a, begun, is marked for it where that is kept
                 charge_after(book, plans[0].run_id, measures[0]["meter"], over=True)
             return Timing(False, f"{ARMS[number - 1] if number else arm}:usage_unknown", tuple(records))
         given["outer_start"] = began
@@ -290,8 +326,11 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             # account ends - after it nothing is read but what this call answers.
             tail = _tail(book, plan.run_id)
             lasted = _since(walls[number], began[1])
-            late = lasted is None or lasted >= CASE.budget.cpu_seconds or order.back
+            late = lasted is None or lasted >= CASE.budget.cpu_seconds or order.back or counts.back
             booked = charge_after(book, plan.run_id, measures[number]["meter"], over=late)
+            if not late and (order.back or counts.back):  # seen only by this last reading: marked all the same
+                late = True
+                charge_after(book, plan.run_id, measures[number]["meter"], over=True)
         if code is None and (booked is None or tail is None):
             code = "usage_unknown"
         if code is None and (booked[1] or tail[1] or late):
