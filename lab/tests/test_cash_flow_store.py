@@ -1,0 +1,112 @@
+"""CASH-02A: the full flow on the files of the cash-game chain, as the step of a metered run.
+
+Needs `lab/database/*.py` of #20 and `cash_ledger.py` of #4, which are not part
+of this branch; without them this module is skipped. Temporary files, virtual
+cents, the stand-in table; the supervisor is a stand-in that calls the step in
+this process, the meter and the clock are numbers.
+"""
+
+import pytest
+
+hand_store = pytest.importorskip("database.hand_store", reason="database/hand_store.py of #20 is not in this branch")
+chain = pytest.importorskip("database.cash_rebuy_resume", reason="the cash-game chain of #20 is not in this branch")
+cl = pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py of #4 is not in this branch")
+
+from database.referee_batch import settle_run
+from training.cash_flow import FullFlow
+from training.t0_entry import Plan, run_t0
+from training.trial_guard import Budget, Roles, Supervised, TrialBook
+
+from .test_referee_batch import RUNS
+from .test_referee_ledger_store import books, plan_of
+from .test_referee_rebuy_ledger import FUNDING
+from .test_referee_rebuy_ledger_store import fresh
+from .test_referee_record import RULES
+from .test_referee_submit_store import opened, rows
+from .test_seat_table import LINEUP, table
+
+SHA = "e" * 40
+ROLES = Roles((1, 2, 3), (4, 5), ("station-a",), ("station-b",))
+HANDS = 8
+SEEDS = tuple(range(60, 60 + HANDS))
+
+
+class Inside:
+    """A supervisor that calls the step here, and a meter that shows `cost` seconds more of this process for each call."""
+
+    def __init__(self, run_id, cost=0.25):
+        self.task, self.version, self.run_id = "CASH-02 full flow", SHA, run_id
+        self.own, self.cost, self.calls = 1.0, cost, []
+
+    def ready(self):
+        return True
+
+    def call(self, step, args, cpu_left, wall_left):
+        try:
+            value = step(*args)
+        except Exception:  # noqa: BLE001
+            self.own += self.cost
+            self.calls.append("raised")
+            return Supervised("raised", None, True, 0)
+        self.own += self.cost
+        self.calls.append(value)
+        return Supervised("returned", value, True, 0)
+
+    def meter(self):
+        return self.own, 0.0
+
+
+def metered(tmp_path, budget, chunk=HANDS, settle=settle_run):
+    src, dst = fresh(tmp_path, "DELETE")
+    store, ledger = opened(src), cl.CashLedger(dst)
+    step = FullFlow("T", FUNDING, 5, RULES, SEEDS, lambda: table(LINEUP), plan_of(6, HANDS), store, ledger, cl, settle=settle)
+    path = str(tmp_path / "t0.db")
+    book, inside = TrialBook(path), Inside("run-1")
+    wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
+    try:
+        found = run_t0(wanted, book, "a", budget, ROLES, step, supervisor=inside, meter=inside.meter, clock=lambda: inside.own,
+                       cores=lambda: 1, chunk=chunk)
+        return found, step, inside, book.trials(), src, dst
+    finally:
+        book.close()
+        store.close()
+        ledger.close()
+
+
+@pytest.mark.parametrize("chunk", [HANDS, 3, 1])
+def test_a_whole_run_inside_the_meter_leaves_the_files_of_the_batch_path_and_one_permit_a_hand(tmp_path, chunk):
+    found, step, inside, trials, src, dst = metered(tmp_path, Budget(60, HANDS), chunk)
+    assert found.outcome.status in ("completed", "stopped") and found.outcome.hands == HANDS and found.halted is False
+    assert step.permits == list(range(1, HANDS + 1)) and step.state == "settled" and step.result.ok and step.result.stored == HANDS
+    assert sum(n for n in inside.calls if type(n) is int) == HANDS and trials[-1][5] == HANDS  # permits, hands, the book
+    assert trials[-1][6] == found.outcome.cpu_ms == 250 * len(inside.calls)  # every call of the flow is inside the measure
+    folder = tmp_path / "plain"
+    folder.mkdir()
+    plain_src, plain_dst = fresh(folder, "DELETE")
+    store, ledger = opened(plain_src), cl.CashLedger(plain_dst)
+    wanted = settle_run(RUNS[HANDS], plan_of(6, HANDS), FUNDING, store, ledger, cl)
+    store.close()
+    ledger.close()
+    assert step.result == wanted and rows(src) == rows(plain_src) and books(dst) == books(plain_dst)
+
+
+@pytest.mark.parametrize("hands", [1, 5, 7])
+def test_a_run_cut_short_by_its_budget_of_hands_stores_nothing_and_has_no_result(tmp_path, hands):
+    found, step, _, trials, src, dst = metered(tmp_path, Budget(60, hands))
+    assert found.outcome.hands == hands == trials[-1][5] and step.permits == list(range(1, hands + 1))
+    assert step.state == "open" and step.result is None  # never asked for the rest: not settled
+    assert all(table == [] for table in rows(src).values())  # what was dealt was paid for; no part of the run is in the files
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert books(dst) == books(fresh(empty, "DELETE")[1])
+
+
+def test_a_flow_that_fails_while_it_settles_is_a_failed_trial_with_its_hands_counted_and_no_result(tmp_path):
+    def broken(*args):
+        settle_run(*args)  # the books are written, and then the answer is lost
+        raise OSError("MARK")
+
+    found, step, inside, trials, _, _ = metered(tmp_path, Budget(60, HANDS), settle=broken)
+    assert found.outcome.status == "failed" and found.outcome.code == "step_failed" and "MARK" not in repr(found)
+    assert step.state == "failed" and step.result is None and step.permits == list(range(1, HANDS + 1))
+    assert inside.calls == ["raised"] and trials[-1][5] == HANDS and trials[-1][6] == 250  # the hands and the time are booked
