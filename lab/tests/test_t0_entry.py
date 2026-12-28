@@ -89,7 +89,7 @@ def test_a_parent_s_200_ms_and_a_group_s_500_that_the_children_s_count_shows_too
 
     found = run(plan(path), book, sim, meter=meter, budget=Budget(3, 1))
     assert found.outcome == Outcome(status, code, 0, 700) and found.halted is False
-    assert found.kind_left_ms == SHARES["cash"] * 1000 - 700 and found.trial_id == "cash:a" and found.plan == plan(path)
+    assert found.kind_left_ms == SHARES["cash"] * 1000 - 1700 and found.trial_id == "cash:a" and found.plan == plan(path)
     assert book.trials() == [("cash:a", status, code, 2, 1, 0, 700)]  # the trial has the budget less the reserved second
     book.close()
 
@@ -102,14 +102,14 @@ def test_the_three_shares_are_two_twelve_and_ten_hours_and_none_lends_to_another
         sim = Sim([("spend", 5000.0, 5000.0)])
         found = run(plan(path, kind="speed", run_id=f"run-s{n}"), book, sim, name=f"s{n}", budget=full)
         # the trial stops a reserved second before the run's limit: 1799 of each half hour
-        assert found.outcome == Outcome("stopped", "cpu_limit", 0, 1_799_000) and found.kind_left_ms == 7_200_000 - (n + 1) * 1_799_000
+        assert found.outcome == Outcome("stopped", "cpu_limit", 0, 1_799_000) and found.kind_left_ms == 7_200_000 - (n + 1) * 1_800_000
     sim = Sim(hand(0.5))
-    found = run(plan(path, kind="speed", run_id="run-s4"), book, sim, name="s4", budget=Budget(5, 1))
-    assert found.outcome == Outcome("refused", "share_exhausted") and found.kind_left_ms == 4000 and sim.groups == []  # not from cash
+    found = run(plan(path, kind="speed", run_id="run-s4"), book, sim, name="s4", budget=SMALL)
+    assert found.outcome == Outcome("refused", "share_exhausted") and found.kind_left_ms == 0 and sim.groups == []  # not from cash
     for kind in ("cash", "mtt"):  # and the others have all of theirs
         sim = Sim(hand(0.5))
         found = run(plan(path, kind=kind, run_id="run-" + kind), book, sim, name="x")
-        assert found.outcome.status == "stopped" and found.kind_left_ms == SHARES[kind] * 1000 - 500
+        assert found.outcome.status == "stopped" and found.kind_left_ms == SHARES[kind] * 1000 - 1500
     book.close()
 
 
@@ -121,7 +121,7 @@ def test_a_share_takes_exactly_what_fits_and_not_a_second_more(path):
     assert run(plan(path, kind="speed"), book, sim, name="a", budget=Budget(3, 1)).outcome == Outcome("refused", "share_exhausted")
     assert sim.groups == []
     found = run(plan(path, kind="speed"), book, sim, name="a", budget=Budget(2, 1))
-    assert found.outcome == Outcome("stopped", "hand_limit", 1, 500) and found.kind_left_ms == 1500
+    assert found.outcome == Outcome("stopped", "hand_limit", 1, 500) and found.kind_left_ms == 500
     book.close()
 
 
@@ -382,11 +382,11 @@ def test_an_end_that_is_not_read_back_is_not_cleared_in_the_file_either(path, jo
 
 def test_when_all_is_read_back_the_next_run_goes_on_from_what_is_left(path):
     book = TrialBook(path)
-    assert run(plan(path), book, Sim(hand(0.5))).kind_left_ms == 43_200_000 - 500
+    assert run(plan(path), book, Sim(hand(0.5))).kind_left_ms == 43_200_000 - 1500
     book.close()
     book = TrialBook(path)
     found = run(plan(path, run_id="run-2"), book, Sim(hand(0.5)), name="b")
-    assert found.outcome == Outcome("stopped", "hand_limit", 1, 500) and found.kind_left_ms == 43_200_000 - 1000
+    assert found.outcome == Outcome("stopped", "hand_limit", 1, 500) and found.kind_left_ms == 43_200_000 - 3000
     book.close()
 
 
@@ -567,8 +567,8 @@ def test_a_run_that_another_connection_got_in_before_is_judged_on_the_book_as_th
     book.close()
     book, found, sim, b = interleaved(path, lambda other: run(plan(path, run_id="run-b"), other, Sim(hand(0.5)), name="b"),
                                       {"name": "a"})
-    assert b.outcome == Outcome("stopped", "hand_limit", 1, 500) and b.kind_left_ms == 1500
-    assert found.outcome == Outcome("refused", "share_exhausted") and found.kind_left_ms == 1500 and sim.groups == []  # not -500
+    assert b.outcome == Outcome("stopped", "hand_limit", 1, 500) and b.kind_left_ms == 500
+    assert found.outcome == Outcome("refused", "share_exhausted") and found.kind_left_ms == 500 and sim.groups == []  # not -1500
     assert [row[0] for row in book._db.execute("SELECT * FROM run")] == ["old-cash:old", "run-b"]
     book.close()
 
@@ -607,8 +607,8 @@ def test_with_room_left_and_the_other_run_cleared_both_runs_go_through(path, jou
     journal_of(path, journal)
     book, found, sim, b = interleaved(path, lambda other: run(plan(path, run_id="run-b"), other, Sim(hand(0.5)), name="b"),
                                       {"name": "a"})
-    assert b.kind_left_ms == 43_200_000 - 500 and (found.outcome.status, found.outcome.hands, found.outcome.cpu_ms) == ("stopped", 1, 750) and len(sim.groups) == 1
-    assert found.halted is False and found.kind_left_ms == 43_200_000 - 1250 and len(book.started_once()) == 0
+    assert b.kind_left_ms == 43_200_000 - 1500 and (found.outcome.status, found.outcome.hands, found.outcome.cpu_ms) == ("stopped", 1, 750) and len(sim.groups) == 1
+    assert found.halted is False and found.kind_left_ms == 43_200_000 - 3250 and len(book.started_once()) == 0
     book.close()
 
 
