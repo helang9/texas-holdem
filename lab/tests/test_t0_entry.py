@@ -531,6 +531,7 @@ def test_a_second_first_run_or_a_mark_of_no_run_stops_everything(path):
         book._db.execute("DELETE FROM once")
         book._db.execute("DROP TABLE IF EXISTS tail")
         book._db.execute("DROP TABLE IF EXISTS handover")
+        book._db.execute("DROP TABLE IF EXISTS highest")
         assert run(plan(path, first=True), book, Sim(hand(0.5))).halted is False
         book._db.execute(change)
         if "run-9" in change:
