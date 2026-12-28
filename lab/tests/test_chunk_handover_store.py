@@ -602,3 +602,59 @@ def test_a_table_just_settled_whose_books_are_not_the_plan_s_is_not_taken(tmp_pa
     assert given(host) == 1 and hands_in(files) == [1, 0] and made.state == "failed" and made.result is None and isinstance(found, str)
     again, _, _, host, files = ran(tmp_path, journal, host=host)
     assert again.outcome.status == "refused" and len(host.channels) == 1 and hands_in(files) == [1, 0]
+
+
+# ------------------------------------------------------------------------------------------------- review 8158505423
+
+
+def another_hand(path, scratch, journal):
+    """The one hand in the store at `path` made another, as lawful and of the same amounts: no flop was seen, so
+    the same play from another seed's deck is a hand the record's own check passes. It is written by the store
+    itself into a store of its own, and its rows are put in the place of the first's. What was changed."""
+    from database.hand_record import dumps, loads, verify
+    from tests.test_hand_record import shuffled
+
+    db = sqlite3.connect(path)
+    (session, text), = db.execute("SELECT session_id, record FROM hands").fetchall()
+    record = loads(text)
+    assert record["board"] == []
+    other = {**record, "seed": 60, "deck": shuffled(60)}
+    assert verify(other).ok and dumps(other) != text
+    scratch.mkdir()
+    fresh(scratch, journal)
+    made = opened(str(scratch / "hands.db"))
+    assert made.submit(session, other).status == "accepted"
+    made.close()
+    db.execute("ATTACH ? AS made", (str(scratch / "hands.db"),))
+    changed = 0
+    for table in ("hand_cards", "hand_steps", "hand_seats", "hands"):
+        db.execute(f"DELETE FROM main.{table}")
+    for table in ("hands", "hand_cards", "hand_steps", "hand_seats"):
+        changed += db.execute(f"INSERT INTO main.{table} SELECT * FROM made.{table}").rowcount
+    db.commit()
+    db.close()
+    check = opened(path)  # the store, opened anew, finds nothing wrong with itself
+    assert [dumps(one) for one in check.records(session)] == [dumps(other)]
+    check.close()
+    return changed
+
+
+@JOURNALS
+def test_a_table_just_settled_whose_stored_hand_is_another_of_the_same_amounts_is_not_taken(tmp_path, journal):
+    """P1: as the first table's receipt came back its stored hand was made another lawful hand of the same amounts.
+    The ledger and the receipt were as before, the sums agreed: both permits given, settled, the evidence passed."""
+    host = Working()
+    files = files_of(tmp_path, journal)
+
+    def back(event):
+        if len(host.receipts) == 1 and not host.__dict__.get("spoiled"):
+            host.spoiled = True
+            assert another_hand(files[0][0], tmp_path / "other", journal) > 50
+        return event
+
+    host.back = back
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", 1)
+    assert given(host) == 1 and hands_in(files) == [1, 0] and made.state == "failed" and made.result is None and isinstance(found, str)
+    again, _, _, host, files = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and len(host.channels) == 1 and hands_in(files) == [1, 0]
