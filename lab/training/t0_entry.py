@@ -62,23 +62,35 @@ is cleared with its use in full and marked `over` in the book and in the
 `Record`: it is charged, it keeps its first-trial mark, and nothing may be
 built on it.
 
-A transaction cannot write down its own cost, and a correction written
-after a release comes too late for whoever read the book in between. So
-the writing of the cost and the release are two things. All that is left
-of the run's budget is held against the run; from then until the release
-the run is not cleared and the book takes no further run - from any
-connection, and after reopening. Then the measure is written, with the run
-still held, and meter and clock are read again: if the writing itself
-cost something, that is written too, and read again, until the book holds
-what the meter shows - or, after `_ROUNDS` readings, never: then the
-holding stands and the book is stopped. Only with the last reading in the
-book is the run released, by a transaction that changes no number.
-`over` is judged by what was measured.
+A process cannot write down what its own last write cost, and a
+correction written after a release comes too late for whoever read the
+book in between. So a run does not release itself (review 8135500423).
+All that is left of its budget is held against it; then the measure is
+written, with the run still held, and meter and clock are read again: if
+the writing itself cost something, that is written too, and read again,
+until the book holds what the meter shows - or, after `_ROUNDS` readings,
+never: then the holding stands and the book is stopped. With the last
+reading in the book the run is marked settled, the reading itself (the
+meter's own two numbers) beside it, and that is all the run does. It
+stays held.
 
-The meter is closed by that last reading. The release comes after it and
-is in no book, nor is the return: there is no way for a process to write
-down what its own last write cost. A run the entry refuses before it is
-registered is not measured either.
+The next entry takes it over. Its own measuring starts not at its door
+but at the reading the settled run left: whatever was spent since - the
+marking, the return, the taking over itself - is inside the next run's
+measure, once, against the next run's budget and its kind's share (a
+next run of another kind starts at its own door, and what lies before it
+is added to the settled run's own cost: no kind pays for another). The
+taking over and the next run's registration are one transaction; a next
+run that is refused leaves the settled run as it was, for whoever comes
+after. A meter that reads less than the reading left is not that meter:
+what was spent in between cannot be measured, and the book stops. A run
+that was held and never marked settled - interrupted, failed - stops the
+book. A last run with nobody after it stays held. `over` is judged by
+what was measured, in the run where the time fell.
+
+One book is therefore one meter, cumulative over all its runs. A run the
+entry refuses before it is registered is measured by whoever is
+registered next.
 
 What the real thing still lacks (none of it is here): a host for
 `CgroupSystem` (fork into the group, empty environment, no network, one
@@ -183,6 +195,8 @@ def _runs(db):
 
 _TAIL = ("CREATE TABLE IF NOT EXISTS tail (run_id TEXT PRIMARY KEY, ms INTEGER NOT NULL, over INTEGER NOT NULL, "
          "held INTEGER NOT NULL)")
+_OVER = "CREATE TABLE IF NOT EXISTS handover (run_id TEXT PRIMARY KEY, own REAL NOT NULL, children REAL NOT NULL)"
+_HELD, _SETTLED = 1, 2  # of a tail: held and not known; held, its last reading in the book, waiting to be taken over
 RESERVE_SECONDS = 1  # of every run's budget, kept back from the trial for what the run costs after it
 
 
@@ -194,7 +208,7 @@ def _tails(db):
     except sqlite3.Error:
         return None
     if any(type(run) is not str or type(ms) is not int or not 0 <= ms < 2**62 or type(over) is not int or over not in (0, 1)
-           or type(held) is not int or held not in (0, 1) for run, ms, over, held in rows):
+           or type(held) is not int or held not in (0, _HELD, _SETTLED) for run, ms, over, held in rows):
         return None
     return {run: (ms, held) for run, ms, _, held in rows}
 
@@ -202,17 +216,29 @@ def _tails(db):
 _ROUNDS = 4  # readings of the meter after a writing of it, before it is given up
 
 
+def _left(db):
+    """{run id: the meter's reading a settled run left}, or None when it cannot be read whole."""
+    try:
+        rows = db.execute("SELECT run_id, own, children FROM handover").fetchall()
+    except sqlite3.Error:
+        return None
+    if any(type(run) is not str or _reading(lambda pair=(own, children): pair) is None for run, own, children in rows):
+        return None
+    return {run: (own, children) for run, own, children in rows}
+
+
 def _released(book):
-    """(runs, tails) as one other connection finds them, in one reading; either is None when it cannot be read."""
+    """(runs, tails, readings left) as one other connection finds them, in one reading; all None when any cannot be read."""
     try:
         other = sqlite3.connect(book._path, isolation_level=None)
     except sqlite3.Error:
-        return None, None
+        return None, None, None
     try:
         other.execute("BEGIN")
-        return _runs(other), _tails(other)
+        found = _runs(other), _tails(other), _left(other)
+        return (None, None, None) if None in found else found
     except sqlite3.Error:
-        return None, None
+        return None, None, None
     finally:
         other.close()
 
@@ -428,6 +454,11 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
         return refused(code)
     if None in started:
         return refused("quota_unknown")  # no group, no permit, no trial opened, and the first start not taken
+    # What is to stay free is fixed and judged before the lock is taken (review 8135500423).
+    if type(with_free) not in (tuple, list) or any(
+            type(pair) not in (tuple, list) or len(pair) != 2 or any(type(x) is not str for x in pair) for pair in with_free):
+        return refused("bad_with_free")
+    with_free = tuple(tuple(pair) for pair in with_free)
     if code := precheck(plan, book, name, budget, supervisor):
         return refused(code)
     db = book._db
@@ -446,11 +477,41 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
     try:
         db.execute(_RUN)
         db.execute(_TAIL)
+        db.execute(_OVER)
         if db.in_transaction:
             return refused("book_unverifiable", True)
         db.execute("BEGIN IMMEDIATE")
         if not db.in_transaction:
             return refused("book_unverifiable", True)
+        runs, tails, left = _runs(db), _tails(db), _left(db)
+        if runs is None or tails is None or left is None:
+            return back("book_unverifiable", True)
+        # A run that settled and stayed held is taken over here, under the lock and together with this run's
+        # registration: at most one, whole and consistent - ended, held as settled, its last reading beside it -
+        # and by a the meter that left that reading. From that reading on, this run measures.
+        waiting = [run[0] for run in runs if run[8] == _ENDED and tails.get(run[0], (0, 0))[1] == _SETTLED]
+        if set(left) != set(waiting) or len(waiting) > 1:
+            return back("halted", True)
+        for run_id in waiting:
+            # The meter is read here, under the lock: the settled run's reading is behind it or it is not that
+            # meter. (This entry's reading at the door may be the older of the two - the other run may have come
+            # and gone since - and then this run measures from where that one stopped, not twice over its time.)
+            if _reading(meter._read, left[run_id]) is None:
+                return back("handover_unmeasured", True)  # another meter: what was spent in between is not known
+            # What was spent between that reading and this entry's door is measured once. A run of the same kind
+            # takes it into its own measure - its budget, the kind's share - by starting at the reading left.
+            # A run of another kind may not: that would move a cost from one kind's share to another's. It is
+            # added to the settled run's own cost, and this run starts at its own door.
+            same = next(run[3] for run in runs if run[0] == run_id) == plan.kind
+            begin = left[run_id] if same else tuple(max(mine, theirs) for mine, theirs in zip(started[0], left[run_id]))
+            gap = _ms(begin[0], left[run_id][0])
+            taken_over = (db.execute("UPDATE tail SET ms = ms + ?, held = 0 WHERE run_id = ? AND held = ?", (gap, run_id, _SETTLED)).rowcount,
+                          db.execute("UPDATE run SET state = ? WHERE run_id = ? AND state = ?", (_CLEARED, run_id, _ENDED)).rowcount,
+                          db.execute("DELETE FROM handover WHERE run_id = ?", (run_id,)).rowcount)
+            if taken_over != (1, 1, 1):
+                return back("halted", True)
+            started = (begin, started[1])
+            meter._first, meter.last = [started[0]], started[0]
         runs = _runs(db)
         if runs is None:
             return back("book_unverifiable", True)
@@ -484,6 +545,9 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
         db.execute("COMMIT")
     except sqlite3.Error:
         return back("run_unregistered", True)  # nothing starts; if the row is there after all, it stops what follows
+    except BaseException:
+        back("interrupted")  # the transaction this entry opened is not left open
+        raise
     if db.in_transaction:
         return back("run_unregistered", True)
     if row not in (_elsewhere(book)[0] or []):
@@ -519,19 +583,10 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
     # end and its confirmation, and the writing of this very measure - is charged to the run. A trial that was
     # refused had no reading of its own: all of the run since the door is outside it.
     #
-    # A transaction cannot hold its own cost, and nothing written after a release may be relied on to make good
-    # what the release gave away. So the writing of the cost and the release are two things.
-    #
-    #   held      all that is left of the run's budget is held against the run. From here until the release the
-    #             run is not cleared and the book takes no further run, from any connection, also after reopening.
-    #   measured  meter and clock are read and the measure is written - the run still held - and both are read
-    #             again. If the second reading shows more than was written (the writing itself cost something),
-    #             that is written, and read again: until what is in the book is what the meter shows, or, after
-    #             a few rounds, not at all - then the holding stands.
-    #   released  only then, with the book holding the last reading, is the run cleared. The release changes no
-    #             number. It is the one act after the meter is closed.
-    #
-    # Whatever cannot be read, written or read back on the way leaves the run held.
+    # The run does not release itself (see the module): it holds what is left of its budget, writes its measure
+    # until a reading after the writing shows no more, marks itself settled with that reading beside it, and
+    # stays held for the next entry to take over. Whatever cannot be read, written or read back on the way
+    # leaves the run held and not settled: the book is stopped.
     def stop():
         return Record(plan, trial_id, outcome, True, None)
 
@@ -561,10 +616,14 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
         written = (tail, over)
     else:
         return stop()  # every writing cost more again: no last reading was ever in the book
-    done = _change(book, ("UPDATE tail SET held = 0 WHERE run_id = ? AND held = 1 AND ms = ?", (plan.run_id, tail)),
-                   ("UPDATE run SET state = ? WHERE run_id = ? AND state = ?", (_CLEARED, plan.run_id, _ENDED)))
-    if not done:  # perhaps it was made and the answer lost: one look, by another connection, at runs and tails together
-        runs, tails = _released(book)
-        if runs is None or tails is None or (*row[:8], _CLEARED, ended) not in runs or tails.get(plan.run_id) != (tail, 0):
+    done = _change(book, ("UPDATE tail SET held = ? WHERE run_id = ? AND held = ? AND ms = ?", (_SETTLED, plan.run_id, _HELD, tail)),
+                   ("INSERT INTO handover VALUES (?, ?, ?)", (plan.run_id, now[0], now[1])))
+    if not done:  # perhaps it was made and the answer lost: one look, by another connection, at all three together
+        runs, tails, left = _released(book)
+        if None in (runs, tails, left) or (*row[:8], _ENDED, ended) not in runs or tails.get(plan.run_id) != (
+                tail, _SETTLED) or left.get(plan.run_id) != now:
+            # Told as a stop, it must be one in the book too: the mark is taken back, if that can be written.
+            _change(book, ("UPDATE tail SET held = ? WHERE run_id = ? AND held = ?", (_HELD, plan.run_id, _SETTLED)),
+                    ("DELETE FROM handover WHERE run_id = ?", (plan.run_id,)))
             return stop()
     return Record(plan, trial_id, outcome, False, share - after[0] - tail, tail, over)
