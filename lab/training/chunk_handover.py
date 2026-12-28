@@ -342,6 +342,24 @@ class Handing:
         # here at every call, with every permit, and when a call comes back - a supervisor that is another task's,
         # version's or run's by then starts nothing more, and what it brings back is not taken.
         self._named = self._names()
+        # ... and what it is held to from its first call on (review 8164316715): the files its paths were when that
+        # call was handed on, and every record its supervisor has made of a call of this run, each as it was made.
+        self._pinned, self._seen = None, []
+
+    def intact(self):
+        """Whether what this supervisor confirmed still stands (review 8164316715): every path is the file it was
+        at the first call - not another put in its place, not gone - and the records of the calls before are the
+        records that were made of them, all of them, in their order."""
+        try:
+            if self._pinned is not None and self._on_disk() != self._pinned:
+                return False
+            records = self._inner.records
+            return len(records) == len(self._seen) and [dict(one) for one in records] == self._seen
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _on_disk(self):
+        return tuple((None, None) if pair == (None, None) else (_on_disk(pair[0]), _on_disk(pair[1])) for pair in self._books)
 
     def _names(self):
         try:
@@ -349,6 +367,20 @@ class Handing:
         except Exception:  # noqa: BLE001
             return None
         return names if all(type(name) is str and name for name in names) else None
+
+    def _recorded(self):
+        """Take the supervisor's record of the call that has just come back into what is held: whether the records
+        before it are as they were, what was added is this run's, task's and version's, and the files are the files."""
+        try:
+            records = [dict(one) for one in self._inner.records]
+            added = records[len(self._seen):]
+            if records[:len(self._seen)] != self._seen or not added or (self._pinned is not None and self._on_disk() != self._pinned) \
+                    or any(tuple(one[name] for name in ("task", "version", "run_id")) != self._named for one in added):
+                return False
+            self._seen = records
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     def _same(self, run, last=False):
         """Whether the supervisor is still the one of this run, task and version - and, `last`, its record of the
@@ -373,14 +405,15 @@ class Handing:
             self._run = run  # the one run this supervisor hands on: its receipts are that run's
         if run is None or run is not self._run or len(args) != 4 or not callable(args[3]):
             raise Unsupervisable("bad_call")
-        if not self._same(run):
-            return Supervised("raised", None, True, 0)  # nothing was started under another name
+        if not self._same(run) or not self.intact():
+            return Supervised("raised", None, True, 0)  # nothing was started under another name, or on other files
         try:
             files = self._bound(run)
         except Exception:  # noqa: BLE001 - a path that leads nowhere, a store that cannot say what file it is
             files = None
-        if files is None:
+        if files is None or self._pinned not in (None, files):
             return Supervised("raised", None, True, 0)  # nothing was started: no group, no time, no permit
+        self._pinned = files
         try:
             kind, made = made_of(run)
             text = pack(Order(kind, made, run._run_id, run._trial_id, self._book_path, self._books, files,
@@ -394,7 +427,7 @@ class Handing:
         word, differs, real = shown(text, files), [], args[3]
 
         def permit(said=None):
-            if differs or type(said) is not str or said != word or not self._same(run):
+            if differs or type(said) is not str or said != word or not self._same(run) or not self.intact():
                 differs.append(said)
                 return False
             return real()
@@ -404,8 +437,8 @@ class Handing:
         except Exception:  # noqa: BLE001 - a book that cannot be read is not handed on
             return Supervised("raised", None, True, 0)
         said = self._inner.call(WORK, (text, permit), cpu_left, wall_left)
-        if not self._same(run, last=True):
-            differs.append(None)  # what comes back under another name is no receipt of this run's
+        if not self._same(run, last=True) or not self._recorded():
+            differs.append(None)  # what comes back under another name, or to other files, is no receipt of this run's
         if differs and type(said) is Supervised:
             return dataclasses.replace(said, ended="raised", value=None) if said.ended == "returned" else said
         if type(said) is not Supervised or said.ended != "returned" or said.group_gone is not True:
@@ -437,7 +470,9 @@ class Handing:
             found.append((store._db.execute("SELECT count(*) FROM hands").fetchone()[0], ledger._db.execute(
                 "SELECT (SELECT count(*) FROM tables) + (SELECT count(*) FROM hands)"
                 " + (SELECT count(*) FROM events WHERE type != 'HAND_RESULT')").fetchone()[0],
-                store._db.execute("PRAGMA data_version").fetchone()[0], ledger._db.execute("PRAGMA data_version").fetchone()[0]))
+                store._db.execute("PRAGMA data_version").fetchone()[0], ledger._db.execute("PRAGMA data_version").fetchone()[0],
+                # ... and what these connections have themselves changed (review 8164316715), which that mark does not show
+                store._db.total_changes, ledger._db.total_changes))
         return found
 
     def _written(self, run, receipt, before):
