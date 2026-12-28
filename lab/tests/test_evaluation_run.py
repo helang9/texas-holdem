@@ -358,3 +358,54 @@ def test_run_evidence_takes_a_short_run_only_where_the_tested_seat_alone_could_n
         with pytest.raises(BadEvidence) as raised:
             run_evidence(plan, *flow.evidence, flow.result, flow.built)
         assert raised.value.code == "run_not_whole"
+
+
+def test_a_table_s_permits_changed_after_the_settling_give_no_records(tmp_path):
+    """Review 8145483454: table 19's (1, 2) made (1, 1) with all else as it was - the very same report."""
+    _, made, _, path = ran(tmp_path)
+    assert len(made.verified_records(expected(path))[0]) == 90
+    for forged in ([1, 1], [2, 1], [True, 2], [1], [1, 2, 3], []):
+        kept, made.flows[18]._permits = made.flows[18]._permits, forged
+        with pytest.raises(BadEvidence) as raised:
+            made.verified_records(expected(path))
+        assert raised.value.code == "permits_differ", forged
+        made.flows[18]._permits = kept
+    for change in (lambda: made._permits.__setitem__(0, True), lambda: made._permits.__setitem__(slice(0, 2), [2, 1]),
+                   lambda: setattr(made, "_done", 89)):
+        kept, done = list(made._permits), made._done
+        change()
+        with pytest.raises(BadEvidence):
+            made.verified_records(expected(path))
+        made._permits, made._done = kept, done
+    assert len(made.verified_records(expected(path))[0]) == 90
+
+
+def test_a_busted_table_s_one_permit_is_one_and_a_second_is_a_permit_too_many(short_of_one, tmp_path):
+    given = manifest(principal=39999)
+    _, made, _, path = ran(tmp_path, given=given)
+    assert made.flows[18].permits == (1,) and len(made.verified_records(expected(path, manifest=given))[0]) == 90
+    made.flows[18]._permits.append(2)
+    with pytest.raises(BadEvidence) as raised:
+        made.verified_records(expected(path, manifest=given))
+    assert raised.value.code == "permits_differ"
+
+
+def test_a_trial_nobody_ran_in_the_book_gives_no_report(tmp_path):
+    """Review 8145483454: cash:e's row copied under another name - 180 more hands charged that no run had."""
+    import shutil
+    import sqlite3
+
+    _, made, _, path = ran(tmp_path)
+    found = evaluated(made, expected(path))
+    shutil.copy(path, path + ".kept")
+    for sql in ("INSERT INTO trial SELECT 'cash:z', state, code, budget_cpu_seconds, budget_hands, hands, cpu_ms FROM trial",
+                "INSERT INTO trial SELECT 'cash:z', 'unknown', code, budget_cpu_seconds, budget_hands, hands, cpu_ms FROM trial",
+                "INSERT INTO tail VALUES ('run-9', 0, 0, 0)", "INSERT INTO handover VALUES ('run-9', 1.25, 0, 60000)"):
+        db = sqlite3.connect(path)
+        assert db.execute(sql).rowcount == 1
+        db.commit()
+        db.close()
+        with pytest.raises(BadEvidence):
+            evaluated(made, expected(path))
+        shutil.copy(path + ".kept", path)
+        assert evaluated(made, expected(path)) == found

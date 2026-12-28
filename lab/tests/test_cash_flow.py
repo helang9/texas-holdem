@@ -479,3 +479,39 @@ def test_the_tested_seat_of_an_evaluation_that_cannot_buy_in_again_ends_its_run_
     dealt, made, asked, code = out_of_chips(((40000, 20000), *[DEEP] * 5), True)
     assert (dealt, code, made.state, made.busted, made.permits) == (2, None, "settled", None, (1, 2))
     assert made.evidence[0][1]["stacks"][0] == 20000
+
+
+def test_a_flow_s_own_permits_changed_after_it_settled_give_no_evidence(tmp_path):
+    """Review 8145483454: the record of the permits is read again when the evidence is taken - 1..n, whole numbers."""
+    from training.hand_evidence import BadEvidence
+    from training.t0_entry import Plan, run_in_progress
+    from training.trial_guard import Budget, TrialBook
+
+    from .test_cash_scenarios import Inside
+
+    path = str(tmp_path / "t0.db")
+    seeds = SEEDS[:2]
+    made = FullFlow("T", FUNDING, 5, RULES, Roles(seeds, EVAL, OPPONENTS, ("another",)), LINEUP, STREAMS, 0, PLAN, None, None, None,
+                    run_id="run-1", trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    books, book, inside = Books(), TrialBook(path), Inside()
+    inside.task = "CASH-02 full flow"
+    entry = Plan("cash", inside.task, "e" * 40, "run-1", path, enabled=True, first=True)
+    try:
+        with patch.object(cash_flow, "settle_run", books.settle), patch.object(cash_flow, "check_session", books.check):
+            record = made.run(entry, book, "a", Budget(60, 2), supervisor=inside, meter=inside.meter,
+                              outer_meter=lambda: (inside.own, 0.0), clock=lambda: inside.own, cores=lambda: 1, chunk=2)
+    finally:
+        book.close()
+    assert record.outcome.hands == 2 and made.state == "settled" and made.permits == (1, 2)
+    wanted = {"entry": entry, "run_id": "run-1", "trial_id": "cash:a", "table": "T", "funding": FUNDING, "button": 5, "rules": RULES,
+              "seeds": seeds, "lineup": LINEUP, "streams": STREAMS, "hero": 0, "plan": PLAN}
+    try:
+        made.verified_evidence(wanted)
+    except BadEvidence as failed:  # the stand-in books answer in their own way: what matters here is the code below
+        assert failed.code != "permits_differ"
+    for forged in ([True, 2], [1], [2, 1], [1, 1], [1, 2, 3], []):
+        kept, made._permits = made._permits, forged
+        with pytest.raises(BadEvidence) as raised:
+            made.verified_evidence(wanted)
+        assert raised.value.code == "permits_differ"
+        made._permits = kept

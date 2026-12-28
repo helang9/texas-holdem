@@ -23,6 +23,7 @@ from training.trial_guard import Budget, TrialBook
 from .test_cash_scenarios import (
     GROUPS,
     ROOT,
+    STORY,
     Inside,
     entry,
     expected,
@@ -166,6 +167,7 @@ FAULTS = (  # review 8144699584: one thing changed in a fresh copy of the book, 
     "UPDATE tail SET ms = 1",
     "INSERT INTO handover VALUES ('run-9', 1.25, 0, 60000)",  # review 8144974326: rows of a run that is not there
     "INSERT INTO tail VALUES ('run-9', 0, 0, 0)",
+    *STORY,  # review 8145483454: a trial nobody ran, a trial of two runs, a trial booked as its run did not end
 )
 
 

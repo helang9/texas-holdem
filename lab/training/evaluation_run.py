@@ -175,10 +175,14 @@ class EvaluationRun(ScenarioRun):
             raise BadEvidence("another_run")
         # The hands each table really had: all it was planned, or fewer where its tested seat ran out - which
         # `run_evidence` holds, table by table, to the chips. A permit for each, and none for a hand never dealt.
-        had = [len(flow.permits) for flow in self._flows]
+        had = [len(flow.evidence[0]) for flow in self._flows]
+        if any([type(n) for n in flow.permits] != [int] * count or list(flow.permits) != list(range(1, count + 1))
+               for flow, count in zip(self._flows, had, strict=True)):
+            raise BadEvidence("permits_differ")  # each table's own, before the book is asked for their sum
         if code := book_error(record, plan, self._trial_id, sum(had), budget):
             raise BadEvidence(code)
-        if list(self._permits) != [number for number, count in enumerate(had, 1) for _ in range(count)]:
+        if [type(n) for n in self._permits] != [int] * sum(had) or self._done != len(self._flows) \
+                or list(self._permits) != [number for number, count in enumerate(had, 1) for _ in range(count)]:
             raise BadEvidence("permits_differ")
         if len(laid) != len(self._tables):
             raise BadEvidence("plan_differs")
@@ -189,6 +193,9 @@ class EvaluationRun(ScenarioRun):
             wanted = {"run_id": run_id, "trial_id": trial_id, "hero_may_bust": True, **{key: one[key] for key in (
                 "table", "funding", "button", "rules", "seeds", "lineup", "streams", "hero", "plan")}}
             rebuilt, totals = run_evidence(wanted, *flow.evidence, flow.result, flow.built)
+            # The table's own permits, by the hands rebuilt (review 8145483454): whole numbers 1..n, one a hand.
+            if [type(n) for n in flow.permits] != [int] * len(rebuilt) or list(flow.permits) != list(range(1, len(rebuilt) + 1)):
+                raise BadEvidence("permits_differ")
             lineup, group, seat, arm = one["key"]
             brought, table = [], 0
             for again in rebuilt:  # what the tested seat brought before each hand, and its net after rake

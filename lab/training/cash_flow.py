@@ -157,8 +157,17 @@ class FullFlow:
             same = False
         if not same:
             raise BadEvidence("another_run")
-        if code := book_error(record, plan, self._trial_id, len(self._seeds), budget):
+        # One permit a hand, in order, whole numbers - by the flow's own record as it is now (review 8145483454).
+        if [type(n) for n in self._permits] != [int] * len(self._hands) or self._permits != list(range(1, len(self._hands) + 1)):
+            raise BadEvidence("permits_differ")
+        # A flow whose tested seat ran out had the hands it had (review 8145483454): the book is asked for those, and
+        # `run_evidence` - told that this flow may end so, by the flow and not by the caller - holds the short run to
+        # the chips. The plan stays the plan: every seed of it. A flow cut short in any other way is not settled.
+        busted = self._may_bust and self._busted is not None
+        if code := book_error(record, plan, self._trial_id, len(self._hands) if busted else len(self._seeds), budget):
             raise BadEvidence(code)
+        if type(expected) is dict and busted:
+            expected = {**expected, "hero_may_bust": True}
         return run_evidence(expected, *self.evidence, self.result, self.built)
 
     @property

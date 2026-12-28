@@ -238,3 +238,23 @@ def test_a_hero_with_no_decision_in_a_scenario_refuses_the_whole_update_and_keep
     with pytest.raises(Refused):
         paired_update(made, expected(scenarios, path=path), PRESSURE, "open_bps", 5000)
     assert made.permits == (1, 2, 3, 4) and made.done == 4 and len(made.scenarios) == 4
+
+
+def test_a_table_s_permits_changed_after_the_settling_give_no_update(tmp_path):
+    """Review 8145483454: the first table's permits emptied, renumbered or made a flag - the same update as before."""
+    _, made, _, path, scenarios = played(tmp_path, BETTER)
+    wanted = expected(scenarios, path=path)
+    found = paired_update(made, wanted, PRESSURE, "open_bps", 5000)[0]
+    assert found.kept is True
+    for forged in ([], [99], [True]):
+        kept, made.flows[0]._permits = made.flows[0]._permits, forged
+        with pytest.raises(BadEvidence) as raised:
+            paired_update(made, wanted, PRESSURE, "open_bps", 5000)
+        assert raised.value.code == "permits_differ"
+        made.flows[0]._permits = kept
+    for forged in ([True, 2, 3, 4], [1, 2, 4, 3], [1, 2, 3]):
+        kept, made._permits = made._permits, forged
+        with pytest.raises((BadEvidence, Refused)):
+            paired_update(made, wanted, PRESSURE, "open_bps", 5000)
+        made._permits = kept
+    assert paired_update(made, wanted, PRESSURE, "open_bps", 5000)[0] == found
