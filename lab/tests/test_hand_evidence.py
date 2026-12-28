@@ -196,17 +196,19 @@ def per_hand(seeds):
     return [hand["report"]["net"] for hand in deal_rebuy_session("T", FUNDING, 5, RULES, seeds, table(LINEUP)).hands]
 
 
-def settled(net=None, rake=409, ok=True, seeds=TWO, bankroll=500000, accounts=None, first=2):
+def settled(net=None, rake=409, ok=True, seeds=TWO, bankroll=500000, accounts=None, first=2, again=()):
     """The batch path's answer as it is for the run on `seeds`: seat, account, equity after every hand, net, rake."""
     from types import SimpleNamespace
 
     hands = per_hand(seeds)
     scores = []
     for seat in range(6):
-        path, stands = [(0, bankroll)], bankroll
-        for number, one in enumerate(hands):
+        path, stands, at = [(0, bankroll)], bankroll, first
+        for number, one in enumerate(hands, 1):
+            at += (number, seat) in again  # `again`: the (hand, seat) pairs that bought in again before the hand
             stands += one[seat]
-            path.append((first + number, stands))
+            path.append((at, stands))
+            at += 1
         name = f"P{seat}" if accounts is None else accounts[seat]
         scores.append(SimpleNamespace(seat=seat, trajectory_id=name, equity_cents=tuple(path),
                                       net_cents=stands - bankroll if net is None else net[seat] if seat < len(net) else 0))
@@ -530,3 +532,54 @@ def test_a_settlement_whose_equity_goes_another_way_to_the_same_net_is_refused(e
         assert raised.value.code == "settled_differs"
     with pytest.raises(BadEvidence):
         judged(expected(plan=SimpleNamespace(session_id="S")), *evidence, answer)  # a plan that names no accounts
+
+
+def run_on(seeds):
+    from unittest.mock import patch
+
+    from agents.seat_table import PolicyReferee
+    from training import cash_flow
+
+    with patch.object(cash_flow, "PolicyReferee", PolicyReferee):
+        step, _ = flow(seeds=seeds)
+        assert step(len(seeds), seeds, OPPONENTS, permits()[0]) == len(seeds)
+        return step.evidence
+
+
+@pytest.mark.parametrize("seeds, again", [((28, 60), {(2, 0)}), ((57, 60), {(2, 0), (2, 1), (2, 5)})], ids=["one seat", "three seats"])
+def test_a_seat_that_bought_in_again_has_its_hands_at_the_numbers_its_own_events_give_them(seeds, again):
+    """Review 8144974326: a seat that lost its 20000 and bought in again has its second hand at sequence 4 - the
+    buy-in is 3 - and its neighbour, who did not, at 3. The real ledger says so; hand numbers in a row do not."""
+    hands, talks = run_on(seeds)
+    lost = {seat for seat in range(6) if hands[0]["report"]["net"][seat] == -20000}
+    assert lost == {seat for _, seat in again} and all(hands[1]["stacks"][seat] == 20000 for seat in lost)
+    rake = sum(hand["report"]["rake"] for hand in hands)
+    real = settled(rake=rake, seeds=seeds, again=again)
+    for seat, score in enumerate(real.scores):
+        assert [at for at, _ in score.equity_cents] == ([0, 2, 4] if seat in lost else [0, 2, 3])
+        assert score.equity_cents[1][1] == 500000 + hands[0]["report"]["net"][seat]
+    rebuilt, found = judged(expected(seeds), hands, talks, real)
+    assert len(rebuilt) == 2 and found["rake"] == rake
+    forged = (settled(rake=rake, seeds=seeds),  # the hands numbered in a row, as if nobody had bought in
+              settled(rake=rake, seeds=seeds, again={(2, seat) for seat in range(6)}),  # as if everybody had
+              settled(rake=rake, seeds=seeds, again={(2, (min(lost) + 2) % 6)} | (again - {(2, min(lost))})))  # another seat's
+    for answer in forged:
+        with pytest.raises(BadEvidence) as raised:
+            judged(expected(seeds), hands, talks, answer)
+        assert raised.value.code == "settled_differs"
+
+
+def test_a_hand_dealt_on_a_buy_in_the_bank_could_not_pay_is_not_a_planned_hand():
+    """The seat lost its 20000 and had 19999 off the table: a second hand that shows it with 20000 was not dealt
+    on this funding."""
+    from .test_cash_flow import FUNDING
+
+    hands, talks = run_on((28, 60))
+    short = ((39999, 20000), *FUNDING[1:])
+    with pytest.raises(BadEvidence) as raised:
+        judged(expected((28, 60), funding=short), hands, talks, settled(seeds=(28, 60), again={(2, 0)}))
+    assert raised.value.code in ("hand_not_the_planned_one", "run_differs")
+    with pytest.raises(BadEvidence) as raised:  # and with a record built to say the same: the chips do not allow it
+        judged(expected((28, 60), funding=short), hands, talks, settled(seeds=(28, 60), again={(2, 0)}),
+               as_built(expected((28, 60), funding=short)))
+    assert raised.value.code == "hand_not_the_planned_one"
