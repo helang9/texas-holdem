@@ -1031,3 +1031,71 @@ def test_plans_that_would_book_the_two_costs_wrongly_start_nothing(path, fixture
                   evaluation_budget=Budget(600, 500), evaluation={"run_id": "run-1-evaluation", "runs": []})
     assert found == Drill(False, reason) and book.trials() == []
     book.close()
+
+
+class Raw(dict):
+    """Guard keywords whose meter `rehearse` is to leave as it is."""
+
+
+CROSSED = {  # what the other entry is shown beyond the evaluation's meter, and whether the evaluation then stands
+    "own ahead": ((0.001, 0.0), False),
+    "children ahead": ((0.0, 0.8), False),
+    "the same": ((0.0, 0.0), True),
+}
+
+
+@pytest.mark.parametrize("kind", ["cash", "mtt"])
+@pytest.mark.parametrize("where", ["cores", "settle"])
+@pytest.mark.parametrize("how", list(CROSSED))
+def test_an_evaluation_crossed_by_an_entry_that_was_shown_more_gives_no_report(path, fixture, kind, where, how):
+    """Review 8137424150: another connection asks for another run on the same book and the same meter, before the
+    evaluation's first group or before it settles its trial; after that the evaluation's meter shows what it did."""
+    from training.t0_entry import run_t0
+
+    ahead, stands = CROSSED[how]
+    book = TrialBook(path)
+    judge, lift, seen = Seen(*[hand(0.01)] * 180), [], {}
+    one = continued(path, judge.meter)
+
+    def meter():  # the judge's sim as a stretch of the book's one meter, begun once and not mended after that
+        if not lift:
+            lift.extend(high - raw for high, raw in zip(one(), judge.meter()))
+        return tuple(raw + up for raw, up in zip(judge.meter(), lift))
+
+    def other():
+        if "b" in seen or not lift:
+            return
+        now = meter()
+        theirs = TrialBook(path)
+        wanted = Plan(kind, "CASH-02 first small trial", SHA, "run-x", path, enabled=True)
+        late = Seen(hand(0.01))
+        seen["b"] = run_t0(wanted, theirs, "x", Budget(2, 3), ROLES, lambda *a, **k: None, supervisor=supervisor(late, task=wanted.task, version=SHA, run_id="run-x"),
+                           meter=lambda: (now[0] + ahead[0], now[1] + ahead[1]), clock=late.clock, cores=lambda: 1)
+        seen["started"] = list(late.groups)
+        theirs.close()
+
+    real, settled = book.settle, []
+
+    def settle(*args, **more):
+        settled.append(1)
+        if where == "settle" and len(settled) == 2:  # the evaluation's trial
+            other()
+        return real(*args, **more)
+
+    book.settle = settle
+
+    def cores():
+        if where == "cores":
+            other()
+        return 1
+
+    found, _, _ = rehearse(path, fixture, book, judge=judge, evaluating=Raw(meter=meter, clock=judge.clock, cores=cores))
+    assert seen["b"].outcome == Outcome("refused", "halted") and seen["started"] == []
+    assert len(book.started_once()) == 1  # the first trial's mark is kept
+    if stands:
+        assert found.valid and found.report is not None and len(judge.groups) == 180
+    else:
+        assert found.valid is False and found.report is None and found.reason.startswith("evaluation:")
+        assert judge.groups == [] if where == "cores" else len(book.trials()) == 2  # no permit; or what was spent, kept
+        assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() != [(0,)]
+    book.close()
