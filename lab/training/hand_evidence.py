@@ -285,7 +285,7 @@ def book_error(record, plan, trial_id, hands, budget):
 
     A record of another book's run of the same name is not this book's."""
     from .t0_entry import RESERVE_SECONDS, Plan, Record, _left, _runs, _tails
-    from .trial_guard import FIRST_TRIAL, Budget
+    from .trial_guard import FIRST_TRIAL, REFUSED, Budget, TrialBook
 
     if type(record) is not Record or type(plan) is not Plan or record.plan != plan or type(trial_id) is not str \
             or type(budget) is not Budget:
@@ -298,8 +298,8 @@ def book_error(record, plan, trial_id, hands, budget):
             every_run = _runs(db)
             tails = db.execute("SELECT ms, over, held FROM tail WHERE run_id = ?", (plan.run_id,)).fetchall()
             every_tail, every_left = _tails(db), _left(db)  # as the entry reads them: all of them, or nothing
-            trials = db.execute("SELECT * FROM trial ORDER BY rowid").fetchall()
-            marks = db.execute("SELECT name, trial_id, task, version, run_id FROM once").fetchall()
+            history = TrialBook._history(None, db)  # every trial and mark, as the book's own reader takes them - or None
+            trials, marks = history if history is not None else ([], [])
             open_still = db.execute("SELECT count(*) FROM unconfirmed").fetchall()
             odd = db.execute("SELECT count(*) FROM anomaly").fetchall()
             db.execute("COMMIT")
@@ -307,8 +307,37 @@ def book_error(record, plan, trial_id, hands, budget):
             db.close()
     except Exception:  # noqa: BLE001
         return "book_differs"
+    if history is None or every_run is None:
+        return "book_differs"
     if code := entry_error(record, trials, plan.run_id, trial_id, hands):
         return code
+    # The runs and the trials tell one story, as the entry wants them to before it starts anything (review
+    # 8145483454; `t0_entry._contradiction`, without its demand that nothing be waiting to be taken over): every
+    # run that was not refused has exactly one trial, booked as the run ended - state, reason, hands and cost; a
+    # refused run has none; no trial is without its run or of two; and the marks are the first runs', whole. A
+    # trial's row copied under another name is a charge nobody ran - and a book the next entry stops on.
+    by_name, owned, firsts = {row[0]: row for row in trials}, set(), []
+    for run in every_run:
+        try:
+            told = json.loads(run[9])
+        except ValueError:
+            return "book_differs"  # also a run still pending: nothing is borne out while another run is open
+        if type(told) is not list or len(told) != 5 or run[7] in owned or run[7].split(":", 1)[0] != run[3] or run[4] not in (0, 1):
+            return "book_differs"
+        owned.add(run[7])
+        row = by_name.get(run[7])
+        if told[0] == REFUSED:
+            if row is not None or told[2:] != [0, 0, 0]:
+                return "book_differs"
+            continue
+        if row is None or [row[1], row[2], row[6], row[5]] != [told[0], told[1], told[3], told[4]]:
+            return "book_differs"
+        if type(told[2]) is not int or not 0 <= told[2] <= row[5] or (told[1] == "hand_limit" and told[2] != row[4]):
+            return "book_differs"
+        if run[4]:
+            firsts.append((FIRST_TRIAL, run[7], run[1], run[2], run[0]))
+    if set(by_name) - owned or len(firsts) > 1 or [tuple(mark) for mark in marks] != firsts:
+        return "book_differs"
     outcome, limit = record.outcome, budget.cpu_seconds * 1000
     registered = (plan.run_id, plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on), json.dumps(plan.inputs),
                   trial_id)

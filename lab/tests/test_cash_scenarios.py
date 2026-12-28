@@ -432,6 +432,19 @@ def test_the_same_book_opened_again_bears_the_run_out_and_a_later_refusal_is_not
     assert again.outcome.status == "refused" and made._entry[2] is record and len(evidence(made, record, path)) == 2
 
 
+STORY = (  # review 8145483454 - runs and trials that do not tell one story: each a book the next entry stops on
+    # the trial's row again under a name no run has: 500 ms and 4 hands charged for 250 and 2
+    "INSERT INTO trial SELECT 'cash:z', state, code, budget_cpu_seconds, budget_hands, hands, cpu_ms FROM trial WHERE trial_id = 'cash:a'",
+    # the same, its state not known: nothing can be summed
+    "INSERT INTO trial SELECT 'cash:z', 'unknown', code, budget_cpu_seconds, budget_hands, hands, cpu_ms FROM trial WHERE trial_id = 'cash:a'",
+    # a second run that says the trial is its own
+    "INSERT INTO run SELECT 'run-0', task, version, kind, 0, depends_on, inputs, trial_id, state, ended FROM run WHERE run_id = 'run-1'",
+    # the run's trial booked as it did not end
+    "UPDATE trial SET code = 'completed' WHERE trial_id = 'cash:a'",
+    "UPDATE trial SET cpu_ms = cpu_ms + 1 WHERE trial_id = 'cash:a'",
+)
+
+
 def test_a_book_changed_after_the_run_does_not_bear_it_out(tmp_path):
     import sqlite3
 
@@ -462,7 +475,8 @@ def test_a_book_changed_after_the_run_does_not_bear_it_out(tmp_path):
                       ("INSERT INTO handover VALUES ('run-9', -1, 0, 1000)", "run_not_cleared"),
                       # review 8144974326 - rows of a run that is not there: the next entry stops on them
                       ("INSERT INTO handover VALUES ('run-9', 1.25, 0, 60000)", "run_not_cleared"),
-                      ("INSERT INTO tail VALUES ('run-9', 0, 0, 0)", "run_not_cleared")):
+                      ("INSERT INTO tail VALUES ('run-9', 0, 0, 0)", "run_not_cleared"),
+                      *((sql, "book_differs") for sql in STORY)):
         db = sqlite3.connect(path)
         kept = "\n".join(db.iterdump())
         db.execute(sql)
@@ -671,3 +685,29 @@ def test_a_hard_link_to_a_file_is_that_file(tmp_path):
         except FlowError as failed:
             found = failed.code
         assert (found, asked) == (wanted, [1, 1] if wanted == "settled" else [])
+
+
+def test_permits_changed_after_the_settling_are_not_the_run_s(tmp_path):
+    """Review 8145483454: a table's own permits emptied, renumbered or made a flag with the run's total untouched -
+    and the run's first permit made True - still gave both hands' evidence."""
+    record, made, _, path = ran(tmp_path, chunk=2)
+    assert len(evidence(made, record, path)) == 2
+
+    def refused():
+        with pytest.raises(BadEvidence) as raised:
+            evidence(made, record, path)
+        assert raised.value.code == "permits_differ"
+
+    first = made.flows[0]
+    for forged in ([], [99], [True], [1, 1], [2]):
+        kept, first._permits = first._permits, forged
+        refused()
+        first._permits = kept
+    for forged in ([True, 2], [2, 1], [1], [1, 2, 3], [1.0, 2], [1, 1]):
+        kept, made._permits = made._permits, forged
+        refused()
+        made._permits = kept
+    made._done = 1
+    refused()
+    made._done = 2
+    assert len(evidence(made, record, path)) == 2  # as it was: borne out again

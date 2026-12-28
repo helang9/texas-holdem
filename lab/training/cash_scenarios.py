@@ -302,7 +302,12 @@ class ScenarioRun:
             raise BadEvidence("another_run")
         if code := book_error(record, plan, self._trial_id, len(self._flows), budget):
             raise BadEvidence(code)
-        if list(self._permits) != list(range(1, len(self._flows) + 1)):
+        # Every table's own permits and the run's, as they are now (review 8145483454): whole numbers, 1..n at each
+        # table for the n hands it had, the run's the tables' in order - and every table done.
+        mine = [number for number, flow in enumerate(self._flows, 1) for _ in flow.evidence[0]]
+        if [type(n) for n in self._permits] != [int] * len(mine) or list(self._permits) != mine or self._done != len(self._flows) \
+                or any([type(n) for n in flow.permits] != [int] * len(flow.evidence[0])
+                       or list(flow.permits) != list(range(1, len(flow.evidence[0]) + 1)) for flow in self._flows):
             raise BadEvidence("permits_differ")
         try:
             planned = _whole(expected["scenarios"])
