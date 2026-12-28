@@ -151,6 +151,9 @@ class Record:
     kind_left_ms: int | None  # what is left of the kind's share after this call; None when not known
     outside_ms: int | None = None  # what this process was measured to spend on the run outside its trial, once cleared
     over: bool | None = None  # the run as a whole, as measured, went over its budget or its kind's share: no success
+    # With `halted`: True when the stop is known to be in the book. None when only this call could not confirm what
+    # it wrote - then the book may be whole all the same, and the next entry decides on what it reads there.
+    stopped: bool | None = None
 
 
 def _plan_error(plan):
@@ -195,7 +198,8 @@ def _runs(db):
 
 _TAIL = ("CREATE TABLE IF NOT EXISTS tail (run_id TEXT PRIMARY KEY, ms INTEGER NOT NULL, over INTEGER NOT NULL, "
          "held INTEGER NOT NULL)")
-_OVER = "CREATE TABLE IF NOT EXISTS handover (run_id TEXT PRIMARY KEY, own REAL NOT NULL, children REAL NOT NULL)"
+_OVER = ("CREATE TABLE IF NOT EXISTS handover (run_id TEXT PRIMARY KEY, own REAL NOT NULL, children REAL NOT NULL, "
+         "limit_ms INTEGER NOT NULL)")
 _HELD, _SETTLED = 1, 2  # of a tail: held and not known; held, its last reading in the book, waiting to be taken over
 RESERVE_SECONDS = 1  # of every run's budget, kept back from the trial for what the run costs after it
 
@@ -217,14 +221,16 @@ _ROUNDS = 4  # readings of the meter after a writing of it, before it is given u
 
 
 def _left(db):
-    """{run id: the meter's reading a settled run left}, or None when it cannot be read whole."""
+    """{run id: (the meter's reading a settled run left, the run's budget in milliseconds)}, or None when it cannot
+    be read whole."""
     try:
-        rows = db.execute("SELECT run_id, own, children FROM handover").fetchall()
+        rows = db.execute("SELECT run_id, own, children, limit_ms FROM handover").fetchall()
     except sqlite3.Error:
         return None
-    if any(type(run) is not str or _reading(lambda pair=(own, children): pair) is None for run, own, children in rows):
+    if any(type(run) is not str or _reading(lambda pair=(own, children): pair) is None or type(limit) is not int or limit < 1
+           for run, own, children, limit in rows):
         return None
-    return {run: (own, children) for run, own, children in rows}
+    return {run: ((own, children), limit) for run, own, children, limit in rows}
 
 
 def _released(book):
@@ -381,10 +387,26 @@ def _used(book, kind):
 
 class _Kept:
     """A reader whose first reading was taken, and judged, at the door. That one is given out once; after it the
-    reader reads afresh. The last pair of numbers it gave is kept, so that what comes after the trial can be measured."""
+    reader reads afresh. The last pair of numbers it gave is kept, so that what comes after the trial can be measured.
+
+    Where the first reading is given out and what has been seen are two things (review 8136035430): `high` is
+    the highest reading the meter has shown this entry, whoever asked. A meter that then shows less, in either of
+    its two numbers, is no meter: it reads as nothing from then on, also when it comes back up."""
 
     def __init__(self, read, first):
-        self._read, self._first, self.last = read, [first], first
+        self._raw, self._first, self.last = read, [first], first
+        self.high, self.broken = (first if type(first) is tuple else None), False
+
+    def _read(self):
+        if self.broken:
+            raise OSError("the meter went back")
+        got = self._raw()
+        if self.high is not None and type(got) is tuple and len(got) == 2 and all(type(x) in (int, float) for x in got):
+            if got[0] < self.high[0] or got[1] < self.high[1]:
+                self.broken = True
+                raise OSError("the meter went back")
+            self.high = got
+        return got
 
     def __call__(self):
         if self._first:
@@ -489,27 +511,41 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
         # A run that settled and stayed held is taken over here, under the lock and together with this run's
         # registration: at most one, whole and consistent - ended, held as settled, its last reading beside it -
         # and by a the meter that left that reading. From that reading on, this run measures.
-        waiting = [run[0] for run in runs if run[8] == _ENDED and tails.get(run[0], (0, 0))[1] == _SETTLED]
-        if set(left) != set(waiting) or len(waiting) > 1:
+        waiting = [run for run in runs if run[8] == _ENDED and tails.get(run[0], (0, 0))[1] == _SETTLED]
+        if set(left) != {run[0] for run in waiting} or len(waiting) > 1:
             return back("halted", True)
-        for run_id in waiting:
-            # The meter is read here, under the lock: the settled run's reading is behind it or it is not that
-            # meter. (This entry's reading at the door may be the older of the two - the other run may have come
-            # and gone since - and then this run measures from where that one stopped, not twice over its time.)
-            if _reading(meter._read, left[run_id]) is None:
+        # The meter is read here, under the lock, and must be behind neither this entry's reading at the door nor
+        # the reading a settled run left - each of its two numbers for itself. What it shows here is kept: no
+        # later reading may be behind it either.
+        locked = _reading(meter._read, started[0])
+        if locked is None:
+            return back("meter_went_back", True)
+        for run in waiting:
+            run_id, (theirs, their_limit) = run[0], left[run[0]]
+            if locked[0] < theirs[0] or locked[1] < theirs[1]:
                 return back("handover_unmeasured", True)  # another meter: what was spent in between is not known
             # What was spent between that reading and this entry's door is measured once. A run of the same kind
             # takes it into its own measure - its budget, the kind's share - by starting at the reading left.
+            # (This entry's door may be the older of the two - the other run may have come and gone since - and
+            # then, too, this run measures from where that one stopped, not twice over its time.)
             # A run of another kind may not: that would move a cost from one kind's share to another's. It is
-            # added to the settled run's own cost, and this run starts at its own door.
-            same = next(run[3] for run in runs if run[0] == run_id) == plan.kind
-            begin = left[run_id] if same else tuple(max(mine, theirs) for mine, theirs in zip(started[0], left[run_id]))
-            gap = _ms(begin[0], left[run_id][0])
+            # added to the settled run's own cost, and this run starts at its own door; and the settled run is
+            # judged again, with that, against its own budget and its own kind's share.
+            same = run[3] == plan.kind
+            begin = theirs if same else tuple(max(mine, other) for mine, other in zip(started[0], theirs))
+            gap = _ms(begin[0], theirs[0])
             taken_over = (db.execute("UPDATE tail SET ms = ms + ?, held = 0 WHERE run_id = ? AND held = ?", (gap, run_id, _SETTLED)).rowcount,
                           db.execute("UPDATE run SET state = ? WHERE run_id = ? AND state = ?", (_CLEARED, run_id, _ENDED)).rowcount,
                           db.execute("DELETE FROM handover WHERE run_id = ?", (run_id,)).rowcount)
             if taken_over != (1, 1, 1):
                 return back("halted", True)
+            if gap:
+                theirs_used = _used(book, run[3])
+                if theirs_used is None:
+                    return back("quota_unknown", True)
+                gone_over = json.loads(run[9])[3] + tails[run_id][0] + gap > their_limit or theirs_used[0] > SHARES[run[3]] * 1000
+                if gone_over and db.execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,)).rowcount != 1:
+                    return back("halted", True)
             started = (begin, started[1])
             meter._first, meter.last = [started[0]], started[0]
         runs = _runs(db)
@@ -588,7 +624,7 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
     # stays held for the next entry to take over. Whatever cannot be read, written or read back on the way
     # leaves the run held and not settled: the book is stopped.
     def stop():
-        return Record(plan, trial_id, outcome, True, None)
+        return Record(plan, trial_id, outcome, True, None, stopped=True)  # held, or ended and not held: never settled
 
     since = started[0] if outcome.status == REFUSED else meter.last
     limit = budget.cpu_seconds * 1000
@@ -617,13 +653,15 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
     else:
         return stop()  # every writing cost more again: no last reading was ever in the book
     done = _change(book, ("UPDATE tail SET held = ? WHERE run_id = ? AND held = ? AND ms = ?", (_SETTLED, plan.run_id, _HELD, tail)),
-                   ("INSERT INTO handover VALUES (?, ?, ?)", (plan.run_id, now[0], now[1])))
+                   ("INSERT INTO handover VALUES (?, ?, ?, ?)", (plan.run_id, now[0], now[1], limit)))
     if not done:  # perhaps it was made and the answer lost: one look, by another connection, at all three together
         runs, tails, left = _released(book)
         if None in (runs, tails, left) or (*row[:8], _ENDED, ended) not in runs or tails.get(plan.run_id) != (
-                tail, _SETTLED) or left.get(plan.run_id) != now:
+                tail, _SETTLED) or left.get(plan.run_id) != (now, limit):
             # Told as a stop, it must be one in the book too: the mark is taken back, if that can be written.
-            _change(book, ("UPDATE tail SET held = ? WHERE run_id = ? AND held = ?", (_HELD, plan.run_id, _SETTLED)),
-                    ("DELETE FROM handover WHERE run_id = ?", (plan.run_id,)))
-            return stop()
+            # If that cannot be written either, this call has confirmed nothing - and says so: the book may hold the
+            # run settled, whole, and then the next entry, which checks all of it and the meter, may take it over.
+            back_out = _change(book, ("UPDATE tail SET held = ? WHERE run_id = ? AND held = ?", (_HELD, plan.run_id, _SETTLED)),
+                               ("DELETE FROM handover WHERE run_id = ?", (plan.run_id,)))
+            return replace(stop(), stopped=True if back_out else None)
     return Record(plan, trial_id, outcome, False, share - after[0] - tail, tail, over)
