@@ -472,6 +472,29 @@ def test_what_the_training_spent_after_its_last_reading_is_in_the_evaluation_s_m
     book.close()
 
 
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("ahead", [[0], [1], [0, 2], [1, 3]])
+@pytest.mark.parametrize("part", [0, 1])
+def test_an_evaluation_whose_meter_goes_back_is_given_no_permit_and_no_score(path, fixture, journal, ahead, part):
+    """Review 8136035430: the evaluation's readings at the door, under the lock and after are the training's last
+    reading - but those in `ahead`, which show one millisecond more, in the meter's own number or its children's."""
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    judge, asked = Seen(*[hand(0.01)] * 180), []
+    one = continued(path, judge.meter)  # the judge's sim as a stretch of the book's one meter, and then the fault on top
+
+    def meter():
+        got = list(one())
+        asked.append(len(asked))
+        got[part] += 0.001 if asked[-1] in ahead else 0.0
+        return tuple(got)
+
+    found, _, _ = rehearse(path, fixture, book, judge=judge, evaluating={"meter": meter, "clock": judge.clock, "cores": lambda: 1})
+    assert found.valid is False and found.report is None and judge.groups == [] and found.reason.startswith("evaluation:")
+    assert len(book.started_once()) == 1 and book.trials()[0][6] == 2000  # the training's mark and cost are kept
+    book.close()
+
+
 def test_an_evaluation_that_went_over_after_its_trial_gives_no_score(path, fixture):
     for tail_ms, over in ((598_200, False), (598_201, True)):  # 600 s in all, of which the 180 hands took 1.8
         book = TrialBook(path + str(tail_ms))
