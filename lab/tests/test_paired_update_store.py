@@ -60,3 +60,30 @@ def test_the_update_judged_on_real_books_keeps_the_better_trial_and_ties_keep_th
         assert row["net"] == result.scores[0].net_cents  # the hero's net the update read is the one the batch path booked
     _, _, (tie, _, _, _) = judged(tmp_path / "b", TIE, journal, chunk)
     assert tie.kept is False and tie.parent_net == tie.trial_net and tie.after() == PRESSURE
+
+
+def test_a_book_the_next_entry_would_stop_on_gives_no_update_from_four_real_tables(tmp_path):
+    """Review 8144699584: hand-7 / 63 on real books; each fault alone gave the very update of the clean book."""
+    import shutil
+    import sqlite3
+
+    from training.candidate_update import Refused
+    from training.hand_evidence import BadEvidence
+
+    from .test_cash_scenarios_store import FAULTS
+
+    record, made, (found, _, _, _) = judged(tmp_path, BETTER, "DELETE", 4)
+    path = str(tmp_path / "t0.db")
+    wanted = expected(list(made.scenarios), path=path)
+    assert record.outcome.hands == 4 and found.kept is True and found.trial_net - found.parent_net == 37240
+    shutil.copy(path, path + ".kept")
+    for sql in (*FAULTS, "UPDATE tail SET ms = 61000", "INSERT INTO unconfirmed VALUES ('cash:a')"):
+        db = sqlite3.connect(path)
+        assert db.execute(sql).rowcount == 1
+        db.commit()
+        db.close()
+        with pytest.raises((BadEvidence, Refused)):
+            paired_update(made, wanted, PRESSURE, "open_bps", 5000)
+        assert made.permits == (1, 2, 3, 4) and made.done == 4
+        shutil.copy(path + ".kept", path)
+        assert paired_update(made, wanted, PRESSURE, "open_bps", 5000)[0] == found  # the clean book: the same update
