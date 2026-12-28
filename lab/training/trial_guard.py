@@ -487,16 +487,27 @@ class _Watch:
     a reading was a number too large to be a trial's.
     """
 
-    def __init__(self, meter, clock):
+    def __init__(self, meter, clock, seen=None):
         self._meter, self._clock = meter, clock
         self._pair, self._now = _reading(meter), _tick(clock)
         self.ok = self.started = self._pair is not None and self._now is not None
         self.known = True
         if self.ok:
             self._own0, self._kids0, self._wall0 = self._pair[0], self._pair[1], self._now
+            # Where the cost starts and what the meter has already shown are two things: `seen`, a reading the
+            # caller took after the first one, is held against every later reading like one of the trial's own.
+            # It may be a function that gives the highest reading known to the caller by now: then it is asked
+            # again at each reading, after the meter.
+            self._seen = seen if callable(seen) else (lambda: seen)
+            self._raise()
         self.group = 0  # what supervisors said their groups used, summed over the calls
         self.cpu = self.wall = 0  # microseconds since the start, as last read
         self.worst_cpu = self.worst_wall = 0  # the most one stretch between two readings has cost
+
+    def _raise(self):
+        known = _reading(self._seen)
+        if known is not None:
+            self._pair = (max(self._pair[0], known[0]), max(self._pair[1], known[1]))
 
     def read(self, group=0):
         """Read both again and keep whichever answered. False when either did not - now or at any earlier reading.
@@ -515,6 +526,7 @@ class _Watch:
             return False
         self.group += group
         parts, now = _parts(self._meter), _tick(self._clock, self._now)
+        self._raise()
         pair = None
         if parts is None:  # no count at all, once the trial is open: what it used is not known (review 8130388448)
             self.known = False
@@ -576,7 +588,7 @@ def run_first_trial(book, trial_id, budget, roles, allowance, step, *, superviso
 
 
 def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None, meter=process_meter, clock=time.monotonic,
-              chunk=1, cores=bound_cores, once=None) -> Outcome:
+              chunk=1, cores=bound_cores, once=None, seen=None) -> Outcome:
     """Have `supervisor` call `step(request, train_seeds, train_opponents, permit)` until a limit, the end, or a failure.
 
     The step must call `permit()` before every hand and train that hand only
@@ -599,7 +611,7 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
         bound = None
     if not _whole(bound, 1, CORES):
         return Outcome(REFUSED, "cores_unbound")
-    watch = _Watch(meter, clock)
+    watch = _Watch(meter, clock, seen)
     if not watch.ok:
         return Outcome(REFUSED, "quota_unknown")
     if code := book.open(trial_id, budget, allowance, once):

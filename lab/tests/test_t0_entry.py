@@ -1,0 +1,706 @@
+"""CASH-02A: the entry for a measured run, on made-up groups and clocks. Nothing is started for real.
+
+Issue #1, comment 8132134110.
+"""
+
+import json
+import sqlite3
+from dataclasses import replace
+
+import pytest
+
+from training.t0_entry import SHARES, Plan
+from training.t0_entry import run_t0 as entry_t0
+from training.trial_guard import Budget, Outcome, TrialBook
+
+from .test_group_supervisor import ROLES, Sim, hand, supervisor
+
+SHA, OTHER = "a" * 40, "b" * 40
+def run_t0(*args, **more):
+    """`run_t0` as these tests ask it. A test that gives a meter and says nothing of the outer start is given one
+    of this fixture's own, apart from the meter - which is not asked for it: where the book's meter was left
+    (the highest reading kept there, or handed over), and nothing in a book that has none."""
+    if "meter" in more and "outer_meter" not in more and "outer_start" not in more:
+        left = where_the_book_stands(getattr(args[0], "book_path", None))
+        more["outer_meter"] = lambda: left
+    return entry_t0(*args, **more)
+
+
+def where_the_book_stands(path):
+    import sqlite3
+
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            left = db.execute("SELECT max(own), max(children) FROM (SELECT own, children FROM handover UNION ALL "
+                              "SELECT own, children FROM highest)").fetchone()
+        finally:
+            db.close()
+    except (sqlite3.Error, TypeError):
+        return (0.0, 0.0)
+    return (0.0, 0.0) if None in left else (float(left[0]), float(left[1]))
+
+
+SMALL = Budget(2, 1)
+JOURNALS = pytest.mark.parametrize("journal", ["delete", "wal"])
+
+
+@pytest.fixture
+def path(tmp_path):
+    return str(tmp_path / "t0.db")
+
+
+def earlier(book, trial_id, cpu_ms, ended=None):
+    """A run of an earlier day, cleared, with its trial: written straight into the book."""
+    from training.t0_entry import _RUN, _TAIL
+
+    book._db.execute(_RUN)
+    book._db.execute(_TAIL)
+    book._db.execute("INSERT INTO tail VALUES (?, 0, 0, 0)", ("old-" + trial_id,))
+    book._db.execute("INSERT INTO trial VALUES (?, 'stopped', 'cpu_limit', 1800, 1000, 0, ?)", (trial_id, cpu_ms))
+    book._db.execute("INSERT INTO run VALUES (?, 't', ?, ?, 0, '[]', '[]', ?, 'cleared', ?)",
+                     ("old-" + trial_id, SHA, trial_id.split(":")[0], trial_id,
+                      json.dumps(ended or ["stopped", "cpu_limit", 0, cpu_ms, 0])))
+
+
+def continued(path, meter):
+    """`meter` as a stretch of the one cumulative meter of the book at `path`: it is never behind the highest reading
+    kept there. (The sims of these tests each count from nothing; a book is measured by one meter.)"""
+    import sqlite3
+
+    base, last = [0.0, 0.0], [0.0, 0.0]
+
+    def read():
+        got = meter()
+        if type(got) is not tuple or len(got) != 2 or any(type(x) not in (int, float) or not 0 <= x < float("inf") for x in got):
+            return got  # no reading: it is passed on as it is
+        try:
+            db = sqlite3.connect(path)
+            left = db.execute("SELECT max(own), max(children) FROM (SELECT own, children FROM handover UNION ALL "
+                              "SELECT own, children FROM highest)").fetchone()
+            db.close()
+        except sqlite3.Error:
+            left = (None, None)
+        if None not in left and all(now >= before for now, before in zip(got, last)):  # its own step back is left to be seen
+            for i in (0, 1):
+                base[i] = max(base[i], left[i] - got[i])
+        last[:] = got
+        return got[0] + base[0], got[1] + base[1]
+
+    return read
+
+
+def plan(path, **more):
+    return Plan(**{"kind": "cash", "task": "CASH-02 T0", "version": SHA, "run_id": "run-1", "book_path": path,
+                   "depends_on": (OTHER,), "inputs": ("fixture-60-61",), "enabled": True, **more})
+
+
+def run(plan_, book, sim, name="a", budget=SMALL, meter=None, **labels):
+    watcher = supervisor(sim, **{"task": plan_.task, "version": plan_.version, "run_id": plan_.run_id, **labels})
+    one = continued(plan_.book_path, meter or sim.meter)
+    return run_t0(plan_, book, name, budget, ROLES, lambda *args: 0, supervisor=watcher,
+                  meter=one, outer_meter=lambda: one(), clock=sim.clock, cores=lambda: 1)
+
+
+def test_it_is_off_unless_the_plan_says_so_and_a_plan_that_is_not_one_starts_nothing(path):
+    book = TrialBook(path)
+    for bad, code in ((replace(plan(path), enabled=False), "disabled"), (Plan("cash", "t", SHA, "r", path), "disabled"),
+                      (replace(plan(path), enabled=1), "disabled"), (replace(plan(path), kind="sng"), "bad_plan"),
+                      (replace(plan(path), version="abc"), "bad_plan"), (replace(plan(path), version=SHA[:39] + "G"), "bad_plan"),
+                      (replace(plan(path), depends_on=("abc",)), "bad_plan"), (replace(plan(path), task=""), "bad_plan"),
+                      (replace(plan(path), book_path="t0.db"), "bad_plan"), (replace(plan(path), inputs=["x"]), "bad_plan"),
+                      (None, "bad_plan")):
+        sim = Sim(hand(0.5))
+        found = run(bad if bad is not None else plan(path), book, sim) if bad is not None else run_t0(None, book, "a", SMALL, ROLES, None)
+        assert found.outcome == Outcome("refused", code) and sim.groups == [] and book.trials() == []
+    for name in ("", "A", "a b", "../a", "a:b", None):
+        sim = Sim(hand(0.5))
+        assert run(plan(path), book, sim, name=name).outcome == Outcome("refused", "bad_name") and sim.groups == []
+    book.close()
+
+
+def test_another_book_another_version_another_task_or_another_run_starts_nothing(path, tmp_path):
+    book, other = TrialBook(path), TrialBook(str(tmp_path / "other.db"))
+    sim = Sim(hand(0.5))
+    assert run(plan(path), other, sim).outcome == Outcome("refused", "book_mismatch")
+    for labels in ({"version": OTHER}, {"task": "something else"}, {"run_id": "run-2"}):
+        assert run(plan(path), book, sim, **labels).outcome == Outcome("refused", "version_mismatch")
+    assert sim.groups == [] and book.trials() == [] and other.trials() == []
+    book.close()
+    other.close()
+
+
+@pytest.mark.parametrize("script, status, code", [([("spend", 0.5, 0.5), ("return", 0)], "completed", "completed"),
+                                                  ([("spend", 0.5, 0.5), ("raise",)], "failed", "step_failed")],
+                         ids=["completed", "failed"])
+def test_a_parent_s_200_ms_and_a_group_s_500_that_the_children_s_count_shows_too_are_700_also_when_it_fails(path, script, status, code):
+    book = TrialBook(path)
+    sim = Sim(script)
+
+    def meter():  # this process has used 0.2 s since the start once the group has run; the group is in the children's count
+        own, kids = sim.meter()
+        return own + (0.2 if sim.groups and sim.groups[0].cpu else 0.0), kids
+
+    found = run(plan(path), book, sim, meter=meter, budget=Budget(3, 1))
+    assert found.outcome == Outcome(status, code, 0, 700) and found.halted is False
+    assert found.kind_left_ms == SHARES["cash"] * 1000 - 700 and found.trial_id == "cash:a" and found.plan == plan(path)
+    assert book.trials() == [("cash:a", status, code, 2, 1, 0, 700)]  # the trial has the budget less the reserved second
+    book.close()
+
+
+def test_the_three_shares_are_two_twelve_and_ten_hours_and_none_lends_to_another(path):
+    assert SHARES == {"speed": 7200, "cash": 43200, "mtt": 36000} and sum(SHARES.values()) == 24 * 3600
+    book = TrialBook(path)
+    full = Budget(1800, 1000)
+    for n in range(4):  # four half hours of speed tests: the two hours are gone
+        sim = Sim([("spend", 5000.0, 5000.0)])
+        found = run(plan(path, kind="speed", run_id=f"run-s{n}"), book, sim, name=f"s{n}", budget=full)
+        # the trial stops a reserved second before the run's limit: 1799 of each half hour
+        assert found.outcome == Outcome("stopped", "cpu_limit", 0, 1_799_000) and found.kind_left_ms == 7_200_000 - (n + 1) * 1_799_000
+    sim = Sim(hand(0.5))
+    found = run(plan(path, kind="speed", run_id="run-s4"), book, sim, name="s4", budget=Budget(5, 1))
+    assert found.outcome == Outcome("refused", "share_exhausted") and found.kind_left_ms == 4000 and sim.groups == []  # not from cash
+    for kind in ("cash", "mtt"):  # and the others have all of theirs
+        sim = Sim(hand(0.5))
+        found = run(plan(path, kind=kind, run_id="run-" + kind), book, sim, name="x")
+        assert found.outcome.status == "stopped" and found.kind_left_ms == SHARES[kind] * 1000 - 500
+    book.close()
+
+
+def test_a_share_takes_exactly_what_fits_and_not_a_second_more(path):
+    book = TrialBook(path)
+    earlier(book, "speed:old", 7200 * 1000 - 2000)
+    earlier(book, "cash:old", 123456)
+    sim = Sim(hand(0.5))
+    assert run(plan(path, kind="speed"), book, sim, name="a", budget=Budget(3, 1)).outcome == Outcome("refused", "share_exhausted")
+    assert sim.groups == []
+    found = run(plan(path, kind="speed"), book, sim, name="a", budget=Budget(2, 1))
+    assert found.outcome == Outcome("stopped", "hand_limit", 1, 500) and found.kind_left_ms == 1500
+    book.close()
+
+
+def test_a_trial_of_no_kind_in_the_book_leaves_no_share_known(path):
+    book = TrialBook(path)
+    earlier(book, "T1", 5)
+    sim = Sim(hand(0.5))
+    found = run(plan(path), book, sim)
+    assert found.outcome == Outcome("refused", "quota_unknown") and found.halted and sim.groups == []
+    book.close()
+
+
+UNKNOWN = {
+    "a group not seen to stop": ([("ask",), ("child", True), ("spend", 9.0, 9.0)], "group_not_stopped"),
+    "a group that cannot be measured": ("blind", "supervisor_failed"),
+}
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", [*UNKNOWN, "closing not confirmed", "the last answer of a sound closing lost"])
+@pytest.mark.parametrize("next_kind", ["cash", "speed", "mtt"])
+def test_a_run_that_leaves_anything_not_known_halts_the_book_for_every_kind_across_reopening(path, journal, how, next_kind):
+    db = sqlite3.connect(path)
+    db.execute(f"PRAGMA journal_mode={journal}")
+    db.close()
+    book = TrialBook(path)
+    if how in UNKNOWN:
+        script, code = UNKNOWN[how]
+        sim = Sim(hand(0.5), blind=True) if script == "blind" else Sim(script)
+    else:
+        sim, code, real = Sim(hand(0.5)), "settle_unconfirmed", book.settle
+        if how == "closing not confirmed":
+            read = book._history
+            book.settle = lambda *args: (setattr(book, "_history", lambda db=None: read(db) if db is None else None), real(*args))[1]
+        else:  # every step of the closing is done and in the file; only the answer does not arrive
+            book.settle = lambda *args: (real(*args), False)[1]
+    found = run(plan(path), book, sim)
+    assert found.outcome.code == code and found.halted is True and found.kind_left_ms is None
+    kept = TrialBook(path).trials()
+    if how == "the last answer of a sound closing lost":
+        assert kept == [("cash:a", "stopped", "hand_limit", 1, 1, 1, 500)] and book.unconfirmed() == []  # the book itself is sound
+    book.close()
+    book = TrialBook(path)  # a new process
+    late = Sim(hand(0.5))
+    again = run(plan(path, kind=next_kind, run_id="run-2"), book, late, name="b")
+    assert again.outcome == Outcome("refused", "halted") and again.halted and late.groups == []  # stopped; not tried again
+    assert book.trials() == kept  # and not a record removed
+    book.close()
+
+
+def test_the_first_small_trial_goes_through_the_start_once_entry(path):
+    book = TrialBook(path)
+    found = run(plan(path, first=True), book, Sim([("ask",), ("spend", 0.5, 0.5), ("raise",)]))
+    assert found.outcome == Outcome("failed", "step_failed", 1, 500) and not found.halted
+    book.close()
+    book = TrialBook(path)
+    late = Sim(hand(0.5))
+    again = run(plan(path, first=True, run_id="run-2"), book, late, name="b")
+    assert again.outcome == Outcome("refused", "started_before") and late.groups == [] and len(book.trials()) == 1
+    assert run(plan(path, run_id="run-3"), book, late, name="c").outcome == Outcome("stopped", "hand_limit", 1, 500)  # another, ordinary run
+    book.close()
+
+
+# ------------------------------------------------------------------------ review 8132536056
+
+
+def journal_of(path, journal):
+    db = sqlite3.connect(path)
+    db.execute(f"PRAGMA journal_mode={journal}")
+    db.close()
+
+
+def spent_cash(path):
+    book = TrialBook(path)
+    for n in range(24):
+        earlier(book, f"cash:old{n}", 1800000)
+    book.close()
+
+
+@pytest.mark.parametrize("kind", ["speed", "mtt"])
+@pytest.mark.parametrize("before", ["an empty book", "cash used up"])
+def test_the_first_small_trial_is_a_cash_run_and_no_other_kind_can_take_it(path, kind, before):
+    if before == "cash used up":
+        spent_cash(path)
+    book = TrialBook(path)
+    kept = book.trials()
+    sim = Sim(hand(0.5))
+    found = run(plan(path, kind=kind, first=True), book, sim)
+    assert found.outcome == Outcome("refused", "first_not_cash") and sim.groups == []
+    assert book.trials() == kept and book.started_once() == []  # no charge and no mark
+    again = run(plan(path, first=True), book, sim)  # the cash first trial is still to be had, when cash has room for it
+    if before == "cash used up":
+        assert again.outcome == Outcome("refused", "share_exhausted") and sim.groups == [] and book.started_once() == []
+    else:
+        assert again.outcome == Outcome("stopped", "hand_limit", 1, 500) and len(book.started_once()) == 1
+    book.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("first", [True, False])
+def test_a_run_that_was_started_is_not_started_again_under_another_name_flag_or_kind(path, journal, first):
+    journal_of(path, journal)
+    book = TrialBook(path)
+    failed = run(plan(path, first=first), book, Sim([("ask",), ("spend", 0.5, 0.5), ("raise",)]))
+    assert failed.outcome == Outcome("failed", "step_failed", 1, 500) and failed.halted is False
+    kept = book.trials()
+    book.close()
+    book = TrialBook(path)
+    for more, name in (({}, "b"), ({"first": not first}, "b"), ({"first": False}, "c"), ({"kind": "speed", "first": False}, "d"),
+                       ({"kind": "mtt", "first": False}, "a"), ({"inputs": ("other",), "first": False}, "e"),
+                       ({"depends_on": (), "first": False}, "f")):
+        sim = Sim(hand(0.5))
+        found = run(plan(path, **{"first": first, **more}), book, sim, name=name)
+        assert found.outcome == Outcome("refused", "run_started_before") and sim.groups == [] and book.trials() == kept
+    sim = Sim(hand(0.5))  # an independent ordinary run has a run id of its own
+    assert run(plan(path, run_id="run-2"), book, sim, name="b").outcome == Outcome("stopped", "hand_limit", 1, 500)
+    assert book.trials() == [*kept, ("cash:b", "stopped", "hand_limit", 1, 1, 1, 500)]  # the failed run is still on record
+    book.close()
+
+
+def test_the_registered_run_holds_the_task_version_run_kind_flag_dependencies_inputs_and_how_it_ended(path):
+    book = TrialBook(path)
+    run(plan(path, first=True), book, Sim(hand(0.5)))
+    assert book._db.execute("SELECT * FROM run").fetchall() == [
+        ("run-1", "CASH-02 T0", SHA, "cash", 1, json.dumps([OTHER]), json.dumps(["fixture-60-61"]), "cash:a", "ended",
+         json.dumps(["stopped", "hand_limit", 1, 500, 1]))]  # settled, and held until the next entry takes it over
+    book.close()
+
+
+def _no_halt_row(book):
+    book._db.set_authorizer(lambda action, one, two, *rest: sqlite3.SQLITE_IGNORE if (action, one) == (sqlite3.SQLITE_UPDATE, "run")
+                            else sqlite3.SQLITE_OK)
+
+
+def _interrupted(book):
+    real = book.settle
+
+    def settle(*args):
+        real(*args)
+        raise InterruptedError
+
+    book.settle = settle
+
+
+def _last_reading_fails(book):
+    real, count = book._history, []
+
+    def history(db=None):
+        count.append(1)
+        return real(db) if not book.trials() or book.trials()[-1][1] == "open" else None
+
+    book._history = history
+
+
+UNCLEARED = {"the clearing is not written": _no_halt_row, "left by an exception after the closing": _interrupted,
+             "the last reading of what is left fails": _last_reading_fails}
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", list(UNCLEARED))
+@pytest.mark.parametrize("next_kind", ["cash", "speed", "mtt"])
+def test_a_run_that_is_not_cleared_stays_pending_and_stops_every_kind_after_reopening(path, journal, how, next_kind):
+    journal_of(path, journal)
+    book = TrialBook(path)
+    UNCLEARED[how](book)
+    sim = Sim(hand(0.5))
+    try:
+        found = run(plan(path), book, sim)
+    except InterruptedError:
+        found = None
+    assert found is None or (found.halted is True and found.kind_left_ms is None)
+    book.close()
+    book = TrialBook(path)  # a new process
+    kept = book.trials()
+    assert kept == [("cash:a", "stopped", "hand_limit", 1, 1, 1, 500)]  # A's own record is whole
+    assert [row[8] for row in book._db.execute("SELECT * FROM run")] == ["pending"]
+    late = Sim(hand(0.5))
+    again = run(plan(path, kind=next_kind, run_id="run-2"), book, late, name="b")
+    assert again.outcome == Outcome("refused", "halted") and again.halted and late.groups == [] and book.trials() == kept
+    book.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("fault", ["insert ignored", "commit ignored", "another file"])
+def test_a_registration_that_is_not_confirmed_starts_nothing(path, tmp_path, journal, fault):
+    journal_of(path, journal)
+    book = TrialBook(path)
+    run(plan(path, run_id="run-0"), book, Sim(hand(0.5)), name="z")  # the table is there, and one cleared run
+    if fault == "another file":
+        book._path = str(tmp_path / "elsewhere.db")
+        wanted = plan(str(tmp_path / "elsewhere.db"))
+        open(wanted.book_path, "w").close()
+    else:
+        wanted = plan(path)
+        hit = (sqlite3.SQLITE_INSERT, "run") if fault == "insert ignored" else (sqlite3.SQLITE_TRANSACTION, "COMMIT")
+        book._db.set_authorizer(lambda action, one, two, *rest: sqlite3.SQLITE_IGNORE if (action, one) == hit else sqlite3.SQLITE_OK)
+    sim = Sim(hand(0.5))
+    found = run(wanted, book, sim)
+    # (with the plan pointing at another file, the meter of this test is not this book's: that is found first)
+    # A commit that is ignored is met first where the entry notes that it is about to read the meter.
+    assert found.outcome == Outcome("refused", {"another file": "meter_went_back", "commit ignored": "book_unverifiable"}.get(
+        fault, "run_unregistered"))
+    assert found.halted and sim.groups == []
+    assert len(book.trials()) == 1
+    book.close()
+
+
+@pytest.mark.parametrize("change", [{"inputs": None}, {"depends_on": None}, {"kind": []}, {"kind": None}, {"task": None},
+                                    {"version": None}, {"run_id": 7}, {"book_path": None}, {"first": None}, {"first": 1}])
+def test_a_plan_of_the_wrong_types_is_refused_and_nothing_is_raised(path, change):
+    book = TrialBook(path)
+    sim = Sim(hand(0.5))
+    found = run(plan(path, **change), book, sim) if "run_id" not in change and "task" not in change and "version" not in change \
+        else run_t0(plan(path, **change), book, "a", SMALL, ROLES, None)
+    assert found.outcome == Outcome("refused", "bad_plan") and sim.groups == [] and book.trials() == []
+    book.close()
+
+
+@pytest.mark.parametrize("budget", [Budget(None, 1), Budget(1, None), Budget(0, 1), Budget(1.5, 1), Budget(True, 1), None, (2, 1)])
+def test_a_budget_of_the_wrong_types_is_refused_and_nothing_is_raised(path, budget):
+    book = TrialBook(path)
+    sim = Sim(hand(0.5))
+    found = run(plan(path), book, sim, budget=budget)
+    assert found.outcome == Outcome("refused", "bad_budget") and sim.groups == [] and book.trials() == []
+    book.close()
+
+
+# ------------------------------------------------------------------------ review 8132733824
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", ["the reading back fails", "the reading back is short"])
+@pytest.mark.parametrize("next_kind", ["cash", "speed", "mtt"])
+def test_an_end_that_is_not_read_back_is_not_cleared_in_the_file_either(path, journal, how, next_kind, monkeypatch):
+    import training.t0_entry as entry
+
+    journal_of(path, journal)
+    book = TrialBook(path)
+    real, calls = entry._elsewhere, []
+
+    def elsewhere(book):  # the registration is read back as it should be; what comes after is not
+        calls.append(1)
+        runs, history = real(book)
+        if len(calls) == 1:
+            return runs, history
+        return (None, None) if how == "the reading back fails" else (runs[:-1], history)
+
+    monkeypatch.setattr(entry, "_elsewhere", elsewhere)
+    found = run(plan(path), book, Sim(hand(0.5)))
+    assert found.outcome == Outcome("stopped", "hand_limit", 1, 500) and found.halted is True and found.kind_left_ms is None
+    monkeypatch.setattr(entry, "_elsewhere", real)
+    book.close()
+    book = TrialBook(path)
+    kept = book.trials()
+    assert kept == [("cash:a", "stopped", "hand_limit", 1, 1, 1, 500)]
+    assert [row[8] for row in book._db.execute("SELECT * FROM run")] == ["ended"]  # the file agrees with what was returned
+    late = Sim(hand(0.5))
+    again = run(plan(path, kind=next_kind, run_id="run-2"), book, late, name="b")
+    assert again.outcome == Outcome("refused", "halted") and late.groups == [] and book.trials() == kept
+    book.close()
+
+
+def test_when_all_is_read_back_the_next_run_goes_on_from_what_is_left(path):
+    book = TrialBook(path)
+    assert run(plan(path), book, Sim(hand(0.5))).kind_left_ms == 43_200_000 - 500
+    book.close()
+    book = TrialBook(path)
+    found = run(plan(path, run_id="run-2"), book, Sim(hand(0.5)), name="b")
+    assert found.outcome == Outcome("stopped", "hand_limit", 1, 500) and found.kind_left_ms == 43_200_000 - 1000
+    book.close()
+
+
+CONTRADICTIONS = {
+    "the trial says less than the run": lambda db: db.execute("UPDATE trial SET cpu_ms = 0"),
+    "the trial says more than the run": lambda db: db.execute("UPDATE trial SET cpu_ms = 900"),
+    "the trial ended otherwise": lambda db: db.execute("UPDATE trial SET state = 'completed', code = 'completed'"),
+    "the trial is gone": lambda db: db.execute("DELETE FROM trial"),
+    "the run is gone": lambda db: db.execute("DELETE FROM run"),
+    "a trial of no run": lambda db: db.execute("INSERT INTO trial VALUES ('cash:x', 'stopped', 'cpu_limit', 2, 1, 0, 5)"),
+    "a refused run with a trial": lambda db: db.execute("UPDATE run SET ended = ?", (json.dumps(["refused", "cores", 0, 0, 0]),)),
+    "an end that is no end": lambda db: db.execute("UPDATE run SET ended = 'x'"),
+    "two runs of one trial": lambda db: db.execute(
+        "INSERT INTO run SELECT 'run-9', task, version, kind, first, depends_on, inputs, trial_id, state, ended FROM run"),
+    "a halt of the first version": lambda db: (db.execute("CREATE TABLE halt (trial_id TEXT NOT NULL, reason TEXT NOT NULL) STRICT"),
+                                               db.execute("INSERT INTO halt VALUES ('cash:a', 'settle_unconfirmed')")),
+}
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", list(CONTRADICTIONS))
+@pytest.mark.parametrize("next_kind", ["cash", "speed", "mtt"])
+def test_runs_and_trials_that_do_not_tell_one_story_stop_every_kind(path, journal, how, next_kind):
+    journal_of(path, journal)
+    book = TrialBook(path)
+    assert run(plan(path), book, Sim(hand(0.5))).halted is False  # A: one hand, 500 ms, cleared
+    book.close()
+    db = sqlite3.connect(path, isolation_level=None)
+    CONTRADICTIONS[how](db)
+    db.close()
+    book = TrialBook(path)
+    kept = book.trials()
+    late = Sim(hand(0.5))
+    found = run(plan(path, kind=next_kind, run_id="run-2"), book, late, name="b")
+    assert found.outcome.status == "refused" and found.outcome.code in ("book_inconsistent", "halted") and found.halted
+    assert late.groups == [] and book.trials() == kept and found.kind_left_ms is None  # not a balance of 43199500
+    book.close()
+
+
+def test_an_empty_halt_table_of_the_first_version_stops_nothing(path):
+    book = TrialBook(path)
+    book._db.execute("CREATE TABLE halt (trial_id TEXT NOT NULL, reason TEXT NOT NULL) STRICT")
+    assert run(plan(path), book, Sim(hand(0.5))).outcome == Outcome("stopped", "hand_limit", 1, 500)
+    book.close()
+
+
+def test_a_new_run_that_asks_for_the_name_of_a_closed_trial_is_refused_before_it_is_registered(path):
+    book = TrialBook(path)
+    run(plan(path), book, Sim(hand(0.5)))
+    sim = Sim(hand(0.5))
+    found = run(plan(path, run_id="run-2"), book, sim)  # the same name `a`
+    assert found.outcome == Outcome("refused", "trial_exists") and found.halted is False and sim.groups == []
+    assert [row[0] for row in book._db.execute("SELECT * FROM run")] == ["run-1"]  # nothing pending is left behind
+    assert run(plan(path, run_id="run-2"), book, sim, name="b").outcome == Outcome("stopped", "hand_limit", 1, 500)  # and run-2 is free
+    assert run(plan(path, run_id="run-3", kind="speed"), book, Sim(hand(0.5)), name="a").outcome.status == "stopped"  # speed:a is another
+    book.close()
+
+
+# ------------------------------------------------------------------------ review 8132980594
+
+FIRST_FAULTS = {
+    "the mark is gone": lambda db: db.execute("DELETE FROM once"),
+    "the mark is of another run": lambda db: db.execute("UPDATE once SET run_id = 'run-7'"),
+    "the mark is of another trial": lambda db: db.execute("UPDATE once SET trial_id = 'cash:z'"),
+    "the mark is of another version": lambda db: db.execute("UPDATE once SET version = ?", (OTHER,)),
+    "the mark is of another task": lambda db: db.execute("UPDATE once SET task = 'x'"),
+    "the mark has another name": lambda db: db.execute("UPDATE once SET name = 'x'"),
+    "the run is no longer a first": lambda db: db.execute("UPDATE run SET first = 0"),
+    "the run's flag is 2": lambda db: db.execute("UPDATE run SET first = 2"),
+    "the run is of another kind": lambda db: db.execute("UPDATE run SET kind = 'speed'"),
+    "the trial's hands are 0": lambda db: db.execute("UPDATE trial SET hands = 0"),
+    "the run's hands done are 0": lambda db: db.execute("UPDATE run SET ended = replace(ended, ', 1, 500, 1]', ', 0, 500, 1]')"),
+    "the run's hands booked are 0": lambda db: db.execute("UPDATE run SET ended = replace(ended, ', 500, 1]', ', 500, 0]')"),
+    "more hands done than booked": lambda db: db.execute("UPDATE run SET ended = replace(ended, ', 1, 500, 1]', ', 2, 500, 1]')"),
+}
+
+
+ENDINGS = {"stopped": hand(0.5), "failed": [("ask",), ("spend", 0.5, 0.5), ("raise",)]}
+
+
+@JOURNALS
+@pytest.mark.parametrize("how, ending", [(how, ending) for how in FIRST_FAULTS for ending in ENDINGS
+                                         if "hands" not in how or ending == "stopped"])  # the hand counts are the stopped run's
+def test_a_first_trial_whose_run_trial_and_mark_do_not_agree_stops_everything(path, journal, how, ending):
+    script = ENDINGS[ending]
+    journal_of(path, journal)
+    book = TrialBook(path)
+    assert run(plan(path, first=True), book, Sim(script)).halted is False
+    assert len(book.started_once()) == 1
+    book.close()
+    db = sqlite3.connect(path, isolation_level=None)
+    assert FIRST_FAULTS[how](db).rowcount == 1, "the fault changed nothing"
+    db.close()
+    for more in ({"first": True}, {}, {"kind": "speed"}, {"kind": "mtt"}):  # another first, and an ordinary run of every kind
+        book = TrialBook(path)
+        kept, marks = book.trials(), book.started_once()
+        late = Sim(hand(0.5))
+        found = run(plan(path, run_id="run-2", **more), book, late, name="b")
+        assert found.outcome == Outcome("refused", "book_inconsistent") and found.halted and late.groups == []
+        assert book.trials() == kept and book.started_once() == marks
+        book.close()
+
+
+def test_a_second_first_run_or_a_mark_of_no_run_stops_everything(path):
+    for change in ("INSERT INTO once VALUES ('another', 'cash:q', 't', '" + SHA + "', 'run-q')",
+                   "INSERT INTO run SELECT 'run-9', task, version, kind, 1, depends_on, inputs, 'cash:q', 'cleared', ended FROM run"):
+        book = TrialBook(path)
+        book._db.execute("DELETE FROM run") if book._db.execute("SELECT count(*) FROM sqlite_master WHERE name = 'run'").fetchone()[0] \
+            else None
+        book._db.execute("DELETE FROM trial")
+        book._db.execute("DELETE FROM once")
+        book._db.execute("DROP TABLE IF EXISTS tail")
+        book._db.execute("DROP TABLE IF EXISTS handover")
+        book._db.execute("DROP TABLE IF EXISTS highest")
+        assert run(plan(path, first=True), book, Sim(hand(0.5))).halted is False
+        book._db.execute(change)
+        if "run-9" in change:
+            book._db.execute("INSERT INTO trial VALUES ('cash:q', 'stopped', 'hand_limit', 2, 1, 1, 500)")
+        late = Sim(hand(0.5))
+        assert run(plan(path, run_id="run-2"), book, late, name="b").outcome == Outcome("refused", "book_inconsistent")
+        assert late.groups == []
+        book.close()
+
+
+def test_a_first_request_that_was_refused_with_no_trial_does_not_take_the_first_start(path):
+    book = TrialBook(path)
+    sim = Sim(hand(0.5))
+    refused = run_t0(plan(path, first=True), book, "a", SMALL, ROLES, lambda *args: 0, supervisor=supervisor(sim, version=SHA, run_id="run-1"),
+                     meter=sim.meter, clock=sim.clock, cores=lambda: 2)  # two cores: refused by the guard, after registration
+    assert refused.outcome.status == "refused" and refused.halted is False and sim.groups == []
+    assert book.trials() == [] and book.started_once() == []
+    assert run(plan(path, run_id="run-2"), book, Sim(hand(0.5)), name="b").outcome == Outcome("stopped", "hand_limit", 1, 500)  # ordinary
+    assert run(plan(path, run_id="run-3", first=True), book, Sim(hand(0.5)), name="c").outcome == Outcome("stopped", "hand_limit", 1, 500)
+    assert len(book.started_once()) == 1
+    assert run(plan(path, run_id="run-4"), book, Sim(hand(0.5)), name="d").halted is False  # and the book goes on
+    book.close()
+
+
+def test_hands_done_and_hands_booked_are_two_numbers_and_a_trial_stopped_before_its_first_hand_is_a_lawful_record(path):
+    book = TrialBook(path)
+    found = run(plan(path), book, Sim([("spend", 5.0, 5.0)]), budget=Budget(3, 3))  # the processor limit before the first hand
+    assert found.outcome == Outcome("stopped", "cpu_limit", 0, 2000) and found.halted is False
+    assert book.trials() == [("cash:a", "stopped", "cpu_limit", 2, 3, 3, 2000)]  # none done, three booked
+    assert json.loads(book._db.execute("SELECT ended FROM run").fetchone()[0]) == ["stopped", "cpu_limit", 0, 2000, 3]
+    book.close()
+    book = TrialBook(path)
+    assert run(plan(path, run_id="run-2"), book, Sim(hand(0.5)), name="b").outcome == Outcome("stopped", "hand_limit", 1, 500)
+    book.close()
+
+
+# ------------------------------------------------------------------------ review 8133289675
+
+
+def interleaved(path, b_run, a_kwargs):
+    """A passes its checks of the plan; before its first BEGIN IMMEDIATE another connection goes through the entry whole."""
+    book = TrialBook(path)
+    seen = {}
+
+    def trace(statement):
+        if statement.startswith("BEGIN IMMEDIATE") and not seen:
+            seen["b"] = None  # once
+            other = TrialBook(path)
+            try:
+                seen["b"] = b_run(other)
+            finally:
+                other.close()
+
+    book._db.set_trace_callback(trace)
+    sim = Sim(hand(0.75))
+    found = run(plan(path, run_id="run-a"), book, sim, **a_kwargs)
+    book._db.set_trace_callback(None)
+    return book, found, sim, seen["b"]
+
+
+@JOURNALS
+def test_a_run_that_another_connection_got_in_before_is_judged_on_the_book_as_that_one_left_it(path, journal):
+    journal_of(path, journal)
+    book = TrialBook(path)
+    earlier(book, "cash:old", 43_198_000)  # two seconds of cash are left
+    book.close()
+    book, found, sim, b = interleaved(path, lambda other: run(plan(path, run_id="run-b"), other, Sim(hand(0.5)), name="b"),
+                                      {"name": "a"})
+    assert b.outcome == Outcome("stopped", "hand_limit", 1, 500) and b.kind_left_ms == 1500
+    assert found.outcome == Outcome("refused", "share_exhausted") and found.kind_left_ms == 1500 and sim.groups == []  # not -500
+    assert [row[0] for row in book._db.execute("SELECT * FROM run")] == ["old-cash:old", "run-b"]
+    book.close()
+
+
+@JOURNALS
+def test_a_run_another_connection_left_uncleared_stops_the_one_that_was_already_past_its_checks(path, journal):
+    journal_of(path, journal)
+
+    def lost(other):  # B's closing is in the file; its answer is not
+        real = other.settle
+        other.settle = lambda *args: (real(*args), False)[1]
+        return run(plan(path, run_id="run-b"), other, Sim(hand(0.5)), name="b")
+
+    book, found, sim, b = interleaved(path, lost, {"name": "a"})
+    assert b.outcome.code == "settle_unconfirmed" and b.halted
+    assert found.outcome == Outcome("refused", "halted") and found.halted and sim.groups == []
+    assert [(row[0], row[8]) for row in book._db.execute("SELECT * FROM run")] == [("run-b", "pending")]
+    book.close()
+
+
+@JOURNALS
+def test_a_name_another_connection_took_first_is_refused_and_leaves_no_registration(path, journal):
+    journal_of(path, journal)
+    book, found, sim, b = interleaved(path, lambda other: run(plan(path, run_id="run-b"), other, Sim(hand(0.5)), name="a"),
+                                      {"name": "a"})
+    assert b.halted is False and found.outcome == Outcome("refused", "trial_exists") and found.halted is False and sim.groups == []
+    assert [(row[0], row[8]) for row in book._db.execute("SELECT * FROM run")] == [("run-b", "ended")]  # no second, pending row; B as it settled
+    book.close()
+    book = TrialBook(path)  # and after reopening the book goes on
+    assert run(plan(path, run_id="run-a"), book, Sim(hand(0.5)), name="c").outcome == Outcome("stopped", "hand_limit", 1, 500)
+    book.close()
+
+
+@JOURNALS
+def test_with_room_left_and_the_other_run_cleared_both_runs_go_through(path, journal):
+    journal_of(path, journal)
+    book, found, sim, b = interleaved(path, lambda other: run(plan(path, run_id="run-b"), other, Sim(hand(0.5)), name="b"),
+                                      {"name": "a"})
+    assert b.kind_left_ms == 43_200_000 - 500 and (found.outcome.status, found.outcome.hands, found.outcome.cpu_ms) == ("stopped", 1, 750) and len(sim.groups) == 1
+    assert found.halted is False and found.kind_left_ms == 43_200_000 - 1250 and len(book.started_once()) == 0
+    book.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("nth", [1, 2, 3, 4])
+def test_one_failed_reading_of_the_book_after_the_trial_never_clears_a_run_on_a_number_it_did_not_read(path, journal, first, nth):
+    journal_of(path, journal)
+    book = TrialBook(path)
+    real, count = book._history, []
+
+    def history(db=None):
+        if db is None and book.trials() and book.trials()[-1][1] != "open":  # this connection's readings, once the trial is closed
+            count.append(1)
+            if len(count) == nth:
+                return None
+        return real(db)
+
+    book._history = history
+    found = run(plan(path, first=first), book, Sim(hand(0.5)))
+    assert found.outcome == Outcome("stopped", "hand_limit", 1, 500)
+    book._history = real
+    state, ended = book._db.execute("SELECT state, ended FROM run").fetchone()
+    if found.halted:
+        assert found.kind_left_ms is None and state != "cleared"
+    else:  # the reading that failed was not one the clearing rests on: then what was written is what the trial's row says
+        assert state == "ended" and json.loads(ended) == ["stopped", "hand_limit", 1, 500, 1]
+    assert len(count) >= nth or not found.halted
+    book.close()
+    book = TrialBook(path)
+    assert book.trials() == [("cash:a", "stopped", "hand_limit", 1, 1, 1, 500)]
+    late = Sim(hand(0.5))
+    again = run(plan(path, run_id="run-2"), book, late, name="b")
+    assert (again.outcome == Outcome("refused", "halted") and late.groups == []) if found.halted else again.halted is False
+    book.close()

@@ -1,0 +1,259 @@
+"""CASH-02A: one cash run as the step of a trial - permit, deal and decide, check, store, settle, read again.
+
+Issue #1, plan 8132134110, item 1. `run_trial` calls a step with
+`(request, train_seeds, train_opponents, permit)` and holds it to one permit a
+hand. `FullFlow` is such a step for one fixed run: a table, its funding, its
+button, rules and seeds, a `table_of` that gives a new referee with its seat
+agents as they are at the first hand, and the plan, store, ledger and api of the batch path
+(`settle_run`, CASH-01 step 4). All of it runs inside the call the guard
+measures.
+
+The flow is made for one run and one trial of the trial book: `run_id`,
+`trial_id`, and `live(run_id, trial_id)` that says whether that run is the one
+in progress and that trial is open in it (`t0_entry.run_in_progress` reads
+both from the book). A flow is not called: `flow.run(plan, book, name,
+budget, ...)` starts it through the entry, which is handed the flow's own
+`roles` - so the run cannot be started under other partitions than the ones
+the flow holds its streams against (review 8141635027). With it are fixed the whole schedule - `seeds`, the
+training seeds of `roles`, which the guard hands over - and who sits: `lineup`, a snapshot for
+each seat, `streams`, a random stream for each, and `hero`, the seat of the
+one that is trained. The flow seats them itself, with a referee it makes
+itself (reviews 8139590773, 8141363693); no stream is a seed of the training
+or of the evaluation, which `roles` shows it and no agent is told: the
+snapshots at the other seats are the opponents, and their ids must be the
+`train_opponents` the guard hands over - not only names that agree.
+
+A call
+0. is refused - nothing dealt, no permit asked, nothing written, and the flow
+   failed for good - unless the run is in progress and the seeds and
+   opponents handed over are the fixed ones, item for item;
+1. deals the next hands of the run, at most `request`, asking `permit()`
+   before each one and dealing it only on a True. The hands before them are
+   neither played nor checked again: the referee - one, made at the first
+   call - is asked for new hands only, and each is checked once as it is dealt;
+2. when the last hand of the run has been dealt, has `settle_run` play the run
+   again and check it hand by hand, store it, book it and give its figures;
+3. reads the source once more and must find every hand of the run there;
+4. returns how many permits it was given in this call: that many hands, and
+   no other, were dealt for the first time in it.
+
+`permits` gives, in order, the number of the hand each permit was used for:
+one permit, one hand - a copy of the flow's own record, which is checked
+before anything is stored. `result` is the settled run's figures and is there only
+when the whole run was dealt, settled and read again. A run that is stopped
+short - a permit refused - is not stored and has no result, now or in a later
+call; neither has one in which anything failed. A failure is raised as
+`FlowError` with a fixed code and nothing else: no card, seed, record or
+error text.
+
+One writer, virtual cents, the stand-in table. Nothing here starts a process.
+"""
+
+from agents.seat_policy import SeatAgent, Snapshot
+from agents.seat_table import PolicyReferee
+from database.referee_batch import settle_run
+from database.referee_deal import COMPLETE, _one_hand, _plan_error
+from database.referee_rebuy_deal import Rebuy, RebuyDealt, _funding_error
+from database.referee_session import MATCHED, check_session
+
+from .trial_guard import Roles
+
+
+class FlowError(Exception):
+    """The run cannot go on; `code` says why."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _fixed(names, kind):
+    """The names as a tuple when they are a tuple or list of exactly that type, without one twice; else None."""
+    if type(names) not in (tuple, list) or any(type(name) is not kind for name in names) or len(set(names)) != len(names):
+        return None
+    return tuple(names)
+
+
+class FullFlow:
+    def __init__(self, table, funding, button, rules, roles, lineup, streams, hero, plan, store, ledger, api, *, run_id, trial_id,
+                 live):
+        self._run = (table, funding, button, rules)
+        known = type(roles) is Roles
+        self._roles = roles
+        self._seeds = _fixed(roles.train_seeds, int) if known else None  # taken once; None when it is no schedule
+        self._apart = _fixed(roles.eval_seeds, int) if known else None  # the other partition: held to keep clear of, never handed on
+        self._named = _fixed(roles.train_opponents, str) if known else None
+        self._lineup = tuple(lineup) if type(lineup) in (tuple, list) and all(type(seat) is Snapshot for seat in lineup) else None
+        self._streams = _fixed(streams, int)
+        self._hero = hero
+        self._books = (plan, store, ledger, api)
+        self._run_id, self._trial_id, self._live = run_id, trial_id, live
+        self._deal, self._hands, self._at = None, [], None  # the referee, the hands dealt, and where the session stands
+        self._permits = []
+        self.result = None
+        self.state = "open"  # then "short", "failed" or "settled": none of them is left again
+
+    @property
+    def permits(self):
+        """The number of the hand each permit was used for, in order: a copy - the flow's own record is not reachable."""
+        return tuple(self._permits)
+
+    @property
+    def run_id(self):
+        return self._run_id
+
+    @property
+    def trial_id(self):
+        return self._trial_id
+
+    @property
+    def seeds(self):
+        return self._seeds
+
+    @property
+    def opponents(self):
+        """The ids of the snapshots at the seats that are not the hero's, each once, in seat order; None when there is no such table."""
+        seats = self._lineup
+        if seats is None or type(self._hero) is not int or type(self._hero) is bool or not 0 <= self._hero < len(seats):
+            return None
+        return tuple(dict.fromkeys(seat.id for number, seat in enumerate(seats) if number != self._hero))
+
+    def _fail(self, code):
+        self.state, self.result = "failed", None
+        raise FlowError(code)
+
+    def _start(self):
+        """The session's opening, checked whole before the first permit; the code of what is wrong with it, or None."""
+        table, funding, button, rules = self._run
+        if _funding_error(funding) is not None or self._streams is None or len(self._streams) != len(funding) \
+                or len(self._lineup) != len(funding):
+            return "bad_table"
+        # Each seat's stream is its own and the training's: a whole number that is not negative (a stream and its
+        # negative start the same generator), no two alike, and none of them a seed of either partition - the
+        # evaluation's are known here, where both are seen, and are handed to no agent (review 8141363693).
+        if not self._apart or any(stream < 0 for stream in self._streams) \
+                or set(self._streams) & (set(self._seeds) | set(self._apart)) or set(self._seeds) & set(self._apart):
+            return "source_shared"
+        buyin = [pair[1] for pair in funding]
+        try:
+            # The referee is made here, of the snapshots and streams that were checked, and of nothing handed in.
+            deal = PolicyReferee([SeatAgent(frozen, stream) for frozen, stream in zip(self._lineup, self._streams, strict=True)])
+        except Exception:  # noqa: BLE001 - its text is not passed on
+            return "deal_failed"
+        if _plan_error(table, buyin, button, rules, self._seeds, deal):
+            return "deal_failed"  # a seed, the rules, the button or the table's name: nothing of this run may be dealt
+        self._deal = deal
+        self._at = {"stacks": list(buyin), "bank": [pair[0] - pair[1] for pair in funding], "rake": 0, "rebuys": [],
+                    "button": button, "total": sum(pair[0] for pair in funding), "buyin": buyin}
+        return None
+
+    def _next(self, permit):
+        """One more hand, as `deal_rebuy_session` deals it: "no_permit", the code of a failure, or None when it is dealt."""
+        at, number = self._at, len(self._hands) + 1
+        table, rules, seed = self._run[0], self._run[3], self._seeds[len(self._hands)]
+        empty = [seat for seat, chips in enumerate(at["stacks"]) if chips == 0]
+        if any(at["bank"][seat] < at["buyin"][seat] for seat in empty):
+            return "deal_failed"  # a rebuy that cannot be paid: before the permit, nobody is charged
+        if permit() is not True:
+            return "no_permit"
+        self._permits.append(number)
+        for seat in empty:
+            at["rebuys"].append(Rebuy(number, seat, at["buyin"][seat], at["bank"][seat], at["bank"][seat] - at["buyin"][seat]))
+            at["bank"][seat], at["stacks"][seat] = at["bank"][seat] - at["buyin"][seat], at["buyin"][seat]
+        dealt = _one_hand(table, number, at["stacks"], at["button"], rules, seed, self._deal)
+        if type(dealt) is str:
+            return "deal_failed"
+        hand, at["stacks"], taken = dealt
+        at["rake"] += taken
+        if sum(at["bank"]) + sum(at["stacks"]) + at["rake"] != at["total"]:
+            return "deal_failed"
+        self._hands.append(hand)
+        at["button"] = (at["button"] + 1) % len(at["stacks"])
+        return None
+
+    def run(self, plan, book, name, budget, **measures):
+        """Run this flow as the trial `name` of `plan`, through `t0_entry.run_t0`: its record.
+
+        This is the one way in (review 8141635027). The entry is handed the very roles the flow was made with, so
+        the partitions the run is started under are the ones the streams were held against; nobody else is handed
+        the step. A plan that is not this flow's run, or a name that is not its trial: FlowError, nothing begun."""
+        from .t0_entry import Plan, run_t0  # the entry reads nothing of this module
+
+        if type(plan) is not Plan or plan.run_id != self._run_id or type(name) is not str \
+                or f"{plan.kind}:{name}" != self._trial_id or type(self._roles) is not Roles:
+            raise FlowError("run_differs")
+        return run_t0(plan, book, name, budget, self._roles, self._step, **measures)
+
+    def _step(self, request, train_seeds, train_opponents, permit):
+        if self.state != "open":
+            if self.state == "failed":
+                raise FlowError("flow_failed")
+            return 0  # settled, or stopped short: no hand is dealt, so no permit is asked
+        code = self._enter(request, train_seeds, train_opponents, permit)
+        if code:
+            self._fail(code)  # raised here, outside every handler: nothing of another's error goes with it
+        granted = 0
+        for _ in range(min(request, len(self._seeds) - len(self._hands))):
+            try:
+                code = self._next(permit)
+            except Exception:  # noqa: BLE001
+                code = "deal_failed"
+            if code == "no_permit":
+                self.state = "short"  # what was permitted and dealt stays counted; the run is never stored
+                return granted
+            if code:
+                self._fail(code)
+            granted += 1
+        if len(self._hands) < len(self._seeds):
+            return granted
+        code, settled = self._close()
+        if code:
+            self._fail(code)
+        self.state, self.result = "settled", settled
+        return granted
+
+    def _enter(self, request, train_seeds, train_opponents, permit):
+        """Before the first permit, and before every later one: the code of why this call deals nothing, or None.
+
+        This is the run and the trial the flow was made for, that run is in progress and that trial open in it; the
+        whole schedule is the fixed one; the opponents handed over are the ones that sit (reviews 8138265718,
+        8139590773). A flow is not carried on under another run or trial, or after its own has ended."""
+        try:
+            live = self._live(self._run_id, self._trial_id) is True
+        except Exception:  # noqa: BLE001
+            live = False
+        if not live:
+            return "run_not_live"
+        if self._seeds is None or _fixed(train_seeds, int) != self._seeds:
+            return "schedule_differs"
+        sitting = self.opponents
+        if sitting is None or not sitting or _fixed(train_opponents, str) is None or set(train_opponents) != set(sitting) \
+                or self._named is None or set(self._named) != set(sitting):
+            return "opponents_differ"
+        if type(request) is not int or request < 1 or not callable(permit):
+            return "bad_request"
+        if len(self._hands) == len(self._seeds):
+            return "run_empty"
+        if self._deal is None:
+            return self._start()
+        return None
+
+    def _close(self):
+        """The whole run, settled and read again: (None, its figures), or (the code of what failed, None)."""
+        at, hands = self._at, tuple(self._hands)
+        # Before anything is written: one permit a hand, in order, whole numbers, by the flow's own record (review 8138646088).
+        if [type(n) for n in self._permits] != [int] * len(hands) or self._permits != list(range(1, len(hands) + 1)):
+            return "permits_differ", None
+        dealt = RebuyDealt(COMPLETE, COMPLETE, None, None, hands, tuple(at["rebuys"]), tuple(at["bank"]), tuple(at["stacks"]), at["rake"])
+        plan, store, ledger, api = self._books
+        try:
+            # The batch path's own settling and reading back, and no other (review 8142318106): what is called
+            # settled was written and found again by them, not by something handed in that says so.
+            settled = settle_run(dealt, plan, self._run[1], store, ledger, api)  # plays the run again, hand by hand, on its own
+            if settled.ok is not True:
+                return "settle_failed", None
+            if check_session(store, plan.session_id, list(hands)).status != MATCHED:
+                return "reread_failed", None
+        except Exception:  # noqa: BLE001 - whatever it is, a FlowError of another's making too: its text is not passed on
+            return "flow_failed", None
+        return None, settled
