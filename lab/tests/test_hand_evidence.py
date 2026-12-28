@@ -321,10 +321,11 @@ def test_the_digest_of_a_seat_s_decisions_is_the_update_s_own(evidence):
     assert digest(other) != first.decisions[0]
 
 
-def test_a_stream_no_answer_of_these_hands_drew_on_cannot_be_told_apart_by_them(evidence):
-    """What the replay shows is what was said: the stations of these two hands answer without drawing a number, so
-    another stream at such a seat plays the same run. The streams are the flow's by construction - it makes the
-    agents itself; the replay proves it for every stream that an answer depended on."""
+def test_the_talk_alone_does_not_show_which_stream_a_seat_was_on(evidence):
+    """Every answer draws a number, and an action does not give the stream back (review 8143441762): a station does
+    not use what it draws, and the hero on the stream 8 draws 794 where 101 gives 717 - both under 800, both a raise.
+    So under a plan that names another stream the same hands stand; what ties a run to its streams is what the
+    flow noted when it made its table, held against the plan."""
     assert judged(expected(streams=(101, 102, 103, 104, 105, 999)), *evidence, settled())[1]["net"] == NET
 
 
