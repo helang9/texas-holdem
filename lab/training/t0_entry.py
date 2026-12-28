@@ -178,7 +178,6 @@ _RUN = ("CREATE TABLE IF NOT EXISTS run (run_id TEXT PRIMARY KEY, task TEXT NOT 
         " first INTEGER NOT NULL, depends_on TEXT NOT NULL, inputs TEXT NOT NULL, trial_id TEXT NOT NULL, state TEXT NOT NULL,"
         " ended TEXT NOT NULL) STRICT")
 _PENDING, _ENDED, _CLEARED = "pending", "ended", "cleared"
-AT_FIRST_READING = object()  # as `outer_meter`: said by name, the run's cost starts at its first reading under the lock
 
 
 def _runs(db):
@@ -550,28 +549,27 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     # the book's ordered meter (`outer_meter`, `outer_clock`). They say only from where this run is charged and
     # timed; they are held against nothing, written nowhere, and dropped when the entry is turned away.
     # A caller that gives its own `meter` gives the outer one of the same source with it; without one the start
-    # cannot be told and the run is refused (review 8139405389) - it is not quietly charged from its first
-    # reading under the lock. Only a caller that says so by name, `AT_FIRST_READING`, is charged from there:
-    # that is for what has no cost before the lock to speak of, a test of the order of readings. The clock
-    # given is also the outer clock unless another is.
+    # cannot be told and the run is refused (reviews 8139405389, 8140177142): no run is charged from its first
+    # reading under the lock. The clock given is also the outer clock unless another is.
+    # A caller that has looked at the book before it came here - a rehearsal that asks first whether its runs can
+    # be - took the two readings before that look and hands them over as `outer_start`: they are taken once
+    # (review 8139980842), and judged here like readings of this entry's own. Either the readers or the readings:
+    # an entry given neither a valid start nor a way to one starts nothing.
     outer_meter = more.pop("outer_meter", None if "meter" in more else process_meter)
     outer_clock = more.pop("outer_clock", more.get("clock", time.monotonic))
-    if outer_meter is None:
-        return refused("quota_unknown")
-    at_first = outer_meter is AT_FIRST_READING
-    # A caller that has looked at the book before it came here - a rehearsal that asks first whether its runs can
-    # be - took these two readings before that look and hands them over as `outer_start`: they are taken once
-    # (review 8139980842). They are judged here like readings of this entry's own.
     handed = more.pop("outer_start", None)
+    if not callable(outer_meter) or not callable(outer_clock):
+        return refused("quota_unknown")
     if handed is None:
-        outer = (None if at_first else _reading(outer_meter)), _tick(outer_clock)
+        outer = _reading(outer_meter), _tick(outer_clock)
     elif type(handed) is tuple and len(handed) == 2:
-        outer = (None if at_first else _reading(lambda: handed[0])), _tick(lambda: handed[1])
+        outer = _reading(lambda: handed[0]), _tick(lambda: handed[1])
     else:
         return refused("quota_unknown")
-
     if code := _plan_error(plan):
         return refused(code)
+    if None in outer:
+        return refused("quota_unknown")  # before the checks, the claim and the first start: nothing is read of the book's meter
     # What is to stay free is fixed and judged before the lock is taken (review 8135500423).
     if type(with_free) not in (tuple, list) or any(
             type(pair) not in (tuple, list) or len(pair) != 2 or any(type(x) is not str for x in pair) for pair in with_free):
@@ -719,10 +717,9 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             raise
         # Where the run is charged and timed from: the outer start, which must lie before the first readings - a
         # start that cannot be so placed is none, and nothing begins (the reading taken is kept all the same).
-        if ticked is None or outer[1] is None or outer[1] > ticked or not (at_first or (
-                outer[0] is not None and outer[0][0] <= first[0] and outer[0][1] <= first[1])):
+        if ticked is None or outer[1] > ticked or outer[0][0] > first[0] or outer[0][1] > first[1]:
             return refused("quota_unknown", not settle(first))
-        started = (first if at_first else outer[0]), outer[1]
+        started = outer
         if db.execute("UPDATE anomaly SET own = ?, children = ? WHERE seq = ?",
                       (float(first[0]), float(first[1]), note["seq"])).rowcount != 1:
             return sealed("book_unverifiable")
