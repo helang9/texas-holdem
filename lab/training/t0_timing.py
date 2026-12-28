@@ -199,9 +199,14 @@ def _reads_again(pair, flow):
         return False
 
 
+def _all_intact(supervisors):
+    return all(_intact(one) for one in supervisors)
+
+
 class _Watching:
-    """The supervisor of arm b: the same in everything, but that no hand is given leave for once arm a's files, which
-    were confirmed, have been written to by anyone (review 8163540338). `still` says whether they stand."""
+    """An arm's supervisor: the same in everything, but that no hand is given leave for once what was confirmed no
+    longer stands (reviews 8163540338, 8165272768) - either arm's files another's, a record of an earlier call
+    changed, arm a's settled files written to by anyone. `still` says whether it all stands."""
 
     def __init__(self, inner, still):
         self._inner, self._still, self.broke = inner, still, False
@@ -427,14 +432,14 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
                              feed_plans[number], [books[number]], api, run_id=plan.run_id, trial_id=f"speed:t0-{arm}",
                              live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
             flow = table.flow
-            supervisor = supervisors[number]
-            if number:
-                # Arm a, confirmed, is looked after while arm b runs: before arm b is entered, and before every hand
-                # of it is given leave for.
-                still = lambda was=settled[0][1]: _mark(books[0]) == was and _intact(supervisors[0])
-                if not still():
-                    raise FlowError("arm_a_differs")
-                watch = supervisor = _Watching(supervisor, still)
+            # What was confirmed is looked after while an arm runs, before it is entered and before every hand of it
+            # is given leave for: the four files the paths were when the supervisors were made (review 8165272768),
+            # every record of the calls before, and - while arm b runs - arm a's settled files, untouched.
+            still = lambda marks=tuple(was for _, was in settled): _all_intact(supervisors) and all(
+                _mark(books[n]) == was for n, was in enumerate(marks))
+            if not still():
+                raise FlowError("arm_a_differs" if _all_intact(supervisors) else "files_differ")
+            watch = supervisor = _Watching(supervisors[number], still)
             record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given)
         except FlowError as failed:
             if number:
@@ -453,7 +458,7 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             # Whole: ended by itself, or stopped at its limit of hands and at nothing else - the budget is the case's hands.
             ended = outcome.status == "completed" or (outcome.status, outcome.code) == ("stopped", "hand_limit")
             if watch is not None and watch.broke:
-                code = "arm_a_differs"
+                code = "arm_a_differs" if number and _all_intact(supervisors) else "files_differ"
             elif not ended or outcome.hands != CASE.hands or flow.state != "settled":
                 code = "not_settled" if ended else outcome.code
             elif record.halted or record.over:
@@ -474,8 +479,11 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             if code is None and number == 1:
                 # Before there is a result: both arms' files once more, whole - untouched since each was confirmed,
                 # and read again as the arm that was settled, hand for hand.
-                other = [n for n, (one, was) in enumerate(settled)
-                         if _mark(books[n]) != was or not _intact(supervisors[n]) or not _reads_again(books[n], one)]
+                stand = lambda: [n for n, (_, was) in enumerate(settled) if _mark(books[n]) != was or not _intact(supervisors[n])]
+                other = stand() or [n for n, (one, _) in enumerate(settled) if not _reads_again(books[n], one)]
+                # ... and what was read while the round went on is what stands when it is over (review 8165272768):
+                # an arm read first and changed while the other was read is seen here.
+                other = other or stand()
                 code = None if not other else "not_written_whole" if other == [1] else "arm_a_differs"
             if code is None and number == 1:
                 # The last look at the book, which the timing cannot do without, is the last arm's cost like its

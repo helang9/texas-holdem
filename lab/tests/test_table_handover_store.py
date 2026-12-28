@@ -342,7 +342,8 @@ def put_aside(tmp_path, arm, journal, anew=True):
 
 @JOURNALS
 @pytest.mark.parametrize("anew", [True, False])
-@pytest.mark.parametrize("at, arm", [(1, "a"), (2, "a"), (3, "a"), (3, "b"), (4, "a"), (4, "b")])
+@pytest.mark.parametrize("at, arm", [(1, "a"), (2, "a"), (3, "a"), (3, "b"), (4, "a"), (4, "b"),
+                                     (1, "b"), (2, "b")])  # review 8165272768: arm b's, before arm b is begun
 def test_files_put_in_the_place_of_an_arm_s_are_no_result_and_are_not_written_to(tmp_path, journal, anew, at, arm):
     """P1: the paths were looked at when the timing began and the connections held were read after: an arm's folder
     moved aside and empty files made in its place left a valid timing over a path with nothing in it."""
@@ -439,3 +440,107 @@ def test_a_record_of_an_earlier_call_that_is_no_longer_what_was_recorded_is_no_r
     again = Working(cost=S // 4)
     once_more, _, _, _, _ = ran(tmp_path, journal, host=again)
     assert once_more.valid is False and given(again) == 0 and account(path)[0] == 250 * hands
+
+
+# ------------------------------------------------------------------------------------------------- review 8165272768
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [1, 2])
+def test_arm_b_s_files_put_aside_while_arm_a_runs_are_seen_before_arm_b_and_what_took_their_place_is_empty(tmp_path, journal, at):
+    """P1: an arm's files were held from its own first call. Arm b's, moved aside while arm a ran, were another's by
+    then: all four hands given leave for, the files put in their place written whole, and only then no result."""
+    host = Working(cost=S // 4)
+    at_return(host, at, lambda: put_aside(tmp_path, "b", journal))
+    found, _, files, path, host = ran(tmp_path, journal, host=host)
+    assert found.valid is False and found.cost_ms == () and given(host) == at and account(path) == (250 * at, False, ["speed-a"])
+    assert written([files[1]]) == [(0, 0)] and found.reason == ("a:files_differ" if at == 1 else "b:files_differ")
+
+
+def changed_in_the_last_round(monkeypatch, then):
+    """Do `then` as the last round of reading, having read arm a again, comes to arm b."""
+    from training import t0_timing
+
+    real, calls = t0_timing._reads_again, []
+
+    def reads_again(pair, flow):
+        calls.append(1)
+        if len(calls) == 2:
+            then()
+        return real(pair, flow)
+
+    monkeypatch.setattr(t0_timing, "_reads_again", reads_again)
+    return calls
+
+
+LATE = {"a hand gone": lambda tmp_path, journal, host: hand_gone(files_under(tmp_path)),
+        "a closing amount a cent more": lambda tmp_path, journal, host: close_changed(files_under(tmp_path)),
+        "other files in their place": lambda tmp_path, journal, host: put_aside(tmp_path, "a", journal),
+        "the first record another version's": lambda tmp_path, journal, host: first_record(host, "version"),
+        "the first record gone": lambda tmp_path, journal, host: first_record(host, "gone")}
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", list(LATE))
+def test_arm_a_changed_once_the_last_round_has_read_it_is_no_result(tmp_path, journal, how, monkeypatch):
+    """P1: the last round held each arm to its mark and read it, one after the other: arm a, read, was free to
+    change while arm b was read."""
+    host = Working(cost=S // 4)
+    calls = changed_in_the_last_round(monkeypatch, lambda: LATE[how](tmp_path, journal, host))
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    assert len(calls) == 2 and found.valid is False and found.reason == "b:arm_a_differs" and found.cost_ms == ()
+    assert given(host) == 4 and account(path)[0] == 1000
+    monkeypatch.undo()
+    if how != "other files in their place":
+        again = Working(cost=S // 4)
+        once_more, _, _, _, _ = ran(tmp_path, journal, host=again)
+        assert once_more.valid is False and given(again) == 0 and account(path)[0] == 1000
+
+
+@JOURNALS
+def test_the_last_round_with_nothing_changed_is_the_result(tmp_path, journal, monkeypatch):
+    calls = changed_in_the_last_round(monkeypatch, lambda: None)
+    found, _, _, _, host = ran(tmp_path, journal)
+    assert len(calls) == 2 and found.valid is True and found.used_ms == 1000
+    # two calls an arm, a record each - and two records that say the same are two records
+    for watch in host.watch:
+        records = watch._inner.records
+        assert len(records) == 2 and records[0] == records[1] and records[0] is not records[1]
+
+
+@JOURNALS
+@pytest.mark.parametrize("gone", [True, False])
+def test_a_call_that_left_a_record_more_than_its_own_is_no_call_to_build_on(tmp_path, journal, gone):
+    """P1: whatever was added to the records, one or many, was held to the run's names and nothing else: a copy of the
+    first record put in with the second call's left three records of two calls, 750000 us recorded of 500000 used."""
+    host = Working(cost=S // 4)
+
+    def one_more():
+        records = host.watch[0]._inner.records
+        records.append({**records[0], "group_gone": gone})
+
+    at_return(host, 2, one_more)
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    assert found.valid is False and found.reason.startswith("a:") and found.cost_ms == ()
+    assert given(host) == 2 and len(host.watch[0]._inner.records) == 3 and account(path) == (500, False, ["speed-a"])
+
+
+@JOURNALS
+@pytest.mark.parametrize("change", [{"group_gone": False}, {"ended": "unknown"}, {"cpu_us": 0}, {"least_cpu_us": 0}])
+def test_a_record_that_does_not_say_what_the_supervisor_answered_of_the_call_is_no_call_to_build_on(tmp_path, journal, change, monkeypatch):
+    """... and one record, of the right names, that says the group is not gone, or that how the call ended is not known,
+    or that it used nothing, where the supervisor answered `returned`, gone, 250000 us."""
+    real, calls = GroupSupervisor.call, []
+
+    def call(self, *args):
+        said = real(self, *args)
+        calls.append(said)
+        if len(calls) == 1:
+            assert (said.ended, said.group_gone, said.cpu_us) == ("returned", True, 250000)
+            self.records[-1].update(change)
+        return said
+
+    monkeypatch.setattr(GroupSupervisor, "call", call)
+    found, _, _, path, host = ran(tmp_path, journal)
+    assert found.valid is False and found.reason.startswith("a:") and found.cost_ms == ()
+    assert given(host) == 1 and len(calls) == 1 and account(path) == (250, False, ["speed-a"])
