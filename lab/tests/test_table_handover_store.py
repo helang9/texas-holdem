@@ -641,12 +641,73 @@ def test_a_second_call_recorded_as_lasting_what_the_first_was_given_is_past_what
 
 
 @JOURNALS
-@pytest.mark.parametrize("at", [1, 2])
-def test_a_call_recorded_as_lasting_just_what_it_was_given_is_a_call(tmp_path, journal, at, monkeypatch):
-    """The control: to the microsecond of what the call was given, and the record as it was made."""
-    calls = lasting(monkeypatch, at, lambda given: given[-1])
+def test_a_last_call_recorded_as_lasting_just_what_it_was_given_is_a_call(tmp_path, journal, monkeypatch):
+    """The control: the arm's last call, to the microsecond of what it was given - nothing more is asked of the arm."""
+    calls = lasting(monkeypatch, 2, lambda given: given[-1])
     found, _, _, _, host = ran(tmp_path, journal)
     assert len(calls) == 4 and found.valid is True and found.used_ms == 1000 and given(host) == 4
+
+
+@JOURNALS
+@pytest.mark.parametrize("lasted", [59_000_000, 58_750_001])
+def test_a_first_call_recorded_as_lasting_more_than_the_second_is_then_given_gets_no_second(tmp_path, journal, lasted, monkeypatch):
+    """P1 (review 8167931720): each call was held to what it was given, and the calls not to one another. A first
+    call given 59 s and recorded as lasting all of it, or 58750001 us, leaves nothing, or 249999 us - and the second
+    was given 58750000 and went on: four permits, valid."""
+    calls = lasting(monkeypatch, 1, lambda given: lasted)
+    found, _, _, path, host = ran(tmp_path, journal)
+    assert calls == [59_000_000]  # the second is given 58750000 by the guard's clock, and is not started
+    monkeypatch.undo()
+    stopped_account(tmp_path, journal, path, found, host, 1)
+
+
+@JOURNALS
+def test_a_first_call_recorded_as_lasting_just_what_the_second_is_not_given_is_a_call(tmp_path, journal, monkeypatch):
+    """The control: 250000 us of 59 s, and 58750000 given next - to the microsecond."""
+    calls = lasting(monkeypatch, 1, lambda given: 250_000)
+    found, _, _, _, host = ran(tmp_path, journal)
+    assert calls[:2] == [59_000_000, 58_750_000] and found.valid is True and given(host) == 4
+
+
+@JOURNALS
+@pytest.mark.parametrize("times, valid", [(124, False), (1, True)])
+def test_a_supervisor_s_clock_that_runs_ahead_of_the_guard_s_is_no_result(tmp_path, journal, times, valid):
+    """P1: no record touched - the host's clock, which the supervisor reads, runs 124 times the guard's. Each call is
+    recorded as 31 s, two to an arm: 62 s of an arm's 59, each within what it was given. Four permits, valid."""
+    host = Working(cost=S // 4)
+    began = host.now
+    host.clock_us = lambda: began + (host.now - began) * times
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    if valid:
+        assert found.valid is True and given(host) == 4
+        return
+    assert host.watch[0]._inner.records[0]["wall_us"] == 31_000_000
+    stopped_account(tmp_path, journal, path, found, host, 1)
+
+
+@JOURNALS
+@pytest.mark.parametrize("left", ["none", "the first alone", "the last alone"])
+def test_a_second_call_after_which_its_record_is_not_there_is_no_call_to_build_on(tmp_path, journal, left, monkeypatch):
+    """P1 (review 8167931720): the records before were looked at first, and a second call that came back to no
+    records at all was an ordinary failure for their being gone - 500 ms, not halted, 7199500 ms on the account."""
+    real, calls = GroupSupervisor.call, []
+
+    def call(self, *args):
+        said = real(self, *args)
+        calls.append(said)
+        if len(calls) == 2:
+            assert (said.ended, said.group_gone, said.cpu_us) == ("returned", True, 250000) and len(self.records) == 2
+            if left == "none":
+                self.records.clear()
+            else:
+                self.records.pop(1 if left == "the first alone" else 0)
+        return said
+
+    monkeypatch.setattr(GroupSupervisor, "call", call)
+    found, _, _, path, host = ran(tmp_path, journal)
+    assert len(calls) == 2
+    monkeypatch.undo()
+    stopped_account(tmp_path, journal, path, found, host, 2)
 
 
 def locks_on(path):

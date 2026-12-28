@@ -430,7 +430,7 @@ class Handing:
         self._named = self._names()
         # ... and what it is held to from its first call on (review 8164316715): the files its paths were when that
         # call was handed on, and every record its supervisor has made of a call of this run, each as it was made.
-        self._pinned, self._seen = None, []
+        self._pinned, self._seen, self._spare = None, [], None
         try:
             # ... the files, from here: what the paths are as this supervisor is made, before any check of them
             # and any call (review 8165272768) - a path looked up again later says what is there then.
@@ -475,15 +475,15 @@ class Handing:
         try:
             records = [dict(one) for one in self._inner.records]
             added = records[len(self._seen):]
-            if records[:len(self._seen)] != self._seen:
-                return False
             # The call's own record: one, and one that says what the supervisor answered. Where it does not -
             # none or several, a group not said gone, a time used or lasted that is none or no count (review
             # 8166177579) - what the call used and whether what it started is gone is not known: "unmeasured".
             # ... and so where it is no record, or one that lacks any of what a record says (review 8167235565).
             keys = ("task", "version", "run_id", "ended", "group_gone", "cpu_us", "least_cpu_us", "wall_us")
             if len(added) != 1 or type(added[0]) is not dict or any(name not in added[0] for name in keys):
-                return "unmeasured"
+                return "unmeasured"  # before anything else (review 8167931720): whatever became of the others
+            if records[:len(self._seen)] != self._seen:
+                return False
             one = added[0]
             if tuple(one[name] for name in ("task", "version", "run_id")) != self._named:
                 return False
@@ -495,6 +495,10 @@ class Handing:
                                              or type(wall_left) is not int or one["wall_us"] > wall_left):
                 return "unmeasured"
             self._seen = records
+            if type(said) is Supervised:
+                # What the next call can at most be given to last (review 8167931720): the calls of a run come one
+                # after another, and the time one lasted is gone from what the run has.
+                self._spare = wall_left - one["wall_us"]
             return True
         except Exception:  # noqa: BLE001 - records that cannot be read at all
             return "unmeasured"
@@ -521,6 +525,11 @@ class Handing:
             files = None
         if files is None or self._pinned not in (None, files):
             return Supervised("raised", None, True, 0)  # nothing was started: no group, no time, no permit
+        if self._spare is not None and (type(wall_left) is not int or wall_left > self._spare):
+            # Given more time than the calls before, as recorded, have left (review 8167931720): the supervisor's
+            # clock and the guard's do not tell one time. Nothing is started; how long what was started ran, and
+            # so whether it is done with, is not known - the guard stops the account on that.
+            return Supervised("raised", None, False, 0)
         self._pinned = files
         try:
             kind, made = made_of(run)
