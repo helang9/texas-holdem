@@ -88,13 +88,14 @@ trial's mark, the run ids and whatever is left unsettled are all in it.
 import contextlib
 import copy
 import math
+import os
 from dataclasses import dataclass, replace
 
 from agents.seat_policy import Snapshot
 
 from .candidate_update import Refused, load_update
 from .cash_flow import FlowError
-from .cash_scenarios import ScenarioRun, _file_of
+from .cash_scenarios import ScenarioRun
 from .cash_sources import BadSource
 from .evaluation_run import EvaluationRun, evaluated, tables
 from .first_trial_drill import (
@@ -115,7 +116,6 @@ from .trial_guard import (
     Budget,
     Roles,
     _input_error,
-    _reading,
     process_meter,
 )
 
@@ -155,34 +155,69 @@ ENDS = ("trial", "parent")  # what an update may leave: the trial version, or th
 
 
 class _Seen:
-    """The meters and wall clocks of a trial, each with the last reading it gave - to this entry or to the guard
-    of either run (reviews 8147712514, 8148416051). The readers handed on are these: one that shows less than it
-    showed before, at any stage and to whoever asked, has measured nothing from then on. A reading that comes
-    back up afterwards does not bring a trial back."""
+    """The meters and wall clocks of a trial, each with what it has shown - to this entry or to the guard of
+    either run (reviews 8147712514, 8148416051, 8149406490). The readers handed on are these, the default ones
+    too. A clock that shows less than it showed has measured nothing from then on. A meter's two counts are kept
+    apart: one that shows less than it showed stays at the least it then showed, though the real one comes back
+    up, and the other is passed on as it is read - so that whoever reads next sees the step back, keeps what the
+    other count shows, and writes it down. `back` says that any did, for good."""
 
     def __init__(self):
-        self._last, self._made = {}, {}
+        self._last, self._made, self.back = {}, {}, False
 
-    def _reader(self, read, judge):
+    def clock(self, read):
         if read not in self._made:
             def reader():
                 last = self._last.get(read)
-                now = None if read in self._last and last is None else judge(_first(read), last)
+                now = _first(read)
+                sound = type(now) in (int, float) and math.isfinite(now) and (last is None or now >= last)
+                if (read in self._last and last is None) or not sound:
+                    self._last[read], self.back = None, True
+                    return None
                 self._last[read] = now
                 return now
             self._made[read] = reader
         return self._made[read]
 
-    def clock(self, read):
-        def judge(now, last):
-            sound = type(now) in (int, float) and math.isfinite(now) and (last is None or now >= last)
-            return now if sound else None
-        return self._reader(read, judge)
-
     def meter(self, read):
-        def judge(now, last):
-            return _reading(lambda: now, last)
-        return self._reader(read, judge)
+        if read not in self._made:
+            high, low = [None, None], [None, None]
+
+            def reader():
+                now = read()  # one that raises, raises to whoever asked
+                if type(now) is not tuple or len(now) != 2 or any(
+                        type(x) not in (int, float) or not math.isfinite(x) for x in now):
+                    self.back = True  # no reading: what was used is not known by this meter
+                    return now
+                out = list(now)
+                for i in (0, 1):
+                    if low[i] is not None:
+                        out[i] = low[i] = min(low[i], now[i])
+                    elif high[i] is not None and now[i] < high[i]:
+                        low[i], self.back = now[i], True
+                    else:
+                        high[i] = now[i]
+                return tuple(out)
+            self._made[read] = reader
+        return self._made[read]
+
+
+def _default_meter():
+    return process_meter()  # this module's, as it is when asked
+
+
+def _default_clock():
+    return wall_clock()
+
+
+def _file(held):
+    """The file a store or ledger really writes: (device, inode). Raises when it cannot be told (review 8149406490)
+    - between two partitions, a store that cannot be told from another is not known to be apart from it."""
+    files = [path for _, name, path in held._db.execute("PRAGMA database_list").fetchall() if name == "main"]
+    if len(files) != 1 or not files[0]:
+        raise OSError("no file")
+    on_disk = os.stat(files[0])
+    return (on_disk.st_dev, on_disk.st_ino)
 
 
 def _since(clock, start):
@@ -225,7 +260,14 @@ def _close(book, waiting, found):
         if not left or run_id not in left:
             continue  # closed by the guard in its own way, or taken over already
         # The same limit on a way out that failed: the evaluation's, less what the update and the freeze took of it.
-        booked = charge_after(book, run_id, meter, over=waiting.get("over") is True,
+        # And the same clock (review 8149406490): the stage's, from where the stage began - a way out that failed
+        # after the wall clock ran out, or went back, is over like one that did not fail.
+        over = waiting.get("over") is True or waiting["seen"].back
+        if field in waiting.get("walls", {}):
+            clock, start, limit = waiting["walls"][field]
+            lasted = _since(clock, start)
+            over = over or lasted is None or lasted > limit
+        booked = charge_after(book, run_id, meter, over=over,
                               also=waiting.get("also", 0) if field == "evaluation" else 0)
         if booked is not None and found is not None:
             with contextlib.suppress(Exception):  # a run with no record of its own: the book has it
@@ -243,16 +285,19 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     evaluating, code = _measures(evaluating, "evaluation")
     if code:
         return Trial(False, code)
-    seen = _Seen()
+    seen = waiting["seen"] = _Seen()
     for given in (measures, evaluating):  # the same reader under either name, in either run, is one reader
+        # The default readers too (review 8149406490): the entries below are given them, not left to take their own.
+        if "meter" not in given:
+            given["meter"] = given["outer_meter"] = _default_meter
+        given.setdefault("clock", _default_clock)
         for key in ("meter", "outer_meter"):
-            if key in given:
-                given[key] = seen.meter(given[key])
+            given[key] = seen.meter(given[key])
         for key in ("clock", "outer_clock"):
             if key in given:
                 given[key] = seen.clock(given[key])
-    wall, wall_later = (given.get("clock") or seen.clock(wall_clock) for given in (measures, evaluating))
-    meter, meter_later = (given.get("meter") or seen.meter(process_meter) for given in (measures, evaluating))
+    wall, wall_later = measures["clock"], evaluating["clock"]
+    meter, meter_later = measures["meter"], evaluating["meter"]
     began = wall()  # the wall clock of the whole first trial: training, update, freeze
     if type(plan) is not Plan or plan.first is not True or plan.kind != "cash":
         return Trial(False, "training:not_first_cash")
@@ -342,13 +387,13 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # The hand stores and ledgers of the two partitions are apart (review 8148416051): by the file each really
     # writes, whatever connection or name holds it. The two evaluations, of which one runs, may share theirs.
     try:
-        files = [{_file_of(one) for pair in run._books for one in pair if one is not None}
+        files = [{_file(one) for pair in run._books for one in pair if one is not None}
                  for run in (training, evaluation["trial"], evaluation["parent"])]
-        shared = bool(files[0] & (files[1] | files[2]))
+        shared = "freeze:books_shared" if files[0] & (files[1] | files[2]) else None
     except Exception:  # noqa: BLE001
-        shared = True
+        shared = "freeze:books_unknown"  # which file one of them writes cannot be told now: not known to be apart
     if shared:
-        return Trial(False, "freeze:books_shared")
+        return Trial(False, shared)
     for phase, run in (("training", training), ("evaluation", evaluation["trial"]), ("evaluation", evaluation["parent"])):
         if code := run.prepared():
             return Trial(False, f"{phase}:{code}")
@@ -394,6 +439,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     except FlowError as failed:
         return Trial(False, f"training:{failed.code}")
     waiting["training"] = (plan.run_id, meter, training)
+    waiting["walls"] = {"training": (wall, began, budgets[0].cpu_seconds)}
     wall()  # where the wall clock stood when the training came back: it may not show less afterwards
     if trained.outcome.code in ("later_run_started_before", "later_trial_exists"):
         return Trial(False, "evaluation:" + trained.outcome.code[len("later_"):])
@@ -427,6 +473,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # cost, within the first limit - and it counts against the evaluation's budget too, at the end: booked once,
     # limited twice.
     lasted = _since(wall, began)
+    lasted = None if seen.back else lasted  # a reader went back somewhere since the entry: nothing is known by it
     waiting["over"] = lasted is None or lasted > budgets[0].cpu_seconds  # by the wall clock: training, update and freeze
     frozen_cost = charge_after(book, plan.run_id, meter, over=waiting["over"])
     if frozen_cost is None:
@@ -443,6 +490,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     if frozen_cost[1] or left < 1000 or precheck(evaluation_plan, book, later, budget, evaluation_supervisor):
         return replace(kept, reason="freeze:over_limit")  # past the first limit, or nothing left to evaluate in: none is started
     waiting["over"], waiting["also"] = False, -slack
+    waiting["walls"].pop("training")  # booked and judged; what follows is the evaluation's
     opened = wall_later()  # the evaluation's wall clock: its run, its records, the report
     if opened is None:
         return replace(kept, reason="freeze:usage_unknown")
@@ -452,6 +500,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")
     waiting["evaluation"] = (evaluation_plan.run_id, meter_later, evaluation)
+    waiting["walls"]["evaluation"] = (wall_later, opened, budgets[1].cpu_seconds)
     wall_later()
     if not _whole(judged) or (judged.outcome.status == STOPPED and judged.outcome.code != "hand_limit"):
         return replace(kept, reason=f"evaluation:{judged.outcome.code}", evaluation=judged)
@@ -496,6 +545,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return replace(kept, reason="report:not_the_frozen_snapshot", evaluation=judged)
     # The last thing done here: what all of that cost since the evaluation's last reading, before anything is given out.
     lasted = _since(wall_later, opened)
+    lasted = None if seen.back else lasted
     late = lasted is None or lasted > budgets[1].cpu_seconds  # by the wall clock: its run, its records and the report
     waiting.pop("evaluation")  # booked here, once
     booked = charge_after(book, evaluation_plan.run_id, meter_later, over=late, also=-slack)

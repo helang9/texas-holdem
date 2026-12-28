@@ -1625,8 +1625,15 @@ def test_an_outer_start_that_is_not_before_the_first_readings_is_no_start(path, 
     found = run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: (2.5, 0.5),
                    outer_meter=lambda: outer, clock=lambda: host.now / S, outer_clock=lambda: clock0, cores=lambda: 1)
     top = book._db.execute("SELECT own, children FROM highest").fetchall()
+    noted = book._db.execute("SELECT own, children FROM anomaly").fetchall()
     book.close()
-    assert found.outcome == Outcome("refused", "quota_unknown") and host.started() == []
+    if outer is not None and clock0 == 0.0:
+        # The meter behind this entry's own outer reading of it is a step back like any other (review 8149406490):
+        # the note stands with the highest of each count, and the book takes no entry until it is looked into.
+        assert found.outcome == Outcome("refused", "meter_went_back") and host.started() == [] and found.stopped is True
+        assert noted == [(max(2.5, outer[0]), max(0.5, outer[1]))] and top == [(2.0, 0.5)]
+        return
+    assert found.outcome == Outcome("refused", "quota_unknown") and host.started() == [] and noted == []
     # a start that is none at all is refused before the book's meter is read; one that turns out later than the
     # first readings is refused after it, and that reading is kept
     assert top == ([(2.0, 0.5)] if outer is None or clock0 is None else [(2.5, 0.5)])
@@ -2137,7 +2144,9 @@ def test_an_outer_start_handed_over_is_taken_as_it_is_and_judged_like_the_entry_
     book.close()
     assert asked == []
     if cpu_ms is None:
-        assert found.outcome == Outcome("refused", "quota_unknown") and host.started() == [] and trials == []
+        # a start handed over that lies after the meter's first reading: the meter has gone back (review 8149406490)
+        code = "meter_went_back" if handed == ((1.1, 0.0), host.now / S) else "quota_unknown"
+        assert found.outcome == Outcome("refused", code) and host.started() == [] and trials == []
     else:
         assert host.started() != [] and trials[-1][6] == cpu_ms
 

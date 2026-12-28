@@ -776,6 +776,9 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             # Nothing is known of the meter by this: the note goes out as it came in, or stays.
             return refused("quota_unknown", not settle(top))  # no group, no permit, no trial opened, the first start not taken
         low = top if floor is None else (max(top[0], float(floor[0][0])), max(top[1], float(floor[0][1])))
+        # And behind this entry's own outer reading of the same meter (review 8149406490): a step back like any
+        # other - the note stands with the highest of each count, and the book takes no entry until it is looked into.
+        low = (max(low[0], float(outer[0][0])), max(low[1], float(outer[0][1])))
         if first[0] < low[0] or first[1] < low[1]:  # behind the book, or behind what the caller saw of this meter
             try:
                 db.execute("UPDATE anomaly SET own = ?, children = ? WHERE seq = ?",

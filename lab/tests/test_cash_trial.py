@@ -1343,3 +1343,219 @@ def test_the_training_and_an_evaluation_do_not_write_one_hand_store(tmp_path, ho
     finally:
         ours._db.close()
         theirs._db.close()
+
+
+# --- review 8149406490 -------------------------------------------------------------------------------------------------
+
+
+def default_readers(made, monkeypatch):
+    """Nothing handed in but the chunk and the cores: every module's own meter and clock are the made-up ones."""
+    import time
+
+    from training import cash_trial, first_trial_drill, t0_entry
+
+    for module in (cash_trial, first_trial_drill, t0_entry):
+        monkeypatch.setattr(module, "process_meter", lambda: made.clock.meter())
+    for module in (cash_trial, first_trial_drill):
+        monkeypatch.setattr(module, "wall_clock", lambda: made.clock.wall())
+    monkeypatch.setattr(time, "monotonic", lambda: made.clock.wall())
+    made.measures = lambda chunk: {"cores": lambda: 1, "chunk": chunk}
+
+
+def test_the_default_readers_measure_like_the_ones_handed_in(tmp_path, monkeypatch, whole):
+    made = Made(tmp_path)
+    default_readers(made, monkeypatch)
+    found, trials = made.run(chunk=(4, 180))
+    assert found.valid is True and found.report == whole[1].report and [row[5:7] for row in trials] == [(4, 250), (180, 250)]
+
+
+@pytest.mark.parametrize("which", [0, 1], ids=["own", "children"])
+def test_a_default_meter_that_dips_and_comes_back_stops_the_trial(tmp_path, monkeypatch, which):
+    """P1: with the default readers the entries below took the plain functions, and this entry's history of them
+    was its own alone: 3.25, 1.25, 1.25, 3.25 - 180 permits and a report."""
+    made = Made(tmp_path)
+    slowed(made, monkeypatch, 2.0, kids=2.0 * which)
+    dip = [0]
+
+    def meter():
+        now = [made.clock.own, made.clock.kids]
+        if dip[0] > 0:
+            dip[0] -= 1
+            now[which] -= 2.0
+        return tuple(now)
+
+    made.clock.meter = meter
+    default_readers(made, monkeypatch)
+    real = EvaluationRun.run
+
+    def run(self, *args, **more):
+        dip[0] = 2
+        return real(self, *args, **more)
+
+    monkeypatch.setattr(EvaluationRun, "run", run)
+    found, trials = made.run(chunk=(4, 180))
+    assert found.valid is False and found.report is None
+    assert made.watch[1].calls == [] and made.evaluation.permits == () and [row[0] for row in trials] == ["cash:a"]
+
+
+@pytest.mark.parametrize("kind, reason", [(ScenarioRun, "freeze:usage_unknown"), (EvaluationRun, "report:usage_unknown")],
+                         ids=["training", "evaluation"])
+def test_a_default_wall_clock_that_goes_back_as_a_run_returns_stops_the_trial(tmp_path, monkeypatch, kind, reason):
+    made = Made(tmp_path)
+    made.watch[0 if kind is ScenarioRun else 1].group_us = 1_000_000
+    default_readers(made, monkeypatch)
+    real = kind.run
+
+    def run(self, *args, **more):
+        if type(self) is not kind:
+            return real(self, *args, **more)
+        said = real(self, *args, **more)
+        made.clock.late -= 0.5
+        return said
+
+    monkeypatch.setattr(kind, "run", run)
+    found, _ = made.run(chunk=(4, 180))
+    assert (found.valid, found.reason, found.report) == (False, reason, None)
+    assert (made.watch[1].calls == []) is (kind is ScenarioRun)
+
+
+def test_a_count_that_goes_back_does_not_take_the_other_s_rise_with_it(tmp_path, monkeypatch):
+    """P1: (1, 1) at the door and (0.75, 2) under the lock: `quota_unknown`, no note, the highest still (0, 0) - and
+    the same book, opened under another name at (3, 3), gave a report."""
+    import sqlite3
+
+    made = Made(tmp_path)
+    readings = [(1.0, 1.0), (1.0, 1.0), (0.75, 2.0)]
+    count = [0]
+
+    def meter():
+        count[0] += 1
+        return readings[min(count[0], len(readings)) - 1]
+
+    made.clock.meter = meter
+    no_cost_before(monkeypatch)
+    found, trials = made.run()
+    assert found.valid is False and found.reason.startswith("training:") and trials == [] and made.watch[0].calls == []
+    db = sqlite3.connect(made.path)
+    noted = db.execute("SELECT own, children FROM anomaly").fetchall()
+    db.close()
+    assert len(noted) == 1 and noted[0][0] >= 1.0 and noted[0][1] == 2.0  # the highest of each, kept
+    again = Made(tmp_path).renamed()
+    again.clock.own, again.clock.kids = 3.0, 3.0
+    found, trials = again.run()
+    assert found.valid is False and again.training.permits == () and trials == []
+
+
+def test_a_count_that_goes_back_after_the_evaluation_is_closed_leaves_the_other_s_rise_booked(tmp_path, monkeypatch):
+    """P1: 58 seconds of update, two left; as the evaluation's trial was closed the own count rose two seconds and
+    the children's fell from 1 to 0.75: 1750 ms held, of 2000 known."""
+    made = Made(tmp_path)
+    made.clock.kids = 1.0
+    slowed(made, monkeypatch, 58.0)
+    no_cost_before(monkeypatch)
+    real = TrialBook.settle
+
+    def settle_then(self, trial_id, *args):
+        done = real(self, trial_id, *args)
+        if trial_id != "cash:a":
+            made.clock.own, made.clock.kids = made.clock.own + 2.0, 0.75
+        return done
+
+    monkeypatch.setattr(TrialBook, "settle", settle_then)
+    found, trials = made.run(chunk=(4, 180))
+    assert found.valid is False and found.report is None and trials[1][5:7] == (180, 250)
+    assert booked(made.path)[0][1] >= 2000
+    monkeypatch.undo()
+    again = Made(tmp_path).renamed()
+    again.clock.own, again.clock.kids = made.clock.own + 1.0, 3.0
+    assert again.run()[0].valid is False and again.training.permits == ()
+
+
+def test_a_count_that_goes_back_inside_a_call_stops_the_evaluation_there(tmp_path, monkeypatch):
+    made = Made(tmp_path)
+    made.clock.kids = 1.0
+    made.watch[1].inside = -0.25
+    found, trials = made.run(chunk=(4, 90))
+    assert found.valid is False and found.report is None and len(made.watch[1].calls) == 1
+    assert trials[1][6] >= 250 and Made(tmp_path).renamed().run()[0].valid is False
+
+
+@pytest.mark.parametrize("where, seconds, run, over", [("evaluated", 61.0, "run-e", 1), ("evaluated", 1.0, "run-e", 0),
+                                                       ("paired_update", 1801.0, "run-t", 1), ("paired_update", 1.0, "run-t", 0)])
+@pytest.mark.parametrize("raised", [BadEvidence("settled_differs"), RuntimeError("x")], ids=["evidence", "anything"])
+def test_a_way_out_that_failed_is_held_to_the_stage_s_wall_clock(tmp_path, monkeypatch, where, seconds, run, over, raised):
+    """P1: 61 seconds on the wall clock alone before the evidence was refused - over when it was not refused, not
+    over when it was; and 1801 before the update failed."""
+    from training import cash_trial
+
+    made = Made(tmp_path)
+
+    def failing(*args):
+        made.clock.late += seconds
+        raise raised
+
+    monkeypatch.setattr(cash_trial, where, failing)
+    try:
+        found = made.run(chunk=(4, 180))[0]
+    except RuntimeError:
+        found = None
+    assert found is None or (found.valid is False and found.report is None)
+    assert booked(made.path, run)[0][2] == over
+    monkeypatch.undo()
+    assert Made(tmp_path).renamed().run()[0].valid is False and booked(made.path, run)[0][2] == over
+
+
+class Flaky:
+    """A connection that fails its first question."""
+
+    def __init__(self, db):
+        self._db, self.failed = db, False
+
+    def execute(self, *args):
+        if not self.failed:
+            self.failed = True
+            raise OSError("not now")
+        return self._db.execute(*args)
+
+    def close(self):
+        self._db.close()
+
+
+@pytest.mark.parametrize("how", ["stat", "database_list"])
+@pytest.mark.parametrize("theirs", ["s.db", "o.db"], ids=["one file", "apart"])
+def test_a_store_whose_file_cannot_be_told_just_now_is_not_taken_to_be_apart(tmp_path, monkeypatch, how, theirs):
+    """P1: two connections to one source file, and the first `stat` of it failing once: told apart by the objects
+    they were, and one file had the hands of both partitions."""
+    import os
+
+    from training import cash_trial
+
+    made = Made(tmp_path)
+    ours, other = Held(tmp_path / "s.db"), Held(tmp_path / theirs)
+    if how == "stat":
+        real, failed = os.stat, []
+
+        def stat(path, *args, **more):
+            if not failed and str(path).endswith("s.db"):
+                failed.append(1)
+                raise OSError("not now")
+            return real(path, *args, **more)
+
+        monkeypatch.setattr(cash_trial.os, "stat", stat)
+    else:
+        ours._db = Flaky(ours._db)
+    made.training._books = ((ours, None), *made.training._books[1:])
+    made.evaluations["trial"]._books = ((other, None), *made.evaluations["trial"]._books[1:])
+    found, trials = made.run()
+    monkeypatch.undo()
+    try:
+        nothing_begun(made, found, trials, "freeze:books_unknown")
+        assert not first_mark(made.path)
+        found, trials = made.run()  # told now: one file is refused as shared, two pass this
+        if theirs == "s.db":
+            nothing_begun(made, found, trials, "freeze:books_shared")
+        else:
+            assert found.reason not in ("freeze:books_unknown", "freeze:books_shared")
+    finally:
+        ours._db.close()
+        other._db.close()
