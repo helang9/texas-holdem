@@ -382,7 +382,8 @@ class ScenarioRun:
 
     def _resume(self, done, permits):
         """CASH-05B: stand where the caller's confirmed progress is, the tables settled before it left as they are -
-        not dealt again here, not opened, not written. For a run made anew from an order, before any receipt is
+        not dealt again here and not written. (Their files are opened all the same, by whoever makes this run from
+        an order: it answers for every table's files, in order - review 8155082574.) For a run made anew from an order, before any receipt is
         taken over: `done` tables settled, `permits` the table of each permit given for them, in order. The code of
         why it cannot be, or None. What is said here is the caller's own word for what it has confirmed - every
         receipt of those tables taken over by it, dealt again by it and read back from its books; this run deals

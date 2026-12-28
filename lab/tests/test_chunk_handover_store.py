@@ -665,7 +665,7 @@ def test_a_table_just_settled_whose_stored_hand_is_another_of_the_same_amounts_i
 # ------------------------------------------------------------------------------------------------- CASH-05B
 
 
-def evaluation_through_the_chain(tmp_path, chunk, host=None, **change):
+def evaluation_through_the_chain(tmp_path, chunk, host=None, reads_back=None, **change):
     """Ninety tables of two hands on real books, `chunk` hands a call, every call a worker of its own: counted."""
     from training import cash_flow
     from training import chunk_handover as handover
@@ -693,9 +693,11 @@ def evaluation_through_the_chain(tmp_path, chunk, host=None, **change):
         counts["taken"] += threading.get_ident() == parent
         return real[0](self, receipt)
 
+    read = reads_back or real[1]
+
     def reads_back(run, number, result):
         counts["read back"] += 1
-        return real[1](run, number, result)
+        return read(run, number, result)
 
     def deal(self, permit):
         code = real[2](self, permit)
@@ -946,3 +948,116 @@ def test_a_hand_taken_out_of_a_settled_table_between_two_calls_of_seven_hands_is
     assert (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", 14, 140)
     assert given(host) == 14 and len(host.channels) == 2 and made.state == "failed" and isinstance(found, str)  # no report
     assert hands_in(files) == [1] + [2] * 6 + [0] * 83 and counts["dealt"] == 14  # nothing written after
+
+
+# ------------------------------------------------------------------------------------------------- review 8165075743
+
+
+def first_hand_out(path, scratch, journal):
+    db = sqlite3.connect(path)
+    assert db.execute("DELETE FROM hands WHERE hand_no = 1").rowcount == 1
+    db.commit()
+    db.close()
+
+
+def in_the_last_round(monkeypatch, at, then):
+    """Do `then` as the parent's reading of the books comes to its `at`th reading, before that is done."""
+    real, calls = Handing._reads_back, []
+
+    def reads_back(run, number, result):
+        calls.append(number)
+        if len(calls) == at:
+            then()
+        return real(run, number, result)
+
+    monkeypatch.setattr(Handing, "_reads_back", staticmethod(reads_back))
+    return calls
+
+
+@JOURNALS
+@pytest.mark.parametrize("which, change", [(0, another_hand), (0, first_hand_out), (1, close_a_cent_more)])
+def test_a_table_changed_once_the_last_look_has_read_it_is_no_settled_run(tmp_path, journal, which, change, monkeypatch):
+    """P1: the last look held the books to where they stood, once, and then read them table by table: the first
+    table, read, was free to change while the second was read. Settled, the evidence passed, a hand short."""
+    files = files_of(tmp_path, journal)
+    calls = in_the_last_round(monkeypatch, 4, lambda: change(files[0][which], tmp_path / "other", journal))
+    record, made, found, host, files = ran(tmp_path, journal)
+    assert calls == [0, 1, 0, 1]  # each table as it settles; then both once more, and the first is changed after its turn
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", 2, 20)
+    assert given(host) == 2 and made.state == "failed" and made.result is None and isinstance(found, str)
+    monkeypatch.undo()
+    again, _, _, host, files = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and given(host) == 2 and len(host.channels) == 2
+
+
+@JOURNALS
+def test_the_last_look_with_nothing_changed_is_the_settled_run(tmp_path, journal, monkeypatch):
+    calls = in_the_last_round(monkeypatch, 4, lambda: None)
+    record, made, found, _, files = ran(tmp_path, journal)
+    assert calls == [0, 1, 0, 1] and (record.outcome.status, record.outcome.hands) == ("stopped", 2) and made.state == "settled"
+    assert type(found) is tuple and hands_in(files) == [1, 1]
+
+
+def test_ninety_tables_whose_first_loses_a_hand_once_the_last_look_has_read_it_are_not_scored(tmp_path, monkeypatch):
+    """... ninety tables, seven hands a call: 180 permits, 179 hands in the stores, ninety tables scored."""
+    files = files_of(tmp_path, "DELETE", 90)
+    real, calls = Handing._reads_back, []
+
+    def reads_back(run, number, result):
+        calls.append(number)
+        if len(calls) == 92:  # ninety as the tables settled; the last look has read table 0 and comes to table 1
+            first_hand_out(files[0][0], None, "DELETE")
+        return real(run, number, result)
+
+    record, made, found, host, files, _ = evaluation_through_the_chain(tmp_path, 7, reads_back=reads_back)
+    assert calls[90:92] == [0, 1] and (record.outcome.status, record.outcome.hands, record.outcome.cpu_ms) == ("failed", 180, 1800)
+    assert given(host) == 180 and sum(hands_in(files)) == 179 and made.state == "failed" and isinstance(found, str)  # no report
+
+
+def aside(tmp_path, journal):
+    """The first table's folder moved away, and new empty files of the same journal mode made where it was."""
+    (tmp_path / "books-0").rename(tmp_path / "books-0-aside")
+    (tmp_path / "books-0").mkdir()
+    fresh(tmp_path / "books-0", journal)
+
+
+@JOURNALS
+@pytest.mark.parametrize("at, hands", [(1, 1), (2, 2)])
+def test_other_files_put_in_the_place_of_a_table_s_are_no_settled_run(tmp_path, journal, at, hands):
+    """P1 (with review 8164316715): the first table's files moved aside as a receipt came back and empty ones made in
+    their place: the connections held went on being read, and the run settled over a path with nothing in it."""
+    host = Working()
+    files_of(tmp_path, journal)
+
+    def back(event):
+        if len(host.receipts) == at and not host.__dict__.get("spoiled"):
+            host.spoiled = True
+            aside(tmp_path, journal)
+        return event
+
+    host.back = back
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", hands, 10 * hands)
+    assert given(host) == hands and made.state == "failed" and isinstance(found, str)
+    assert hands_in(files) == [0, hands - 1] and units_in(files[0][1]) == 0  # nothing written to what was put there
+
+
+@JOURNALS
+def test_a_settled_table_changed_on_the_parent_s_own_connection_between_two_calls_starts_no_other(tmp_path, journal, monkeypatch):
+    """... and what the parent's own connection commits moves no mark it reads of the file: the second hand was given
+    leave for, and the last look refused."""
+    real, calls = Handing.call, []
+
+    def call(self, step, *args):
+        calls.append(1)
+        if len(calls) == 2:
+            db = step.__self__._books[0][1]._db
+            (row,), = db.execute("SELECT rowid FROM events WHERE type = 'CLOSE' LIMIT 1").fetchall()
+            assert db.execute("UPDATE events SET bank_after_cents = bank_after_cents + 1 WHERE rowid = ?", (row,)).rowcount == 1
+            db.commit()
+        return real(self, step, *args)
+
+    monkeypatch.setattr(Handing, "call", call)
+    record, _, _, host, files = ran(tmp_path, journal)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", 1, 10)
+    assert given(host) == 1 and len(host.channels) == 1 and hands_in(files) == [1, 0] and units_in(files[1][1]) == 0

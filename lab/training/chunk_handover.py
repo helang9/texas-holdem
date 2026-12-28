@@ -507,7 +507,9 @@ class Handing:
                 if not self._reads_back(run, number, flow.result) \
                         or check_session(pair[0], plan.session_id, list(flow.evidence[0])).status != MATCHED:
                     return False
-            return True
+            # What was read while the round went on is what stands when it is over (review 8165075743): a table
+            # read first and changed while the others were read is seen here.
+            return self._counts(run) == self._stood and self.intact()
         except Exception:  # noqa: BLE001
             return False
 
