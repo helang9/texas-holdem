@@ -147,6 +147,9 @@ class FullFlow:
             same = False
         if not same:
             raise BadEvidence("another_run")
+        # One permit a hand, in order, whole numbers - by the flow's own record as it is now (review 8145483454).
+        if [type(n) for n in self._permits] != [int] * len(self._hands) or self._permits != list(range(1, len(self._hands) + 1)):
+            raise BadEvidence("permits_differ")
         if code := book_error(record, plan, self._trial_id, len(self._seeds), budget):
             raise BadEvidence(code)
         return run_evidence(expected, *self.evidence, self.result, self.built)
