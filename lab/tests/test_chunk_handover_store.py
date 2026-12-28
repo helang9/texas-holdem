@@ -1184,3 +1184,52 @@ def test_files_put_in_the_place_of_a_table_s_once_the_run_has_told_its_files_sta
     assert (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", 0, 0)
     assert given(host) == 0 and host.channels == [] and hands_in(files) == [0, 0] and [units_in(dst) for _, dst in files] == [0, 0]
     assert hands_in([(str(tmp_path / f"books-{table}-aside" / "hands.db"), None)]) == [0]
+
+
+# ------------------------------------------------------------------------------------------------- review 8166177579
+
+
+def a_cent_more_that_the_parent_does_not_see(run, files, kept):
+    """A statement of the parent's own on the first table's ledger, read to its first row and left open - the
+    connection goes on seeing the ledger as it was then - and a closing amount moved a cent by another connection."""
+    db = run._books[0][1]._db
+    cursor = db.execute("SELECT rowid FROM events ORDER BY rowid")
+    assert cursor.fetchone() is not None and db.in_transaction is False
+    kept.append(cursor)
+    seen = "SELECT sum(bank_after_cents) FROM events WHERE type = 'CLOSE'"
+    before = db.execute(seen).fetchone()
+    close_a_cent_more(files[0][1], None, "WAL")
+    other = sqlite3.connect(files[0][1])
+    assert db.execute(seen).fetchone() == before and other.execute(seen).fetchone() == (before[0] + 1,)
+    other.close()
+
+
+@pytest.mark.parametrize("when, hands", [("before the second call", 1), ("in the last look", 2)])
+def test_a_settled_table_changed_where_the_parent_s_connection_still_sees_it_as_it_was_is_no_settled_run(tmp_path, when, hands, monkeypatch):
+    """P1 (write-ahead log): where the books stood and what they held was read on the run's own connections. One
+    with a statement left open saw the first table unmoved after a closing amount was a cent more: both permits,
+    settled, the evidence passed."""
+    files, kept, runs = files_of(tmp_path, "WAL"), [], []
+    real_call, real_read, reads = Handing.call, Handing._reads_back, []
+
+    def call(self, step, *args):
+        runs.append(step.__self__)
+        if len(runs) == 2 and when == "before the second call":
+            a_cent_more_that_the_parent_does_not_see(runs[-1], files, kept)
+        return real_call(self, step, *args)
+
+    def reads_back(run, number, result):
+        reads.append(number)
+        if len(reads) == 4 and when == "in the last look":
+            a_cent_more_that_the_parent_does_not_see(runs[-1], files, kept)
+        return real_read(run, number, result)
+
+    monkeypatch.setattr(Handing, "call", call)
+    monkeypatch.setattr(Handing, "_reads_back", staticmethod(reads_back))
+    record, made, found, host, files = ran(tmp_path, "WAL")
+    assert kept and (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", hands, 10 * hands)
+    assert given(host) == hands and made.state == "failed" and made.result is None and isinstance(found, str)
+    assert hands_in(files) == [1, hands - 1]
+    monkeypatch.undo()
+    again, _, _, host, files = ran(tmp_path, "WAL", host=host)
+    assert again.outcome.status == "refused" and given(host) == hands

@@ -35,7 +35,7 @@ JOURNALS = pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 RUNS = ("speed-a", "speed-b")
 
 
-def ran(tmp_path, journal, chunk=1, host=None, pairs=None, **more):
+def ran(tmp_path, journal, chunk=1, host=None, pairs=None, runs=None, **more):
     """The case's two arms, each on a pair of files of its own, every call an order to a worker of the one host."""
     files = []
     for arm in "ab":
@@ -52,12 +52,13 @@ def ran(tmp_path, journal, chunk=1, host=None, pairs=None, **more):
 
     given = {"meter": meter, "outer_meter": meter, "clock": lambda: host.now / S, "cores": lambda: 1, "chunk": chunk}
     named = files if pairs is None else pairs(files)
+    runs = runs or RUNS
     watch = tuple(Handing(GroupSupervisor(CgroupSystem(host, root=GROUP_ROOT, run_id=run_id, enabled=True), CASE.task, SHA, run_id),
-                          path, [named[number]]) for number, run_id in enumerate(RUNS))
+                          path, [named[number]]) for number, run_id in enumerate(runs))
     host.watch = watch
     book = TrialBook(path)
     try:
-        found = timing(book, SHA, RUNS, (plan_of("a"), plan_of("b")), books, cl, watch, (dict(given), dict(given)),
+        found = timing(book, SHA, runs, (plan_of("a"), plan_of("b")), books, cl, watch, (dict(given), dict(given)),
                        **{"enabled": True, "history": (), **more})
         return found, book.trials(), files, path, host
     finally:
@@ -364,14 +365,14 @@ def test_files_put_in_the_place_of_an_arm_s_are_no_result_and_are_not_written_to
 
 
 def unread(monkeypatch, times):
-    """Arm a's hand store refuses to say its `data_version` the first `times` times the timing asks for its mark, and
+    """Arm a's hand store refuses to say what file it is on the first `times` times the timing asks for its mark, and
     at no other reading. The pair asked about first - arm a's own connections - is kept for the test."""
     from training import t0_timing
 
     real, calls, kept = t0_timing._mark, [], []
 
-    def deny(action, first, *more):
-        return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_PRAGMA and first == "data_version" else sqlite3.SQLITE_OK
+    def deny(action, first, *more):  # (the mark is of the file the connection says it is on: review 8166177579)
+        return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_PRAGMA and first == "database_list" else sqlite3.SQLITE_OK
 
     def mark(pair):
         if not kept:
@@ -435,6 +436,11 @@ def test_a_record_of_an_earlier_call_that_is_no_longer_what_was_recorded_is_no_r
     host = Working(cost=S // 4)
     at_return(host, at, lambda: first_record(host, how))
     found, _, _, path, host = ran(tmp_path, journal, host=host)
+    if (at, how) == (2, "gone"):
+        # the first record gone as the second call's is made: one record of two calls, and which is whose is not
+        # known - a call with no record of its own (review 8166177579)
+        stopped_account(tmp_path, journal, path, found, host, 2)
+        return
     assert found.valid is False and found.cost_ms == () and found.reason.startswith("a:" if at == 2 else "b:")
     assert given(host) == hands and account(path)[0] == 250 * hands and (at > 2 or account(path)[2] == ["speed-a"])
     again = Working(cost=S // 4)
@@ -458,14 +464,15 @@ def test_arm_b_s_files_put_aside_while_arm_a_runs_are_seen_before_arm_b_and_what
 
 
 def changed_in_the_last_round(monkeypatch, then):
-    """Do `then` as the last round of reading, having read arm a again, comes to arm b."""
+    """Do `then` as the last round of reading, having read arm a again, comes to arm b. (Each arm is read once as it
+    is confirmed, and both once more in the last round: the fourth reading.)"""
     from training import t0_timing
 
     real, calls = t0_timing._reads_again, []
 
     def reads_again(pair, flow):
         calls.append(1)
-        if len(calls) == 2:
+        if len(calls) == 4:
             then()
         return real(pair, flow)
 
@@ -488,7 +495,7 @@ def test_arm_a_changed_once_the_last_round_has_read_it_is_no_result(tmp_path, jo
     host = Working(cost=S // 4)
     calls = changed_in_the_last_round(monkeypatch, lambda: LATE[how](tmp_path, journal, host))
     found, _, _, path, host = ran(tmp_path, journal, host=host)
-    assert len(calls) == 2 and found.valid is False and found.reason == "b:arm_a_differs" and found.cost_ms == ()
+    assert len(calls) == 4 and found.valid is False and found.reason == "b:arm_a_differs" and found.cost_ms == ()
     assert given(host) == 4 and account(path)[0] == 1000
     monkeypatch.undo()
     if how != "other files in their place":
@@ -501,11 +508,30 @@ def test_arm_a_changed_once_the_last_round_has_read_it_is_no_result(tmp_path, jo
 def test_the_last_round_with_nothing_changed_is_the_result(tmp_path, journal, monkeypatch):
     calls = changed_in_the_last_round(monkeypatch, lambda: None)
     found, _, _, _, host = ran(tmp_path, journal)
-    assert len(calls) == 2 and found.valid is True and found.used_ms == 1000
+    assert len(calls) == 4 and found.valid is True and found.used_ms == 1000
     # two calls an arm, a record each - and two records that say the same are two records
     for watch in host.watch:
         records = watch._inner.records
         assert len(records) == 2 and records[0] == records[1] and records[0] is not records[1]
+
+
+def stopped_account(tmp_path, journal, path, found, host, hands):
+    """A call whose record does not bear out what the supervisor answered of it (review 8166177579): what it used
+    and whether what it started is gone is not known. No result; the arm is closed as the guard closes any call whose
+    group is not known gone - halted, charged whole; the book stopped, no balance to be had; nothing more given,
+    under this run's name or another's."""
+    assert found.valid is False and found.reason == "a:group_not_stopped" and found.cost_ms == () and found.nets == ()
+    assert given(host) == hands and found.records[-1].halted is True and found.records[-1].outcome.cpu_ms >= 250 * hands
+    book = TrialBook(path)
+    try:
+        seen = audit(book, ())
+        assert seen.stops != () and seen.left_ms["speed"] is None
+    finally:
+        book.close()
+    for runs in (RUNS, ("speed-c", "speed-d")):
+        again = Working(cost=S // 4)
+        once_more, _, _, _, _ = ran(tmp_path, journal, host=again, runs=runs)
+        assert once_more.valid is False and given(again) == 0 and again.channels == []
 
 
 @JOURNALS
@@ -521,15 +547,17 @@ def test_a_call_that_left_a_record_more_than_its_own_is_no_call_to_build_on(tmp_
 
     at_return(host, 2, one_more)
     found, _, _, path, host = ran(tmp_path, journal, host=host)
-    assert found.valid is False and found.reason.startswith("a:") and found.cost_ms == ()
-    assert given(host) == 2 and len(host.watch[0]._inner.records) == 3 and account(path) == (500, False, ["speed-a"])
+    assert len(host.watch[0]._inner.records) == 3
+    stopped_account(tmp_path, journal, path, found, host, 2)
 
 
 @JOURNALS
-@pytest.mark.parametrize("change", [{"group_gone": False}, {"ended": "unknown"}, {"cpu_us": 0}, {"least_cpu_us": 0}])
+@pytest.mark.parametrize("change", [{"group_gone": False}, {"ended": "unknown"}, {"cpu_us": 0}, {"least_cpu_us": 0}, {"cpu_us": None},
+                                    {"wall_us": None}, {"wall_us": -1}, {"wall_us": 1.5}])
 def test_a_record_that_does_not_say_what_the_supervisor_answered_of_the_call_is_no_call_to_build_on(tmp_path, journal, change, monkeypatch):
     """... and one record, of the right names, that says the group is not gone, or that how the call ended is not known,
-    or that it used nothing, where the supervisor answered `returned`, gone, 250000 us."""
+    or that it used nothing, or that has no time it lasted or one that is no count (review 8166177579), where the
+    supervisor answered `returned`, gone, 250000 us."""
     real, calls = GroupSupervisor.call, []
 
     def call(self, *args):
@@ -542,5 +570,73 @@ def test_a_record_that_does_not_say_what_the_supervisor_answered_of_the_call_is_
 
     monkeypatch.setattr(GroupSupervisor, "call", call)
     found, _, _, path, host = ran(tmp_path, journal)
-    assert found.valid is False and found.reason.startswith("a:") and found.cost_ms == ()
-    assert given(host) == 1 and len(calls) == 1 and account(path) == (250, False, ["speed-a"])
+    assert len(calls) == 1
+    monkeypatch.undo()
+    stopped_account(tmp_path, journal, path, found, host, 1)
+
+
+# ------------------------------------------------------------------------------------------------- review 8166177579
+
+
+def held_open(host, files):
+    """A statement of the parent's own on arm a's hand store, read to its first row and left open - the connection goes
+    on seeing the store as it was then - and then the first hand taken out by another connection."""
+    db = host.watch[0]._run._books[0][0]._db
+    cursor = db.execute("SELECT hand_no FROM hands ORDER BY hand_no")
+    assert cursor.fetchone() == (1,) and db.in_transaction is False
+    host.cursor = cursor
+    hand_gone(files)
+    assert db.execute("SELECT count(*) FROM hands").fetchone() == (2,)  # the view from before: both hands
+    other = sqlite3.connect(files[0][0])
+    assert other.execute("SELECT count(*) FROM hands").fetchone() == (1,)  # what is committed
+    other.close()
+
+
+def test_a_hand_gone_from_arm_a_that_the_parent_s_connection_still_sees_gives_arm_b_no_further_leave(tmp_path):
+    """P1 (write-ahead log): the marks and the readings were the held connections'. One with a statement left open saw
+    arm a whole and unmoved after its first hand was gone: four permits, valid, two full sets of nets on [1, 2] hands."""
+    host = Working(cost=S // 4)
+    at_return(host, 3, lambda: held_open(host, files_under(tmp_path)))
+    found, _, _, path, host = ran(tmp_path, "WAL", host=host)
+    assert found.valid is False and found.reason == "b:arm_a_differs" and found.cost_ms == () and found.nets == ()
+    assert given(host) == 3 and account(path)[0] == 750
+    again = Working(cost=S // 4)
+    once_more, _, _, _, _ = ran(tmp_path, "WAL", host=again)
+    assert once_more.valid is False and given(again) == 0 and account(path)[0] == 750
+
+
+def test_a_hand_gone_from_arm_a_in_the_last_round_that_the_parent_s_connection_still_sees_is_no_result(tmp_path, monkeypatch):
+    host = Working(cost=S // 4)
+    calls = changed_in_the_last_round(monkeypatch, lambda: held_open(host, files_under(tmp_path)))
+    found, _, _, path, host = ran(tmp_path, "WAL", host=host)
+    assert len(calls) == 4 and found.valid is False and found.reason == "b:arm_a_differs" and found.cost_ms == ()
+    assert given(host) == 4 and account(path)[0] == 1000
+    monkeypatch.undo()
+    again = Working(cost=S // 4)
+    once_more, _, _, _, _ = ran(tmp_path, "WAL", host=again)
+    assert once_more.valid is False and given(again) == 0 and account(path)[0] == 1000
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [None, 1, 2])
+def test_files_that_could_not_be_told_when_the_supervisor_was_made_start_nothing(tmp_path, journal, at, monkeypatch):
+    """P1: a supervisor that could not tell its files when it was made held them to nothing until its first call - arm
+    b's, by which time other files stood there, and were written whole."""
+    from training import chunk_handover
+
+    real, failed = chunk_handover._on_disk, []
+
+    def on_disk(path):
+        if path.endswith("b/ledger.db") and not failed:
+            failed.append(path)
+            raise OSError("stale file handle")
+        return real(path)
+
+    monkeypatch.setattr(chunk_handover, "_on_disk", on_disk)
+    host = Working(cost=S // 4)
+    if at:
+        at_return(host, at, lambda: put_aside(tmp_path, "b", journal))
+    found, _, files, path, host = ran(tmp_path, journal, host=host)
+    assert failed and found.valid is False and found.reason == "a:files_differ" and found.cost_ms == () and found.records == ()
+    assert given(host) == 0 and host.channels == [] and written([files[0]]) == [(0, 0)]  # nothing registered, nothing begun
+    assert written(files_under(tmp_path)) == [(0, 0), (0, 0)] and path

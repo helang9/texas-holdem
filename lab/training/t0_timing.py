@@ -41,6 +41,7 @@ from engine.game_engine import Rules
 
 from .cash_flow import FlowError
 from .cash_scenarios import _file_of
+from .chunk_handover import _Fresh, _looked, _path_of, _raw
 from .hand_evidence import BadEvidence
 from .ledger_audit import ON_RECORD, audit, names_cross
 from .t0_entry import (
@@ -166,8 +167,9 @@ def _mark(pair):
     if tuple(pair) == (None, None) or not all(hasattr(held, "_db") for held in pair):
         return None  # a stand-in: nothing to read
     try:
-        # ... and what the connection has itself changed, which the mark of the file does not show (review 8164316715)
-        return tuple((held._db.execute("PRAGMA data_version").fetchone()[0], held._db.total_changes) for held in pair)
+        # Each file as it is on disk, byte for byte - not as a connection held since before sees it (review
+        # 8166177579) - and what the connection has itself changed (review 8164316715).
+        return tuple((_raw(_path_of(held)), held._db.total_changes) for held in pair)
     except Exception:  # noqa: BLE001 - files that are there and cannot be read: not the same as none to read
         return False
 
@@ -190,11 +192,14 @@ def _reads_again(pair, flow):
     if tuple(pair) == (None, None) or type(flow.result) is not Settled or not dataclasses.is_dataclass(plan):
         return True
     try:
-        store, ledger = pair
         reconcile_left = importlib.import_module("database.cash_rebuy_reconcile").reconcile_left
-        read = reconcile_left(store, ledger, plan, flow._run[1], api)
-        return (read.ok is True and tuple(read.scores) == tuple(flow.result.scores) and read.rake_cents == flow.result.rake_cents
-                and check_session(store, plan.session_id, list(flow.evidence[0])).status == MATCHED)
+        # ... on a store and a ledger opened for the reading (review 8166177579): what is committed now
+        with _Fresh((_path_of(pair[0]), _path_of(pair[1]))) as (store, ledger):
+            read = reconcile_left(store, ledger, plan, flow._run[1], api)
+            return (read.ok is True and tuple(read.scores) == tuple(flow.result.scores) and read.rake_cents == flow.result.rake_cents
+                    and check_session(store, plan.session_id, list(flow.evidence[0])).status == MATCHED
+                    and (_looked(_path_of(pair[0]), "SELECT count(*) FROM hands"), _looked(_path_of(pair[1]), _UNITS))
+                    == (CASE.hands, CASE.entries) == (flow.result.stored, flow.result.booked))
     except Exception:  # noqa: BLE001
         return False
 
@@ -471,8 +476,11 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
                     code = "not_the_case"
                 elif not _wrote(books[number], flow.result):
                     code = "not_written_whole"
-                elif (mark := _mark(books[number])) is False or not _intact(supervisors[number]):
-                    code = "books_unread" if mark is False else "not_written_whole"  # confirmed by nothing: arm b is not begun
+                elif (mark := _mark(books[number])) is False or not _intact(supervisors[number]) \
+                        or not _reads_again(books[number], flow) or _mark(books[number]) != mark:
+                    # confirmed by nothing - its files not to be read, or not the arm that was settled when read on
+                    # connections opened for it (review 8166177579): arm b is not begun
+                    code = "books_unread" if mark is False else "not_written_whole"
                 else:
                     wanted.append(tuple(totals["net"]))
                     settled.append((flow, mark))
