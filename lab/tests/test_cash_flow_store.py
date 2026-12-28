@@ -14,7 +14,7 @@ cl = pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py
 
 from database.referee_batch import settle_run
 from training.cash_flow import FullFlow
-from training.t0_entry import Plan, run_t0
+from training.t0_entry import Plan, run_in_progress, run_t0
 from training.trial_guard import Budget, Roles, Supervised, TrialBook
 
 from .test_referee_batch import RUNS
@@ -26,9 +26,9 @@ from .test_referee_submit_store import opened, rows
 from .test_seat_table import LINEUP, table
 
 SHA = "e" * 40
-ROLES = Roles((1, 2, 3), (4, 5), ("station-a",), ("station-b",))
 HANDS = 8
 SEEDS = tuple(range(60, 60 + HANDS))
+ROLES = Roles(SEEDS, (4, 5), ("station-a",), ("station-b",))
 
 
 class Inside:
@@ -59,8 +59,9 @@ class Inside:
 def metered(tmp_path, budget, chunk=HANDS, settle=settle_run):
     src, dst = fresh(tmp_path, "DELETE")
     store, ledger = opened(src), cl.CashLedger(dst)
-    step = FullFlow("T", FUNDING, 5, RULES, SEEDS, lambda: table(LINEUP), plan_of(6, HANDS), store, ledger, cl, settle=settle)
     path = str(tmp_path / "t0.db")
+    step = FullFlow("T", FUNDING, 5, RULES, SEEDS, lambda: table(LINEUP), plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
+                    live=lambda run_id: run_in_progress(path, run_id), opponents=ROLES.train_opponents, settle=settle)
     book, inside = TrialBook(path), Inside("run-1")
     wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
     try:
@@ -77,7 +78,7 @@ def metered(tmp_path, budget, chunk=HANDS, settle=settle_run):
 def test_a_whole_run_inside_the_meter_leaves_the_files_of_the_batch_path_and_one_permit_a_hand(tmp_path, chunk):
     found, step, inside, trials, src, dst = metered(tmp_path, Budget(60, HANDS), chunk)
     assert found.outcome.status in ("completed", "stopped") and found.outcome.hands == HANDS and found.halted is False
-    assert step.permits == list(range(1, HANDS + 1)) and step.state == "settled" and step.result.ok and step.result.stored == HANDS
+    assert step.permits == tuple(range(1, HANDS + 1)) and step.state == "settled" and step.result.ok and step.result.stored == HANDS
     assert sum(n for n in inside.calls if type(n) is int) == HANDS and trials[-1][5] == HANDS  # permits, hands, the book
     assert trials[-1][6] == found.outcome.cpu_ms == 250 * len(inside.calls)  # every call of the flow is inside the measure
     folder = tmp_path / "plain"
@@ -93,7 +94,7 @@ def test_a_whole_run_inside_the_meter_leaves_the_files_of_the_batch_path_and_one
 @pytest.mark.parametrize("hands", [1, 5, 7])
 def test_a_run_cut_short_by_its_budget_of_hands_stores_nothing_and_has_no_result(tmp_path, hands):
     found, step, _, trials, src, dst = metered(tmp_path, Budget(60, hands))
-    assert found.outcome.hands == hands == trials[-1][5] and step.permits == list(range(1, hands + 1))
+    assert found.outcome.hands == hands == trials[-1][5] and step.permits == tuple(range(1, hands + 1))
     assert step.state == "open" and step.result is None  # never asked for the rest: not settled
     assert all(table == [] for table in rows(src).values())  # what was dealt was paid for; no part of the run is in the files
     empty = tmp_path / "empty"
@@ -108,5 +109,45 @@ def test_a_flow_that_fails_while_it_settles_is_a_failed_trial_with_its_hands_cou
 
     found, step, inside, trials, _, _ = metered(tmp_path, Budget(60, HANDS), settle=broken)
     assert found.outcome.status == "failed" and found.outcome.code == "step_failed" and "MARK" not in repr(found)
-    assert step.state == "failed" and step.result is None and step.permits == list(range(1, HANDS + 1))
+    assert step.state == "failed" and step.result is None and step.permits == tuple(range(1, HANDS + 1))
     assert inside.calls == ["raised"] and trials[-1][5] == HANDS and trials[-1][6] == 250  # the hands and the time are booked
+
+
+def test_a_flow_cut_short_under_one_run_is_not_carried_on_under_the_next(tmp_path):
+    """Review 8138265718: run-1 is given one hand of the eight and ends. The same flow as run-2's step: refused at
+    its first call - no hand, no permit, nothing in the source or the ledger; run-1's row and the first mark stay."""
+    found, step, inside, trials, src, dst = metered(tmp_path, Budget(60, 1))
+    assert found.outcome.hands == 1 and step.state == "open" and step.permits == (1,)
+    before = rows(src), books(dst)
+    path = str(tmp_path / "t0.db")
+    book, later = TrialBook(path), Inside("run-2")
+    later.own = inside.own  # the one meter, where the first run left it
+    wanted = Plan("cash", later.task, SHA, "run-2", path, enabled=True)
+    marks = book.started_once()
+    try:
+        again = run_t0(wanted, book, "b", Budget(60, HANDS), ROLES, step, supervisor=later, meter=later.meter, clock=lambda: later.own,
+                       cores=lambda: 1)
+        after = book.trials()
+        assert book.started_once() == marks and after[:len(trials)] == trials
+    finally:
+        book.close()
+    assert again.outcome.hands == 0 and again.outcome.status != "completed" and later.calls == ["raised"]
+    assert step.state == "failed" and step.result is None and step.permits == (1,) and (rows(src), books(dst)) == before
+
+
+def test_the_public_permit_record_cleared_between_two_calls_changes_nothing(tmp_path):
+    """Review 8138646088: 1 + 7 hands, and what the flow shows of its permits is emptied in between."""
+    src, dst = fresh(tmp_path, "DELETE")
+    store, ledger = opened(src), cl.CashLedger(dst)
+    try:
+        step = FullFlow("T", FUNDING, 5, RULES, SEEDS, lambda: table(LINEUP), plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
+                        live=lambda run_id: True, opponents=ROLES.train_opponents)
+        assert step(1, SEEDS, ROLES.train_opponents, lambda: True) == 1
+        shown = step.permits
+        assert shown == (1,) and not hasattr(shown, "clear")
+        assert step(7, SEEDS, ROLES.train_opponents, lambda: True) == 7
+        assert step.state == "settled" and step.result.ok and step.permits == tuple(range(1, HANDS + 1))
+    finally:
+        store.close()
+        ledger.close()
+    assert len(rows(src)["hands"]) == HANDS
