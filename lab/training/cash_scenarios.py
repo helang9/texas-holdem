@@ -257,6 +257,10 @@ class ScenarioRun:
             return "bad_books"
         try:
             held = [_file_of(one) for pair in books for one in pair if one is not None]
+            if getattr(self, "_files", None) is None:
+                # What file each table's store and ledger was when it was first told (review 8165616073): kept, and
+                # what a supervisor's paths are held to - a path looked up again says what is there then.
+                self._files = tuple(tuple(None if one is None else _file_of(one) for one in pair) for pair in books)
         except Exception:  # noqa: BLE001
             return "bad_books"  # which file one of them writes cannot be told
         if len(set(held)) != len(held):

@@ -581,6 +581,11 @@ class Handing:
             stored, booked = said.get(number, (0, 0))
             if type(stored) is not int or type(booked) is not int or stored != now[0] - was[0] or booked != now[1] - was[1]:
                 return False
+            # Nothing is written through the connections held here - a worker writes on its own - so what these
+            # have themselves changed is what it was (review 8165616073), written table or not: a change made on
+            # them is not taken into where the books are held to stand.
+            if now[4:] != was[4:]:
+                return False
             # Books that this call was to leave alone were left alone: not a row more, and not written to at all.
             if (stored == 0 and now[2] != was[2]) or (booked == 0 and now[3] != was[3]):
                 return False
@@ -622,8 +627,13 @@ class Handing:
         mine = run._books
         if mine is None or len(mine) != len(self._books):
             return None
+        # The files the run's books were when the run first told them, where it has (review 8165616073): a path
+        # that is no longer that file is not the run's, though the store's own path, looked up again, says it is.
+        kept = getattr(run, "_files", None)
+        if kept is not None and (type(kept) is not tuple or len(kept) != len(mine)):
+            return None
         found = []
-        for pair, held in zip(self._books, mine, strict=True):
+        for number, (pair, held) in enumerate(zip(self._books, mine, strict=True)):
             if type(pair) is not tuple or len(pair) != 2 or type(held) is not tuple or len(held) != 2:
                 return None
             if pair == (None, None) and held == (None, None):
@@ -632,7 +642,7 @@ class Handing:
             if any(type(path) is not str for path in pair) or None in held:
                 return None
             files = (_on_disk(pair[0]), _on_disk(pair[1]))
-            if files != (_file_of(held[0]), _file_of(held[1])):
+            if files != (_file_of(held[0]), _file_of(held[1])) or (kept is not None and files != kept[number]):
                 return None
             found.append(files)
         return tuple(found)

@@ -974,8 +974,12 @@ def in_the_last_round(monkeypatch, at, then):
     return calls
 
 
+def folder_aside(path, scratch, journal):
+    aside(scratch.parent, journal)
+
+
 @JOURNALS
-@pytest.mark.parametrize("which, change", [(0, another_hand), (0, first_hand_out), (1, close_a_cent_more)])
+@pytest.mark.parametrize("which, change", [(0, another_hand), (0, first_hand_out), (1, close_a_cent_more), (0, folder_aside)])
 def test_a_table_changed_once_the_last_look_has_read_it_is_no_settled_run(tmp_path, journal, which, change, monkeypatch):
     """P1: the last look held the books to where they stood, once, and then read them table by table: the first
     table, read, was free to change while the second was read. Settled, the evidence passed, a hand short."""
@@ -986,8 +990,9 @@ def test_a_table_changed_once_the_last_look_has_read_it_is_no_settled_run(tmp_pa
     assert (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", 2, 20)
     assert given(host) == 2 and made.state == "failed" and made.result is None and isinstance(found, str)
     monkeypatch.undo()
-    again, _, _, host, files = ran(tmp_path, journal, host=host)
-    assert again.outcome.status == "refused" and given(host) == 2 and len(host.channels) == 2
+    if change is not folder_aside:
+        again, _, _, host, files = ran(tmp_path, journal, host=host)
+        assert again.outcome.status == "refused" and given(host) == 2 and len(host.channels) == 2
 
 
 @JOURNALS
@@ -1061,3 +1066,121 @@ def test_a_settled_table_changed_on_the_parent_s_own_connection_between_two_call
     record, _, _, host, files = ran(tmp_path, journal)
     assert (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", 1, 10)
     assert given(host) == 1 and len(host.channels) == 1 and hands_in(files) == [1, 0] and units_in(files[1][1]) == 0
+
+
+# ------------------------------------------------------------------------------------------------- review 8165616073
+
+
+def a_cent_more_on(db):
+    (row,), = db.execute("SELECT min(rowid) FROM events WHERE type = 'CLOSE'").fetchall()
+    assert db.execute("UPDATE events SET bank_after_cents = bank_after_cents + 1 WHERE rowid = ?", (row,)).rowcount == 1
+    db.commit()
+
+
+def as_a_receipt_comes_back(monkeypatch, host, number, then):
+    """Do `then(run)` - the parent's run, its own connections - when the host hears the `number`th worker return."""
+    real, runs = Handing.call, []
+
+    def call(self, step, *args):
+        runs.append(step.__self__)
+        return real(self, step, *args)
+
+    def back(event):
+        if len(host.receipts) == number and not host.__dict__.get("spoiled"):
+            host.spoiled = True
+            then(runs[-1])
+        return event
+
+    monkeypatch.setattr(Handing, "call", call)
+    host.back = back
+
+
+def three(tmp_path, journal, host):
+    """Three scenarios of a hand each on real books, a hand a call, a budget of three hands."""
+    from .test_cash_scenarios import planned
+
+    files = files_of(tmp_path, journal, 3)
+    books = [(opened(src), cl.CashLedger(dst)) for src, dst in files]
+    scenarios = [replace(one, plan=direct.FeedPlan("S-" + one.label, one.table, 1, direct.FEED_RULES, one.plan.seats, 2))
+                 for one in planned(labels=("hand-63", "hand-64", "hand-65"))]
+    path = str(tmp_path / "t0.db")
+    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, books, cl, run_id="run-1", trial_id="cash:a",
+                       live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    book = TrialBook(path)
+    try:
+        record = made.run(entry(path), book, "a", Budget(60, 3), supervisor=chain(host, path, files), **measures(host, 1))
+        return record, made, host, files
+    finally:
+        book.close()
+        for store, ledger in books:
+            store.close()
+            ledger.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("whose", ["the parent's own connection", "another connection", "nobody"])
+def test_a_settled_table_changed_as_a_later_receipt_comes_back_is_not_taken_into_where_the_books_stand(tmp_path, journal, whose, monkeypatch):
+    """P1: what the parent's connections had themselves changed was read and held to nothing as a receipt was taken:
+    a closing amount of the first table moved a cent on the parent's own connection as the second table's receipt
+    came back became where the books stood, and the third hand was given leave for."""
+    host = Working()
+
+    def then(run):
+        if whose == "the parent's own connection":
+            a_cent_more_on(run._books[0][1]._db)
+        elif whose == "another connection":
+            db = sqlite3.connect(files_of(tmp_path, journal, 3)[0][1])
+            a_cent_more_on(db)
+            db.close()
+
+    as_a_receipt_comes_back(monkeypatch, host, 2, then)
+    record, made, host, files = three(tmp_path, journal, host)
+    if whose == "nobody":
+        assert (record.outcome.status, record.outcome.hands, record.outcome.cpu_ms) == ("stopped", 3, 30) and made.state == "settled"
+        assert hands_in(files) == [1, 1, 1]
+        return
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", 2, 20)
+    assert given(host) == 2 and made.state == "failed" and hands_in(files) == [1, 1, 0] and units_in(files[2][1]) == 0
+
+
+@pytest.mark.parametrize("whose", ["the parent's own connection", "another connection"])
+def test_ninety_tables_whose_first_is_changed_as_the_second_receipt_comes_back_stop_there(tmp_path, whose, monkeypatch):
+    """... ninety tables, seven hands a call: on the parent's own connection, 180 permits and every hand written
+    before the last look refused."""
+    host = Working()
+
+    def then(run):
+        db = run._books[0][1]._db if whose == "the parent's own connection" else sqlite3.connect(files_of(tmp_path, "DELETE", 90)[0][1])
+        a_cent_more_on(db)
+
+    as_a_receipt_comes_back(monkeypatch, host, 2, then)
+    record, made, found, host, files, counts = evaluation_through_the_chain(tmp_path, 7, host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", 14, 140)
+    assert given(host) == 14 and made.state == "failed" and isinstance(found, str) and sum(hands_in(files)) == 14 and counts["dealt"] == 14
+
+
+@JOURNALS
+@pytest.mark.parametrize("table", [0, 1])
+def test_files_put_in_the_place_of_a_table_s_once_the_run_has_told_its_files_start_nothing(tmp_path, journal, table):
+    """P1: the run told its files apart as it was prepared; a supervisor made after held its paths to what they were
+    by then. A table's folder moved aside in between, empty files in its place: permits given, the new files written."""
+    files = files_of(tmp_path, journal)
+    books = [(opened(src), cl.CashLedger(dst)) for src, dst in files]
+    path, scenarios, host = str(tmp_path / "t0.db"), direct.stored_plan(), Working()
+    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, books, cl, run_id="run-1", trial_id="cash:a",
+                       live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+    assert made.prepared() is None
+    (tmp_path / f"books-{table}").rename(tmp_path / f"books-{table}-aside")
+    (tmp_path / f"books-{table}").mkdir()
+    fresh(tmp_path / f"books-{table}", journal)
+    book = TrialBook(path)
+    try:
+        record = made.run(entry(path), book, "a", Budget(60, 2), supervisor=chain(host, path, files), **measures(host, 1))
+    finally:
+        book.close()
+        for store, ledger in books:
+            store.close()
+            ledger.close()
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", 0, 0)
+    assert given(host) == 0 and host.channels == [] and hands_in(files) == [0, 0] and [units_in(dst) for _, dst in files] == [0, 0]
+    assert hands_in([(str(tmp_path / f"books-{table}-aside" / "hands.db"), None)]) == [0]
