@@ -1005,7 +1005,7 @@ def test_an_entry_that_cannot_make_the_note_does_not_read_under_the_lock_and_sta
     found = run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=lambda: late.now / S,
                    cores=lambda: 1)
     assert found.outcome == Outcome("refused", "book_unverifiable") and found.halted is True and late.started() == []
-    assert len(shown) == 1 and book._db.in_transaction is False  # the meter was not read again: no step back was seen
+    assert shown == [] and book._db.in_transaction is False  # the meter was not read at all: no step back was seen
     book.close()
     assert book_of(path) == ([(1000, 0, 2)], [("ended",)])
 
@@ -1064,31 +1064,47 @@ def test_the_note_outlives_whatever_fails_after_the_meter_went_back(path, journa
     assert book_of(path) == ([(1000, 0, 2)], [("ended",)]) and len(the_book(path)[1]) == 1  # A and its mark, kept
 
 
-CROSSING = {  # what B is shown (at its door, and after), and what A is shown once B has been and gone
-    "own back": ([(2.001, 0.0), (1.0, 0.0)], (1.0, 0.0), "stopped", 1001),
-    "own high twice, then back": ([(2.001, 0.0)], (1.0, 0.0), "stopped", 1001),
-    "children back": ([(1.0, 1.001), (1.0, 0.0)], (1.0, 0.0), "stopped", 1001),
-    "own back, children up": ([(1.501, 0.0)], (1.0, 1.501), "stopped", 2002),  # review 8137667827: 501 and 1501
-    "children back, own up": ([(1.0, 0.501)], (2.501, 0.0), "stopped", 2002),
-    "kept high": ([(2.001, 0.0)], (2.001, 0.0), "spent"),  # 1001 ms before the first group: no room for one
-    "nothing moved": ([(1.0, 0.0)], (1.0, 0.0), "goes on"),
+CROSSING = {  # what B's meter would show, and what A's meter shows from the crossing on (it showed (1, 0) before)
+    "theirs higher, mine as before": ((2.001, 0.0), (1.0, 0.0)),
+    "theirs higher in the children": ((1.0, 1.001), (1.0, 0.0)),
+    "theirs higher, mine up in the other number": ((1.501, 0.0), (1.0, 1.501)),
+    "both the same": ((1.0, 0.0), (1.0, 0.0)),
+    "mine up": ((1.001, 0.0), (1.001, 0.0)),
+    "mine up by more than the trial has": ((2.001, 0.0), (2.001, 0.0)),
 }
 
 
-def crossed(path, where, how, kind, journal="delete"):
-    """A, a first cash run of two seconds on a new book, and B - another connection, another run, the same meter -
-    coming in while A checks its cores (before the first group) or just before A settles its trial."""
-    theirs, mine_after = CROSSING[how][:2]
-    shown, seen = {"now": (1.0, 0.0)}, {}
+def crossed(path, where, how, kind, journal="delete", others=True):
+    """A, a first cash run of two seconds on a new book, and B - another connection, another run id, the same meter -
+    coming in while A checks its cores, at every reading A takes after that, or just before A settles its trial.
+    With `others` False nobody comes, and A's meter does the same."""
+    theirs, mine_after = CROSSING[how]
+    shown, came, asked = {"now": (1.0, 0.0)}, [], []
     host = Host(ONE, [("return", 0)])
     book = TrialBook(path)
     book._db.execute(f"PRAGMA journal_mode = {journal}")
 
     def b_comes():
-        if "b" not in seen:
-            seen["b"] = direct(path, theirs, kind=kind)[0]
-            seen["groups before"] = list(host.started())
-            shown["now"] = mine_after
+        shown["now"] = mine_after
+        if not others:
+            return
+        late, other = Host(ONE, [("return", 0)]), TrialBook(path)
+        run_id = f"run-b{len(came)}"
+        wanted = Plan(kind, "CASH-02 host", SHA, run_id, path, enabled=True)
+        watcher = GroupSupervisor(CgroupSystem(late, root=ROOT, run_id=run_id, enabled=True), wanted.task, SHA, run_id)
+
+        def their_meter():
+            asked.append(run_id)
+            return theirs
+
+        def their_clock():
+            asked.append(run_id)
+            return late.now / S
+
+        found = run_t0(wanted, other, f"b{len(came)}", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=their_meter,
+                       clock=their_clock, cores=lambda: 1)
+        came.append((found.outcome, found.halted, late.started(), list(late.channels)))
+        other.close()
 
     real = book.settle
 
@@ -1098,97 +1114,74 @@ def crossed(path, where, how, kind, journal="delete"):
         return real(*args, **more)
 
     book.settle = settle
+    state = {"cores": False}
 
     def cores():
+        state["cores"] = True
         if where == "cores":
             b_comes()
         return 1
 
+    def meter():
+        if where == "every reading" and state["cores"]:
+            b_comes()  # before the value is taken: B has come and gone when A's reading is made
+        return shown["now"]
+
     wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True, first=True)
     watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
-    found = run_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: shown["now"],
-                   clock=lambda: host.now / S, cores=cores)
-    trials, odd = book.trials(), book._db.execute("SELECT run_id, own, children FROM anomaly").fetchall()
-    marks = book.started_once()
+    found = run_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=lambda: host.now / S,
+                   cores=cores)
+    mine = (found.outcome, found.halted, found.kind_left_ms, found.over, book.trials(), book.started_once(), host.started(),
+            len(host.channels), book._db.execute("SELECT run_id, own, children FROM anomaly").fetchall(),
+            book._db.execute("SELECT own, children FROM highest").fetchall(), book_of(path, "run-1"))
     book.close()
-    return found, seen, host, trials, odd, marks
+    return mine, came, asked
 
 
 @pytest.mark.parametrize("journal", ["delete", "wal"])
 @pytest.mark.parametrize("kind", ["cash", "mtt"])
+@pytest.mark.parametrize("where", ["cores", "every reading", "settle"])
 @pytest.mark.parametrize("how", list(CROSSING))
-def test_an_entry_that_crosses_a_run_before_its_first_group_writes_no_stop_and_what_it_was_shown_binds_the_run(path, journal, kind, how):
-    """Review 8137424150."""
-    theirs, mine_after, then = CROSSING[how][:3]
-    found, seen, host, trials, odd, marks = crossed(path, "cores", how, kind, journal)
-    assert seen["b"].outcome == Outcome("refused", "halted") and seen["groups before"] == []  # B: turned away, nothing started
-    assert len(marks) == 1  # A's first-trial mark, whatever follows
-    high = tuple(max(pair[i] for pair in [*theirs[:1], mine_after]) for i in (0, 1))  # B is turned away at its door
-    if then == "stopped":
-        assert host.started() == [] and host.channels == [] and found.halted is True and odd == [("run-1", *high)]
-        assert found.outcome.cpu_ms == trials[-1][6] == CROSSING[how][3]  # each number's rise for itself, none less
-    elif then == "spent":
-        assert host.started() == [] and host.channels == [] and trials[-1][6] == 1001 and odd == []
-    else:
-        assert host.started() != [] and found.outcome.hands == 1 and found.halted is False and odd == []
-        after, late, _ = direct(path, [(1.0, 0.0)], run_id="run-3", name="c")  # and the book goes on: no stop was left in it
+def test_an_entry_that_crosses_a_run_reads_nothing_writes_nothing_and_changes_nothing_for_the_run(path, tmp_path, journal, kind, where, how):
+    """Review 8138015175: of two entries on one book only one gets as far as a reading. The other is turned away
+    before its first reading of meter or clock; the run goes by what its own meter shows, as if nobody had come."""
+    mine, came, asked = crossed(path, where, how, kind, journal)
+    assert came != [] and asked == []  # B: not one reading
+    assert all(b == (Outcome("refused", "halted"), True, [], []) for b in came)  # nothing started, nothing permitted
+    alone, _, _ = crossed(str(tmp_path / "alone.db"), where, how, kind, journal, others=False)
+    assert mine == alone  # A's outcome, its trial and mark, its groups and permits, and all the book holds
+    assert len(mine[5]) == 1 and mine[8] == []  # the first-trial mark; and no note of a stop
+    if how == "mine up by more than the trial has" and where != "settle":
+        assert mine[6] == [] and mine[4][-1][6] == 1001  # 1001 ms before the first group: none, and booked
+    if how in ("both the same", "theirs higher, mine as before"):
+        assert mine[0].hands == 1 and mine[1] is False
+        after, late, _ = direct(path, [(1.0, 0.0)], run_id="run-3", name="c")  # reopened, another run: the book goes on
         assert after.halted is False and late.started() != []
 
 
-@pytest.mark.parametrize("kind", ["cash", "mtt"])
-@pytest.mark.parametrize("how", ["own back", "children back", "nothing moved"])
-def test_an_entry_that_crosses_a_run_before_it_settles_leaves_it_held_when_the_meter_then_shows_less(path, kind, how):
-    then = CROSSING[how][2]
-    found, seen, _, _, odd, marks = crossed(path, "settle", how, kind)
-    assert seen["b"].outcome == Outcome("refused", "halted") and len(marks) == 1 and found.outcome.hands == 1
-    if then == "stopped":  # the hand was played and stays in the book; the run is not settled, and nothing follows it
-        assert found.halted is True and found.kind_left_ms is None and odd != [] and book_of(path, "run-1")[1] == [("ended",)]
-        assert book_of(path, "run-1")[0][0][2] == 1  # held
-        after, late, _ = direct(path, [(4.0, 3.0)], run_id="run-3", name="c")
-        assert after.outcome == Outcome("refused", "halted") and late.started() == []
-    else:
-        assert found.halted is False and odd == [] and book_of(path, "run-1") == ([(0, 0, 2)], [("ended",)])
-
-
-@pytest.mark.parametrize("journal", ["delete", "wal"])
-@pytest.mark.parametrize("kind", ["cash", "mtt"])
-@pytest.mark.parametrize("part", [0, 1])
-@pytest.mark.parametrize("then", ["kept up", "back"])
-def test_a_reading_taken_before_another_entry_s_higher_one_is_not_held_against_it(path, journal, kind, part, then):
-    """Review 8137667827: A's fourth reading is taken, (1, 0); only then B comes, is shown a millisecond more and is
-    turned away; after that A's meter shows that millisecond too ("kept up") - nothing ever went down - or not ("back")."""
-    more = (0.001, 0.0) if part == 0 else (0.0, 0.001)
-    higher = (1.0 + more[0], more[1])
-    asked, seen = [], {}
+def test_a_run_whose_own_meter_steps_back_while_another_entry_crosses_is_stopped_by_its_own_readings(path):
+    """The step back that is real: A's meter itself shows less than it did. (B, turned away, has no part in it.)"""
+    shown, readings = [], [(1.0, 0.0)] * 3 + [(1.001, 0.0), (1.0, 0.0)]
     host = Host(ONE, [("return", 0)])
     book = TrialBook(path)
-    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    seen = {}
 
     def meter():
-        asked.append(1)
-        if len(asked) < 4:
-            return (1.0, 0.0)
-        if len(asked) == 4:
-            seen["b"] = direct(path, [higher], kind=kind)[0]  # between this reading's taking and its use
-            return (1.0, 0.0)
-        return higher if then == "kept up" else (1.0, 0.0)
+        shown.append(readings[min(len(shown), len(readings) - 1)])
+        if len(shown) == 5:
+            seen["b"] = direct(path, [(9.0, 9.0)])[0]
+        return shown[-1]
 
     wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True, first=True)
     watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
     found = run_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=lambda: host.now / S,
                    cores=lambda: 1)
-    trials, odd = book.trials(), book._db.execute("SELECT run_id, own, children FROM anomaly").fetchall()
+    odd = book._db.execute("SELECT run_id, own, children FROM anomaly").fetchall()
     book.close()
-    assert seen["b"].outcome == Outcome("refused", "halted") and len(the_book(path)[1]) == 1
-    if then == "kept up":
-        assert host.started() != [] and found.outcome.hands == 1 and found.halted is False and odd == []
-        assert trials[-1][6] == (501 if part == 0 else 500)  # the hand's 500 and the millisecond, once (a child's is in the 500)
-        after, late, _ = direct(path, [higher], run_id="run-3", name="c")  # reopened, another run id: the book goes on
-        assert after.halted is False and late.started() != []
-    else:
-        assert found.halted is True and odd == [("run-1", *higher)] and trials[-1][6] >= 1
-        after, late, _ = direct(path, [higher], run_id="run-3", name="c")
-        assert after.outcome == Outcome("refused", "halted") and late.started() == []
+    assert seen["b"].outcome == Outcome("refused", "halted")
+    assert found.halted is True and odd == [("run-1", 1.001, 0.0)]
+    after, late, _ = direct(path, [(4.0, 3.0)], run_id="run-3", name="c")
+    assert after.outcome == Outcome("refused", "halted") and late.started() == []
 
 
 REFUSED_HIGH = {  # B's readings at the door and under the lock, how B is refused, and what the book then keeps

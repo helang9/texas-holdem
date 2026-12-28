@@ -516,24 +516,13 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, with_free=
 
 def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, more) -> Record:
     trial_id = f"{getattr(plan, 'kind', '')}:{name}"
-    # The checks below are part of the run: the trial's meter and clock start from readings taken here, before
-    # any of them, so that what this process spends on them is charged with the rest. A reading that cannot be
-    # taken is left to taken is no start at all.
-    # The first reading stands as it was: one that failed or said nothing is not made good by asking again - that
-    # would move the start past what was spent before it (review 8133670177). Nothing starts on it.
     more = dict(more)
-    started = _reading(more.get("meter", process_meter)), _tick(more.get("clock", time.monotonic))
-    meter = more["meter"] = _Kept(more.get("meter", process_meter), started[0])
-    clock = more["clock"] = _Kept(more.get("clock", time.monotonic), started[1])
-    seen["meter"] = meter
 
     def refused(code, halted=False, left=None):
         return Record(plan, trial_id, Outcome(REFUSED, code), halted, left)
 
     if code := _plan_error(plan):
         return refused(code)
-    if None in started:
-        return refused("quota_unknown")  # no group, no permit, no trial opened, and the first start not taken
     # What is to stay free is fixed and judged before the lock is taken (review 8135500423).
     if type(with_free) not in (tuple, list) or any(
             type(pair) not in (tuple, list) or len(pair) != 2 or any(type(x) is not str for x in pair) for pair in with_free):
@@ -570,8 +559,10 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     # note stands and no entry of any kind starts anything on this book. It is taken out by the transaction that
     # registers this run, or after a refusal, once the reading under the lock has held; when the meter did go back it is given what the
     # meter had shown, if that can still be written, and stands as it is if not.
-    if not _storable(started[0]):
-        return refused("quota_unknown")  # a reading the book cannot hold: nothing is begun on it
+    #
+    # This is the first thing an entry does with the book, and it does it before it reads the meter or the clock
+    # at all (review 8138015175): of two entries on one book only one gets as far as a reading. The other - it
+    # finds this note, or a run that has not settled - is turned away having read nothing and written nothing.
     try:
         for table in (_RUN, _TAIL, _OVER, _ODD, _TOP):
             db.execute(table)
@@ -585,22 +576,16 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         if runs is None or tails is None:
             return back("book_unverifiable", True)
         if any(run[8] != _CLEARED and not (run[8] == _ENDED and tails.get(run[0], (0, 0))[1] == _SETTLED) for run in runs):
-            # Told as a stop; of this refusal nothing is in the book but what this entry's meter showed at the
-            # door. If the run there has the same meter and is shown less after this, it will know.
-            db.execute(_RAISE, (float(started[0][0]), float(started[0][1])))
-            db.execute("COMMIT")
-            return back("halted", True)
+            return back("halted", True)  # told as a stop; nothing of this refusal is in the book
         if db.execute("SELECT count(*) FROM anomaly").fetchall() != [(0,)]:
             return back("halted", True)  # a meter went back on this book, or an entry never finished its check
-        made = db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)",
-                          (plan.run_id, float(started[0][0]), float(started[0][1])))
+        made = db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, 0, 0)", (plan.run_id,))
         if made.rowcount != 1:
             return back("book_unverifiable", True)
         note["seq"] = made.lastrowid
         db.execute("COMMIT")
         if db.in_transaction or db.execute("SELECT seq FROM anomaly").fetchall() != [(note["seq"],)]:
             return back("book_unverifiable", True)
-        note["held"] = True
     except sqlite3.Error:
         return back("book_unverifiable", True)
     except BaseException:
@@ -610,6 +595,33 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         except sqlite3.Error:
             pass
         raise
+
+    # The run's meter and clock start from the readings taken here: what this process spends from now on - the
+    # checks, the registration - is charged with the rest. (What it spent before, on the plan and on the note,
+    # is in a run of the same kind that takes over a settled one, which measures from the reading left there.)
+    # The first reading stands as it was: one that failed or said nothing is not made good by asking again - that
+    # would move the start past what was spent before it (review 8133670177). Nothing starts on it, nor on one
+    # the book cannot hold; the note has then done nothing and is taken out.
+    try:
+        started = _reading(more.get("meter", process_meter)), _tick(more.get("clock", time.monotonic))
+    except BaseException:
+        _change(book, ("DELETE FROM anomaly WHERE seq = ?", (note["seq"],)))
+        raise
+    if None in started or not _storable(started[0]):
+        gone = _change(book, ("DELETE FROM anomaly WHERE seq = ?", (note["seq"],)))
+        return refused("quota_unknown", not gone)  # no group, no permit, no trial opened, and the first start not taken
+    # The note is given the reading: should it be left standing, it says what the meter had shown.
+    try:
+        told = db.execute("UPDATE anomaly SET own = ?, children = ? WHERE seq = ?",
+                          (float(started[0][0]), float(started[0][1]), note["seq"])).rowcount
+    except sqlite3.Error:
+        told = 0
+    if told != 1 or db.in_transaction:
+        return back("book_unverifiable", True)
+    meter = more["meter"] = _Kept(more.get("meter", process_meter), started[0])
+    clock = more["clock"] = _Kept(more.get("clock", time.monotonic), started[1])
+    seen["meter"] = meter
+    note["held"] = True
 
     # The last look at the book, the search for an earlier run or trial of these names, the kind's remainder and
     # the registration are one write transaction: what the registration rests on cannot change under it
