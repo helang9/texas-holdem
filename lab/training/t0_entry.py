@@ -302,12 +302,16 @@ def _ms(later, earlier):
     return -(-round((later - earlier) * 1_000_000) // 1000)
 
 
-def charge_after(book, run_id, meter):
+def charge_after(book, run_id, meter, over=False):
     """Book to a settled run, now, what this process has spent since the reading it left - with no other run
     starting (review 8145994092): what is done with a run's results after its last reading is the run's cost, and
     is not left for a next entry that may never come. In one transaction the reading left is moved on to this one,
     so whoever takes the account over later measures from here: nothing twice, nothing missed. A second call books
     only what was spent since the first.
+
+    What is booked is this process's own time and its children's since that reading: outside a supervised call no
+    group's reading says whose the children's time was, so none of it is taken to be counted elsewhere (review
+    8147002392). `over` marks the run over whatever the sum - for a limit the meter does not show, the wall clock's.
 
     (milliseconds added, whether the run is over its budget with them) - or None when it cannot be told or booked:
     no settled run waiting under that name, a meter that fails or shows less than was left. The run is then
@@ -324,8 +328,8 @@ def charge_after(book, run_id, meter):
             since, limit = left[run_id]
             now = _reading(meter, since)
             if now is not None:
-                gap = _ms(now[0], since[0])
-                over = bool(tail[0][1]) or json.loads(row[9])[3] + tail[0][0] + gap > limit
+                gap = _ms(now[0], since[0]) + _ms(now[1], since[1])
+                over = over is True or bool(tail[0][1]) or json.loads(row[9])[3] + tail[0][0] + gap > limit
                 wrote = (db.execute("UPDATE tail SET ms = ms + ?, over = ? WHERE run_id = ? AND held = ?",
                                     (gap, int(over), run_id, _SETTLED)).rowcount,
                          db.execute("UPDATE handover SET own = ?, children = ? WHERE run_id = ?",

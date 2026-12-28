@@ -81,6 +81,9 @@ and there is no report. Starting again is the book's to refuse: the first
 trial's mark, the run ids and whatever is left unsettled are all in it.
 """
 
+import contextlib
+import copy
+import math
 from dataclasses import dataclass, replace
 
 from agents.seat_policy import Snapshot
@@ -161,6 +164,14 @@ def _unopened(run, kind, plan, name):
 ENDS = ("trial", "parent")  # what an update may leave: the trial version, or the parent
 
 
+def _elapsed(read, since):
+    """Seconds of the clock `read` since the reading `since`, or None: a reading that is no finite number, or less."""
+    now = _first(read)
+    if any(type(x) not in (int, float) or not math.isfinite(x) for x in (now, since)) or now < since:
+        return None
+    return now - since
+
+
 def first_trial(plan, book, name, *, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                 evaluation_expected, evaluation_budget, training_supervisor=None, evaluation_supervisor=None,
                 measures=None, evaluating=None) -> Trial:
@@ -169,6 +180,42 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
     `evaluation_expected` {"trial": ..., "parent": ...}, each the plan of its run - {"manifest", "snapshots",
     "rules", "plans"}: one design, locked twice, for the two snapshots the update may leave. The entry plans, run
     ids and trial names are put to them here."""
+    waiting = {}  # once a run is registered: the runs whose account may be waiting, with the meter each is read by
+    try:
+        found = _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
+                       evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
+                       waiting)
+    except BaseException:
+        _close(book, waiting, None)
+        raise
+    return found if found.valid else _close(book, waiting, found)
+
+
+def _close(book, waiting, found):
+    """On every way out that is not the report's (review 8147002392): what was spent since the last reading a run
+    of this trial left is booked to that run now - the update that took too long, the evidence that did not hold -
+    and the run marked over when the stop was a limit's or the use cannot be told. The record given back says what
+    the book says."""
+    for field in ("evaluation", "training"):
+        if field not in waiting:
+            continue
+        run_id, meter, run = waiting[field]
+        try:
+            left = _left(book._db)
+        except Exception:  # noqa: BLE001
+            left = None
+        if not left or run_id not in left:
+            continue  # closed by the guard in its own way, or taken over already
+        booked = charge_after(book, run_id, meter, over=waiting.get("over") is True)
+        if booked is not None and found is not None:
+            with contextlib.suppress(Exception):  # a run with no record of its own: the book has it
+                found = replace(found, **{field: run.charged_after(*booked)})
+        break
+    return found
+
+
+def _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
+           evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating, waiting) -> Trial:
     received = _first(process_meter), _first(wall_clock)  # this process's own, before anything handed in is touched
     measures, code = _measures(measures, "training")
     if code:
@@ -176,6 +223,7 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
     evaluating, code = _measures(evaluating, "evaluation")
     if code:
         return Trial(False, code)
+    began = _first(measures.get("clock", wall_clock))  # the wall clock of the whole first trial: training, update, freeze
     if type(plan) is not Plan or plan.first is not True or plan.kind != "cash":
         return Trial(False, "training:not_first_cash")
     if type(evaluation_plan) is not Plan or evaluation_plan.first is not False or evaluation_plan.kind != "cash" \
@@ -192,6 +240,9 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
             or not all(_unopened(evaluation[end], EvaluationRun, evaluation_plan, later) for end in ENDS):
         return Trial(False, "evaluation:not_this_run")
     try:
+        # Fixed here, as copies of this entry's own (review 8147002392): what the caller's objects are made to say
+        # afterwards - while a run is on, before the report - changes nothing of what the runs are held to.
+        expected, evaluation_expected, parent = copy.deepcopy((expected, evaluation_expected, parent))
         scenarios = list(expected["scenarios"])
         ours = {**{key: expected[key] for key in ("root", "groups", "scenarios")}, "evaluation_hands": expected["evaluation_hands"],
                 "entry": plan, "run_id": plan.run_id, "trial_id": f"cash:{name}"}
@@ -260,12 +311,34 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
     for phase, run in (("training", training), ("evaluation", evaluation["trial"]), ("evaluation", evaluation["parent"])):
         if code := run.prepared():
             return Trial(False, f"{phase}:{code}")
+    # And what each run really holds, item for item, against the copies fixed above (review 8147002392): a run made
+    # with another candidate, or scenarios in another order, is found here - not after its permits are used.
+    try:
+        same = list(training.scenarios) == scenarios and training._root == ours["root"] \
+            and {key: list(row) for key, row in training._groups.items()} == {key: list(row) for key, row in ours["groups"].items()}
+    except Exception:  # noqa: BLE001
+        same = False
+    if not same:
+        return Trial(False, "training:plan_differs")
+    for end in ENDS:
+        try:
+            run = evaluation[end]
+            same = run.tables == lays[end] and len(run.flows) == len(lays[end]) and all(
+                (flow.built["lineup"], flow.built["seeds"], flow.built["streams"], flow.built["hero"], flow.built["funding"])
+                == (tuple(seat.id for seat in one["lineup"]), tuple(one["seeds"]), tuple(one["streams"]), one["hero"],
+                    tuple(tuple(pair) for pair in one["funding"]))
+                for flow, one in zip(run.flows, lays[end], strict=True))
+        except Exception:  # noqa: BLE001
+            same = False
+        if not same:
+            return Trial(False, "evaluation:plan_differs")
     measures["outer_start"], measures["outer_seen"] = _handed(measures, received)
     try:
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
                                with_free=((evaluation_plan.run_id, f"cash:{later}"),), **measures)
     except FlowError as failed:
         return Trial(False, f"training:{failed.code}")
+    waiting["training"] = (plan.run_id, measures.get("meter", process_meter), training)
     if trained.outcome.code in ("later_run_started_before", "later_trial_exists"):
         return Trial(False, "evaluation:" + trained.outcome.code[len("later_"):])
     if not _whole(trained):
@@ -297,11 +370,21 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
         return replace(kept, reason="freeze:usage_unknown")
     if trained.outcome.cpu_ms + (trained.outside_ms or 0) + spent > budgets[0].cpu_seconds * 1000:
         return replace(kept, reason="freeze:over_limit")  # the update and the freeze are the first trial's too
+    # By the wall clock too, from this entry's first reading: training, update and freeze within the first limit.
+    lasted = _elapsed(measures.get("clock", wall_clock), began)
+    if lasted is None:
+        waiting["over"] = True
+        return replace(kept, reason="freeze:usage_unknown")
+    if lasted > budgets[0].cpu_seconds:
+        waiting["over"] = True
+        return replace(kept, reason="freeze:over_limit")
     evaluation, theirs = evaluation[end], both[end]
+    opened = _first(evaluating.get("clock", wall_clock))  # the evaluation's wall clock: its run, its records, the report
     try:
         judged = evaluation.run(evaluation_plan, book, later, budgets[1], supervisor=evaluation_supervisor, **evaluating)
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")
+    waiting["evaluation"] = (evaluation_plan.run_id, evaluating.get("meter", process_meter), evaluation)
     if not _whole(judged) or (judged.outcome.status == STOPPED and judged.outcome.code != "hand_limit"):
         return replace(kept, reason=f"evaluation:{judged.outcome.code}", evaluation=judged)
     if judged.over is not False:
@@ -335,8 +418,19 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
         return replace(kept, reason=f"training:{failed.code}_at_hand_over", evaluation=judged)
     if found.get("scored") is not True:
         return replace(kept, reason=f"report:{found.get('reason')}", evaluation=judged)
+    # Before the report: the version loaded from the update is the one that sat at the candidate's tables.
+    try:
+        sat = {flow.built["lineup"][flow.built["hero"]] for flow, one in zip(evaluation.flows, lays[end], strict=True)
+               if one["key"][3] == "candidate"}
+    except Exception:  # noqa: BLE001
+        sat = set()
+    if sat != {frozen.id} or load_update(kept.update_text).after().id != frozen.id:
+        return replace(kept, reason="report:not_the_frozen_snapshot", evaluation=judged)
     # The last thing done here: what all of that cost since the evaluation's last reading, before anything is given out.
-    booked = charge_after(book, evaluation_plan.run_id, evaluating.get("meter", process_meter))
+    lasted = _elapsed(evaluating.get("clock", wall_clock), opened)
+    late = lasted is None or lasted > budgets[1].cpu_seconds  # by the wall clock: its run, its records and the report
+    waiting.pop("evaluation")  # booked here, once
+    booked = charge_after(book, evaluation_plan.run_id, evaluating.get("meter", process_meter), over=late)
     if booked is None:
         return replace(kept, reason="report:usage_unknown", evaluation=judged)
     judged = evaluation.charged_after(*booked)  # the record as the book now has the run

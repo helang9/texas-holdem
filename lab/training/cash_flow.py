@@ -271,11 +271,18 @@ class FullFlow:
         that call - and must come out as it says, hand and talk. What it settled is taken as it says: the books
         were written by that call, and the evidence is held to them later. The code of what differs, or None."""
         try:
+            if [type(n) for n in permits] != [int] * len(permits):
+                return "receipt_differs"
             if (self.state, tuple(self._permits), busted, list(hands), [tuple(talk) for talk in talks], result) == \
                     (state, tuple(permits), self._busted, self._hands, self._talks, self.result):
                 return None  # this flow is the one that was stepped
             had = len(self._hands)
-            if self.state != "open" or len(hands) < had or len(talks) != len(hands) or list(hands[:had]) != self._hands:
+            # Review 8147002392: the permits are whole numbers 1..n, one a hand - True is not 1 here; and what was
+            # confirmed before is there again whole, hands and talks alike.
+            if [type(n) for n in permits] != [int] * len(hands) or list(permits) != list(range(1, len(hands) + 1)):
+                return "receipt_differs"
+            if self.state != "open" or len(hands) < had or len(talks) != len(hands) or list(hands[:had]) != self._hands \
+                    or [tuple(talk) for talk in talks[:had]] != self._talks:
                 return "receipt_differs"
             for number in range(had, len(hands)):
                 if self._next(lambda: True) is not None or self._hands[-1] != hands[number] \
@@ -287,6 +294,15 @@ class FullFlow:
                 return "receipt_differs"
             whole = busted is not None or len(self._hands) == len(self._seeds)
             if state == "settled" and whole and result is not None:
+                # What it says was settled is held to the hands now, not at the end of the run: the nets and the
+                # rake of these hands, at this table, with these seats and streams (`hand_evidence.run_evidence`).
+                from .hand_evidence import run_evidence
+
+                table, funding, button, rules = self._run
+                run_evidence({"run_id": self._run_id, "trial_id": self._trial_id, "table": table, "funding": funding,
+                              "button": button, "rules": rules, "seeds": self._seeds, "lineup": self._lineup,
+                              "streams": self._streams, "hero": self._hero, "plan": self._books[0],
+                              "hero_may_bust": self._may_bust}, tuple(self._hands), tuple(self._talks), result, self.built)
                 self._busted, self.state, self.result = busted, "settled", copy.deepcopy(result)
             elif state == "short" and not whole:
                 self.state = "short"

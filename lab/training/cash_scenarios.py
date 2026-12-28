@@ -166,13 +166,21 @@ class _Relay:
 
     def call(self, step, args, cpu_left, wall_left):
         run = self._run
-        said = self._inner.call(run._chunk, args, cpu_left, wall_left)
-        if type(said) is not Supervised or said.ended == "stopped":
-            return said
-        if said.ended == "returned" and run._take(said.value) is None:
+        try:
+            said = self._inner.call(run._chunk, args, cpu_left, wall_left)
+        except BaseException:
+            run.state, run.result = "failed", None  # what the call did is not known: the guard hears it as it came
+            raise
+        # Whatever the supervisor says goes to the guard as it was said (review 8147002392): an answer that is
+        # none, a state that is not known, a group not gone, a stop - the guard's to judge, and to charge. Only
+        # a call that returned whole is put in the entry's terms: the hands of a receipt taken over, or - when
+        # there is no receipt this run can take over - a step that failed: its permits stay booked as they were
+        # given, and no other is asked.
+        whole = type(said) is Supervised and said.ended == "returned" and said.group_gone is True
+        if whole and run._take(said.value) is None:
             return replace(said, value=len(said.value.permits))
         run.state, run.result = "failed", None
-        return replace(said, ended="raised", value=None)
+        return replace(said, ended="raised", value=None) if whole else said
 
 
 class ScenarioRun:
@@ -419,7 +427,9 @@ class ScenarioRun:
         """Note on this run's record what `t0_entry.charge_after` booked to its run since it settled: the record
         goes on saying what the book says, and the evidence is still held to the book to the millisecond."""
         plan, budget, record = self._entry
-        record = replace(record, outside_ms=record.outside_ms + gap, over=bool(record.over or over))
+        left = record.kind_left_ms  # what the kind has left goes down with it (review 8147002392)
+        record = replace(record, outside_ms=record.outside_ms + gap, over=bool(record.over or over),
+                         kind_left_ms=None if left is None else left - gap)
         self._entry = (plan, budget, record)
         return record
 
