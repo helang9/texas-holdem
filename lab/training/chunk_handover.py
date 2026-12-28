@@ -204,22 +204,36 @@ def _on_disk(path):
     return (found.st_dev, found.st_ino)
 
 
-def _raw(path):
-    """What a database file is, byte for byte, as it is on disk now: the file and, where there is one, its
-    write-ahead log and its rollback journal (review 8166177579). Not read through any connection: a connection
-    with a statement left open goes on seeing the file as it was when that began, and says nothing has moved."""
-    found = hashlib.sha256()
+def _stat(path):
+    """What a database file is on disk without its being opened: the file and, where there is one, its write-ahead
+    log and its rollback journal - which file and how long (not when written: a store is written to, to no
+    change, by being opened). Opening and closing the file itself, to read it, lets go of every lock this process
+    holds on it (review 8167235565): the locks of the connections that are using it."""
+    found = []
     for name in (path, path + "-wal", path + "-journal"):
         try:
-            with open(name, "rb") as held:
-                data = held.read()
+            one = os.stat(name)
         except FileNotFoundError:
             if name == path:
                 raise
-            found.update(b"none")
+            found.append(None)
             continue
-        found.update(len(data).to_bytes(8, "big") + data)
-    return found.hexdigest()
+        found.append((one.st_dev, one.st_ino, one.st_size))
+    return tuple(found)
+
+
+def _raw(path):
+    """What a database file is and holds now (review 8166177579): what `_stat` says of it, and its every page as it
+    is committed, read on a connection opened for the reading and closed after - not on one held from before,
+    which with a statement left open goes on seeing the file as it was when that began. The file is never opened
+    but by SQLite, which keeps this process's locks on it whole (review 8167235565); and a page read is the page,
+    the count of changes at its head with it - a row written over with itself is a change."""
+    db = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=rw", uri=True)
+    try:
+        db.execute("SELECT count(*) FROM sqlite_master").fetchone()  # the file as it stands, read before it is copied
+        return (_stat(path), hashlib.sha256(db.serialize()).hexdigest())
+    finally:
+        db.close()
 
 
 def _path_of(held):
@@ -435,46 +449,47 @@ class Handing:
             return None
         return names if all(type(name) is str and name for name in names) else None
 
-    def _recorded(self, said):
+    def _recorded(self, said, wall_left):
         """Take the supervisor's record of the call that has just come back into what is held: whether the records
         before it are as they were, the files are the files, and the call left one record and no more (review
         8165272768) - this run's, task's and version's, and saying of the call what the supervisor answered of it:
         how it ended, whether its group is gone, what it used."""
         try:
+            if self._pinned is False or self._on_disk() != self._pinned:
+                return False
+        except Exception:  # noqa: BLE001 - files that cannot be told
+            return False
+        try:
             records = [dict(one) for one in self._inner.records]
             added = records[len(self._seen):]
-            if records[:len(self._seen)] != self._seen or self._pinned is False or self._on_disk() != self._pinned:
+            if records[:len(self._seen)] != self._seen:
                 return False
             # The call's own record: one, and one that says what the supervisor answered. Where it does not -
             # none or several, a group not said gone, a time used or lasted that is none or no count (review
             # 8166177579) - what the call used and whether what it started is gone is not known: "unmeasured".
-            if len(added) != 1:
+            # ... and so where it is no record, or one that lacks any of what a record says (review 8167235565).
+            keys = ("task", "version", "run_id", "ended", "group_gone", "cpu_us", "least_cpu_us", "wall_us")
+            if len(added) != 1 or type(added[0]) is not dict or any(name not in added[0] for name in keys):
                 return "unmeasured"
             one = added[0]
             if tuple(one[name] for name in ("task", "version", "run_id")) != self._named:
                 return False
             if type(said) is Supervised and (one["ended"] != said.ended or one["group_gone"] is not said.group_gone
                                              or type(one["cpu_us"]) is not int or not one["cpu_us"] == one["least_cpu_us"] == said.cpu_us
-                                             or type(one["wall_us"]) is not int or one["wall_us"] < 0):
+                                             or type(one["wall_us"]) is not int or one["wall_us"] < 0
+                                             # ... or a time it lasted that is past what this call was given: the
+                                             # supervisor stops a call there, and lets none run on (review 8167235565)
+                                             or type(wall_left) is not int or one["wall_us"] > wall_left):
                 return "unmeasured"
             self._seen = records
             return True
-        except Exception:  # noqa: BLE001
-            return False
+        except Exception:  # noqa: BLE001 - records that cannot be read at all
+            return "unmeasured"
 
-    def _same(self, run, last=False):
-        """Whether the supervisor is still the one of this run, task and version - and, `last`, its record of the
-        call that has just come back says so too."""
+    def _same(self, run):
+        """Whether the supervisor is still the one of this run, task and version."""
         names = self._names()
-        if names is None or names != self._named or names[2] != run._run_id:
-            return False
-        if not last:
-            return True
-        try:
-            record = self._inner.records[-1]
-            return tuple(record[name] for name in ("task", "version", "run_id")) == names
-        except Exception:  # noqa: BLE001
-            return False
+        return names is not None and names == self._named and names[2] == run._run_id
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -517,7 +532,7 @@ class Handing:
         except Exception:  # noqa: BLE001 - a book that cannot be read is not handed on
             return Supervised("raised", None, True, 0)
         said = self._inner.call(WORK, (text, permit), cpu_left, wall_left)
-        recorded = self._recorded(said) if self._same(run, last=True) else False
+        recorded = self._recorded(said, wall_left) if self._same(run) else False
         if recorded is not True:
             differs.append(None)  # what comes back under another name, or to other files, is no receipt of this run's
         if recorded == "unmeasured" and type(said) is Supervised:
@@ -550,8 +565,8 @@ class Handing:
             if not hasattr(store, "_db") or not hasattr(ledger, "_db") or paths == (None, None):
                 found.append(None)
                 continue
-            # ... and each file as it is, byte for byte (reviews 8156797047, 8166177579): a row changed where no
-            # row was added is seen by that, whoever changed it and whatever any connection still sees
+            # ... and each file as it is and holds (reviews 8156797047, 8166177579): a row changed where no row
+            # was added is seen by that, whoever changed it and whatever any connection still sees
             found.append((_looked(paths[0], "SELECT count(*) FROM hands"), _looked(
                 paths[1], "SELECT (SELECT count(*) FROM tables) + (SELECT count(*) FROM hands)"
                 " + (SELECT count(*) FROM events WHERE type != 'HAND_RESULT')"), _raw(paths[0]), _raw(paths[1]),

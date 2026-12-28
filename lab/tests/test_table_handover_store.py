@@ -6,6 +6,7 @@ worker in this process, from the order's text alone, on connections of the worke
 host says it costs.
 """
 
+import os
 import sqlite3
 from dataclasses import replace
 
@@ -575,6 +576,136 @@ def test_a_record_that_does_not_say_what_the_supervisor_answered_of_the_call_is_
     stopped_account(tmp_path, journal, path, found, host, 1)
 
 
+@JOURNALS
+@pytest.mark.parametrize("lost", [None, "group_gone", "cpu_us", "least_cpu_us", "wall_us", "ended", "run_id"])
+def test_a_call_with_no_record_or_one_that_lacks_a_word_is_no_call_to_build_on(tmp_path, journal, lost, monkeypatch):
+    """P1 (review 8167235565): the first call's record gone, or there without one of what a record says, was an
+    ordinary failure - `a:step_failed`, not halted, 7199750 ms still on the account."""
+    real, calls = GroupSupervisor.call, []
+
+    def call(self, *args):
+        said = real(self, *args)
+        calls.append(said)
+        if len(calls) == 1:
+            assert (said.ended, said.group_gone, said.cpu_us) == ("returned", True, 250000)
+            if lost is None:
+                self.records.pop()
+            else:
+                del self.records[-1][lost]
+        return said
+
+    monkeypatch.setattr(GroupSupervisor, "call", call)
+    found, _, _, path, host = ran(tmp_path, journal)
+    assert len(calls) == 1
+    monkeypatch.undo()
+    stopped_account(tmp_path, journal, path, found, host, 1)
+
+
+def lasting(monkeypatch, at, lasted):
+    """The record of call `at` says it lasted `lasted(what the call was given to last)` microseconds."""
+    real, calls = GroupSupervisor.call, []
+
+    def call(self, step, args, cpu_left, wall_left):
+        said = real(self, step, args, cpu_left, wall_left)
+        calls.append(wall_left)
+        if len(calls) == at:
+            assert self.records[-1]["wall_us"] <= wall_left
+            self.records[-1]["wall_us"] = lasted(calls)
+        return said
+
+    monkeypatch.setattr(GroupSupervisor, "call", call)
+    return calls
+
+
+@JOURNALS
+@pytest.mark.parametrize("at, over, hands", [(1, 1, 1), (1, 1_000_001, 1), (2, 1, 2)])
+def test_a_call_recorded_as_lasting_past_what_it_was_given_is_no_call_to_build_on(tmp_path, journal, at, over, hands, monkeypatch):
+    """P1 (review 8167235565): a time lasted was held to being a count and no more. A first call given 59 s and
+    recorded as 59000001 us, or past the whole arm's 60 s, went on to four permits and a valid result."""
+    calls = lasting(monkeypatch, at, lambda given: given[-1] + over)
+    found, _, _, path, host = ran(tmp_path, journal)
+    assert len(calls) == hands and calls[0] == 59_000_000
+    monkeypatch.undo()
+    stopped_account(tmp_path, journal, path, found, host, hands)
+
+
+@JOURNALS
+def test_a_second_call_recorded_as_lasting_what_the_first_was_given_is_past_what_is_left(tmp_path, journal, monkeypatch):
+    """... and held to what this call was given, which is less with every call: what the first could have lasted,
+    the second cannot."""
+    calls = lasting(monkeypatch, 2, lambda given: given[0])
+    found, _, _, path, host = ran(tmp_path, journal)
+    assert len(calls) == 2 and calls[1] < calls[0]
+    monkeypatch.undo()
+    stopped_account(tmp_path, journal, path, found, host, 2)
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [1, 2])
+def test_a_call_recorded_as_lasting_just_what_it_was_given_is_a_call(tmp_path, journal, at, monkeypatch):
+    """The control: to the microsecond of what the call was given, and the record as it was made."""
+    calls = lasting(monkeypatch, at, lambda given: given[-1])
+    found, _, _, _, host = ran(tmp_path, journal)
+    assert len(calls) == 4 and found.valid is True and found.used_ms == 1000 and given(host) == 4
+
+
+def locks_on(path):
+    """The locks this process holds on the file at `path`, as the kernel tells them."""
+    inode, found = os.stat(path).st_ino, []
+    for name in os.listdir("/proc/self/fdinfo"):
+        try:
+            with open("/proc/self/fdinfo/" + name) as held:
+                lines = held.read().splitlines()
+        except OSError:
+            continue
+        found += sorted(line.split()[4] for line in lines if line.startswith("lock:") and line.split()[6].rsplit(":", 1)[-1] == str(inode))
+    return sorted(found)
+
+
+@pytest.mark.parametrize("begin", ["BEGIN IMMEDIATE", "BEGIN", None])
+def test_reading_arm_a_s_files_lets_go_of_no_lock_the_parent_holds_on_them(tmp_path, begin, monkeypatch):
+    """P1 (review 8167235565): the files were read by opening them - and closing a file lets go of every lock the
+    process holds on it, those of the connection in the middle of a statement or a transaction on it among them.
+    Rollback journal; at the third receipt the parent begins on arm a's hand store and reads one row of two."""
+    from training import t0_timing
+
+    host, kept, seen, after = Working(cost=S // 4), {}, [], []
+
+    def hold():
+        db = host.watch[0]._run._books[0][0]._db
+        if begin:
+            db.execute(begin)
+        kept["cursor"] = db.execute("SELECT hand_no FROM hands ORDER BY hand_no")
+        assert kept["cursor"].fetchone() == (1,)
+        kept["path"], kept["db"] = files_under(tmp_path)[0][0], db
+        kept["locks"] = locks_on(kept["path"])
+
+    def let_go():  # the statement read to its end and the transaction over, as they would be: the locks go then
+        assert kept["db"].in_transaction is bool(begin) and kept["cursor"].fetchone() == (2,)
+        after.append(locks_on(kept["path"]))
+        assert kept["cursor"].fetchone() is None
+        if begin:
+            kept["db"].rollback()
+        after.append(locks_on(kept["path"]))
+
+    real = t0_timing._mark
+
+    def mark(pair):
+        found = real(pair)
+        if kept and not after:
+            seen.append(locks_on(kept["path"]))
+        return found
+
+    at_return(host, 3, lambda: (hold(), at_return(host, 1, let_go)))
+    monkeypatch.setattr(t0_timing, "_mark", mark)
+    found, _, _, _, host = ran(tmp_path, "DELETE", host=host)
+    if not kept["locks"]:
+        pytest.skip("this system does not tell a process its locks")
+    assert kept["locks"] == (["READ", "WRITE"] if begin == "BEGIN IMMEDIATE" else ["READ"])
+    assert seen and all(one == kept["locks"] for one in seen)  # held through every reading
+    # ... until the parent itself is done: its transaction over or, with none, its statement read to the last row
+    assert after == [kept["locks"] if begin else [], []]
+    assert found.valid is True and given(host) == 4  # nothing was changed: a result
 # ------------------------------------------------------------------------------------------------- review 8166177579
 
 
