@@ -59,7 +59,7 @@ from agents.seat_policy import SeatAgent, Snapshot
 
 from .candidate_update import Refused, update
 from .evaluation_report import LINEUPS, PURPOSES, opponents, report, source, sources
-from .t0_entry import Plan, Record, run_t0
+from .t0_entry import Plan, Record, precheck, run_t0
 from .trial_guard import COMPLETED, STOPPED, Allowance, Budget, Roles, _input_error
 
 FIRST_BUDGET = Budget(1800, 1000)  # one core: 1800 processor-seconds or 1000 training hands, whichever comes first
@@ -152,6 +152,10 @@ def _sources_error(roles, schedule, manifest):
 _FIXED = (int, float, str, bytes, bool, tuple, type(None), Snapshot)  # what cannot change, and so may be shared
 
 
+def _state(part):
+    return part.getstate() if hasattr(part, "getstate") else part
+
+
 def _opponents_error(manifest, runs, make):
     """Why the opponents made for the evaluation's runs are not new for each, or None. They are made here, not declared."""
     seen, held = set(), []  # held to the end, so that no two runs can be handed the same object again
@@ -164,6 +168,9 @@ def _opponents_error(manifest, runs, make):
             for agent, stream in zip(five, run["opponent_streams"], strict=True):
                 new = SeatAgent(agent.snapshot, stream)
                 if type(agent) is not SeatAgent or set(vars(agent)) != set(vars(new)):
+                    return "opponents_not_new"
+                # In every part as one made this moment: nothing seen of an earlier hand, no count begun, no draw taken.
+                if any(_state(part) != _state(getattr(new, name)) for name, part in vars(agent).items()):
                     return "opponents_not_new"
                 # The agent and every part of it that can change - what it remembers, the stream it draws from -
                 # must be its own: two agents that are two objects and share either are one agent to the game.
@@ -221,10 +228,18 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
         return Drill(False, "evaluation:evidence_unreadable")
     if evaluation_budget.hands < played:  # known before anything is started, and before the first start is taken
         return Drill(False, "evaluation:budget_short")
+    # Both runs are put to the entry's own static checks now - plans, names, the book, the supervisors' labels and
+    # the budgets as asked and after the reserve - so that the first start is not taken for a rehearsal whose
+    # second half is known not to run.
+    budgets = Budget(FIRST_BUDGET.cpu_seconds, wanted), Budget(evaluation_budget.cpu_seconds, played)
+    if code := precheck(plan, book, name, budgets[0], training_supervisor):
+        return Drill(False, f"training:{code}")
+    if type(name) is not str or (code := precheck(evaluation_plan, book, name + "-evaluation", budgets[1], evaluation_supervisor)):
+        return Drill(False, f"evaluation:{code}")
     if code := _sources_error(roles, schedule, manifest):
         return Drill(False, f"freeze:{code}")
     # Permits end with the frozen schedule: the guard gives out as many as the schedule has hands and no more.
-    trained = run_t0(plan, book, name, Budget(FIRST_BUDGET.cpu_seconds, wanted), roles, step, supervisor=training_supervisor,
+    trained = run_t0(plan, book, name, budgets[0], roles, step, supervisor=training_supervisor,
                      **(training or {}))
     if not _whole(trained):
         return Drill(False, f"training:{trained.outcome.code}", trained)
@@ -249,7 +264,7 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     # The guard hands a step the first seeds and opponents of its roles: for the evaluation those are the evaluation's.
     apart = Roles(roles.eval_seeds, roles.train_seeds, roles.eval_opponents, roles.train_opponents)
     # The budget as given, with its hands drawn in to the evidence's: never more than was given (checked above).
-    judged = run_t0(evaluation_plan, book, name + "-evaluation", Budget(evaluation_budget.cpu_seconds, played), apart, evaluation_step,
+    judged = run_t0(evaluation_plan, book, name + "-evaluation", budgets[1], apart, evaluation_step,
                     supervisor=evaluation_supervisor, **(evaluating or {}))
     # Its permits end with the hands the evidence shows, so it may end at that count - and at no other limit: an
     # evaluation stopped by the processor or the clock was cut short.

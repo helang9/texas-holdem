@@ -292,8 +292,9 @@ def test_a_training_hand_on_a_stream_or_deal_that_is_not_the_training_s_own_upda
             given = seat_records(schedule), referee_rows(schedule)  # records and checked rows changed with it: they replay
         except (TypeError, ValueError):
             given = seat_records(), referee_rows()
-        book = TrialBook(path + str(len(str(change))) + str(abs(hash(str(change)))))
-        found, train, judge = rehearse(path, given, book, schedule=schedule)
+        where = path + str(len(str(change))) + str(abs(hash(str(change))))
+        book = TrialBook(where)
+        found, train, judge = rehearse(where, given, book, schedule=schedule)
         assert found == Drill(False, "freeze:source_not_training") and train.groups == [] and judge.groups == []
         assert book.trials() == []
         book.close()
@@ -324,7 +325,7 @@ def test_the_deal_source_of_the_review_as_a_training_seed_starts_nothing(path, f
 def test_a_seed_of_the_evaluation_that_is_a_training_source_starts_nothing(path, fixture):
     for seed in (SCHEDULE[2]["stream_seed"], int(SCHEDULE[1]["deal"])):
         book = TrialBook(path + str(seed))
-        found, train, _ = rehearse(path, fixture, book, roles=Roles((1, 2, 3), (ROOT, seed), ("station-a",), ("station-b",)))
+        found, train, _ = rehearse(path + str(seed), fixture, book, roles=Roles((1, 2, 3), (ROOT, seed), ("station-a",), ("station-b",)))
         assert found == Drill(False, "freeze:source_shared" if seed < 2**63 else "freeze:bad_roles")
         assert train.groups == [] and book.trials() == []
         book.close()
@@ -448,6 +449,52 @@ def test_an_evaluation_budget_that_is_wrong_or_too_small_starts_nothing_and_is_n
     book.close()
 
 
+NOT_TO_RUN = {
+    "one second for the evaluation": ({"evaluation_budget": Budget(1, 180)}, "evaluation:bad_budget"),
+    "1802 seconds for the evaluation": ({"evaluation_budget": Budget(1802, 180)}, "evaluation:over_limit"),
+    "1801 seconds for the evaluation": ({"evaluation_budget": Budget(1801, 180)}, "evaluation:over_limit"),
+    "the evaluation's plan not enabled": ({"second": {"enabled": False}}, None),
+    "the evaluation's run without an id": ({"second": {"run_id": ""}}, None),
+    "the evaluation's supervisor labelled for another run": ({"judge_label": "run-7"}, "evaluation:version_mismatch"),
+    "the training's supervisor labelled for another run": ({"train_label": "run-7"}, "training:version_mismatch"),
+    "a name that is none": ({"name": "a b"}, "training:bad_name"),
+}
+
+
+@pytest.mark.parametrize("how", list(NOT_TO_RUN))
+def test_a_rehearsal_whose_second_half_is_known_not_to_run_does_not_take_the_first_start(path, fixture, how):
+    more, reason = copy.deepcopy(NOT_TO_RUN[how])
+    labels = {key: more.pop(key) for key in ("judge_label", "train_label") if key in more}
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    first, after = plans(path, **more.get("second", {}))
+    if "judge_label" in labels:
+        more["evaluation_supervisor"] = supervisor(judge, task=after.task, version=after.version, run_id=labels["judge_label"])
+    if "train_label" in labels:
+        more["training_supervisor"] = supervisor(train, task=first.task, version=first.version, run_id=labels["train_label"])
+    if more.get("second", {}).get("run_id") == "":
+        more["evaluation"] = {"run_id": "", "runs": judged()}
+    book = TrialBook(path)
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, **more)
+    assert found.valid is False and found.training is None and (reason is None or found.reason == reason)
+    assert train.groups == [] and judge.groups == [] and book.trials() == [] and book.started_once() == []
+    book.close()
+    book = TrialBook(path)  # and so the rehearsal can still be run, once, as it should be
+    assert rehearse(path, fixture, book)[0].valid
+    book.close()
+
+
+def test_the_smallest_lawful_evaluation_budget_runs_and_one_that_is_met_in_the_running_is_another_matter(path, fixture):
+    book = TrialBook(path)
+    found, _, _ = rehearse(path, fixture, book, evaluation_budget=Budget(3, 180))  # 1.8 s of hands in the trial's two
+    assert found.valid and book.trials()[1][3] == 2
+    book.close()
+    book = TrialBook(path + "2")
+    found, _, _ = rehearse(path + "2", fixture, book, evaluation_budget=Budget(2, 180))  # lawful to ask; met while running
+    assert found.valid is False and found.reason.startswith("evaluation:") and found.training is not None
+    assert len(book.started_once()) == 1 and found.report is None  # started in earnest: the first start is taken
+    book.close()
+
+
 @pytest.mark.parametrize("hands", [180, 500])
 def test_an_evaluation_budget_that_covers_the_evidence_is_drawn_in_to_it_and_never_widened(path, fixture, hands):
     book = TrialBook(path)
@@ -530,7 +577,40 @@ def _shallow_once(arm):
     return [copy.copy(agent) for agent in kept]
 
 
+def _left_over(keep):
+    """New opponents of which the first has seen a table and was then put right again - but for `keep`."""
+    def factory():
+        def make(*where):
+            from .test_evaluation_report import a_view
+
+            five = opponents(*where)
+            fresh = vars(opponents(*where)[0])
+            five[0].act(a_view(4))
+            for name, part in fresh.items():
+                if name not in keep:
+                    setattr(five[0], name, part)
+            return five
+
+        return make
+
+    return factory
+
+
+def test_what_an_opponent_keeps_of_a_hand_shows_in_what_it_remembers_next():
+    """The review's observation, on a fixed view: an agent left with the history of a hand counts the next one short."""
+    from .test_evaluation_report import a_view
+
+    stale, new = _left_over(("_seen",))()(ROOT, "evaluation", "tight_weak", 0, 2)[0], opponents(ROOT, "evaluation", "tight_weak", 0, 2)[0]
+    stale.act(a_view(5))
+    new.act(a_view(5))
+    assert stale.memory() != new.memory()
+
+
 NOT_NEW = {
+    "only the history of a hand left": (_left_over(("_seen",)), "evaluation:opponents_not_new"),
+    "only the counts left": (_left_over(("_acts",)), "evaluation:opponents_not_new"),
+    "only the seat left": (_left_over(("seat",)), "evaluation:opponents_not_new"),
+    "only the stream drawn from": (_left_over(("_stream",)), "evaluation:opponents_not_new"),
     "shallow copies of one set for the three arms": (_shallow, "evaluation:opponents_not_new"),
     "the arms share the stream": (_sharing("_stream"), "evaluation:opponents_not_new"),
     "the arms share the memory": (_sharing("_acts"), "evaluation:opponents_not_new"),
@@ -554,6 +634,12 @@ def test_opponents_that_are_not_new_for_each_run_stop_the_rehearsal_before_any_e
     found, _, judge = rehearse(path, fixture, book, make_opponents=make())
     assert found.valid is False and found.reason == reason and found.report is None and judge.groups == []
     assert found.update_text is not None and len(book.trials()) == 1  # the training was whole; only it is in the book
+    book.close()
+
+
+def test_an_opponent_put_right_in_every_part_is_as_good_as_new(path, fixture):
+    book = TrialBook(path)
+    assert rehearse(path, fixture, book, make_opponents=_left_over(())())[0].valid
     book.close()
 
 
