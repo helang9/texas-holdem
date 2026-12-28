@@ -73,6 +73,8 @@ def entry(path, host, name="a", run_id="run-1", budget=SMALL, own=None, clock=No
 
         book.settle = settle
 
+    host.shown = True  # CASH-04C: this meter counts the groups that are gone - they were waited for
+
     def meter():  # this process's own time, and what groups that are gone have used
         return own(), sum(used for folder, used in host.used.items() if not host.members[folder]) / S
 
@@ -385,6 +387,9 @@ class Called:
 
     def cpu_us(self):
         return round(self.cpu * S)
+
+    def waited_us(self):
+        return 0 if self.alive else round(self.cpu * S)
 
     def kill(self):
         self.kills, self.alive = self.kills + 1, False
@@ -1439,12 +1444,13 @@ def test_the_same_reading_kept_up_gets_no_permit_either_and_is_booked_in_full(pa
 @pytest.mark.parametrize("bad, cpu_ms", [((3.501, 0.499), 2001), ((1.999, 2.001), 1501)])
 def test_when_one_number_goes_back_what_the_other_shows_is_still_booked(path, journal, steady, bad, cpu_ms):
     """From (2, 0.5), two seconds asked, the group takes 500: own 1501 and the group's 500, or the children's 1501
-    - not the second the trial was given. The group's 500 are part of the children's 1501 only when the count rose
-    in the group's own call; a rise read after the call is another use, 2001 in all (review 8148416051)."""
+    and the group's 500 - not the second the trial was given. CASH-04C (review 8153211340): the host of this test
+    waited for none of the group, so none of the children's 1501 is the group's 500 - 2001 in all, whether the rise
+    is read in the group's call or after it. (Before, a rise in the call was taken for the group's: 1501.)"""
     spent = {"own": 1.0}
     settled_run(path, spent, used=0, journal=journal)
     found, late, trials = direct(path, [(2.0, 0.5)] * steady + [bad])
-    cpu_ms = 2001 if steady >= 6 else cpu_ms
+    cpu_ms = 2001
     assert found.halted is True and found.stopped is True and found.outcome.cpu_ms == cpu_ms and trials[-1][6] == cpu_ms
     assert late.started() != [] and found.outcome.code == "usage_unknown"
     book = TrialBook(path)

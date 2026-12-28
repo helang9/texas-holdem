@@ -77,6 +77,11 @@ class Host:
         self.channels.append(Channel(self, path, self.scripts.pop(0) if self.scripts else [("done", "returned", 0)]))
         return self.channels[-1]
 
+    def waited(self, path):
+        """CASH-04C: what of the group's time is in the children's count of the meter the test reads. `shown` is set
+        by a test whose meter counts the groups that are gone; a meter of numbers written out shows none of it."""
+        return self.used[path] if getattr(self, "shown", False) and not self.members[path] else 0
+
     def affinity(self):
         return self.cores
 

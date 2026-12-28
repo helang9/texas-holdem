@@ -473,11 +473,15 @@ def test_a_meter_with_one_count_missing_on_the_way_out_keeps_the_other_and_stops
     book.close()
 
 
-@pytest.mark.parametrize("seen, group_us, cpu_ms", [(0.0, 500_000, 500), (0.5, 500_000, 500), (0.2, 500_000, 500),
-                                                    (0.9, 500_000, 900), (0.0, 0, 0)],
-                         ids=["not in the meter", "all in the meter", "partly", "meter shows more", "nothing used"])
-def test_what_the_supervisor_says_the_group_used_is_charged_once(book, seen, group_us, cpu_ms):
-    machine = Machine(own=0.0, stop_after=0, answer=lambda value: Supervised("returned", value, True, group_us))
+@pytest.mark.parametrize("seen, group_us, waited_us, cpu_ms", [
+    (0.0, 500_000, None, 500), (0.0, 500_000, 0, 500), (0.5, 500_000, 500_000, 500), (0.2, 500_000, 200_000, 500),
+    (0.9, 500_000, 500_000, 900), (0.0, 0, None, 0), (0.3, 0, None, 300),
+    # CASH-04C (review 8153211340): what the children's count shows beyond what was waited for is another's time
+    (0.125, 500_000, 0, 625), (0.625, 500_000, 500_000, 625), (0.5, 500_000, 0, 1000),
+], ids=["not in the meter", "not waited for", "all in the meter", "partly", "meter shows more", "nothing used", "children only",
+        "another child, group not waited for", "another child beside the group", "two times of 500"])
+def test_what_the_supervisor_says_the_group_used_is_charged_once(book, seen, group_us, waited_us, cpu_ms):
+    machine = Machine(own=0.0, stop_after=0, answer=lambda value: Supervised("returned", value, True, group_us, waited_us))
 
     def step(request, seeds, opponents, permit):
         machine.child_used += seen  # what of the group the guard's own meter shows
@@ -486,6 +490,32 @@ def test_what_the_supervisor_says_the_group_used_is_charged_once(book, seen, gro
     found = run_trial(book, "T1", FULL, ROLES, PLENTY, step, meter=machine.meter, clock=machine.clock, cores=lambda: 1,
                       supervisor=machine)
     assert found == Outcome("completed", "completed", 0, cpu_ms) and book.charged() == (cpu_ms, 0)
+
+
+@pytest.mark.parametrize("seen, waited_us, least", [(0.5, None, 500), (0.2, None, 500), (0.9, None, 900), (0.5, 600_000, 500),
+                                                    (0.2, 300_000, 500), (0.5, -1, 500), (0.5, 1.5, 500), (0.5, True, 500)],
+                         ids=["alike", "less", "more", "waited more than it shows", "waited more than it shows, less", "negative",
+                              "a fraction", "not a number"])
+def test_both_counts_risen_and_no_word_of_how_much_of_one_is_the_other_stops_the_trial(tmp_path, seen, waited_us, least):
+    """CASH-04C: the supervisor says 500 ms, the children's count rose too, and what was waited for is not said, or
+    is more than the count rose by. The larger is the least it used; what it used is not known: the budget is held
+    and the book is stopped."""
+    path = str(tmp_path / "trials.db")
+    book = TrialBook(path)
+    machine = Machine(own=0.0, stop_after=0, answer=lambda value: Supervised("returned", value, True, 500_000, waited_us))
+
+    def step(request, seeds, opponents, permit):
+        machine.child_used += seen
+        return 0
+
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, step, meter=machine.meter, clock=machine.clock, cores=lambda: 1,
+                      supervisor=machine)
+    assert found == Outcome("failed", "usage_unknown", 0, max(least, FULL.cpu_seconds * 1000)) and book.charged() is None
+    book.close()
+    book = TrialBook(path)
+    late = Machine()
+    assert go(book, late, "T2") == Outcome("refused", "quota_unknown") and late.calls == []
+    book.close()
 
 
 @pytest.mark.parametrize("cpu_us", [None, -1, 1.5, True, "1", 2**63])
@@ -722,7 +752,7 @@ def test_a_sum_too_large_to_be_a_trial_s_keeps_the_count_that_is_sound(tmp_path,
 
 def test_a_group_that_is_in_the_children_s_count_too_is_charged_once_and_a_whole_measure_over_the_limit_is_an_overrun(book):
     """The control of review 8130765399: own 2000 s, children 0.5 s, the same 0.5 s said by the supervisor."""
-    machine, state = Machine(stop_after=0, hard=False, answer=lambda value: Supervised("returned", value, True, 500_000)), {"out": False}
+    machine, state = Machine(stop_after=0, hard=False, answer=lambda value: Supervised("returned", value, True, 500_000, 500_000)), {"out": False}
 
     def step(request, seeds, opponents, permit):
         state["out"] = True

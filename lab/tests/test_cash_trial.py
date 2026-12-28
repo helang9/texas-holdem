@@ -87,7 +87,9 @@ class Watch:
         self.clock.kids += self.inside  # what the children's count shows of the call, if anything
         self.clock.late += self.group_us / 1_000_000  # a group's time passes on the wall clock
         self.calls.append(len(value.permits) if type(value) is Receipt else value)  # what the entry is told
-        return Supervised("returned", value, True, self.group_us)
+        # CASH-04C: `inside` is what the children's count shows of this call's group - that much of it was waited for
+        waited = min(round(self.inside * 1_000_000), self.group_us) if self.group_us and self.inside else None
+        return Supervised("returned", value, True, self.group_us, waited)
 
 
 class Made:
@@ -454,18 +456,17 @@ def test_a_parent_s_200_ms_and_a_group_s_500_in_the_children_s_count_are_700_of_
         made.clock.own += 0.2
         kids[0] += 0.5
         watch.calls.append(len(value.permits))
-        return Supervised("returned", value, True, 500)
+        return Supervised("returned", value, True, 500_000, 500_000)  # microseconds; all of it waited for (review 8154846407)
 
     watch.call = call
     made.clock.meter = lambda: (made.clock.own, kids[0])
     found, trials = made.run(chunk=(4, 180))
-    # 700 of the made-up meter - and, on top, what this process really spent on the questions before the start,
-    # which the entry charges to the training (a few milliseconds here; not a measurement of anything).
-    assert 700 <= found.training.outcome.cpu_ms == trials[0][6] < 1700 and found.training.outcome.hands == 4
+    assert found.valid is True and found.training.outcome.cpu_ms == trials[0][6] == 700 and found.training.outcome.hands == 4
 
 
 @pytest.mark.parametrize("shown", [0.5, 0.0], ids=["in the children's count too", "in the group's reading alone"])
-def test_the_parent_s_200_ms_and_the_group_s_500000_microseconds_are_exactly_700_ms(tmp_path, monkeypatch, shown):
+@pytest.mark.parametrize("said", [True, False], ids=["what was waited for is said", "nothing said of it"])
+def test_the_parent_s_200_ms_and_the_group_s_500000_microseconds_are_exactly_700_ms(tmp_path, monkeypatch, shown, said):
     """Review 8145994092 (P2): `Supervised.cpu_us` is microseconds - 500 of them is half a millisecond, and a margin
     of a second let 500 ms be counted twice. This process's own cost before the start is held at nothing here, so
     the account is the made-up meter's to the millisecond: 200 + 500, the group's time once, whichever shows it."""
@@ -482,11 +483,15 @@ def test_the_parent_s_200_ms_and_the_group_s_500000_microseconds_are_exactly_700
         made.clock.own += 0.2
         kids[0] += shown
         watch.calls.append(len(value.permits))
-        return Supervised("returned", value, True, 500_000)
+        return Supervised("returned", value, True, 500_000, round(shown * 1_000_000) if said else None)
 
     watch.call = call
     made.clock.meter = lambda: (made.clock.own, kids[0])
     found, trials = made.run(chunk=(4, 180))
+    if shown and not said:  # CASH-04C: both counts rose and nothing says how much of one is the other - stopped
+        assert (found.valid, found.reason, found.report) == (False, "training:usage_unknown", None)
+        assert trials[0][1] == "unknown" and trials[0][6] == 1_799_000 and made.watch[1].calls == [] and len(trials) == 1
+        return
     assert found.training.outcome.cpu_ms == trials[0][6] == 700 and found.training.outcome.hands == 4 and watch.calls == [4, 0][:len(watch.calls)]
 
 
@@ -2023,3 +2028,186 @@ def test_a_default_reader_misused_or_one_that_cannot_be_told_registers_nothing(t
     assert found.reason in ("training:bad_measure", "evaluation:bad_measure")
     nothing_begun(made, found, trials, found.reason)
     assert not first_mark(made.path) and Made(tmp_path).run(chunk=(4, 180))[0].valid is True
+
+
+# ------------------------------------------------------------------------------------------------- review 8155651642
+
+
+@pytest.mark.parametrize("which", ["training", "evaluation"])
+def test_a_trial_one_of_whose_runs_is_on_record_takes_no_permit_and_not_the_first_start(tmp_path, which):
+    """P1: the evaluation's run id is one the records beside the book hold. Four training permits were given, then
+    `evaluation:run_on_record`: no report, the one first start used, and the same trial under another run id
+    refused `training:trial_exists`."""
+    from training.ledger_audit import ON_RECORD, audit
+
+    made = Made(tmp_path)
+    taken = ON_RECORD[0].run_id
+    made.renamed(*(("run-t", taken) if which == "evaluation" else (taken, "run-e")))
+    found, trials = made.run(chunk=(4, 180))
+    assert (found.valid, found.reason, found.report, trials) == (False, f"{which}:run_on_record", None, [])
+    assert made.watch[0].calls == [] and made.watch[1].calls == []
+    book = TrialBook(made.path)
+    assert audit(book, ON_RECORD).first_taken is False
+    book.close()
+    again = Made(tmp_path).renamed("run-t", "run-e")  # free names: the whole trial, four hands and a hundred and eighty
+    found, trials = again.run(chunk=(4, 180))
+    assert found.valid is True and (trials[0][5], trials[1][5]) == (4, 180)
+
+
+@pytest.mark.parametrize("name", ["cash:a", "cash:a-evaluation"])
+def test_a_trial_name_on_record_stops_both_runs_before_either(tmp_path, name):
+    from training.ledger_audit import Earlier
+
+    made = Made(tmp_path)
+    record = Earlier("speed", "an earlier day", SHA, name, 5, True)
+    found, trials = made.run(chunk=(4, 180), measures={**made.measures(4), "history": [record]})
+    if found.reason == "training:trial_on_record" or found.reason == "evaluation:trial_on_record":
+        assert (found.valid, found.report, trials) == (False, None, []) and made.watch[0].calls == [] and made.watch[1].calls == []
+    else:  # not the name this trial gives its evaluation: nothing in the way
+        assert found.valid is True and name != "cash:a"
+
+
+def test_records_given_for_the_trial_are_read_once_and_after_its_start(tmp_path):
+    made = Made(tmp_path)
+    read = []
+
+    class Records:
+        def __iter__(self):
+            read.append(made.clock.own)
+            made.clock.own += 0.125
+            return iter(())
+
+    found, trials = made.run(chunk=(4, 180), measures={**made.measures(4), "history": Records()})
+    (tmp_path / "plain").mkdir()
+    rows = Made(tmp_path / "plain").run(chunk=(4, 180))[1]
+    assert found.valid is True and len(read) == 1 and trials[0][6] == rows[0][6] + 125
+
+
+# ------------------------------------------------------------------------------------------------- review 8156346681
+
+
+def _records(what):
+    from training.ledger_audit import ON_RECORD, Earlier
+
+    return {"none": (), "on file": ON_RECORD, "the evaluation's run": (Earlier("cash", "earlier", SHA, "run-e", 5, True),),
+            "the share used up": (Earlier("cash", "earlier", SHA, "old", 43_200_000, True),),
+            "a use not known whole": (Earlier("cash", "earlier", SHA, "old", 5, False),)}[what]
+
+
+def not_even_registered(made, found, trials, reason):
+    from training.ledger_audit import audit
+
+    assert (found.valid, found.reason, found.report, trials) == (False, reason, None, [])
+    assert made.watch[0].calls == [] and made.watch[1].calls == []
+    book = TrialBook(made.path)
+    assert audit(book, ()).first_taken is False and audit(book, ()).names == ()  # no run, no trial, no first start
+    book.close()
+
+
+@pytest.mark.parametrize("theirs", ["the evaluation's run", "the share used up", "a use not known whole"])
+@pytest.mark.parametrize("side", ["the evaluation's, the training's none", "the training's, the evaluation's none"])
+def test_records_given_to_both_runs_that_are_not_one_thing_start_nothing(tmp_path, theirs, side):
+    """P1: the evaluation's records named its run id, or showed the share used up; the training's were empty and
+    took their place: 4 + 180 permits, a report, the first start used."""
+    made = Made(tmp_path)
+    given = (_records("none"), _records(theirs)) if side.startswith("the evaluation") else (_records(theirs), _records("none"))
+    found, trials = made.run(chunk=(4, 180), measures={**made.measures(4), "history": given[0]},
+                             evaluating={**made.measures(180), "history": given[1]})
+    not_even_registered(made, found, trials, "evaluation:history_differs")
+
+
+@pytest.mark.parametrize("theirs, reason", [("the evaluation's run", "evaluation:run_on_record"),
+                                            ("the share used up", "training:share_exhausted"),
+                                            ("a use not known whole", "training:balance_unknown")])
+@pytest.mark.parametrize("side", ["measures", "evaluating", "both"])
+def test_one_set_of_records_from_either_side_or_the_same_from_both_is_held_to_before_anything(tmp_path, theirs, reason, side):
+    made = Made(tmp_path)
+    records = _records(theirs)
+    more = {"measures": {**made.measures(4), **({"history": records} if side != "evaluating" else {})},
+            "evaluating": {**made.measures(180), **({"history": records} if side != "measures" else {})}}
+    found, trials = made.run(chunk=(4, 180), **more)
+    not_even_registered(made, found, trials, reason)
+
+
+@pytest.mark.parametrize("side", ["measures", "evaluating", "both", "neither"])
+def test_records_that_stand_in_nobody_s_way_from_any_side_are_the_whole_trial(tmp_path, side):
+    made = Made(tmp_path)
+    records = _records("none")
+    more = {"measures": {**made.measures(4), **({"history": records} if side in ("measures", "both") else {})},
+            "evaluating": {**made.measures(180), **({"history": records} if side in ("evaluating", "both") else {})}}
+    found, trials = made.run(chunk=(4, 180), **more)
+    assert found.valid is True and (trials[0][5], trials[1][5]) == (4, 180)
+
+
+# ------------------------------------------------------------------------------------------------- review 8157444699
+
+
+@pytest.mark.parametrize("training, evaluation", [("run-t", "cash:a"), ("cash:a-evaluation", "run-e"), ("run-t", "run-t"),
+                                                  ("cash:a", "run-e"), ("run-t", "cash:a-evaluation")])
+def test_names_of_the_two_runs_that_are_each_other_s_start_nothing_and_put_right_the_same_book_serves(tmp_path, training, evaluation):
+    """P1: the evaluation's run id was the name the training's trial is registered under (and the other way
+    round): the training ran - 4 permits, a trial, the first start taken - and only then was the evaluation refused."""
+    from training.ledger_audit import audit
+
+    made = Made(tmp_path).renamed(training, evaluation)
+    found, trials = made.run(chunk=(4, 180))
+    reason = "evaluation:bad_plan" if training == evaluation else "evaluation:names_cross"  # one run id for both was refused before
+    assert (found.valid, found.reason, found.report, trials) == (False, reason, None, [])
+    assert made.watch[0].calls == [] and made.watch[1].calls == []
+    book = TrialBook(made.path)
+    assert audit(book, ()).first_taken is False and audit(book, ()).names == ()
+    book.close()
+    again = Made(tmp_path)  # the same book, the names put right
+    found, trials = again.run(chunk=(4, 180))
+    assert found.valid is True and (trials[0][5], trials[1][5]) == (4, 180)
+
+
+# ------------------------------------------------------------------------------------------------- review 8158505423
+
+
+def other_readers(made, first=None, wall=None):
+    """The evaluation's readers: other callables on the same counts. `first`, `wall`: what the first reading of
+    the meter, of the wall clock, is less by than it should be - once; the next is right again."""
+    state = {"meter": 0, "wall": 0}
+
+    def meter():
+        state["meter"] += 1
+        own, kids = made.clock.meter()
+        return (own - first[0], kids - first[1]) if first and state["meter"] == 1 else (own, kids)
+
+    def clock():
+        state["wall"] += 1
+        return made.clock.wall() - (wall if wall and state["wall"] == 1 else 0)
+
+    given = made.measures(180)
+    if first is not None:
+        given["meter"] = given["outer_meter"] = meter
+    if wall is not None:
+        given["clock"] = clock
+    return given
+
+
+@pytest.mark.parametrize("fault", [{"first": (0.125, 0.0)}, {"first": (0.0, 0.125)}, {"wall": 0.125}])
+def test_a_count_that_steps_back_between_the_runs_under_another_callable_and_comes_up_again_is_a_step_back(tmp_path, fault):
+    """P1: the evaluation read the same counts through callables of its own; its first reading was 0.125 less than the
+    training's last, the second right again. 4 + 180 permits, valid, scored, nothing noted in the book."""
+    from training.ledger_audit import audit
+
+    made = Made(tmp_path)
+    found, trials = made.run(chunk=(4, 180), evaluating=other_readers(made, **fault))
+    assert found.valid is False and found.report is None and found.reason.split(":")[0] in ("freeze", "evaluation")
+    assert made.watch[0].calls != [] and made.watch[1].calls == [] and trials[0][5] == 4 and (len(trials) == 1 or trials[1][5] == 0)
+    book = TrialBook(made.path)
+    seen = audit(book, ())
+    assert seen.first_taken is True and seen.used_ms["cash"] >= 250  # the four hands and their known cost stay booked
+    book.close()
+    again, _ = Made(tmp_path).renamed().run(chunk=(4, 180))
+    assert again.valid is False and again.report is None  # the first start is not to be had again
+
+
+@pytest.mark.parametrize("fault", [{"first": (0.0, 0.0)}, {"wall": 0.0}, {"first": (0.0, 0.0), "wall": 0.0}])
+def test_other_callables_on_the_same_counts_that_show_as_much_and_then_more_are_a_trial(tmp_path, fault):
+    """The same as the training's last at first, and going up from there as the evaluation's calls are made."""
+    made = Made(tmp_path)
+    found, trials = made.run(chunk=(4, 180), evaluating=other_readers(made, **fault))
+    assert found.valid is True and (trials[0][5], trials[1][5]) == (4, 180)

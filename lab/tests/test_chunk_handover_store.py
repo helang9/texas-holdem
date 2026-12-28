@@ -44,6 +44,8 @@ def chain(host, path, pairs, task="CASH-03 scenarios", run_id="run-1"):
 
 
 def measures(host, chunk):
+    host.shown = True  # the meter counts the groups that are gone
+
     def meter():
         return 1.0, sum(used for folder, used in host.used.items() if not host.members[folder]) / S
 

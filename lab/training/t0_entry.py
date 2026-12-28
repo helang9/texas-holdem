@@ -644,6 +644,12 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     outer_meter = more.pop("outer_meter", None if "meter" in more else process_meter)
     outer_clock = more.pop("outer_clock", more.get("clock", time.monotonic))
     handed = more.pop("outer_start", None)
+    # CASH-04C: the records of use beside the book (`ledger_audit.Earlier`), fixed here once. With them, the
+    # registration below holds the book against them in its own transaction. None: no records are bound - a
+    # made-up book that is known to have none.
+    # They are read once, and after the outer start is taken (review 8155651642): what reading them costs is
+    # this run's, like every other question asked before its first permit.
+    history = more.pop("history", None)
     shown = more.pop("outer_seen", None)
     # What is left is the guard's, and only what a caller may set of it: a keyword that is none of these - one
     # misspelt, or one the entry sets itself - is known now, before anything is claimed or registered, and not
@@ -658,6 +664,11 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         outer = _reading(lambda: handed[0]), _tick(lambda: handed[1])
     else:
         return refused("quota_unknown")
+    if history is not None:
+        try:
+            history = tuple(history)
+        except Exception:  # noqa: BLE001 - records that cannot be read through are none
+            return refused("bad_history")
     # A caller that hands over a start it reckoned back from later readings hands those over too, as they were
     # read (`outer_seen`, review 8141967673): the start says from where the run is charged; what was seen since is
     # a floor the first readings under the lock are held against, each of processor, children and clock for
@@ -870,6 +881,11 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         waiting = [run for run in runs if run[8] == _ENDED and tails.get(run[0], (0, 0))[1] == _SETTLED]
         if set(left) != {run[0] for run in waiting} or len(waiting) > 1:
             return back("halted", True)
+        # Only the run registered last may wait (review 8155651642): one that waits behind a later run was passed
+        # over, and what the later one measured from is not known. Seen here, before anything of the hand-over is
+        # changed - the book is left as it is, for whoever settles it, and takes no run.
+        if waiting and waiting[0][0] != runs[-1][0]:
+            return back(_contradiction(book, runs, waiting[0][0]) or "halted", True)
         # The meter is read here, under the lock, and must be behind neither this entry's reading at the door nor
         # the reading a settled run left - each of its two numbers for itself. What it shows here is kept: no
         # later reading may be behind it either.
@@ -940,6 +956,11 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             return back("trial_exists")  # known before anything is registered or opened; other runs are not touched
         # Runs that are to follow this one (`with_free`: their run ids and trial ids) must be free now, under the
         # same lock, or this one does not start: what is known to be refused later is not begun.
+        # Nor may any of their names be one of this run's or of each other's (review 8157444699): this run, once
+        # registered, would have taken it.
+        names = [plan.run_id, trial_id, *(one for pair in with_free for one in pair)]
+        if len(set(names)) != len(names):
+            return back("later_names_cross")
         for later_run, later_trial in with_free:
             if any(row[0] == later_run for row in runs):
                 return back("later_run_started_before")
@@ -953,6 +974,15 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         share = SHARES[plan.kind] * 1000
         if own + budget.cpu_seconds * 1000 > share:
             return back("share_exhausted", False, share - own)
+        if history is not None:
+            # Once more, here: the book as it stands under this lock against the records - the order of its
+            # runs, what each is, the names that are taken, the first start, and what is left of this kind's
+            # share with what was used beside the book (review 8153982617). The look before the entry was no
+            # leave to start.
+            from .ledger_audit import registration_error
+
+            if found := registration_error(plan, book, name, budget, history, with_free):
+                return back(*found)
         row = (plan.run_id, plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on),
                json.dumps(plan.inputs), trial_id, _PENDING, "")
         if db.execute("INSERT INTO run VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row).rowcount != 1 or row not in (_runs(db) or []):
