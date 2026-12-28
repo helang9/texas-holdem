@@ -1439,6 +1439,7 @@ NOT_EMPTY = {
     "a function round the empty step": lambda: (lambda *args: empty_training(*args)),
     "another function": lambda: (lambda request, seeds, opponents, permit: 0),
     "no function": lambda: 0,
+    "none, said outright": lambda: None,
     "a name": lambda: "empty_training",
 }
 
@@ -1551,4 +1552,95 @@ def test_with_the_process_s_own_readers_alone_the_start_is_the_reading_at_the_en
     found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, own=None,
                            training={"clock": train.clock, "cores": lambda: 1})
     assert found.valid and found.training.outcome.cpu_ms == 2300
+    book.close()
+
+
+GONE_BACK = {  # what the training's readers show at their first reading, and after - and how the rehearsal ends
+    "the clock, seen 1800.1 s on and then back": ("clock", "training:quota_unknown"),
+    "the processor count, seen 0.3 s on and then back": ("meter", "training:meter_went_back"),
+    "the children's count, seen 0.3 s on and then back": ("children", "training:meter_went_back"),
+    "neither gone back": (None, None),
+}
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("how", list(GONE_BACK))
+def test_a_reading_gone_back_since_the_rehearsal_first_read_it_is_not_hidden_by_the_reckoned_start(path, fixture, monkeypatch, journal, how):
+    """Review 8141967673: the start is the first reading set back by what the process's own show was spent - and a
+    reader that then showed less than at first was taken for one that had stood still."""
+    back, reason = GONE_BACK[how]
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    spent = {"own": 0.0, "children": 0.0, "wall": 0.0}
+    real, first = drill_module._fixed, {"meter": True, "clock": True}
+
+    def costly(*args):
+        spent.update({"wall": 1800.1} if back == "clock" else {"own": 0.3, "wall": 0.3})
+        return real(*args)
+
+    monkeypatch.setattr(drill_module, "_fixed", costly)
+
+    def meter():
+        own, children = train.meter()
+        if first["meter"] or back is None:  # as the process's own show it; and after, when gone back, as if nothing had been spent
+            first["meter"] = False
+            return own + spent["own"], children
+        return (own, children) if back == "meter" else (own + spent["own"], children - 0.3) if back == "children" \
+            else (own + spent["own"], children)
+
+    def clock():
+        if first["clock"] or back != "clock":
+            first["clock"] = False
+            return train.clock() + spent["wall"]
+        return train.clock()
+
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge, training={"meter": meter, "clock": clock, "cores": lambda: 1},
+                           own=(lambda: (spent["own"], 0.0), lambda: spent["wall"]))
+    if reason is None:
+        assert found.valid and found.training.outcome.cpu_ms == 2300
+    else:
+        assert not found.valid and found.reason == reason and found.candidate is None and found.report is None
+        assert train.groups == [] and judge.groups == [] and book.started_once() == [] and book.trials() == []
+    book.close()
+
+
+RAW = {
+    "a list for the pair": lambda pair: list(pair),
+    "a flag for the processor count": lambda pair: (True, pair[1]),
+    "a flag for the children's": lambda pair: (pair[0], False),
+    "a text": lambda pair: "5.0",
+    "three numbers": lambda pair: (*pair, 0.0),
+    "nothing": lambda pair: None,
+}
+
+
+@pytest.mark.parametrize("how", [*RAW, "a flag for the clock", "a text for the clock"])
+def test_a_first_reading_that_is_no_reading_is_not_reckoned_into_one(path, fixture, how):
+    """Review 8141967673: `[5.0, 2.0]` came out of the reckoning as a pair, and a flag as a number."""
+    book = TrialBook(path)
+    train, judge = Seen(*[hand(0.25)] * 8), Seen(*[hand(0.01)] * 180)
+    kept = continued(path, train.meter)
+    first = {"meter": how in RAW, "clock": how not in RAW}
+
+    def outer_meter():
+        if first["meter"]:
+            first["meter"] = False
+            return RAW[how](kept())
+        return kept()
+
+    def outer_clock():
+        if first["clock"]:
+            first["clock"] = False
+            return True if "flag" in how else "1000.0"
+        return train.clock()
+
+    found, _, _ = rehearse(path, fixture, book, train=train, judge=judge,
+                           training={"meter": kept, "outer_meter": outer_meter, "clock": train.clock, "outer_clock": outer_clock,
+                                     "cores": lambda: 1})
+    assert not found.valid and found.reason == "training:quota_unknown" and found.candidate is None and found.report is None
+    assert train.groups == [] and judge.groups == [] and found.training.halted is False
+    assert book.started_once() == [] and book.trials() == []
+    again, _, _ = rehearse(path, fixture, book)
+    assert again.valid and len(book.started_once()) == 1  # the same names: nothing of them was spent
     book.close()

@@ -74,6 +74,8 @@ from .trial_guard import (
     Budget,
     Roles,
     _input_error,
+    _reading,
+    _tick,
     process_meter,
 )
 
@@ -223,26 +225,29 @@ def _first(read):
 
 
 def _handed(training, received):
-    """The training's outer start: (meter, clock) as at the entry, either of them None when it cannot be told."""
-    meter, wall = received
-    try:
-        if "outer_meter" in training:
-            shown, now = training["outer_meter"](), process_meter()
-            meter = (shown[0] - (now[0] - meter[0]), shown[1] - (now[1] - meter[1])) if len(shown) == 2 else None
-    except Exception:  # noqa: BLE001 - a reading that cannot be set back is no start
-        meter = None
-    try:
-        reader = training.get("outer_clock", training.get("clock"))
-        if reader is not None:
-            wall = reader() - (wall_clock() - wall)
-    except Exception:  # noqa: BLE001
-        wall = None
-    return meter, wall
+    """The training's outer start, and what was seen: ((meter, clock) as at the entry, (meter, clock) as read now).
+
+    What a reader of the training's shows is judged as the guard judges a reading before anything is reckoned with
+    it - a list, a flag, a number that is none makes no start (review 8141967673). The start is that reading set
+    back by what this process's own show was spent since the entry; the reading itself goes to the entry too, as
+    it was read, to be held against the first readings under the lock: a meter or a clock that has gone back
+    since is not hidden by the reckoning. A part that cannot be told is None, and the entry starts nothing."""
+    meter, wall = seen_meter, seen_wall = received
+    if "outer_meter" in training:
+        seen_meter = _first(training["outer_meter"])
+        shown, now, was = _reading(lambda: seen_meter), _reading(process_meter), _reading(lambda: received[0])
+        meter = None if None in (shown, now, was) else (shown[0] - (now[0] - was[0]), shown[1] - (now[1] - was[1]))
+    reader = training.get("outer_clock", training.get("clock"))
+    if reader is not None:
+        seen_wall = _first(reader)
+        shown, now, was = _tick(lambda: seen_wall), _tick(wall_clock), _tick(lambda: received[1])
+        wall = None if None in (shown, now, was) else shown - (now - was)
+    return (meter, wall), (seen_meter, seen_wall)
 
 
 def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checked, partitions, manifest, evaluation_plan,
           evaluation_budget, evaluation, training_supervisor=None, evaluation_supervisor=None, training=None,
-          evaluating=None, step=None, evaluation_step=None, make_opponents=opponents) -> Drill:
+          evaluating=None, step=empty_training, evaluation_step=empty_training, make_opponents=opponents) -> Drill:
     """One rehearsal. `evaluation` is {"run_id": the evaluation run's, "runs": its run records}; `training` and
     `evaluating` are the guard's keywords for each run (meter, clock, cores)."""
     received = _first(process_meter), _first(wall_clock)  # this process's own, before anything handed in is touched
@@ -264,7 +269,7 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
         if ("meter" in given) != ("outer_meter" in given) or (
                 "outer_meter" in given and not callable(given["outer_meter"])):
             return Drill(False, f"{phase}:outer_start_missing")
-        if call is not None and call is not empty_training:
+        if call is not empty_training:  # left out, or the empty callback named: a None handed in is not it
             # The update reads the paired records it was handed, not what a step deals: until the two are connected
             # a step that plays could be permitted here and a report made that rests on none of its hands.
             return Drill(False, f"{phase}:step_not_empty")
@@ -284,7 +289,7 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
         return Drill(False, f"freeze:{code}")
     # Everything handed in is held now in copies or cannot change. Only here are the training's own readers first
     # asked; the entry is given the start they would have shown when the rehearsal was entered.
-    training["outer_start"] = _handed(training, received)
+    training["outer_start"], training["outer_seen"] = _handed(training, received)
     if type(evaluation_budget) is not Budget or evaluation_budget.cores != 1 \
             or any(type(x) is not int or x < 1 for x in (evaluation_budget.cpu_seconds, evaluation_budget.hands, evaluation_budget.cores)):
         return Drill(False, "evaluation:bad_budget")  # as it was given: nothing of it is mended here
