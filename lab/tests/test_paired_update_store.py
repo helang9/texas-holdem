@@ -82,7 +82,7 @@ def test_a_book_the_next_entry_would_stop_on_gives_no_update_from_four_real_tabl
         assert db.execute(sql).rowcount == 1
         db.commit()
         db.close()
-        with pytest.raises((BadEvidence, Refused)):
+        with pytest.raises((BadEvidence, Refused)):  # FAULTS has the rows of a run that is not there too (8144974326)
             paired_update(made, wanted, PRESSURE, "open_bps", 5000)
         assert made.permits == (1, 2, 3, 4) and made.done == 4
         shutil.copy(path + ".kept", path)
