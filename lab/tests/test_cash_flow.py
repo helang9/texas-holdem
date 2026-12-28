@@ -55,8 +55,22 @@ def flow(books=None, seeds=SEEDS, live=lambda run_id, trial_id: (run_id, trial_i
     books = books or Books()
     if roles is None:
         roles = Roles(seeds, EVAL, OPPONENTS if named is None else named, ("another",))
-    return FullFlow("T", FUNDING, 5, RULES, roles, lineup, streams, hero, PLAN, None, None, None, run_id="run-1", trial_id="cash:a",
-                    live=live, settle=books.settle, check=books.check), books
+    return Asked(FullFlow("T", FUNDING, 5, RULES, roles, lineup, streams, hero, PLAN, None, None, None, run_id="run-1",
+                          trial_id="cash:a", live=live, settle=books.settle, check=books.check)), books
+
+
+class Asked:
+    """A flow's step as the guard asks it. A flow is not called from outside - `flow.run` hands the step to the
+    entry (review 8141635027); these tests of the step alone reach for it."""
+
+    def __init__(self, made):
+        self.__dict__["made"] = made
+
+    def __call__(self, *args):
+        return self.made._step(*args)
+
+    def __getattr__(self, name):
+        return getattr(self.made, name)
 
 
 COUNT = {"made": [], "dealt": [], "boom": None}
@@ -389,11 +403,21 @@ def test_the_flow_takes_no_referee_from_outside():
                  run_id="run-1", trial_id="cash:a", live=lambda *a: True, referee=PolicyReferee)
 
 
-@pytest.mark.parametrize("roles", [None, SEEDS, Roles(SEEDS, (60, 5), OPPONENTS, ("another",)), Roles(SEEDS, None, OPPONENTS, ("another",))])
+@pytest.mark.parametrize("roles", [None, SEEDS, Roles(SEEDS, (60, 5), OPPONENTS, ("another",)), Roles(SEEDS, None, OPPONENTS, ("another",)),
+                                   Roles(SEEDS, (), OPPONENTS, ("another",))])
 def test_a_flow_that_is_not_shown_both_partitions_apart_deals_nothing(roles):
     step = FullFlow("T", FUNDING, 5, RULES, roles, LINEUP, STREAMS, 0, PLAN, None, None, None, run_id="run-1", trial_id="cash:a",
                     live=lambda *a: True)
     permit, given = permits()
     with pytest.raises(FlowError):
-        step(6, SEEDS, OPPONENTS, permit)
+        step._step(6, SEEDS, OPPONENTS, permit)
     assert given == [] and COUNT["made"] == [] and step.state == "failed"
+
+
+def test_a_flow_is_not_a_step_to_hand_to_an_entry_with_roles_of_one_s_own():
+    """Review 8141635027: the entry was handed the flow and, beside it, roles with other evaluation seeds."""
+    import inspect
+
+    made = flow()[0].made
+    assert not callable(made) and "roles" not in inspect.signature(FullFlow.run).parameters
+    assert [name for name in vars(FullFlow) if not name.startswith("_")] == ["permits", "run_id", "trial_id", "seeds", "opponents", "run"]

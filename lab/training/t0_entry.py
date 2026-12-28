@@ -574,6 +574,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         return refused(code)
     if None in outer:
         return refused("quota_unknown")  # before the checks, the claim and the first start: nothing is read of the book's meter
+    if not callable(step):  # known before anything is claimed or registered: a step that cannot be called runs nothing
+        return refused("bad_step")
     # What is to stay free is fixed and judged before the lock is taken (review 8135500423).
     if type(with_free) not in (tuple, list) or any(
             type(pair) not in (tuple, list) or len(pair) != 2 or any(type(x) is not str for x in pair) for pair in with_free):

@@ -11,7 +11,10 @@ measures.
 The flow is made for one run and one trial of the trial book: `run_id`,
 `trial_id`, and `live(run_id, trial_id)` that says whether that run is the one
 in progress and that trial is open in it (`t0_entry.run_in_progress` reads
-both from the book). With it are fixed the whole schedule - `seeds`, the
+both from the book). A flow is not called: `flow.run(plan, book, name,
+budget, ...)` starts it through the entry, which is handed the flow's own
+`roles` - so the run cannot be started under other partitions than the ones
+the flow holds its streams against (review 8141635027). With it are fixed the whole schedule - `seeds`, the
 training seeds of `roles`, which the guard hands over - and who sits: `lineup`, a snapshot for
 each seat, `streams`, a random stream for each, and `hero`, the seat of the
 one that is trained. The flow seats them itself, with a referee it makes
@@ -76,6 +79,7 @@ class FullFlow:
                  live, settle=settle_run, check=check_session):
         self._run = (table, funding, button, rules)
         known = type(roles) is Roles
+        self._roles = roles
         self._seeds = _fixed(roles.train_seeds, int) if known else None  # taken once; None when it is no schedule
         self._apart = _fixed(roles.eval_seeds, int) if known else None  # the other partition: held to keep clear of, never handed on
         self._named = _fixed(roles.train_opponents, str) if known else None
@@ -128,7 +132,7 @@ class FullFlow:
         # Each seat's stream is its own and the training's: a whole number that is not negative (a stream and its
         # negative start the same generator), no two alike, and none of them a seed of either partition - the
         # evaluation's are known here, where both are seen, and are handed to no agent (review 8141363693).
-        if self._apart is None or any(stream < 0 for stream in self._streams) \
+        if not self._apart or any(stream < 0 for stream in self._streams) \
                 or set(self._streams) & (set(self._seeds) | set(self._apart)) or set(self._seeds) & set(self._apart):
             return "source_shared"
         buyin = [pair[1] for pair in funding]
@@ -168,7 +172,20 @@ class FullFlow:
         at["button"] = (at["button"] + 1) % len(at["stacks"])
         return None
 
-    def __call__(self, request, train_seeds, train_opponents, permit):
+    def run(self, plan, book, name, budget, **measures):
+        """Run this flow as the trial `name` of `plan`, through `t0_entry.run_t0`: its record.
+
+        This is the one way in (review 8141635027). The entry is handed the very roles the flow was made with, so
+        the partitions the run is started under are the ones the streams were held against; nobody else is handed
+        the step. A plan that is not this flow's run, or a name that is not its trial: FlowError, nothing begun."""
+        from .t0_entry import Plan, run_t0  # the entry reads nothing of this module
+
+        if type(plan) is not Plan or plan.run_id != self._run_id or type(name) is not str \
+                or f"{plan.kind}:{name}" != self._trial_id or type(self._roles) is not Roles:
+            raise FlowError("run_differs")
+        return run_t0(plan, book, name, budget, self._roles, self._step, **measures)
+
+    def _step(self, request, train_seeds, train_opponents, permit):
         if self.state != "open":
             if self.state == "failed":
                 raise FlowError("flow_failed")
