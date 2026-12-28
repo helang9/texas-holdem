@@ -496,11 +496,18 @@ class _Watch:
             self._own0, self._kids0, self._wall0 = self._pair[0], self._pair[1], self._now
             # Where the cost starts and what the meter has already shown are two things: `seen`, a reading the
             # caller took after the first one, is held against every later reading like one of the trial's own.
-            if _reading(lambda: seen) is not None:
-                self._pair = (max(self._pair[0], seen[0]), max(self._pair[1], seen[1]))
+            # It may be a function that gives the highest reading known to the caller by now: then it is asked
+            # again at each reading, after the meter.
+            self._seen = seen if callable(seen) else (lambda: seen)
+            self._raise()
         self.group = 0  # what supervisors said their groups used, summed over the calls
         self.cpu = self.wall = 0  # microseconds since the start, as last read
         self.worst_cpu = self.worst_wall = 0  # the most one stretch between two readings has cost
+
+    def _raise(self):
+        known = _reading(self._seen)
+        if known is not None:
+            self._pair = (max(self._pair[0], known[0]), max(self._pair[1], known[1]))
 
     def read(self, group=0):
         """Read both again and keep whichever answered. False when either did not - now or at any earlier reading.
@@ -519,6 +526,7 @@ class _Watch:
             return False
         self.group += group
         parts, now = _parts(self._meter), _tick(self._clock, self._now)
+        self._raise()
         pair = None
         if parts is None:  # no count at all, once the trial is open: what it used is not known (review 8130388448)
             self.known = False
