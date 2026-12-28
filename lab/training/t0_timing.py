@@ -17,8 +17,9 @@ storing, settling and reading back, the run cleared. Then the arm's evidence is 
 (`FullFlow.verified_evidence`). The runs are of the kind "speed" and are not first runs: a timing does not take
 the first small trial's one start, and its cost is the speed share's.
 
-What is read of the cost is what the book says of each run: the trial's processor time, the hands, and what the
-kind's share shows used before and after. A hand's cost is the trial's time over its hands, exact. With made-up
+What is read of the cost is what the book says of each run: the trial's processor time, what was spent on the
+run before and after its trial - reading the records, checking the evidence, the way out - the hands, and what the
+kind's share shows used before and after. A hand's cost is the whole of that over the hands, exact. With made-up
 readings these figures only show that the reading adds up - they say nothing of any machine (`MISSING`).
 
 Closed: `timing(...)` does nothing - no book opened, no run registered - unless it is called with `enabled=True`,
@@ -34,10 +35,11 @@ from agents.seat_policy import snapshot
 from engine.game_engine import Rules
 
 from .cash_flow import FlowError, FullFlow
+from .cash_scenarios import _file_of
 from .hand_evidence import BadEvidence
 from .ledger_audit import ON_RECORD, audit
-from .t0_entry import Plan, run_in_progress
-from .trial_guard import Budget, Roles
+from .t0_entry import Plan, charge_after, run_in_progress
+from .trial_guard import Budget, Roles, _reading, _tick
 
 SHOVE = snapshot("pressure", open_bps=0, reraise_bps=0, multiway_bps=0, versus_raiser_bps=0, bluff_bps=0, call_margin_bps=0,
                  raise_pot_bps=7500, short_stack_bb=100)
@@ -60,13 +62,14 @@ class Case:
     budget: Budget  # of one arm
     hands: int
     again: tuple  # the seats that buy in again for the second hand
+    entries: int  # calls of the ledger's entries the whole run takes: the table, 23 events that are no hand's results, two hands
     rake: int
     nets: tuple
 
 
 CASE = Case("t0-timing/1", "CASH-04D T0 timing", "T", ((500000, 20000),) * 6, 5, Rules(sb=100, bb=200, ante=0, rake_bps=500, cap=600),
             (60, 61), (4, 5), 0, (SHOVE.id,) + (CALLER.id,) * 5, (101, 102, 103, 104, 105, 106), Budget(60, 2), 2,
-            (0, 2, 3, 4, 5), 1200, (-40000, 79400, -40000, -40000, 79400, -40000))
+            (0, 2, 3, 4, 5), 26, 1200, (-40000, 79400, -40000, -40000, 79400, -40000))
 ARMS = ("a", "b")
 _LINEUP = (SHOVE,) + (CALLER,) * 5
 
@@ -89,9 +92,10 @@ class Timing:
     nets: tuple = ()  # each arm's nets, seat by seat
     difference: tuple = ()  # seat by seat, arm b less arm a
     hands: tuple = ()
-    cost_ms: tuple = ()  # each arm's trial, as booked
-    per_hand_ms: tuple = ()  # exact
-    used_ms: int | None = None  # what the speed share shows used more than before, tails included; None when not known
+    cost_ms: tuple = ()  # each arm's whole flow as booked: its trial, and what was spent on it before and after
+    trial_ms: tuple = ()  # of that, each arm's trial alone
+    per_hand_ms: tuple = ()  # the whole flow's cost over the hands, exact
+    used_ms: int | None = None  # what the speed share shows used more than before: the two arms, and nothing else
     missing: tuple = MISSING
 
 
@@ -102,66 +106,168 @@ def expected(plan, feed_plan, arm):
             "hero": CASE.hero, "plan": feed_plan}
 
 
+def _apart_and_empty(books):
+    """Why the two arms' books are not four files of their own with nothing in them, or None (review 8156797047):
+    an arm that finds its hands stored or its ledger begun writes less than the flow that is to be timed, and two
+    arms on one file are one arm. Tables with neither store nor ledger - a stand-in settling - have nothing to hold."""
+    files = []
+    for pair in books:
+        if tuple(pair) == (None, None):
+            continue
+        store, ledger = pair
+        try:
+            files += [_file_of(store), _file_of(ledger)]
+            holds = store._db.execute("SELECT (SELECT count(*) FROM hands) + (SELECT count(*) FROM sessions)").fetchone()[0] \
+                + ledger._db.execute(_UNITS + " + (SELECT count(*) FROM events) + (SELECT count(*) FROM trajectories)").fetchone()[0]
+        except Exception:  # noqa: BLE001 - a book that cannot say what file it is or what it holds
+            return "books_unreadable"
+        if holds:
+            return "books_not_empty"
+    return "books_shared" if len(set(files)) != len(files) else None
+
+
+_UNITS = "SELECT (SELECT count(*) FROM tables) + (SELECT count(*) FROM hands) + (SELECT count(*) FROM events WHERE type != 'HAND_RESULT')"
+
+
+def _wrote(pair, result):
+    """Whether an arm's books hold what the whole flow writes, and its answer says so: every hand newly stored, and
+    as many entries of the ledger called as the ledger shows - `CASE.entries` of them."""
+    if tuple(pair) == (None, None):
+        return True
+    store, ledger = pair
+    try:
+        hands = store._db.execute("SELECT count(*) FROM hands").fetchone()[0]
+        units = ledger._db.execute(_UNITS).fetchone()[0]
+        return (hands, units) == (CASE.hands, CASE.entries) == (result.stored, result.booked)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _since(clock, start):
+    now = _tick(clock)
+    return None if now is None or start is None or now < start else now - start
+
+
+def _tail(book, run_id):
+    try:
+        rows = book._db.execute("SELECT ms, over FROM tail WHERE run_id = ?", (run_id,)).fetchall()
+    except Exception:  # noqa: BLE001
+        return None
+    return rows[0] if len(rows) == 1 and type(rows[0][0]) is int else None
+
+
 def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, *, enabled=False, history=ON_RECORD) -> Timing:
     """Run the case's two arms in `book` and read their cost off it. See the module.
 
     `run_ids`, `feed_plans`, `books` ((store, ledger) of each arm), `supervisors` and `measures` are pairs, arm a
-    then arm b; nothing is shared between the arms but the book. An arm that is refused, fails, is cut short,
-    does not settle, or whose evidence is not the case, stops the timing there: not valid, no cost."""
+    then arm b; nothing is shared between the arms but the book. Each arm's measures name its `meter`,
+    `outer_meter` and `clock`. An arm that is refused, fails, is cut short, does not settle, goes over its budget
+    by processor or by clock, or whose evidence is not the case, stops the timing there: not valid, no cost.
+
+    The cost is the whole flow's (review 8156797047): arm a is charged from this entry's first reading - before the
+    records are read - and each arm, however it ends once it was begun, is charged what was spent on its evidence
+    and its way out (`t0_entry.charge_after`), to its own run. Before either arm is begun, both arms' names are held
+    to the book and the records, and their books must be four empty files of their own. At the end the book is read
+    again: the share must show exactly the two arms' cost more than before, or there is no cost to give."""
     if enabled is not True:
         return Timing(False, "closed")
     pairs = (run_ids, feed_plans, books, supervisors, measures)
     if any(type(pair) not in (tuple, list) or len(pair) != 2 for pair in pairs) or run_ids[0] == run_ids[1] \
             or any(type(pair) not in (tuple, list) or len(pair) != 2 for pair in books) \
-            or any(not isinstance(given, dict) or "history" in given for given in measures):
+            or any(not isinstance(given, dict) or "history" in given or "outer_start" in given or "outer_seen" in given
+                   or not all(callable(given.get(key)) for key in ("meter", "outer_meter", "clock")) for given in measures):
         return Timing(False, "bad_arms")
-    if any(one is not None and one is other for one in books[0] for other in books[1]):
-        return Timing(False, "books_shared")
+    walls = [given.get("outer_clock", given["clock"]) for given in measures]
+    start = _reading(measures[0]["outer_meter"]), _tick(walls[0])  # arm a's start: before anything else is done
+    if None in start:
+        return Timing(False, "a:quota_unknown")
     try:
-        history = tuple(history)
-        before = audit(book, history).used_ms["speed"]
-    except Exception:  # noqa: BLE001 - records that cannot be read through, a book that cannot be read
+        history = tuple(history)  # once; what reading them costs is arm a's
+    except Exception:  # noqa: BLE001 - records that cannot be read through are none
         return Timing(False, "bad_history")
     path = getattr(book, "_path", None)
-    records, flows, wanted = [], [], []
+    plans = [Plan("speed", CASE.task, version, run_ids[number], path, enabled=True) for number in range(2)]
+    try:
+        seen = audit(book, history)
+        before = seen.used_ms["speed"]
+    except Exception:  # noqa: BLE001 - a book that cannot be read
+        return Timing(False, "book_unreadable")
+    if seen.stops:
+        return Timing(False, "halted:" + seen.stops[0][0])
+    for arm, plan in zip(ARMS, plans, strict=True):  # both arms' names, before either is begun
+        if plan.run_id in seen.names:
+            return Timing(False, f"{arm}:run_on_record")
+        if f"speed:t0-{arm}" in seen.names:
+            return Timing(False, f"{arm}:trial_on_record")
+    left = seen.left_ms["speed"]
+    if left is None or left < 2 * CASE.budget.cpu_seconds * 1000:
+        return Timing(False, "a:balance_unknown" if left is None else "a:share_exhausted")
+    if code := _apart_and_empty(books):
+        return Timing(False, code)
+    records, wanted, whole, inside = [], [], [], []
     roles = Roles(CASE.seeds, CASE.apart, (CALLER.id,), ("t0-timing-apart",))
     for number, arm in enumerate(ARMS):
-        plan = Plan("speed", CASE.task, version, run_ids[number], path, enabled=True)
+        plan, given = plans[number], dict(measures[number])
+        began = start[1] if number == 0 else _tick(walls[number])
+        if number == 0:
+            given["outer_start"], given["outer_seen"] = start, (_reading(given["outer_meter"]), _tick(walls[0]))
+        code = None
         try:
             flow = FullFlow(CASE.table, CASE.funding, CASE.button, CASE.rules, roles, _LINEUP, CASE.streams, CASE.hero,
                             feed_plans[number], *books[number], api, run_id=plan.run_id, trial_id=f"speed:t0-{arm}",
                             live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
-            record = flow.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisors[number], history=history,
-                              **measures[number])
+            record = flow.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisors[number], history=history, **given)
         except FlowError as failed:
             return Timing(False, f"{arm}:{failed.code}", tuple(records))
         records.append(record)
         outcome = record.outcome
-        # Whole: ended by itself, or stopped at its limit of hands and at nothing else - the budget is the case's hands.
-        whole = outcome.status == "completed" or (outcome.status, outcome.code) == ("stopped", "hand_limit")
-        if not whole or outcome.hands != CASE.hands or flow.state != "settled":
-            return Timing(False, f"{arm}:{'not_settled' if whole else outcome.code}", tuple(records))
-        if record.halted or record.over:
-            return Timing(False, f"{arm}:{'halted' if record.halted else 'over'}", tuple(records))
+        if outcome.status == "refused":
+            return Timing(False, f"{arm}:{outcome.code}", tuple(records))  # not begun: nothing of it to charge
         try:
-            _, totals = flow.verified_evidence(expected(plan, feed_plans[number], arm))
+            # Whole: ended by itself, or stopped at its limit of hands and at nothing else - the budget is the case's hands.
+            ended = outcome.status == "completed" or (outcome.status, outcome.code) == ("stopped", "hand_limit")
+            if not ended or outcome.hands != CASE.hands or flow.state != "settled":
+                code = "not_settled" if ended else outcome.code
+            elif record.halted or record.over:
+                code = "halted" if record.halted else "over"
+            else:
+                _, totals = flow.verified_evidence(expected(plan, feed_plans[number], arm))
+                hands, _ = flow.evidence
+                again = tuple(seat for seat, chips in enumerate(hands[0]["report"]["stacks"]) if chips == 0)
+                if (tuple(totals["net"]), totals["rake"], again) != (CASE.nets, CASE.rake, CASE.again):
+                    code = "not_the_case"
+                elif not _wrote(books[number], flow.result):
+                    code = "not_written_whole"
+                else:
+                    wanted.append(tuple(totals["net"]))
         except BadEvidence as failed:
-            return Timing(False, f"{arm}:{failed.code}", tuple(records))
-        hands, _ = flow.evidence
-        again = tuple(seat for seat, chips in enumerate(hands[0]["report"]["stacks"]) if chips == 0)
-        if (tuple(totals["net"]), totals["rake"], again) != (CASE.nets, CASE.rake, CASE.again):
-            return Timing(False, f"{arm}:not_the_case", tuple(records))
-        flows.append(flow)
-        wanted.append(tuple(totals["net"]))
+            code = failed.code
+        finally:
+            # However the arm ends, what was spent on it since its last reading is its own, booked now - with the
+            # wall clock held to the arm's seconds like the processor.
+            lasted = _since(walls[number], began)
+            late = lasted is None or lasted > CASE.budget.cpu_seconds
+            booked = charge_after(book, plan.run_id, measures[number]["meter"], over=late)
+        tail = _tail(book, plan.run_id)
+        if code is None and (booked is None or tail is None):
+            code = "usage_unknown"
+        if code is None and (booked[1] or tail[1] or late):
+            code = "over"
+        if code is not None:
+            return Timing(False, f"{arm}:{code}", tuple(records))
+        inside.append(outcome.cpu_ms)
+        whole.append(outcome.cpu_ms + tail[0])
     difference = tuple(b - a for a, b in zip(*wanted, strict=True))
     if any(difference):
         return Timing(False, "b:arms_differ", tuple(records), tuple(wanted), difference)
+    # The book once more, as it now is: the share shows the two arms' cost more than before - or nothing is given out.
     try:
         after = audit(book, history)
-        used = None if before is None or after.stops or after.used_ms["speed"] is None else after.used_ms["speed"] - before
+        used = None if before is None or after.stops else after.used_ms["speed"] - before
     except Exception:  # noqa: BLE001
         used = None
-    cost = tuple(record.outcome.cpu_ms for record in records)
+    if used is None or used != sum(whole):
+        return Timing(False, "book_differs", tuple(records), tuple(wanted), difference)
     done = tuple(record.outcome.hands for record in records)
-    return Timing(True, None, tuple(records), tuple(wanted), difference, done, cost,
-                  tuple(Fraction(ms, hands) for ms, hands in zip(cost, done, strict=True)), used)
+    return Timing(True, None, tuple(records), tuple(wanted), difference, done, tuple(whole), tuple(inside),
+                  tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), used)
