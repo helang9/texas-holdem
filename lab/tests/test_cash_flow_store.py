@@ -12,6 +12,7 @@ hand_store = pytest.importorskip("database.hand_store", reason="database/hand_st
 chain = pytest.importorskip("database.cash_rebuy_resume", reason="the cash-game chain of #20 is not in this branch")
 cl = pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py of #4 is not in this branch")
 
+from agents.seat_policy import STATION
 from database.referee_batch import settle_run
 from training.cash_flow import FullFlow
 from training.t0_entry import Plan, run_in_progress
@@ -24,7 +25,7 @@ from .test_referee_rebuy_ledger import FUNDING
 from .test_referee_rebuy_ledger_store import fresh
 from .test_referee_record import RULES
 from .test_referee_submit_store import opened, rows
-from .test_seat_table import LINEUP, table
+from .test_seat_table import LINEUP
 
 
 def run_t0(*args, **more):
@@ -55,7 +56,8 @@ def where_the_book_stands(path):
 SHA = "e" * 40
 HANDS = 8
 SEEDS = tuple(range(60, 60 + HANDS))
-ROLES = Roles(SEEDS, (4, 5), ("station-a",), ("station-b",))
+STREAMS = (101, 102, 103, 104, 105, 106)
+ROLES = Roles(SEEDS, (4, 5), (STATION.id,), ("station-b",))  # the training's opponents are who sits beside the hero
 
 
 class Inside:
@@ -87,8 +89,8 @@ def metered(tmp_path, budget, chunk=HANDS, settle=settle_run):
     src, dst = fresh(tmp_path, "DELETE")
     store, ledger = opened(src), cl.CashLedger(dst)
     path = str(tmp_path / "t0.db")
-    step = FullFlow("T", FUNDING, 5, RULES, SEEDS, lambda: table(LINEUP), plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
-                    live=lambda run_id: run_in_progress(path, run_id), opponents=ROLES.train_opponents, settle=settle)
+    step = FullFlow("T", FUNDING, 5, RULES, SEEDS, LINEUP, STREAMS, 0, plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
+                    trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id), settle=settle)
     book, inside = TrialBook(path), Inside("run-1")
     wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
     try:
@@ -169,8 +171,8 @@ def test_the_public_permit_record_cleared_between_two_calls_changes_nothing(tmp_
     src, dst = fresh(tmp_path, "DELETE")
     store, ledger = opened(src), cl.CashLedger(dst)
     try:
-        step = FullFlow("T", FUNDING, 5, RULES, SEEDS, lambda: table(LINEUP), plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
-                        live=lambda run_id: True, opponents=ROLES.train_opponents)
+        step = FullFlow("T", FUNDING, 5, RULES, SEEDS, LINEUP, STREAMS, 0, plan_of(6, HANDS), store, ledger, cl, run_id="run-1",
+                        trial_id="cash:a", live=lambda run_id, trial_id: True)
         assert step(1, SEEDS, ROLES.train_opponents, lambda: True) == 1
         shown = step.permits
         assert shown == (1,) and not hasattr(shown, "clear")
@@ -180,3 +182,25 @@ def test_the_public_permit_record_cleared_between_two_calls_changes_nothing(tmp_
         store.close()
         ledger.close()
     assert len(rows(src)["hands"]) == HANDS
+
+
+def test_a_flow_is_not_carried_on_under_another_trial_of_a_run_whose_end_was_not_written(tmp_path):
+    """Review 8139590773: run-1's trial closed after one hand of eight, but the run's own row was left as it was -
+    the write that ends it failed. The same flow handed to the guard as another trial's step deals nothing."""
+    from training.trial_guard import Allowance, run_trial
+
+    found, step, inside, _, src, dst = metered(tmp_path, Budget(60, 1))
+    assert found.outcome.hands == 1 and step.state == "open"
+    before = rows(src), books(dst)
+    path = str(tmp_path / "t0.db")
+    book, later = TrialBook(path), Inside("run-1")
+    later.own = inside.own
+    book._db.execute("UPDATE run SET state = 'pending'")  # as the failed write would have left it
+    assert run_in_progress(path, "run-1", "cash:a") is False and run_in_progress(path, "run-1", "cash:b") is False
+    try:
+        again = run_trial(book, "cash:b", Budget(60, HANDS), ROLES, Allowance(43200, 1_000_000), step, supervisor=later,
+                          meter=later.meter, clock=lambda: later.own, cores=lambda: 1)
+    finally:
+        book.close()
+    assert again.hands == 0 and again.status == "failed" and later.calls == ["raised"]
+    assert step.state == "failed" and step.result is None and step.permits == (1,) and (rows(src), books(dst)) == before

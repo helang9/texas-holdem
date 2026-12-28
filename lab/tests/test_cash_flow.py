@@ -5,10 +5,13 @@ stand-in table and its policies); the settling is a stand-in here - the real
 books are in test_cash_flow_store.py, which needs the cash-game chain.
 """
 
+import traceback
 from types import SimpleNamespace
 
 import pytest
 
+from agents.seat_policy import PRESSURE, STATION, Snapshot
+from agents.seat_table import PolicyReferee
 from database.referee_rebuy_deal import deal_rebuy_session
 from training.cash_flow import FlowError, FullFlow
 
@@ -37,13 +40,16 @@ class Books:
         return SimpleNamespace(status=self.status)
 
 
-OPPONENTS = ("pressure", "caller")
+OPPONENTS = (STATION.id,)  # who sits at the five other seats of LINEUP
+STREAMS = (101, 102, 103, 104, 105, 106)
+OTHER = Snapshot("station", (("call_price_bps", 3400), ("call_strength_bps", 6000), ("raise_bps", 9000)))  # a station, but another one
 
 
-def flow(books=None, seeds=SEEDS, table_of=None, live=lambda run_id: run_id == "run-1", opponents=OPPONENTS):
+def flow(books=None, seeds=SEEDS, referee=PolicyReferee, live=lambda run_id, trial_id: (run_id, trial_id) == ("run-1", "cash:a"),
+         lineup=LINEUP, streams=STREAMS, hero=0):
     books = books or Books()
-    return FullFlow("T", FUNDING, 5, RULES, seeds, table_of or (lambda: table(LINEUP)), PLAN, None, None, None, run_id="run-1",
-                    live=live, opponents=opponents, settle=books.settle, check=books.check), books
+    return FullFlow("T", FUNDING, 5, RULES, seeds, lineup, streams, hero, PLAN, None, None, None, run_id="run-1", trial_id="cash:a",
+                    live=live, settle=books.settle, check=books.check, referee=referee), books
 
 
 def permits(answers=None):
@@ -65,7 +71,7 @@ def test_a_whole_run_in_one_call_is_dealt_hand_for_permit_settled_once_and_read_
     permit, given = permits()
     assert step(6, SEEDS, OPPONENTS, permit) == 6 and given == [True] * 6 and step.permits == (1, 2, 3, 4, 5, 6)
     assert step.state == "settled" and step.result.hands == 6 and books.asked == [("settle", 6), ("check", 6)]
-    assert step._hands == whole().hands  # the run the dealer deals without a gate
+    assert tuple(step._hands) == whole().hands  # the run the dealer deals without a gate
     assert step(6, SEEDS, OPPONENTS, permit) == 0 and len(given) == 6  # settled: nothing more is asked or dealt
 
 
@@ -77,19 +83,13 @@ def test_a_run_dealt_over_several_calls_is_the_same_run_and_asks_one_permit_a_ne
     while step.state == "open":
         returned.append(step(chunk, SEEDS, OPPONENTS, permit))
     assert sum(returned) == len(given) == 6 and step.permits == (1, 2, 3, 4, 5, 6) and all(0 < n <= chunk for n in returned)
-    assert step._hands == whole().hands and books.asked == [("settle", 6), ("check", 6)] and step.state == "settled"
+    assert tuple(step._hands) == whole().hands and books.asked == [("settle", 6), ("check", 6)] and step.state == "settled"
 
 
 @pytest.mark.parametrize("refused_at", [1, 3, 6])
 def test_a_refused_permit_deals_no_hand_and_the_short_run_is_never_stored_nor_given_a_result(refused_at):
-    dealt = []
-    honest = table(LINEUP)
-
-    def counting(hand_no, *args, **more):
-        dealt.append(hand_no)
-        return honest(hand_no, *args, **more)
-
-    step, books = flow(table_of=lambda: counting)
+    referee, _, dealt = counted()
+    step, books = flow(referee=referee)
     permit, given = permits([True] * (refused_at - 1) + [False])
     assert step(6, SEEDS, OPPONENTS, permit) == refused_at - 1 and given == [True] * (refused_at - 1) + [False]
     assert dealt == list(range(1, refused_at)) and step.permits == tuple(range(1, refused_at))  # the refused hand was not dealt
@@ -115,11 +115,11 @@ def test_a_run_that_does_not_settle_or_is_not_found_again_fails_without_a_result
         step(6, SEEDS, OPPONENTS, permits()[0])  # and stays failed
 
 
-def counted(lineup=LINEUP):
+def counted():
     made, dealt = [], []
 
-    def table_of():
-        honest = table(lineup)
+    def referee(agents):
+        honest = PolicyReferee(agents)
         made.append(1)
 
         def deal(hand_no, *args, **more):
@@ -128,17 +128,17 @@ def counted(lineup=LINEUP):
 
         return deal
 
-    return table_of, made, dealt
+    return referee, made, dealt
 
 
 @pytest.mark.parametrize("chunk", [1, 2, 4, 6])
 def test_a_run_in_chunks_asks_one_referee_for_each_hand_once_and_is_the_run_dealt_in_one(chunk):
     """Review 8138265718: a later call goes on from where the earlier one stopped - no hand is played a second time."""
-    table_of, made, dealt = counted()
-    step, books = flow(table_of=table_of)
+    referee, made, dealt = counted()
+    step, books = flow(referee=referee)
     while step.state == "open":
         step(chunk, SEEDS, OPPONENTS, permits()[0])
-    assert made == [1] and dealt == [1, 2, 3, 4, 5, 6] and step._hands == whole().hands
+    assert made == [1] and dealt == [1, 2, 3, 4, 5, 6] and tuple(step._hands) == whole().hands
     assert step.state == "settled" and books.asked == [("settle", 6), ("check", 6)]
 
 
@@ -156,8 +156,8 @@ BAD_SCHEDULES = {
 
 @pytest.mark.parametrize("how", list(BAD_SCHEDULES))
 def test_a_schedule_that_is_not_the_fixed_one_deals_nothing_and_writes_nothing(how):
-    table_of, made, dealt = counted()
-    step, books = flow(table_of=table_of)
+    referee, made, dealt = counted()
+    step, books = flow(referee=referee)
     permit, given = permits()
     with pytest.raises(FlowError) as raised:
         step(6, BAD_SCHEDULES[how], OPPONENTS, permit)
@@ -165,10 +165,11 @@ def test_a_schedule_that_is_not_the_fixed_one_deals_nothing_and_writes_nothing(h
     assert step.state == "failed" and step.result is None and step.permits == ()
 
 
-@pytest.mark.parametrize("opponents", [("pressure",), ("caller", "pressure"), ("pressure", "other"), (), None, ("pressure", 1), "pressure"])
+@pytest.mark.parametrize("opponents", [(PRESSURE.id,), (STATION.id, PRESSURE.id), (STATION.id, "other"), (), None, (STATION.id, 1),
+                                       STATION.id, (STATION.id, STATION.id), ("station",)])
 def test_opponents_that_are_not_the_fixed_ones_deal_nothing_and_write_nothing(opponents):
-    table_of, made, dealt = counted()
-    step, books = flow(table_of=table_of)
+    referee, made, dealt = counted()
+    step, books = flow(referee=referee)
     permit, given = permits()
     with pytest.raises(FlowError) as raised:
         step(6, SEEDS, opponents, permit)
@@ -188,8 +189,8 @@ def test_a_flow_made_with_what_is_no_schedule_never_deals(fixed):
 def test_a_flow_is_not_carried_on_once_its_run_is_no_longer_the_one_in_progress():
     """Review 8138265718: run-1 was given one hand of two and ended; under run-2 the same flow must not go on."""
     now = {"live": "run-1"}
-    table_of, _, dealt = counted()
-    step, books = flow(seeds=SEEDS[:2], table_of=table_of, live=lambda run_id: run_id == now["live"])
+    referee, _, dealt = counted()
+    step, books = flow(seeds=SEEDS[:2], referee=referee, live=lambda run_id, trial_id: run_id == now["live"])
     assert step(1, SEEDS[:2], OPPONENTS, permits()[0]) == 1 and step.state == "open"
     now["live"] = "run-2"
     permit, given = permits()
@@ -203,7 +204,8 @@ def test_a_flow_is_not_carried_on_once_its_run_is_no_longer_the_one_in_progress(
     assert given == [] and books.asked == []
 
 
-@pytest.mark.parametrize("live", [lambda run_id: 1, lambda run_id: None, lambda run_id: 1 / 0, None])
+@pytest.mark.parametrize("live", [lambda run_id, trial_id: 1, lambda run_id, trial_id: None, lambda run_id, trial_id: 1 / 0, None,
+                                  lambda run_id: True])
 def test_a_run_that_is_not_plainly_in_progress_is_not_dealt(live):
     step, books = flow(live=live)
     permit, given = permits()
@@ -221,24 +223,27 @@ def test_the_permit_record_is_the_flow_s_own_and_is_checked_before_anything_is_s
     assert shown == (1,) and type(shown) is tuple
     assert step(5, SEEDS, OPPONENTS, permit) == 5 and step.state == "settled" and step.permits == (1, 2, 3, 4, 5, 6)
 
-    broken, books = flow()
-    assert broken(1, SEEDS, OPPONENTS, permit) == 1
-    broken._permits.clear()  # the flow's own record, damaged
-    with pytest.raises(FlowError) as raised:
-        broken(5, SEEDS, OPPONENTS, permit)
-    assert raised.value.code == "permits_differ" and books.asked == [] and broken.result is None  # nothing settled, nothing read
+    for damage in (lambda record: record.clear(), lambda record: record.__setitem__(0, True), lambda record: record.__setitem__(0, 1.0)):
+        broken, books = flow()
+        assert broken(1, SEEDS, OPPONENTS, permit) == 1
+        damage(broken._permits)  # the flow's own record, damaged: emptied, or a first entry that is no whole number
+        with pytest.raises(FlowError) as raised:
+            broken(5, SEEDS, OPPONENTS, permit)
+        assert raised.value.code == "permits_differ" and books.asked == [] and broken.result is None  # nothing settled, nothing read
 
 
 @pytest.mark.parametrize("boom", [RuntimeError("MARK As Kd"), FlowError("MARK As Kd")])
 def test_a_table_that_cannot_be_made_fails_the_flow_with_a_fixed_code(boom):
-    def table_of():
+    def referee(agents):
         raise boom
 
-    step, books = flow(table_of=table_of)
+    step, books = flow(referee=referee)
     permit, given = permits()
     with pytest.raises(FlowError) as raised:
         step(6, SEEDS, OPPONENTS, permit)
-    assert raised.value.code == "deal_failed" and "MARK" not in repr(raised.value) and raised.value.__cause__ is None
+    told = "".join(traceback.format_exception(raised.value))
+    assert raised.value.code == "deal_failed" and "MARK" not in repr(raised.value) and "MARK" not in told
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
     assert step.state == "failed" and step.result is None and given == [] and books.asked == []
     with pytest.raises(FlowError):
         step(6, SEEDS, OPPONENTS, permit)
@@ -248,6 +253,7 @@ def test_a_settling_that_raises_a_flow_error_of_its_own_is_not_passed_on():
     step, _ = flow(Books(boom=FlowError("MARK As Kd")))
     with pytest.raises(FlowError) as raised:
         step(6, SEEDS, OPPONENTS, permits()[0])
+    assert "MARK" not in "".join(traceback.format_exception(raised.value)) and raised.value.__context__ is None
     assert raised.value.code == "flow_failed" and "MARK" not in repr(raised.value) and step.state == "failed" and step.result is None
 
 
@@ -257,3 +263,77 @@ def test_a_request_that_is_not_a_count_is_refused(request_):
     with pytest.raises(FlowError):
         step(request_, SEEDS, OPPONENTS, permits()[0])
     assert step.permits == () and books.asked == []
+
+
+SEATED = {  # who really sits, and what the guard hands over as the training's opponents
+    "another at one seat, the old names": ((PRESSURE, OTHER, STATION, STATION, STATION, STATION), OPPONENTS, False),
+    "another at one seat, named": ((PRESSURE, OTHER, STATION, STATION, STATION, STATION), (STATION.id, OTHER.id), True),
+    "another at every seat, the old names": ((PRESSURE, OTHER, OTHER, OTHER, OTHER, OTHER), OPPONENTS, False),
+    "the lineup": (LINEUP, OPPONENTS, True),
+}
+
+
+@pytest.mark.parametrize("how", list(SEATED))
+def test_who_sits_is_who_the_guard_named_or_no_hand_is_dealt(how):
+    """Review 8139590773: the flow seats the lineup it was made with; the opponents handed over are held against
+    the snapshots at the table, not against a list of names beside it."""
+    lineup, named, lawful = SEATED[how]
+    referee, made, dealt = counted()
+    step, books = flow(referee=referee, lineup=lineup)
+    permit, given = permits()
+    if lawful:
+        assert step(6, SEEDS, named, permit) == 6 and step.state == "settled" and dealt == [1, 2, 3, 4, 5, 6]
+        assert tuple(step._hands) == deal_rebuy_session("T", FUNDING, 5, RULES, SEEDS, table(lineup)).hands
+    else:
+        with pytest.raises(FlowError) as raised:
+            step(6, SEEDS, named, permit)
+        assert raised.value.code == "opponents_differ" and given == [] and made == dealt == [] and books.asked == []
+        assert step.state == "failed" and step.result is None
+
+
+@pytest.mark.parametrize("change", [{"lineup": LINEUP[:5]}, {"lineup": None}, {"lineup": (*LINEUP[:5], "station")}, {"streams": STREAMS[:5]},
+                                    {"streams": (*STREAMS[:5], 101)}, {"streams": None}, {"hero": 6}, {"hero": True}, {"hero": None}])
+def test_a_table_that_is_not_six_snapshots_with_a_stream_each_and_a_hero_among_them_deals_nothing(change):
+    step, books = flow(**change)
+    permit, given = permits()
+    with pytest.raises(FlowError) as raised:
+        step(6, SEEDS, OPPONENTS, permit)
+    assert raised.value.code in ("opponents_differ", "bad_table") and given == [] and books.asked == [] and step.state == "failed"
+
+
+@pytest.mark.parametrize("chunk", [1, 3, 8])
+@pytest.mark.parametrize("hands", [4, 8])
+def test_each_hand_is_asked_of_the_referee_and_checked_once_however_the_run_is_cut(monkeypatch, chunk, hands):
+    """Review 8139590773: 4 and 8 hands dealt one by one were checked 10 and 36 times."""
+    import database.referee_deal as dealing
+
+    checked, real = [], dealing.audit_record
+    monkeypatch.setattr(dealing, "audit_record", lambda *args, **more: checked.append(args[1]) or real(*args, **more))
+    seeds = tuple(range(60, 60 + hands))
+    referee, made, dealt = counted()
+    step, books = flow(referee=referee, seeds=seeds)
+    while step.state == "open":
+        step(chunk, seeds, OPPONENTS, permits()[0])
+    assert made == [1] and dealt == checked == list(range(1, hands + 1)) and books.asked == [("settle", hands), ("check", hands)]
+    monkeypatch.undo()
+    assert tuple(step._hands) == deal_rebuy_session("T", FUNDING, 5, RULES, seeds, table(LINEUP)).hands
+
+
+@pytest.mark.parametrize("seeds", [(60, -1), (60, 61, -5), (-1, 60)])
+@pytest.mark.parametrize("chunk", [1, 2])
+def test_a_seed_out_of_range_anywhere_in_the_schedule_deals_no_hand(seeds, chunk):
+    """Review 8139590773: dealt one by one, a bad last seed had let the first hand be dealt."""
+    referee, _, dealt = counted()
+    step, books = flow(referee=referee, seeds=seeds)
+    permit, given = permits()
+    with pytest.raises(FlowError) as raised:
+        step(chunk, seeds, OPPONENTS, permit)
+    assert raised.value.code == "deal_failed" and given == [] and dealt == [] and books.asked == [] and step.state == "failed"
+
+
+def test_a_flow_is_for_one_trial_of_its_run():
+    seen = []
+    step, _ = flow(live=lambda run_id, trial_id: seen.append((run_id, trial_id)) or False)
+    with pytest.raises(FlowError) as raised:
+        step(6, SEEDS, OPPONENTS, permits()[0])
+    assert seen == [("run-1", "cash:a")] and raised.value.code == "run_not_live" and (step.run_id, step.trial_id) == ("run-1", "cash:a")
