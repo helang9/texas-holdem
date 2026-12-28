@@ -38,11 +38,11 @@ def earlier(book, trial_id, cpu_ms, ended=None):
 
 
 def continued(path, meter):
-    """`meter` as a stretch of the one cumulative meter of the book at `path`: it is never behind the reading the
-    last settled run left there. (The sims of these tests each count from nothing; a book is measured by one meter.)"""
+    """`meter` as a stretch of the one cumulative meter of the book at `path`: it is never behind the highest reading
+    kept there. (The sims of these tests each count from nothing; a book is measured by one meter.)"""
     import sqlite3
 
-    base = [0.0, 0.0]
+    base, last = [0.0, 0.0], [0.0, 0.0]
 
     def read():
         got = meter()
@@ -50,13 +50,15 @@ def continued(path, meter):
             return got  # no reading: it is passed on as it is
         try:
             db = sqlite3.connect(path)
-            left = db.execute("SELECT max(own), max(children) FROM handover").fetchone()
+            left = db.execute("SELECT max(own), max(children) FROM (SELECT own, children FROM handover UNION ALL "
+                              "SELECT own, children FROM highest)").fetchone()
             db.close()
         except sqlite3.Error:
             left = (None, None)
-        if None not in left:
+        if None not in left and all(now >= before for now, before in zip(got, last)):  # its own step back is left to be seen
             for i in (0, 1):
                 base[i] = max(base[i], left[i] - got[i])
+        last[:] = got
         return got[0] + base[0], got[1] + base[1]
 
     return read
@@ -347,7 +349,7 @@ def test_a_registration_that_is_not_confirmed_starts_nothing(path, tmp_path, jou
     found = run(wanted, book, sim)
     # (with the plan pointing at another file, the meter of this test is not this book's: that is found first)
     # A commit that is ignored is met first where the entry notes that it is about to read the meter.
-    assert found.outcome == Outcome("refused", {"another file": "handover_unmeasured", "commit ignored": "book_unverifiable"}.get(
+    assert found.outcome == Outcome("refused", {"another file": "meter_went_back", "commit ignored": "book_unverifiable"}.get(
         fault, "run_unregistered"))
     assert found.halted and sim.groups == []
     assert len(book.trials()) == 1

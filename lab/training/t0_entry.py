@@ -203,7 +203,31 @@ _OVER = ("CREATE TABLE IF NOT EXISTS handover (run_id TEXT PRIMARY KEY, own REAL
          "limit_ms INTEGER NOT NULL)")
 _ODD = ("CREATE TABLE IF NOT EXISTS anomaly (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, own REAL NOT NULL, "
         "children REAL NOT NULL)")  # a meter that went back: the highest it had shown. While one is here, nothing starts.
-_HELD, _SETTLED = 1, 2  # of a tail: held and not known; held, its last reading in the book, waiting to be taken over
+# The highest reading the book's meter is known to have shown, each of its two numbers for itself: kept also when
+# the entry that read it was refused and left nothing else (review 8137033977). No reading under the lock may be behind it.
+_TOP = "CREATE TABLE IF NOT EXISTS highest (one INTEGER PRIMARY KEY CHECK (one = 1), own REAL NOT NULL, children REAL NOT NULL)"
+_RAISE = ("INSERT INTO highest VALUES (1, ?, ?) ON CONFLICT (one) DO UPDATE SET own = max(own, excluded.own), "
+          "children = max(children, excluded.children)")
+_HELD, _SETTLED = 1, 2
+
+
+def _top(db):
+    """The highest reading kept in the book - (0, 0) when none is - or None when it cannot be read."""
+    try:
+        rows = db.execute("SELECT own, children FROM highest").fetchall()
+    except sqlite3.Error:
+        return None
+    if len(rows) > 1 or any(_reading(lambda pair=tuple(row): pair) is None for row in rows):
+        return None
+    return tuple(rows[0]) if rows else (0.0, 0.0)
+
+
+def _storable(pair):
+    """Whether a reading can be written into the book as it is: two numbers a REAL column holds exactly."""
+    try:
+        return all(float(x) == x and x < 2**62 for x in pair)
+    except (OverflowError, TypeError, ValueError):
+        return False  # of a tail: held and not known; held, its last reading in the book, waiting to be taken over
 RESERVE_SECONDS = 1  # of every run's budget, kept back from the trial for what the run costs after it
 
 
@@ -521,7 +545,14 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         # The rolling back has brought this entry's note back. Unless the reading under the lock failed or went
         # back, the note has done its work and is taken out again - whatever else the refusal is about; if it
         # cannot be, it stands.
-        if note["held"] and not _change(book, ("DELETE FROM anomaly WHERE seq = ?", (note["seq"],))):
+        # What the meter has shown this entry is not lost with the refusal: it goes into the book as the note
+        # goes out, in one transaction, and whoever comes next is held against it.
+        try:
+            kept = note["held"] and _change(book, ("DELETE FROM anomaly WHERE seq = ?", (note["seq"],)),
+                                            (_RAISE, tuple(float(x) for x in meter.high)))
+        except (sqlite3.Error, OverflowError, TypeError, ValueError):
+            kept = False
+        if note["held"] and not kept:
             halted = True
         return refused(code, halted, left)
 
@@ -530,14 +561,18 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     # note stands and no entry of any kind starts anything on this book. It is taken out by the transaction that
     # registers this run, or after a refusal, once the reading under the lock has held; when the meter did go back it is given what the
     # meter had shown, if that can still be written, and stands as it is if not.
+    if not _storable(started[0]):
+        return refused("quota_unknown")  # a reading the book cannot hold: nothing is begun on it
     try:
         db.execute(_ODD)
+        db.execute(_TOP)
         if db.in_transaction:
             return refused("book_unverifiable", True)
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT count(*) FROM anomaly").fetchall() != [(0,)]:
             return back("halted", True)  # a meter went back on this book, or an entry never finished its check
-        made = db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)", (plan.run_id, *started[0]))
+        made = db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)",
+                          (plan.run_id, float(started[0][0]), float(started[0][1])))
         if made.rowcount != 1:
             return back("book_unverifiable", True)
         note["seq"] = made.lastrowid
@@ -547,6 +582,13 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         note["held"] = True
     except sqlite3.Error:
         return back("book_unverifiable", True)
+    except BaseException:
+        try:  # what this entry had not committed is undone, and its lock let go; a note that is committed stands
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
 
     # The last look at the book, the search for an earlier run or trial of these names, the kind's remainder and
     # the registration are one write transaction: what the registration rests on cannot change under it
@@ -578,17 +620,24 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             return back("halted", True)
         note["held"] = False  # from here until the reading has held, the note stands whatever happens
         locked = _reading(meter._read, door)
-        if locked is None:
-            if not meter.broken:
+        top = _top(db)
+        if locked is not None and (top is None or not _storable(locked)):
+            return back("quota_unknown", True)  # the note stands: the book cannot say, or cannot hold, what was shown
+        behind = locked is not None and (locked[0] < top[0] or locked[1] < top[1])  # behind what an earlier entry was shown
+        if locked is None or behind:
+            if not (meter.broken or behind):
                 return back("quota_unknown", True)  # what the meter shows is not known
             seen["noted"] = True  # it is in the book already; what follows only adds the reading to it
             try:
-                db.execute("UPDATE anomaly SET own = ?, children = ? WHERE seq = ?", (*meter.high, note["seq"]))
+                high = tuple(max(float(mine), kept) for mine, kept in zip(meter.high, top or (0.0, 0.0)))
+                db.execute("UPDATE anomaly SET own = ?, children = ? WHERE seq = ?", (*high, note["seq"]))
                 db.execute("COMMIT")
-            except sqlite3.Error:
+            except (sqlite3.Error, OverflowError, TypeError, ValueError):
                 pass
             back("meter_went_back", True)
             return Record(plan, trial_id, Outcome(REFUSED, "meter_went_back"), True, None, stopped=True)
+        if db.execute(_RAISE, (float(locked[0]), float(locked[1]))).rowcount != 1:
+            return back("book_unverifiable", True)
         if db.execute("DELETE FROM anomaly WHERE seq = ?", (note["seq"],)).rowcount != 1:
             return back("book_unverifiable", True)
         note["held"] = True
@@ -742,7 +791,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     else:
         return stop()  # every writing cost more again: no last reading was ever in the book
     done = _change(book, ("UPDATE tail SET held = ? WHERE run_id = ? AND held = ? AND ms = ?", (_SETTLED, plan.run_id, _HELD, tail)),
-                   ("INSERT INTO handover VALUES (?, ?, ?, ?)", (plan.run_id, now[0], now[1], limit)))
+                   ("INSERT INTO handover VALUES (?, ?, ?, ?)", (plan.run_id, float(now[0]), float(now[1]), limit)),
+                   (_RAISE, (float(now[0]), float(now[1]))))
     if not done:  # perhaps it was made and the answer lost: one look, by another connection, at all three together
         runs, tails, left = _released(book)
         if None in (runs, tails, left) or (*row[:8], _ENDED, ended) not in runs or tails.get(plan.run_id) != (
