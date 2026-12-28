@@ -35,7 +35,7 @@ from fractions import Fraction
 from agents.seat_policy import snapshot
 from engine.game_engine import Rules
 
-from .cash_flow import FlowError, FullFlow
+from .cash_flow import FlowError
 from .cash_scenarios import _file_of
 from .hand_evidence import BadEvidence
 from .ledger_audit import ON_RECORD, audit, names_cross
@@ -51,6 +51,7 @@ from .t0_entry import (
     pair_mark,
     run_in_progress,
 )
+from .table_run import TableRun
 from .trial_guard import Budget, Roles, _reading, _tick
 
 SHOVE = snapshot("pressure", open_bps=0, reraise_bps=0, multiway_bps=0, versus_raiser_bps=0, bluff_bps=0, call_margin_bps=0,
@@ -352,10 +353,13 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             given["outer_seen"] = (_reading(given["outer_meter"]), walls[0]())
         code = tail = booked = None
         try:
-            flow = FullFlow(CASE.table, CASE.funding, CASE.button, CASE.rules, roles, _LINEUP, CASE.streams, CASE.hero,
-                            feed_plans[number], *books[number], api, run_id=plan.run_id, trial_id=f"speed:t0-{arm}",
-                            live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
-            record = flow.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisors[number], history=history, **given)
+            # CASH-05A: the table as a run whose calls can be handed on (`chunk_handover.Handing`) - each call's
+            # receipt taken over before the entry hears of it, whoever the supervisor has do the call.
+            table = TableRun(CASE.table, CASE.funding, CASE.button, CASE.rules, roles, _LINEUP, CASE.streams, CASE.hero,
+                             feed_plans[number], [books[number]], api, run_id=plan.run_id, trial_id=f"speed:t0-{arm}",
+                             live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+            flow = table.flow
+            record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisors[number], history=history, **given)
         except FlowError as failed:
             if number:
                 counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], order.back)

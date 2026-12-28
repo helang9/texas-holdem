@@ -51,6 +51,8 @@ from .cash_scenarios import Receipt, Scenario, ScenarioRun, _file_of
 from .evaluation_run import EvaluationRun, tables
 from .group_supervisor import Unsupervisable
 from .t0_entry import run_in_progress
+from .table_run import MADE as _TABLE_MADE
+from .table_run import TableRun
 from .trial_guard import Roles, Supervised
 
 FORMAT = "cash-chunk/1"
@@ -79,7 +81,7 @@ class Order:
 
 _RECORDS = {one.__name__: one for one in (Rules, Snapshot, Scenario, Roles, Receipt, Order, Settled)}
 _MADE = {"training": ("root", "scenarios", "roles", "groups", "evaluation_hands"),
-         "evaluation": ("manifest", "snapshots", "rules", "plans", "roles")}
+         "evaluation": ("manifest", "snapshots", "rules", "plans", "roles"), "table": _TABLE_MADE}
 
 
 def _records():
@@ -255,7 +257,10 @@ def _run_of(order, opened):
     books, path = [pair for pair, _ in pairs], order.book_path
     live = lambda run_id, trial_id: run_in_progress(path, run_id, trial_id)
     made = order.made
-    if order.kind == "training":
+    if order.kind == "table":  # CASH-05A: the one table of a `FullFlow`
+        run = TableRun(*(made[name] for name in _TABLE_MADE[:-1]), books, api, run_id=order.run_id, trial_id=order.trial_id, live=live,
+                       hero_may_bust=made["hero_may_bust"])
+    elif order.kind == "training":
         run = ScenarioRun(made["root"], made["scenarios"], made["roles"], made["groups"], books, api, run_id=order.run_id,
                           trial_id=order.trial_id, live=live, evaluation_hands=made["evaluation_hands"])
     else:
@@ -313,6 +318,8 @@ def made_of(run):
     if type(run) is EvaluationRun and run._given is not None:
         manifest, snapshots, rules, plans = run._given
         return "evaluation", {"manifest": manifest, "snapshots": snapshots, "rules": rules, "plans": plans, "roles": run._roles}
+    if type(run) is TableRun:
+        return "table", dict(run._made)
     raise BadWire("not_plain")
 
 
@@ -438,7 +445,9 @@ class Handing:
         own reading of both files against the plan, which sends nothing, is done by the parent on its connections,
         and its figures are the answer's figures or the answer is not taken."""
         # The plan and the funding as the parent was given them - not as a worker made them.
-        if type(run) is ScenarioRun:
+        if type(run) is TableRun:
+            laid = [(run._made["plan"], run._made["funding"])]
+        elif type(run) is ScenarioRun:
             laid = [(one.plan, one.funding) for one in run._scenarios]
         else:
             laid = [(one["plan"], one["funding"]) for one in tables(*run._given)]
