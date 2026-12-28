@@ -39,7 +39,9 @@ import hashlib
 import importlib
 import json
 import os
+import sqlite3
 import types
+import urllib.parse
 from fractions import Fraction
 
 from agents.seat_policy import Snapshot
@@ -202,6 +204,63 @@ def _on_disk(path):
     return (found.st_dev, found.st_ino)
 
 
+def _raw(path):
+    """What a database file is, byte for byte, as it is on disk now: the file and, where there is one, its
+    write-ahead log and its rollback journal (review 8166177579). Not read through any connection: a connection
+    with a statement left open goes on seeing the file as it was when that began, and says nothing has moved."""
+    found = hashlib.sha256()
+    for name in (path, path + "-wal", path + "-journal"):
+        try:
+            with open(name, "rb") as held:
+                data = held.read()
+        except FileNotFoundError:
+            if name == path:
+                raise
+            found.update(b"none")
+            continue
+        found.update(len(data).to_bytes(8, "big") + data)
+    return found.hexdigest()
+
+
+def _path_of(held):
+    """The path of the file a store or ledger was opened on."""
+    files = [path for _, name, path in held._db.execute("PRAGMA database_list").fetchall() if name == "main"]
+    if len(files) != 1 or not files[0]:
+        raise OSError("no main database")
+    return files[0]
+
+
+def _looked(path, query):
+    """One answer of the file at `path` as it is committed now, on a connection opened for it and closed after
+    (review 8166177579) - not one held from before. A path with no file is not made one."""
+    db = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=rw", uri=True)
+    try:
+        return db.execute(query).fetchone()[0]
+    finally:
+        db.close()
+
+
+class _Fresh:
+    """A table's store and ledger opened anew from their paths, for one reading, and closed after it."""
+
+    def __init__(self, pair):
+        self._pair, self._opened = pair, []
+
+    def __enter__(self):
+        store_path, ledger_path = self._pair
+        _on_disk(store_path), _on_disk(ledger_path)  # before anything is opened: opening may make a file
+        store = importlib.import_module("database.hand_store").HandStore(store_path)
+        self._opened.append(store)
+        ledger = importlib.import_module("database.cash_ledger").CashLedger(ledger_path)
+        self._opened.append(ledger)
+        return store, ledger
+
+    def __exit__(self, *failed):
+        for held in self._opened:
+            held.close()
+        return False
+
+
 def _open_pair(pair, files, opened):
     """A table's store and ledger, opened anew from their paths and held against what the order says they are.
     Whatever is opened is put in `opened` at once: it is the caller's to close, however this ends."""
@@ -349,15 +408,17 @@ class Handing:
             # ... the files, from here: what the paths are as this supervisor is made, before any check of them
             # and any call (review 8165272768) - a path looked up again later says what is there then.
             self._pinned = self._on_disk()
-        except Exception:  # noqa: BLE001 - paths that lead nowhere yet: held from the first call that finds them
-            self._pinned = None
+        except Exception:  # noqa: BLE001
+            # Paths whose files could not be told when it was made are held to nothing (review 8166177579): this
+            # supervisor starts no call, now or when they can be told.
+            self._pinned = False
 
     def intact(self):
         """Whether what this supervisor confirmed still stands (review 8164316715): every path is the file it was
         at the first call - not another put in its place, not gone - and the records of the calls before are the
         records that were made of them, all of them, in their order."""
         try:
-            if self._pinned is not None and self._on_disk() != self._pinned:
+            if self._pinned is False or self._on_disk() != self._pinned:
                 return False
             records = self._inner.records
             return len(records) == len(self._seen) and [dict(one) for one in records] == self._seen
@@ -382,13 +443,20 @@ class Handing:
         try:
             records = [dict(one) for one in self._inner.records]
             added = records[len(self._seen):]
-            if records[:len(self._seen)] != self._seen or len(added) != 1 or (self._pinned is not None and self._on_disk() != self._pinned) \
-                    or tuple(added[0][name] for name in ("task", "version", "run_id")) != self._named:
+            if records[:len(self._seen)] != self._seen or self._pinned is False or self._on_disk() != self._pinned:
                 return False
-            if type(said) is Supervised and (added[0]["ended"] != said.ended or added[0]["group_gone"] is not said.group_gone
-                                             or type(added[0]["cpu_us"]) is not int
-                                             or not added[0]["cpu_us"] == added[0]["least_cpu_us"] == said.cpu_us):
+            # The call's own record: one, and one that says what the supervisor answered. Where it does not -
+            # none or several, a group not said gone, a time used or lasted that is none or no count (review
+            # 8166177579) - what the call used and whether what it started is gone is not known: "unmeasured".
+            if len(added) != 1:
+                return "unmeasured"
+            one = added[0]
+            if tuple(one[name] for name in ("task", "version", "run_id")) != self._named:
                 return False
+            if type(said) is Supervised and (one["ended"] != said.ended or one["group_gone"] is not said.group_gone
+                                             or type(one["cpu_us"]) is not int or not one["cpu_us"] == one["least_cpu_us"] == said.cpu_us
+                                             or type(one["wall_us"]) is not int or one["wall_us"] < 0):
+                return "unmeasured"
             self._seen = records
             return True
         except Exception:  # noqa: BLE001
@@ -449,8 +517,13 @@ class Handing:
         except Exception:  # noqa: BLE001 - a book that cannot be read is not handed on
             return Supervised("raised", None, True, 0)
         said = self._inner.call(WORK, (text, permit), cpu_left, wall_left)
-        if not self._same(run, last=True) or not self._recorded(said):
+        recorded = self._recorded(said) if self._same(run, last=True) else False
+        if recorded is not True:
             differs.append(None)  # what comes back under another name, or to other files, is no receipt of this run's
+        if recorded == "unmeasured" and type(said) is Supervised:
+            # ... and is not known to have left nothing running: the guard stops the account on that, as on any
+            # call whose group is not known gone.
+            return dataclasses.replace(said, ended="raised", value=None, group_gone=False)
         if differs and type(said) is Supervised:
             return dataclasses.replace(said, ended="raised", value=None) if said.ended == "returned" else said
         if type(said) is not Supervised or said.ended != "returned" or said.group_gone is not True:
@@ -466,24 +539,23 @@ class Handing:
         self._receipts.append(said.value)
         return dataclasses.replace(said, value=receipt)
 
-    @staticmethod
-    def _counts(run):
-        """Where each table's books stand, read by the run's own connections: the hands in its store, and what its
-        ledger holds that one call of an entry each leaves there (review 8156346681): a table, a hand, an event
-        that is not a seat's share of a hand - a hand's six results come of the one call that booked the hand.
-        None for a table with neither."""
+    def _counts(self, run):
+        """Where each table's books stand, as they are committed now - read on connections opened for the reading,
+        not on the run's own, which may hold a view from before (review 8166177579): the hands in its store, and
+        what its ledger holds that one call of an entry each leaves there (review 8156346681): a table, a hand, an
+        event that is not a seat's share of a hand - a hand's six results come of the one call that booked the
+        hand. None for a table with neither."""
         found = []
-        for store, ledger in run._books:
-            if not hasattr(store, "_db") or not hasattr(ledger, "_db"):
+        for (store, ledger), paths in zip(run._books, self._books, strict=True):
+            if not hasattr(store, "_db") or not hasattr(ledger, "_db") or paths == (None, None):
                 found.append(None)
                 continue
-            # ... and the mark of each file that moves when another connection has written to it at all
-            # (review 8156797047): a row changed where no row was added is seen by that, and by nothing else here.
-            found.append((store._db.execute("SELECT count(*) FROM hands").fetchone()[0], ledger._db.execute(
-                "SELECT (SELECT count(*) FROM tables) + (SELECT count(*) FROM hands)"
-                " + (SELECT count(*) FROM events WHERE type != 'HAND_RESULT')").fetchone()[0],
-                store._db.execute("PRAGMA data_version").fetchone()[0], ledger._db.execute("PRAGMA data_version").fetchone()[0],
-                # ... and what these connections have themselves changed (review 8164316715), which that mark does not show
+            # ... and each file as it is, byte for byte (reviews 8156797047, 8166177579): a row changed where no
+            # row was added is seen by that, whoever changed it and whatever any connection still sees
+            found.append((_looked(paths[0], "SELECT count(*) FROM hands"), _looked(
+                paths[1], "SELECT (SELECT count(*) FROM tables) + (SELECT count(*) FROM hands)"
+                " + (SELECT count(*) FROM events WHERE type != 'HAND_RESULT')"), _raw(paths[0]), _raw(paths[1]),
+                # ... and what the run's connections have themselves changed (review 8164316715)
                 store._db.total_changes, ledger._db.total_changes))
         return found
 
@@ -530,16 +602,19 @@ class Handing:
             laid = [(one["plan"], one["funding"]) for one in tables(*run._given)]
         if not 0 <= number < len(laid) or len(laid) != len(run._books):
             return False
-        (plan, funding), (store, ledger), api = laid[number], run._books[number], run._api
+        (plan, funding), held, api = laid[number], run._books[number], run._api
         if not dataclasses.is_dataclass(plan):
             return False  # books with no plan of the chain's to be read against
         reconcile_left = importlib.import_module("database.cash_rebuy_reconcile").reconcile_left
-        read = reconcile_left(store, ledger, plan, funding, api)
-        if read.ok is not True and result.scores and type(plan.planned_hands) is int:
-            # A session a seat's running out ended early is settled as the hands it had (CASH-03C): read as that.
-            had = store._db.execute("SELECT count(*) FROM hands").fetchone()[0]
-            if 0 < had < plan.planned_hands:
-                read = reconcile_left(store, ledger, dataclasses.replace(plan, planned_hands=had), funding, api)
+        # Read on a store and a ledger opened for it (review 8166177579): what is committed now, whatever the
+        # connections held since before still see.
+        with _Fresh((_path_of(held[0]), _path_of(held[1]))) as (store, ledger):
+            read = reconcile_left(store, ledger, plan, funding, api)
+            if read.ok is not True and result.scores and type(plan.planned_hands) is int:
+                # A session a seat's running out ended early is settled as the hands it had (CASH-03C): read as that.
+                had = store._db.execute("SELECT count(*) FROM hands").fetchone()[0]
+                if 0 < had < plan.planned_hands:
+                    read = reconcile_left(store, ledger, dataclasses.replace(plan, planned_hands=had), funding, api)
         return read.ok is True and tuple(read.scores) == tuple(result.scores) and read.rake_cents == result.rake_cents
 
     def _bound(self, run):
