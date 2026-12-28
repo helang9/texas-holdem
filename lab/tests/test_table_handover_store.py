@@ -327,3 +327,115 @@ def test_arm_a_that_cannot_be_read_again_at_the_end_is_no_result(tmp_path, journ
     found, _, _, path, host = ran(tmp_path, journal, host=host)
     assert calls and found.valid is False and found.reason == "b:arm_a_differs" and found.cost_ms == ()
     assert given(host) == 4 and account(path)[0] == 1000
+
+
+# ------------------------------------------------------------------------------------------------- review 8164316715
+
+
+def put_aside(tmp_path, arm, journal, anew=True):
+    """The arm's folder moved away, and - `anew` - new empty files of the same journal mode made where it was."""
+    (tmp_path / arm).rename(tmp_path / f"{arm}-aside")
+    if anew:
+        (tmp_path / arm).mkdir()
+        fresh(tmp_path / arm, journal)
+
+
+@JOURNALS
+@pytest.mark.parametrize("anew", [True, False])
+@pytest.mark.parametrize("at, arm", [(1, "a"), (2, "a"), (3, "a"), (3, "b"), (4, "a"), (4, "b")])
+def test_files_put_in_the_place_of_an_arm_s_are_no_result_and_are_not_written_to(tmp_path, journal, anew, at, arm):
+    """P1: the paths were looked at when the timing began and the connections held were read after: an arm's folder
+    moved aside and empty files made in its place left a valid timing over a path with nothing in it."""
+    host = Working(cost=S // 4)
+    at_return(host, at, lambda: put_aside(tmp_path, arm, journal, anew))
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    assert found.valid is False and found.cost_ms == () and found.nets == ()
+    assert given(host) == at and account(path)[0] == 250 * at
+    aside = [(str(tmp_path / f"{arm}-aside" / "hands.db"), str(tmp_path / f"{arm}-aside" / "ledger.db"))]
+    # what was moved aside is as the arm left it: whole, or - a table is written when it is settled - not yet begun
+    assert written(aside) == [(2, 26) if (at, arm) in ((2, "a"), (3, "a"), (4, "a"), (4, "b")) else (0, 0)]
+    if anew:  # what was put in its place: nothing written
+        assert written([files_under(tmp_path)["ab".index(arm)]]) == [(0, 0)]
+    again = Working(cost=S // 4)
+    if anew:
+        once_more, _, _, _, _ = ran(tmp_path, journal, host=again)
+        assert once_more.valid is False and given(again) == 0 and again.channels == [] and account(path)[0] == 250 * at
+
+
+def unread(monkeypatch, times):
+    """Arm a's hand store refuses to say its `data_version` the first `times` times the timing asks for its mark, and
+    at no other reading. The pair asked about first - arm a's own connections - is kept for the test."""
+    from training import t0_timing
+
+    real, calls, kept = t0_timing._mark, [], []
+
+    def deny(action, first, *more):
+        return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_PRAGMA and first == "data_version" else sqlite3.SQLITE_OK
+
+    def mark(pair):
+        if not kept:
+            kept.append(pair)
+        if pair is not kept[0] or len(calls) >= times:
+            return real(pair)
+        calls.append(1)
+        pair[0]._db.set_authorizer(deny)
+        try:
+            return real(pair)
+        finally:
+            pair[0]._db.set_authorizer(None)
+
+    monkeypatch.setattr(t0_timing, "_mark", mark)
+    return kept
+
+
+@JOURNALS
+@pytest.mark.parametrize("times", [1, 99])
+def test_an_arm_a_whose_mark_cannot_be_read_is_not_confirmed_and_arm_b_is_not_begun(tmp_path, journal, times, monkeypatch):
+    """P1: a mark that could not be read was a mark of None, the mark of books with no files: nothing to compare,
+    arm b run, and - failing every time - a valid timing."""
+    unread(monkeypatch, times)
+    found, _, _, path, host = ran(tmp_path, journal)
+    assert found.valid is False and found.reason == "a:books_unread" and found.cost_ms == ()
+    assert given(host) == 2 and len(host.channels) == 2 and account(path) == (500, False, ["speed-a"])
+
+
+@JOURNALS
+def test_arm_a_changed_on_the_parent_s_own_connection_while_arm_b_runs_gives_no_further_leave(tmp_path, journal, monkeypatch):
+    """... and what the parent's own connection commits moves no `data_version` it reads: seen by what the connection
+    has changed. As arm b's first hand comes back: no leave for its second."""
+    kept = unread(monkeypatch, 0)
+    host = Working(cost=S // 4)
+
+    def change():
+        db = kept[0][1]._db
+        assert db.execute("UPDATE events SET bank_after_cents = bank_after_cents + 1 WHERE trajectory_id = 'T0-a-0' AND type = 'CLOSE'").rowcount == 1
+        db.commit()
+
+    at_return(host, 3, change)
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    assert found.valid is False and found.reason == "b:arm_a_differs" and found.cost_ms == ()
+    assert given(host) == 3 and account(path)[0] == 750
+
+
+def first_record(host, how):
+    records = host.watch[0]._inner.records
+    if how == "gone":
+        del records[0]
+    else:
+        records[0][how] = {"version": "b" * 40, "task": "another task", "run_id": "speed-x"}[how]
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", ["version", "task", "run_id", "gone"])
+@pytest.mark.parametrize("at, hands", [(2, 2), (3, 3), (4, 4)])
+def test_a_record_of_an_earlier_call_that_is_no_longer_what_was_recorded_is_no_result(tmp_path, journal, how, at, hands):
+    """P1: the supervisor's last record was held to the run and the ones before it to nothing: arm a's first record
+    made another version's, task's or run's, or taken away, and the timing valid."""
+    host = Working(cost=S // 4)
+    at_return(host, at, lambda: first_record(host, how))
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    assert found.valid is False and found.cost_ms == () and found.reason.startswith("a:" if at == 2 else "b:")
+    assert given(host) == hands and account(path)[0] == 250 * hands and (at > 2 or account(path)[2] == ["speed-a"])
+    again = Working(cost=S // 4)
+    once_more, _, _, _, _ = ran(tmp_path, journal, host=again)
+    assert once_more.valid is False and given(again) == 0 and account(path)[0] == 250 * hands

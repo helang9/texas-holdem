@@ -161,12 +161,25 @@ def _wrote(pair, result):
 
 
 def _mark(pair):
-    """What moves when anyone else writes to an arm's files at all - read on the arm's own connections; None for books
-    with no files."""
+    """What moves when anyone writes to an arm's files at all - read on the arm's own connections; None for books
+    with no files, False for files that cannot be read just now."""
+    if tuple(pair) == (None, None) or not all(hasattr(held, "_db") for held in pair):
+        return None  # a stand-in: nothing to read
     try:
-        return tuple(held._db.execute("PRAGMA data_version").fetchone()[0] for held in pair)
+        # ... and what the connection has itself changed, which the mark of the file does not show (review 8164316715)
+        return tuple((held._db.execute("PRAGMA data_version").fetchone()[0], held._db.total_changes) for held in pair)
+    except Exception:  # noqa: BLE001 - files that are there and cannot be read: not the same as none to read
+        return False
+
+
+def _intact(supervisor):
+    """Whether a supervisor that keeps what it confirmed - the files its paths were, its records of every call -
+    says it still stands; one that keeps nothing is not asked."""
+    asked = getattr(supervisor, "intact", None)
+    try:
+        return asked is None or asked() is True
     except Exception:  # noqa: BLE001
-        return None
+        return False
 
 
 def _reads_again(pair, flow):
@@ -418,7 +431,7 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             if number:
                 # Arm a, confirmed, is looked after while arm b runs: before arm b is entered, and before every hand
                 # of it is given leave for.
-                still = lambda was=settled[0][1]: was is None or _mark(books[0]) == was
+                still = lambda was=settled[0][1]: _mark(books[0]) == was and _intact(supervisors[0])
                 if not still():
                     raise FlowError("arm_a_differs")
                 watch = supervisor = _Watching(supervisor, still)
@@ -453,13 +466,16 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
                     code = "not_the_case"
                 elif not _wrote(books[number], flow.result):
                     code = "not_written_whole"
+                elif (mark := _mark(books[number])) is False or not _intact(supervisors[number]):
+                    code = "books_unread" if mark is False else "not_written_whole"  # confirmed by nothing: arm b is not begun
                 else:
                     wanted.append(tuple(totals["net"]))
-                    settled.append((flow, _mark(books[number])))
+                    settled.append((flow, mark))
             if code is None and number == 1:
                 # Before there is a result: both arms' files once more, whole - untouched since each was confirmed,
                 # and read again as the arm that was settled, hand for hand.
-                other = [n for n, (one, was) in enumerate(settled) if _mark(books[n]) != was or not _reads_again(books[n], one)]
+                other = [n for n, (one, was) in enumerate(settled)
+                         if _mark(books[n]) != was or not _intact(supervisors[n]) or not _reads_again(books[n], one)]
                 code = None if not other else "not_written_whole" if other == [1] else "arm_a_differs"
             if code is None and number == 1:
                 # The last look at the book, which the timing cannot do without, is the last arm's cost like its

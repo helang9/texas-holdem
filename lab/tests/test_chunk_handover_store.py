@@ -926,3 +926,23 @@ def test_ten_tables_that_ran_out_end_the_evaluation_as_they_do_called_here(tmp_p
     # nothing dealt anew or written by the closing call; every table read back as it settled, all once more at
     # each time the run was found settled
     assert counts["dealt"] == 170 and counts["dealt again by the parent"] == 170 and counts["read back"] % 90 == 0
+
+
+def test_a_hand_taken_out_of_a_settled_table_between_two_calls_of_seven_hands_is_no_evaluation(tmp_path, monkeypatch):
+    """Review 8164316715: ninety tables, seven hands a call. With two calls confirmed - fourteen hands, seven tables
+    settled - the first table's first hand was taken out of its store by another connection. 180 permits, settled,
+    scored, on 179 hands."""
+    files = files_of(tmp_path, "DELETE", 90)
+
+    def take_out():
+        db = sqlite3.connect(files[0][0])
+        for table in ("hand_cards", "hand_steps", "hand_seats", "hands"):
+            db.execute(f"DELETE FROM {table} WHERE hand_no = 1")
+        db.commit()
+        db.close()
+
+    before_call(monkeypatch, 3, take_out)
+    record, made, found, host, files, counts = evaluation_through_the_chain(tmp_path, 7)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", 14, 140)
+    assert given(host) == 14 and len(host.channels) == 2 and made.state == "failed" and isinstance(found, str)  # no report
+    assert hands_in(files) == [1] + [2] * 6 + [0] * 83 and counts["dealt"] == 14  # nothing written after
