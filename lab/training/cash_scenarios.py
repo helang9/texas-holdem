@@ -183,7 +183,11 @@ class _Relay:
         # given, and no other is asked.
         whole = type(said) is Supervised and said.ended == "returned" and said.group_gone is True
         if whole and run._take(said.value) is None:
-            return replace(said, value=len(said.value.permits))
+            # A supervisor that keeps the books of what it confirmed is asked once more when every table is settled
+            # (review 8164055107): the files, table by table, against the hands and answers taken over here.
+            stands = getattr(self._inner, "stands", None)
+            if run.state != "settled" or stands is None or stands(run) is True:
+                return replace(said, value=len(said.value.permits))
         run.state, run.result = "failed", None
         return replace(said, ended="raised", value=None) if whole else said
 
@@ -390,16 +394,14 @@ class ScenarioRun:
                 return "order_differs"
             if type(done) is not int or not 0 <= done <= len(self._flows) or type(permits) is not tuple \
                     or any(type(n) is not int for n in permits) or list(permits) != sorted(permits) \
-                    or set(permits) - {done + 1} != set(range(1, done + 1)):
-                return "order_differs"
-            # The table that was begun and is not settled: the permits given for it so far are counted, and its
-            # hands are dealt here from the receipts that follow - all of them, the first too.
-            begun = permits.count(done + 1)
-            if begun and done == len(self._flows):
+                    or set(permits) != set(range(1, done + 1)):
                 return "order_differs"
             self._done, self._permits, self._confirmed, self._skipped = done, list(permits), (done, len(permits)), done
-            if begun:
-                self._had[done] = begun
+            if done == len(self._flows):
+                # After the last table (review 8164055107): the run is settled, and a call of it asks for nothing
+                # and answers that it is - which the caller takes only if that is where it stands itself. The
+                # tables' answers are the caller's; none is held here.
+                self.state = "settled"
             return None
         except Exception:  # noqa: BLE001
             return "order_differs"

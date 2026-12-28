@@ -62,7 +62,7 @@ def files_of(tmp_path, journal, count=2):
     return files
 
 
-def ran(tmp_path, journal, chunk=1, host=None, pairs=None):
+def ran(tmp_path, journal, chunk=1, host=None, pairs=None, budget=None):
     """The two scenarios of test_cash_scenarios_store, every call handed to a worker by path."""
     files = files_of(tmp_path, journal)
     books = [(opened(src), cl.CashLedger(dst)) for src, dst in files]
@@ -71,7 +71,7 @@ def ran(tmp_path, journal, chunk=1, host=None, pairs=None):
                        live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
     book = TrialBook(path)
     try:
-        record = made.run(entry(path), book, "a", Budget(60, 2), supervisor=chain(host, path, files if pairs is None else pairs(files)),
+        record = made.run(entry(path), book, "a", budget or Budget(60, 2), supervisor=chain(host, path, files if pairs is None else pairs(files)),
                           **measures(host, chunk))
         try:
             found = made.verified_evidence(expected(scenarios, path=path))
@@ -665,13 +665,14 @@ def test_a_table_just_settled_whose_stored_hand_is_another_of_the_same_amounts_i
 # ------------------------------------------------------------------------------------------------- CASH-05B
 
 
-def evaluation_through_the_chain(tmp_path, chunk, host=None):
+def evaluation_through_the_chain(tmp_path, chunk, host=None, **change):
     """Ninety tables of two hands on real books, `chunk` hands a call, every call a worker of its own: counted."""
     from training import cash_flow
+    from training import chunk_handover as handover
 
     from .test_evaluation_run import manifest
 
-    given_ = manifest()
+    given_ = manifest(**change)
     files = files_of(tmp_path, "DELETE", 90)
     books = [(opened(src), cl.CashLedger(dst)) for src, dst in files]
     path, feeds, host = str(tmp_path / "t0.db"), direct_evaluation.feed_plans(given_), host or Working()
@@ -680,9 +681,13 @@ def evaluation_through_the_chain(tmp_path, chunk, host=None):
     plan = direct_evaluation.entry(path)
     asked = {"entry": plan, "run_id": "run-e", "trial_id": "cash:e", "manifest": given_, "snapshots": direct_evaluation.SNAPSHOTS,
              "rules": direct_evaluation.RULES, "plans": feeds}
-    counts = {"taken": 0, "read back": 0, "dealt again by the parent": 0, "dealt again by workers": 0, "dealt": 0}
+    counts = {"taken": 0, "read back": 0, "dealt again by the parent": 0, "dealt again by workers": 0, "dealt": 0, "opened": 0}
     parent = threading.get_ident()
-    real = (EvaluationRun._take, Handing._reads_back, cash_flow.FullFlow._next)
+    real = (EvaluationRun._take, Handing._reads_back, cash_flow.FullFlow._next, handover._open_pair)
+
+    def open_pair(*args):
+        counts["opened"] += 1
+        return real[3](*args)
 
     def take(self, receipt):
         counts["taken"] += threading.get_ident() == parent
@@ -701,6 +706,7 @@ def evaluation_through_the_chain(tmp_path, chunk, host=None):
         return code
 
     EvaluationRun._take, Handing._reads_back, cash_flow.FullFlow._next = take, staticmethod(reads_back), deal
+    handover._open_pair = open_pair
     book = TrialBook(path)
     try:
         record = made.run(plan, book, "e", Budget(60, 180), supervisor=chain(host, path, files, "CASH-03 evaluation", "run-e"),
@@ -711,6 +717,7 @@ def evaluation_through_the_chain(tmp_path, chunk, host=None):
             found = failed.code
     finally:
         EvaluationRun._take, Handing._reads_back, cash_flow.FullFlow._next = real[0], staticmethod(real[1]), real[2]
+        handover._open_pair = real[3]
         book.close()
         for store, ledger in books:
             store.close()
@@ -718,9 +725,11 @@ def evaluation_through_the_chain(tmp_path, chunk, host=None):
     return record, made, found, host, files, counts
 
 
-def test_a_worker_is_sent_and_deals_again_only_what_reaches_a_table_not_yet_settled(tmp_path):
-    """Review 8162722153: 180 hands, seven a call, 26 calls. Every order carried every receipt before it - 325 of them,
-    2275 hands dealt again by workers that had nothing to deal but seven new ones. Counted, not timed."""
+def test_a_worker_is_sent_and_deals_again_only_the_hands_of_the_table_not_yet_settled(tmp_path):
+    """Reviews 8162722153, 8164055107: 180 hands, seven a call, 26 calls. Every order carried every receipt before
+    it - 325 of them, 2275 hands dealt again by workers that had seven new ones to deal. Then the receipts that
+    reached a table not settled were sent whole: 13 of them, 91 hands, 78 of those at tables long settled. Counted,
+    not timed."""
     from .test_evaluation_run import manifest
 
     (tmp_path / "here").mkdir()
@@ -729,13 +738,22 @@ def test_a_worker_is_sent_and_deals_again_only_what_reaches_a_table_not_yet_sett
     orders = [unpack(text) for text in host.orders]
     assert host.failures == [] and record.outcome.hands == 180 == given(host) and len(orders) == 26 == len(host.channels)
     assert found == wanted and hands_in(files) == [2] * 90 and made.state == "settled"  # the whole evaluation, verified whole
-    # Sent: a call that left a table with one hand of two is followed by an order with that one receipt - 13 of the 26.
+    # Sent: a call that left a table with one hand of two is followed by an order with one receipt - 13 of the 26 -
+    # and that receipt is of the one table begun, its one hand, and nothing of a table that is settled.
     assert [len(order.receipts) for order in orders] == [0, 1] * 13
-    assert [order.resume[0] for order in orders] == [(7 * n) // 2 - 3 * (n % 2) for n in range(26)]
-    # Dealt again by workers: the one receipt's seven hands, 13 times - and not 2275 hands.
-    assert counts["dealt again by workers"] == 13 * 7 and counts["dealt"] == 180
-    # The parent: every receipt taken over, in order, every hand of it dealt again once; every table read back once.
-    assert counts["taken"] == 26 and counts["dealt again by the parent"] == 180 and counts["read back"] == 90
+    assert [order.resume[0] for order in orders] == [(7 * n) // 2 for n in range(26)]
+    sent = [(order.resume, unpack(order.receipts[0])) for order in orders if order.receipts]
+    for (done, permits), receipt in sent:
+        (number, hands, _, _, _, state, _), = receipt.tables
+        assert (number, len(hands), state, receipt.permits) == (done, 1, "open", (done + 1,)) and receipt.before == (done, len(permits))
+        assert set(permits) == set(range(1, done + 1))  # the permits of the settled tables, and of them alone
+    # Dealt again by workers: 13 hands, each at the table not settled; at a settled table, none (was 78 of 91).
+    assert counts["dealt again by workers"] == 13 and counts["dealt"] == 180
+    # The parent: every receipt taken over in order, every hand of it dealt again once; every table read back when
+    # it settles, and all ninety once more before the run is called settled.
+    assert counts["taken"] == 26 and counts["dealt again by the parent"] == 180 and counts["read back"] == 90 + 90
+    # What a worker opens is another count, and is as it was: every worker opens the ninety pairs it is held to.
+    assert counts["opened"] == 26 * 90
 
 
 @pytest.mark.parametrize("how, at", [("said to stand further on", 2), ("said to stand further on", 3), ("said to stand further back", 2),
@@ -762,3 +780,149 @@ def test_an_order_that_says_another_place_to_start_from_gets_no_permit(tmp_path,
     done = 7 * (at - 1)
     assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", done) and given(host) == done
     assert made.state == "failed" and len(host.channels) == at and isinstance(found, str) and sum(hands_in(files)) == done - done % 2
+
+
+# ------------------------------------------------------------------------------------------------- review 8164055107
+
+
+def hand_taken_out(path, scratch, journal):
+    db = sqlite3.connect(path)
+    for table in ("hand_cards", "hand_steps", "hand_seats", "hands"):
+        db.execute(f"DELETE FROM {table}")
+    db.commit()
+    db.close()
+
+
+def close_a_cent_more(path, scratch, journal):
+    db = sqlite3.connect(path)
+    (row,), = db.execute("SELECT rowid FROM events WHERE type = 'CLOSE' LIMIT 1").fetchall()
+    assert db.execute("UPDATE events SET bank_after_cents = bank_after_cents + 1 WHERE rowid = ?", (row,)).rowcount == 1
+    db.commit()
+    db.close()
+
+
+BETWEEN = pytest.mark.parametrize("which, change", [(0, another_hand), (0, hand_taken_out), (1, close_a_cent_more)])
+
+
+def before_call(monkeypatch, number, then):
+    """Do `then` as the `number`th call is handed on, before anything of it is read."""
+    real, calls = Handing.call, []
+
+    def call(self, *args):
+        calls.append(1)
+        if len(calls) == number:
+            then()
+        return real(self, *args)
+
+    monkeypatch.setattr(Handing, "call", call)
+    return calls
+
+
+@JOURNALS
+@BETWEEN
+def test_a_settled_table_changed_between_two_calls_starts_no_other(tmp_path, journal, which, change, monkeypatch):
+    """P1: the first table's receipt was taken over; before the second call another connection made its stored hand
+    another of the same amounts, took it out, or moved a closing amount a cent. Where the books stood was read anew
+    for each call and held to nothing: both permits, settled, the evidence passed."""
+    files = files_of(tmp_path, journal)
+    before_call(monkeypatch, 2, lambda: change(files[0][which], tmp_path / "other", journal))
+    record, made, found, host, files = ran(tmp_path, journal)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", 1, 10)
+    assert given(host) == 1 and len(host.channels) == 1 and made.state == "failed" and made.result is None and isinstance(found, str)
+    assert hands_in(files)[1] == 0 and units_in(files[1][1]) == 0  # the second table: nothing written
+    monkeypatch.undo()
+    again, _, _, host, files = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and len(host.channels) == 1 and hands_in(files)[1] == 0
+
+
+@JOURNALS
+@BETWEEN
+def test_a_settled_table_changed_as_the_last_receipt_is_taken_is_no_settled_run(tmp_path, journal, which, change, monkeypatch):
+    """... and changed after the last call's books were read, there is nothing after to see it but the last look."""
+    files = files_of(tmp_path, journal)
+    real, takes = ScenarioRun._take, []
+
+    def take(self, receipt):
+        code = real(self, receipt)
+        takes.append(code)
+        if len(takes) == 2 and threading.get_ident() == main:
+            change(files[0][which], tmp_path / "other", journal)
+        return code
+
+    main = threading.get_ident()
+    monkeypatch.setattr(ScenarioRun, "_take", take)
+    record, made, found, host, files = ran(tmp_path, journal)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands, record.outcome.cpu_ms) == ("failed", "step_failed", 2, 20)
+    assert given(host) == 2 and made.state == "failed" and made.result is None and isinstance(found, str)
+
+
+@JOURNALS
+def test_the_last_look_that_cannot_read_is_no_settled_run(tmp_path, journal, monkeypatch):
+    real, calls = Handing._reads_back, []
+
+    def reads_back(run, number, result):
+        calls.append(number)
+        if len(calls) > 2:
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(run, number, result)
+
+    monkeypatch.setattr(Handing, "_reads_back", staticmethod(reads_back))
+    record, made, found, host, files = ran(tmp_path, journal)
+    assert calls == [0, 1, 0] and (record.outcome.status, record.outcome.hands, record.outcome.cpu_ms) == ("failed", 2, 20)
+    assert given(host) == 2 and made.state == "failed" and isinstance(found, str) and hands_in(files) == [1, 1]
+    monkeypatch.undo()
+    again, _, _, host, files = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and given(host) == 2 and hands_in(files) == [1, 1]
+
+
+@JOURNALS
+@pytest.mark.parametrize("chunk", [1, 2])
+def test_with_hands_to_spare_the_run_that_is_settled_ends_as_it_does_called_here(tmp_path, journal, chunk):
+    """P1: with every table settled and a hand of the budget left, the guard calls once more for a run that asks
+    for nothing. The worker stood after the last table, still open, and found the run empty: `step_failed`."""
+    (tmp_path / "here").mkdir()
+    (tmp_path / "there").mkdir()
+    _, _, wanted, _ = direct.ran(tmp_path / "here", journal, chunk)
+    record, made, found, host, files = ran(tmp_path / "there", journal, chunk, budget=Budget(60, 3))
+    assert host.failures == [] and (record.outcome.status, record.outcome.code, record.outcome.hands) == ("completed", "completed", 2)
+    assert given(host) == 2 and record.outcome.cpu_ms == 20 and hands_in(files) == [1, 1] and made.state == "settled"
+    assert found == wanted and made.permits == (1, 2)
+    last = unpack(host.orders[-1])
+    assert last.resume == (2, (1, 2)) and last.receipts == () and host.channels[-1].answers == []  # asked for nothing
+    assert [units_in(dst) for _, dst in files] == [units_in(str(tmp_path / "here" / f"books-{n}" / "ledger.db")) for n in range(2)]
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", ["said to be settled", "said to be settled, with its permits"])
+def test_an_order_that_says_the_run_is_settled_when_it_is_not_gets_no_permit_and_no_settled_run(tmp_path, journal, how):
+    host = Working()
+
+    def sent(text):
+        if len(host.orders) != 2:
+            return text
+        order = unpack(text)
+        return pack(replace(order, resume=(2, (1, 2) if how.endswith("permits") else (1,)), receipts=()))
+
+    host.sent = sent
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", 1)
+    assert given(host) == 1 and hands_in(files) == [1, 0] and made.state == "failed" and isinstance(found, str)
+
+
+def test_ten_tables_that_ran_out_end_the_evaluation_as_they_do_called_here(tmp_path):
+    """P1: principal 39999 - ten tables end at their first hand, 170 hands of the 180 planned. The 26th order stood
+    after all ninety tables with ten hands of the budget unasked: `run_empty`, and no report."""
+    from .test_evaluation_run import manifest
+
+    (tmp_path / "here").mkdir()
+    there, _, wanted, _ = direct_evaluation.ran(tmp_path / "here", manifest(principal=39999), chunk=7)
+    record, made, found, host, files, counts = evaluation_through_the_chain(tmp_path, 7, principal=39999)
+    assert host.failures == [] and (record.outcome.status, record.outcome.code, record.outcome.hands) == ("completed", "completed", 170)
+    assert record.outcome.hands == there.outcome.hands == given(host) and record.outcome.cpu_ms == 1700 and made.state == "settled"
+    assert found == wanted and found[0]["scored"] is True and sum(hands_in(files)) == 170  # scored on the 180 planned, as called here
+    assert sorted(set(hands_in(files))) == [1, 2] and hands_in(files).count(1) == 10
+    last = unpack(host.orders[-1])
+    assert last.resume[0] == 90 and len(last.resume[1]) == 170 and last.receipts == () and host.channels[-1].answers == []
+    # nothing dealt anew or written by the closing call; every table read back as it settled, all once more at
+    # each time the run was found settled
+    assert counts["dealt"] == 170 and counts["dealt again by the parent"] == 170 and counts["read back"] % 90 == 0
