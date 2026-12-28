@@ -312,6 +312,13 @@ class FullFlow:
             whole = busted is not None or len(self._hands) == len(self._seeds)
             if state == "settled" and whole and result is not None:
                 self._bears_out(result)
+                # The hands this flow has just dealt again are the hands in the store, hand for hand (review
+                # 8158505423): the call that settled read them back before it answered, and another lawful hand
+                # of the same amounts put in their place since is found by no sum. Read here, by the one that
+                # takes the answer; a store that cannot be read so is not taken either.
+                plan, store = self._books[0], self._books[1]
+                if dataclasses.is_dataclass(plan) and check_session(store, plan.session_id, list(self._hands)).status != MATCHED:
+                    return "receipt_differs"
                 self._busted, self.state, self.result, self._held = busted, "settled", copy.deepcopy(result), True
             elif state == "short" and not whole:
                 self.state = "short"
