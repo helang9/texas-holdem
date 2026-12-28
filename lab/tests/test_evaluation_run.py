@@ -26,6 +26,8 @@ from training.trial_guard import Budget, Roles, TrialBook
 from .test_cash_scenarios import SHA, Inside, check, settle
 from .test_referee_record import RULES
 
+pytestmark = pytest.mark.usefixtures("stand_in_books")
+
 ROOT = 11
 CANDIDATE = PRESSURE.changed("open_bps", 2000)  # 5000 plays these 180 hands exactly as its parent does: no check of the arms
 SNAPSHOTS = {"initial": PRESSURE, "incumbent": PRESSURE, "candidate": CANDIDATE}  # initial and incumbent alike: an A/A inside
