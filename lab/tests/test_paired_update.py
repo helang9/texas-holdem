@@ -21,6 +21,8 @@ from training.trial_guard import Budget, Roles
 from .test_cash_scenarios import EVAL, ROOT, expected, ran, scenario, scenario_sources
 from .test_seat_table import LINEUP
 
+pytestmark = pytest.mark.usefixtures("stand_in_books")
+
 TRIAL = PRESSURE.changed("open_bps", 5000)
 TIE, BETTER, WORSE = ("hand-63", "hand-64"), ("hand-7", "hand-63"), ("hand-104", "hand-63")
 

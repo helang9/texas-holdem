@@ -21,6 +21,8 @@ from training.hand_evidence import (
 
 from .test_cash_flow import OPPONENTS, SEEDS, flow, permits
 
+pytestmark = pytest.mark.usefixtures("stand_in_books")
+
 TWO = SEEDS[:2]
 NET = (-3775, 4016, -650, 0, 0, 0)
 
