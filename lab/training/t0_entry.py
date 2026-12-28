@@ -62,15 +62,23 @@ is cleared with its use in full and marked `over` in the book and in the
 `Record`: it is charged, it keeps its first-trial mark, and nothing may be
 built on it.
 
-A transaction cannot write down its own cost, so the end is booked in two
-steps: all that is left of the run's budget is held against the run while
-it is not yet cleared (a book left so takes no further run); then the run
-is cleared at what was measured, plus the measured cost of the holding put
-by for the clearing. Both meter and clock are read again after the
-clearing: a clearing that cost more, or a clock gone past the limit, raises
-the booking and marks the run; a reading that fails holds the run again and
-stops the book. What is still in no book: that last raising, when there is
-one, and the return - and a run the entry refuses before it is registered.
+A transaction cannot write down its own cost, and a correction written
+after it comes too late for whoever read the book in between. So the end is
+booked in two steps. All that is left of the run's budget is held against
+the run while it is not yet cleared; a book left so - by a failure, an
+interruption, a lost answer - takes no further run from any connection.
+Then the run is cleared, in one transaction, at what was measured outside
+the trial, and at no less than the reserve: the reserved second is charged
+whether it was used or not, and it is what pays for the clearing itself.
+`over` is judged by what was measured, never by what was reserved. After
+the clearing, meter and clock are read once more: the measure is reported
+(`measured_ms`), a clock gone past the limit marks the run, and a clearing
+that cost more than the reserve had left - or a reading that fails - holds
+the run again and stops the book. The assumption, stated: the clearing
+transaction costs no more than what the reserve has left. Where it does,
+the book was open on too small a charge between the clearing and the
+stop. Not measured at all: the return, and a run the entry refuses before
+it is registered.
 
 What the real thing still lacks (none of it is here): a host for
 `CgroupSystem` (fork into the group, empty environment, no network, one
@@ -129,8 +137,9 @@ class Record:
     outcome: Outcome
     halted: bool  # the book takes no further run of any kind
     kind_left_ms: int | None  # what is left of the kind's share after this call; None when not known
-    outside_ms: int | None = None  # what this process spent on the run outside its trial, once the run is cleared
-    over: bool | None = None  # the run as a whole went over its budget or its kind's share: charged in full, and no success
+    outside_ms: int | None = None  # what the run is charged outside its trial, once cleared: at least the reserve
+    over: bool | None = None  # the run as a whole, as measured, went over its budget or its kind's share: no success
+    measured_ms: int | None = None  # what was measured outside the trial; `outside_ms` is what was charged for it
 
 
 def _plan_error(plan):
@@ -343,6 +352,25 @@ class _Kept:
         return got
 
 
+def taken(book, plan, name):
+    """Whether the book already has a run of this plan's id or a trial of this name: the code the entry would
+    refuse with, or None. It reads and writes nothing else; the entry looks again, under its lock, when it starts."""
+    try:
+        book._db.execute(_RUN)
+        runs = _runs(book._db)
+        trials = book._history()
+    except sqlite3.Error:
+        return "book_unverifiable"
+    if runs is None or trials is None:
+        return "book_unverifiable"
+    trial_id = f"{plan.kind}:{name}"
+    if any(row[0] == plan.run_id for row in runs):
+        return "run_started_before"
+    if any(row[7] == trial_id for row in runs) or any(line[0] == trial_id for line in trials[0]):
+        return "trial_exists"
+    return None
+
+
 def precheck(plan, book, name, budget, supervisor):
     """Why this run cannot be started whatever the book holds, or None: the plan, the name, the book's file, the
     supervisor's labels and the budget as it was asked. Nothing is read from the book and nothing is written."""
@@ -466,46 +494,55 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) ->
     # end and its confirmation, and the clearing itself - is charged to the run. A trial that was refused had no
     # reading of its own: all of the run since the door is outside it.
     #
-    # A transaction cannot hold its own cost. So the end is booked in two steps. First all that is left of the
-    # run's budget is held against it - the most a lawful run can still cost - with the run not yet cleared: left
-    # like that, by a failure or a lost answer, the book takes no further run. Then, with the cost of that first
-    # transaction measured, the run is cleared at what was measured plus that much again for the clearing itself,
-    # a like transaction. After it both are read once more: if the clearing cost more than was put by for it, or
-    # the clock went past the limit meanwhile, the booking is raised and marked; if that cannot be read, the run
-    # is held again, which stops the book. Any reading that fails on the way leaves the run uncleared.
+    # A transaction cannot hold its own cost, and nothing written after it may be relied on to make good what it
+    # gave away. So: first all that is left of the run's budget is held against the run, with the run not yet
+    # cleared - left like that, by a failure, an interruption or a lost answer, the book takes no further run.
+    # Then meter and clock are read, and the run is cleared, in one transaction, at what was measured - but at no
+    # less than the reserve that was kept back for exactly this, so that the clearing itself is paid for before
+    # anyone can be given what is left. The reserve is a charge, not a use: whether the run went over is judged by
+    # what was measured alone. After the clearing both are read a last time, for the record and as a check: a
+    # clearing that cost more than was kept for it, or a reading that fails, holds the run again and stops the book.
     def stop():
         return Record(plan, trial_id, outcome, True, None)
 
+    def hold_again(ms=None):
+        if ms is None:
+            _change(book, ("UPDATE tail SET held = 1 WHERE run_id = ?", (plan.run_id,)))
+        else:
+            _change(book, ("UPDATE tail SET ms = ?, held = 1 WHERE run_id = ?", (ms, plan.run_id)))
+        return stop()
+
     since = started[0] if outcome.status == REFUSED else meter.last
-    limit = budget.cpu_seconds * 1000
+    limit, reserve = budget.cpu_seconds * 1000, RESERVE_SECONDS * 1000
     first, wall0 = _reading(meter._read, since), _tick(clock._read, clock.last)
     if first is None or wall0 is None:
         return stop()
-    held = max(limit - outcome.cpu_ms, _ms(first[0], since[0]), 0)
+    held = max(limit - outcome.cpu_ms, _ms(first[0], since[0]), reserve)
     if not _change(book, ("INSERT INTO tail VALUES (?, ?, 0, 1)", (plan.run_id, held))):
         return stop()
     now, wall = _reading(meter._read, first), _tick(clock._read, wall0)
     if now is None or wall is None:
         return stop()
-    put_by = _ms(now[0], first[0])  # what the holding cost, put by for the clearing
-    tail = _ms(now[0], since[0]) + put_by
 
-    def over_at(tail, wall):
-        # the whole run against the whole budget, by processor and by clock, and against what the kind had left
-        return outcome.cpu_ms + tail > limit or (wall - started[1]) * 1000 > limit or after[0] + tail > share
+    def over_at(used, wall):
+        # the whole run as measured against the whole budget, by processor and by clock, and against the kind's share
+        return outcome.cpu_ms + used > limit or (wall - started[1]) * 1000 > limit or after[0] + used > share
 
-    over = over_at(tail, wall + (wall - wall0))
-    if not _change(book, ("UPDATE tail SET ms = ?, over = ?, held = 0 WHERE run_id = ? AND held = 1", (tail, int(over), plan.run_id)),
-                   ("UPDATE run SET state = ? WHERE run_id = ? AND state = ?", (_CLEARED, plan.run_id, _ENDED))):
-        return stop()
+    used = _ms(now[0], since[0])
+    tail, over = max(used, reserve), over_at(used, wall)
+    done = _change(book, ("UPDATE tail SET ms = ?, over = ?, held = 0 WHERE run_id = ? AND held = 1", (tail, int(over), plan.run_id)),
+                   ("UPDATE run SET state = ? WHERE run_id = ? AND state = ?", (_CLEARED, plan.run_id, _ENDED)))
+    if not done and ((*row[:8], _CLEARED, ended) not in (_elsewhere(book)[0] or []) or _tails(book._db) is None
+                     or _tails(book._db).get(plan.run_id) != (tail, 0)):
+        return stop()  # not cleared, or not known to be: the holding stands
     last, end = _reading(meter._read, now), _tick(clock._read, wall)
-    if last is None or end is None:  # what the clearing cost is not known: held again, and the book stops
-        _change(book, ("UPDATE tail SET held = 1 WHERE run_id = ?", (plan.run_id,)))
-        return stop()
-    late = _ms(last[0], now[0])
-    if late > put_by or over_at(tail, end) != over:
-        tail, over = tail + max(late - put_by, 0), over or over_at(tail + max(late - put_by, 0), end)
-        if not _change(book, ("UPDATE tail SET ms = ?, over = ? WHERE run_id = ? AND held = 0", (tail, int(over), plan.run_id))):
-            _change(book, ("UPDATE tail SET held = 1 WHERE run_id = ?", (plan.run_id,)))
-            return stop()
-    return Record(plan, trial_id, outcome, False, share - after[0] - tail, tail, over)
+    if last is None or end is None:
+        return hold_again()
+    used = _ms(last[0], since[0])
+    if used > tail:  # the clearing cost more than was kept for it: what was given out meanwhile rested on too little
+        return hold_again(used)
+    if over_at(used, end) and not over:
+        over = True
+        if not _change(book, ("UPDATE tail SET over = 1 WHERE run_id = ? AND held = 0", (plan.run_id,))):
+            return hold_again()
+    return Record(plan, trial_id, outcome, False, share - after[0] - tail, tail, over, used)
