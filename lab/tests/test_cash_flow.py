@@ -426,7 +426,8 @@ def test_a_flow_is_not_a_step_to_hand_to_an_entry_with_roles_of_one_s_own():
 
     made = flow()[0].made
     assert not callable(made) and "roles" not in inspect.signature(FullFlow.run).parameters
-    assert [name for name in vars(FullFlow) if not name.startswith("_")] == ["permits", "evidence", "built", "verified_evidence", "run_id", "trial_id", "seeds", "opponents", "run"]
+    assert [name for name in vars(FullFlow) if not name.startswith("_")] == ["permits", "evidence", "busted", "built", "verified_evidence", "run_id", "trial_id", "seeds", "opponents",
+                                                                                    "run"]
 
 
 def test_funding_given_in_lists_is_held_as_it_was_when_the_flow_was_made():
@@ -440,3 +441,41 @@ def test_funding_given_in_lists_is_held_as_it_was_when_the_flow_was_made():
     given.append([1, 1])
     assert step(5, SEEDS, OPPONENTS, permit) == 5 and step.state == "settled"
     assert tuple(step._hands) == whole().hands and step.built["funding"] == FUNDING
+
+
+def out_of_chips(funding, may, hero=0):
+    """The table on the deals 57 and 60 - seats 0, 1 and 5 lose their 20000 in the first hand - with this funding."""
+    from unittest.mock import patch
+
+    from agents.seat_table import PolicyReferee
+
+    books, seeds = Books(), (57, 60)
+    made = FullFlow("T", funding, 5, RULES, Roles(seeds, EVAL, OPPONENTS, ("another",)), LINEUP, STREAMS, hero, PLAN, None, None, None,
+                    run_id="run-1", trial_id="cash:a", live=lambda *_: True, hero_may_bust=may)
+    step, (permit, asked) = Asked(made, books), permits()
+    with patch.object(cash_flow, "PolicyReferee", PolicyReferee):
+        try:
+            return step(2, seeds, OPPONENTS, permit), made, asked, None
+        except FlowError as failed:
+            return None, made, asked, failed.code
+
+
+DEEP, ONE_BUY_IN = (500000, 20000), (39999, 20000)
+
+
+def test_the_tested_seat_of_an_evaluation_that_cannot_buy_in_again_ends_its_run_settled_with_no_further_permit():
+    """Review 8144974326. Only the tested seat, only where the flow was made for an evaluation, only by the chips."""
+    dealt, made, asked, code = out_of_chips((ONE_BUY_IN, *[DEEP] * 5), True)
+    assert (dealt, code, made.state, made.busted, made.permits, len(asked)) == (1, None, "settled", 1, (1,), 1)
+    assert made.result is not None and len(made.evidence[0]) == 1
+    # A training flow - not made to end so - fails as before, before the second permit.
+    dealt, made, asked, code = out_of_chips((ONE_BUY_IN, *[DEEP] * 5), False)
+    assert (dealt, code, made.state, made.busted, len(asked)) == (None, "deal_failed", "failed", None, 1)
+    # An opponent that cannot pay is not the tested seat running out - alone, or together with it.
+    for funding in ((DEEP, ONE_BUY_IN, *[DEEP] * 4), (ONE_BUY_IN, ONE_BUY_IN, *[DEEP] * 4), (*[DEEP] * 5, ONE_BUY_IN)):
+        dealt, made, asked, code = out_of_chips(funding, True)
+        assert (dealt, code, made.state, made.busted, len(asked)) == (None, "deal_failed", "failed", None, 1)
+    # With exactly a buy-in left it buys in again and plays the second hand.
+    dealt, made, asked, code = out_of_chips(((40000, 20000), *[DEEP] * 5), True)
+    assert (dealt, code, made.state, made.busted, made.permits) == (2, None, "settled", None, (1, 2))
+    assert made.evidence[0][1]["stacks"][0] == 20000

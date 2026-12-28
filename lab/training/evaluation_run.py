@@ -18,9 +18,12 @@ design out as tables, in a fixed order - lineup, group, starting seat, arm:
     own sources (`evaluation_report.sources`); the seed really used is
     `derived >> 1` (`cash_sources.seed_of`), of a deal and of a stream alike.
     The record names the sources; the seeds follow from them;
-  - every table has new agents - no memory from another run - its own stake
-    (the manifest's principal and buy-in at every seat), its own feed plan,
-    its own store and ledger.
+  - every table has new agents - no memory from another run - its own stake,
+    its own feed plan, its own store and ledger. The tested seat's stake is
+    the manifest's principal. An opponent's is a buy-in for every planned
+    hand: the principal is the tested version's risk, and a table must not
+    fail because a frozen opponent ran out (review 8144974326) - with a
+    buy-in a hand it cannot.
 
 `EvaluationRun` is the step for all of it: one registration, one permit a
 hand, `FullFlow` and the batch path for every table, everything fixed, copied
@@ -39,6 +42,14 @@ this run was made with; the entry's own record and book; every table as
 `hand_evidence.run_evidence` wants it. A record's hands are the tested
 seat's [what it brought, its net after rake] from the hands rebuilt on the
 engine alone; its raises and chances are the rebuild's.
+
+A tested seat that runs out (review 8144974326; rules 7865519363,
+7927358466): nothing on the table and less than a buy-in off it when another
+hand is due. Its table ends there - settled with the hands it had, no permit
+asked for a hand that is not dealt - and its record is `busted`: the net
+frozen, the planned hands the denominator. The other tables go on as
+planned. An opponent that cannot pay, or a table cut short for any other
+reason, is a failure of the whole run, and there are no records.
 
 `evaluated(run, expected)` gives (the report, the records).
 """
@@ -75,7 +86,8 @@ def tables(manifest, snapshots, rules, plans) -> list:
         others, streams = list(LINEUPS[lineup]), [one.seed for one in beside]
         found.append({
             "key": (lineup, group, seat, arm), "table": f"E/{lineup}/{group}/{seat}/{arm}",
-            "funding": ((manifest["principal"], manifest["buy_in"]),) * SEATS, "button": BUTTON, "rules": rules,
+            "funding": tuple((manifest["principal"] if number == seat else manifest["buy_in"] * hands, manifest["buy_in"])
+                             for number in range(SEATS)), "button": BUTTON, "rules": rules,
             "seeds": tuple(one.seed for one in deals), "hero": seat, "plan": plan,
             "lineup": tuple(others[:seat] + [snapshots[arm]] + others[seat:]),
             "streams": tuple(streams[:seat] + [tested.seed] + streams[seat:]),
@@ -136,7 +148,7 @@ class EvaluationRun(ScenarioRun):
             own = Roles(one["seeds"], tuple(roles.eval_seeds), beside, tuple(roles.eval_opponents))
             flows.append(FullFlow(one["table"], one["funding"], one["button"], one["rules"], own, one["lineup"], one["streams"],
                                   one["hero"], one["plan"], store, ledger, self._api, run_id=self._run_id, trial_id=self._trial_id,
-                                  live=self._live))
+                                  live=self._live, hero_may_bust=True))
         if set(roles.train_opponents) != {name for flow in flows for name in flow.opponents}:
             return "opponents_differ"
         for flow in flows:
@@ -161,10 +173,12 @@ class EvaluationRun(ScenarioRun):
             raise BadEvidence("bad_expectation") from None
         if not same:
             raise BadEvidence("another_run")
-        hands = sum(len(one["seeds"]) for one in self._tables)
-        if code := book_error(record, plan, self._trial_id, hands, budget):
+        # The hands each table really had: all it was planned, or fewer where its tested seat ran out - which
+        # `run_evidence` holds, table by table, to the chips. A permit for each, and none for a hand never dealt.
+        had = [len(flow.permits) for flow in self._flows]
+        if code := book_error(record, plan, self._trial_id, sum(had), budget):
             raise BadEvidence(code)
-        if list(self._permits) != [number for number, one in enumerate(self._tables, 1) for _ in one["seeds"]]:
+        if list(self._permits) != [number for number, count in enumerate(had, 1) for _ in range(count)]:
             raise BadEvidence("permits_differ")
         if len(laid) != len(self._tables):
             raise BadEvidence("plan_differs")
@@ -172,7 +186,7 @@ class EvaluationRun(ScenarioRun):
         for one, flow in zip(laid, self._flows, strict=True):
             if flow.state != "settled" or flow.result is None:
                 raise BadEvidence("run_not_settled")
-            wanted = {"run_id": run_id, "trial_id": trial_id, **{key: one[key] for key in (
+            wanted = {"run_id": run_id, "trial_id": trial_id, "hero_may_bust": True, **{key: one[key] for key in (
                 "table", "funding", "button", "rules", "seeds", "lineup", "streams", "hero", "plan")}}
             rebuilt, totals = run_evidence(wanted, *flow.evidence, flow.result, flow.built)
             lineup, group, seat, arm = one["key"]
@@ -181,12 +195,15 @@ class EvaluationRun(ScenarioRun):
                 rebuy = 0 if table else manifest["buy_in"]
                 brought.append([rebuy, again.net[seat]])
                 table += rebuy + again.net[seat]
+            # Fewer hands than planned: `run_evidence` gave them only because the seat had nothing on the table and
+            # less than a buy-in off it. Busted: the net is frozen there and the planned hands stay the denominator.
+            status = "complete" if len(rebuilt) == manifest["planned_hands"] else "busted"
             records.append({
                 "partition": "evaluation", "lineup": lineup, "group": group, "start_seat": seat, "arm": arm,
                 "snapshot": one["lineup"][seat].id, "opponents": [frozen.id for frozen in LINEUPS[lineup]],
                 "deal_source": one["group_source"].derived, "tested_stream": one["sources"]["tested"].derived,
                 "opponent_streams": [source.derived for source in one["sources"]["opponents"]], "memory_reset": True,
-                "status": "complete", "principal": manifest["principal"], "hands": brought,
+                "status": status, "principal": manifest["principal"], "hands": brought,
                 "raises": totals["raises"][seat], "raise_opportunities": totals["raise_opportunities"][seat]})
             proof.append((rebuilt, totals))
         if laid != self._tables:

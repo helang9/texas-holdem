@@ -260,3 +260,101 @@ def test_the_candidate_really_plays_otherwise_somewhere_and_the_report_shows_wha
     assert len(differing) == 23, "a candidate that never plays otherwise shows nothing of the wiring between the arms"
     assert set(found["arms"]) == set(ARMS) and found["versus"]["incumbent"] == found["versus"]["initial"]
     assert found["calibrated"] is False and found["verdict"] == "insufficient_evidence"
+
+
+# ------------------------------------------------------------------ the tested seat runs out (review 8144974326)
+
+BUSTING = (18, 19, 20)  # loose_aggressive / 0 / seat 0, the three arms: the tested seat loses its 20000 in the first hand
+
+
+@pytest.fixture(scope="module")
+def short_of_one(tmp_path_factory):
+    """The same design on a principal of 39999: a seat that loses its buy-in has 19999 off the table."""
+    given = manifest(principal=39999)
+    record, made, inside, path = ran(tmp_path_factory.mktemp("short"), given=given)
+    return record, made, inside, path, given, evaluated(made, expected(path, manifest=given))
+
+
+def test_a_tested_seat_that_runs_out_is_busted_with_its_net_frozen_and_no_permit_for_a_hand_never_dealt(short_of_one):
+    record, made, inside, _, given, (found, records) = short_of_one
+    busted = [at for at, one in enumerate(records) if one["status"] == "busted"]
+    assert len(busted) == 10 and set(BUSTING) <= set(busted)
+    assert record.outcome.status == "completed" and record.outcome.hands == 170 and len(made.permits) == 170 and made.done == 90
+    assert inside.calls == [170, 0] and record.over is False and record.halted is False
+    for at, (one, flow) in enumerate(zip(records, made.flows, strict=True)):
+        if at in busted:
+            assert one["hands"] == [[20000, -20000]] and flow.busted == 1 and flow.permits == (1,)
+            assert len(flow.evidence[0]) == 1 and flow.state == "settled"  # frozen: 19999 off the table, nothing on it
+        else:  # every other trajectory as planned
+            assert one["status"] == "complete" and len(one["hands"]) == 2 and flow.busted is None and flow.permits == (1, 2)
+    assert found["scored"] is True and report(given, copy.deepcopy(records)) == found
+    assert found["arms"]["initial"]["bust"] == found["arms"]["incumbent"]["bust"] > 0
+    assert found["arms"]["initial"]["completion"] < 1
+    # The planned hands stay the denominator: the same net over more hands than were played.
+    assert found["arms"]["initial"]["bb100_planned"] != found["arms"]["initial"]["bb100_played"]
+
+
+def test_the_busted_table_is_the_reviewed_one(short_of_one):
+    _, made, _, _, _, (_, records) = short_of_one
+    one, flow = records[18], made.flows[18]
+    assert (one["lineup"], one["group"], one["start_seat"], one["arm"]) == ("loose_aggressive", 0, 0, "initial")
+    hand = flow.evidence[0][0]
+    assert (hand["seed"], hand["button"]) == (432334119252509067, 5) and made.tables[18]["seeds"][1] == 1825242794715062172
+    assert hand["report"]["net"][0] == -20000 and made.tables[18]["funding"][0] == (39999, 20000)
+    assert all(pair == (40000, 20000) for pair in made.tables[18]["funding"][1:])  # an opponent has a buy-in for every hand
+
+
+def test_with_exactly_a_buy_in_left_the_seat_buys_in_again_and_the_run_is_complete(tmp_path):
+    given = manifest(principal=40000)
+    record, made, _, path = ran(tmp_path, given=given)
+    found, records = evaluated(made, expected(path, manifest=given))
+    assert record.outcome.hands == 180 and all(one["status"] == "complete" for one in records) and found["arms"]["initial"]["bust"] == 0
+    for at in BUSTING:
+        assert records[at]["hands"][0] == [20000, -20000] and records[at]["hands"][1][0] == 20000  # it brought another buy-in
+        assert made.flows[at].evidence[0][1]["stacks"][0] == 20000 and made.flows[at].busted is None
+
+
+def test_a_last_hand_that_leaves_nothing_is_a_complete_run(tmp_path):
+    """One hand planned, on a principal of one buy-in: the seat loses it all in the hand that was the last anyway."""
+    given = manifest(hands=1, principal=20000)
+    record, made, _, path = ran(tmp_path, given=given, budget=Budget(60, 90))
+    found, records = evaluated(made, expected(path, manifest=given))
+    assert record.outcome.hands == 90 and len(made.permits) == 90
+    for at in BUSTING:
+        assert records[at]["status"] == "complete" and records[at]["hands"] == [[20000, -20000]] and made.flows[at].busted is None
+    assert found["arms"]["initial"]["bust"] == 0 and found["arms"]["initial"]["completion"] == 1
+
+
+def test_a_table_cut_short_where_the_tested_seat_had_not_run_out_gives_no_records(short_of_one, tmp_path):
+    """The difference between running out and being cut short is in the chips, not in the count of hands."""
+    given = manifest(principal=39999)
+    _, made, _, path = ran(tmp_path, given=given)
+    assert len(made.verified_records(expected(path, manifest=given))[0]) == 90
+    flow = made.flows[0]  # a table whose tested seat had chips after its first hand
+    assert flow.busted is None and flow.evidence[0][0]["report"]["stacks"][0] > 0
+    kept = flow._hands.pop(), flow._talks.pop(), flow._permits.pop()
+    with pytest.raises(BadEvidence):
+        made.verified_records(expected(path, manifest=given))
+    flow._hands.append(kept[0])
+    flow._talks.append(kept[1])
+    flow._permits.append(kept[2])
+    assert len(made.verified_records(expected(path, manifest=given))[0]) == 90
+    # And a busted table said to have had its second hand: the hand of another table put after its first.
+    made.flows[18]._hands.append(made.flows[21].evidence[0][1])
+    made.flows[18]._talks.append(made.flows[21].evidence[1][1])
+    with pytest.raises(BadEvidence):
+        made.verified_records(expected(path, manifest=given))
+
+
+def test_run_evidence_takes_a_short_run_only_where_the_tested_seat_alone_could_not_pay(short_of_one):
+    from training.hand_evidence import run_evidence
+
+    _, made, _, _, _, _ = short_of_one
+    one, flow = made.tables[18], made.flows[18]
+    wanted = {"run_id": "run-e", "trial_id": "cash:e", **{key: one[key] for key in (
+        "table", "funding", "button", "rules", "seeds", "lineup", "streams", "hero", "plan")}}
+    assert len(run_evidence({**wanted, "hero_may_bust": True}, *flow.evidence, flow.result, flow.built)[0]) == 1
+    for plan in (wanted, {**wanted, "hero_may_bust": 1}):  # not said to be an evaluation: a short run is not whole
+        with pytest.raises(BadEvidence) as raised:
+            run_evidence(plan, *flow.evidence, flow.result, flow.built)
+        assert raised.value.code == "run_not_whole"

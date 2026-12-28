@@ -260,8 +260,7 @@ class ScenarioRun:
         if code := self._enter(request, train_seeds, train_opponents, permit):
             self._fail(code)
         granted = 0
-        left = sum(len(flow.seeds) - len(flow.permits) for flow in self._flows[self._done:])  # a table may have several hands
-        for _ in range(min(request, left)):
+        while granted < request and self._done < len(self._flows):  # a table may have several hands
             number = self._done + 1
             flow, asked = self._flows[number - 1], []
 
@@ -280,10 +279,13 @@ class ScenarioRun:
                 code = "flow_failed"
             if code:
                 self._fail(code)  # outside the handler: nothing of another's error goes with it
+            if asked == [] and dealt == 0 and flow.state == "settled" and flow.busted is not None and flow.result is not None:
+                self._done += 1  # the tested seat had run out: its table is settled with the hands it had, no permit asked
+                continue
             if asked == [False] and dealt == 0 and flow.state == "short":
                 self.state = "short"  # stopped before this scenario: what was dealt before stays as it was booked
                 return granted
-            whole = len(flow.permits) == len(flow.seeds)
+            whole = flow.state == "settled" if flow.busted is not None else len(flow.permits) == len(flow.seeds)
             if asked != [True] or dealt != 1 or flow.state != ("settled" if whole else "open") or (whole and flow.result is None):
                 self._fail("scenario_not_settled")
             self._done += whole
