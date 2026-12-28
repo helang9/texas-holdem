@@ -86,13 +86,13 @@ class Inside:
         return self.own, 0.0
 
 
-def metered(tmp_path, budget, chunk=HANDS, cost=0.25, funding=FUNDING, feed=None, seeds=SEEDS):
-    src, dst = fresh(tmp_path, "DELETE")
+def metered(tmp_path, budget, chunk=HANDS, cost=0.25, funding=FUNDING, feed=None, seeds=SEEDS, journal="DELETE", **more):
+    src, dst = fresh(tmp_path, journal)
     store, ledger = opened(src), cl.CashLedger(dst)
     path = str(tmp_path / "t0.db")
     roles = ROLES if seeds == SEEDS else Roles(seeds, (4, 5), (STATION.id,), ("station-b",))
     step = FullFlow("T", funding, 5, RULES, roles, LINEUP, STREAMS, 0, feed or plan_of(6, len(seeds)), store, ledger, cl, run_id="run-1",
-                    trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
+                    trial_id="cash:a", live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id), **more)
     book, inside = TrialBook(path), Inside("run-1", cost)
     wanted = Plan("cash", inside.task, SHA, "run-1", path, enabled=True, first=True)
     try:
@@ -426,3 +426,73 @@ def test_the_real_ledger_numbers_a_hand_after_a_second_buy_in_and_the_evidence_f
     with pytest.raises(BadEvidence) as raised:
         run_evidence(plain, *step.evidence, forged, step.built)
     assert raised.value.code == "settled_differs"
+
+
+OUT = (57, 60)  # seats 0, 1 and 5 lose their 20000 in the first hand
+
+
+def short_funded(hero):
+    return (hero, *[(500000, 20000)] * 5)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+def test_a_flow_whose_tested_seat_ran_out_gives_its_evidence_for_the_hand_it_had(tmp_path, journal):
+    """Review 8145483454 (P2): settled with one hand, one permit, the book at one hand - and `verified_evidence`
+    said hands_differ, asking the book for the two that were planned."""
+    from training.hand_evidence import BadEvidence
+
+    funding = short_funded((39999, 20000))
+    found, step, _, trials, _, _ = metered(tmp_path, Budget(60, 2), 1, funding=funding, seeds=OUT, journal=journal, hero_may_bust=True)
+    assert (found.outcome.status, found.outcome.hands) == ("completed", 1) and trials[0][5] == 1
+    assert (step.state, step.busted, step.permits) == ("settled", 1, (1,))
+    assert step.result.scores[0].equity_cents == ((0, 39999), (2, 19999)) and step.result.scores[0].net_cents == -20000
+    wanted = planned(tmp_path, seeds=OUT, funding=funding, plan=plan_of(6, 2))  # the plan as it was: two hands
+    rebuilt, totals = step.verified_evidence(wanted)
+    assert len(rebuilt) == 1 and totals["net"][0] == -20000
+    for change in ({"seeds": OUT[:1]}, {"funding": short_funded((40000, 20000))}, {"plan": plan_of(6, 1)}):
+        with pytest.raises(BadEvidence):  # not the plan it ran under
+            step.verified_evidence(planned(tmp_path, **{"seeds": OUT, "funding": funding, "plan": plan_of(6, 2), **change}))
+    step._permits.append(2)  # a permit for the hand that was never dealt
+    with pytest.raises(BadEvidence) as raised:
+        step.verified_evidence(wanted)
+    assert raised.value.code == "permits_differ"
+
+
+def test_a_flow_cut_short_otherwise_is_still_no_evidence_whatever_it_was_made_to_allow(tmp_path):
+    from training.hand_evidence import BadEvidence
+
+    found, step, _, _, _, _ = metered(tmp_path, Budget(60, 1), 1, seeds=OUT, hero_may_bust=True)  # deep funding: nobody runs out
+    assert found.outcome.hands == 1 and step.state != "settled" and step.busted is None
+    with pytest.raises(BadEvidence) as raised:
+        step.verified_evidence(planned(tmp_path, seeds=OUT, plan=plan_of(6, 2)))
+    assert raised.value.code == "run_not_settled"
+
+
+@pytest.mark.parametrize("hero, second, equity", [
+    ((39999, 20037), 37, (39999, 19999, None)),  # 37 left on the table: it plays on with them and brings nothing
+    ((40000, 20000), 20000, (40000, 20000, None)),  # exactly a buy-in left off the table: it buys in again
+], ids=["37 on the table", "a buy-in left"])
+def test_a_seat_with_anything_on_the_table_or_a_buy_in_off_it_plays_its_second_hand(tmp_path, hero, second, equity):
+    """Review 8145483454: (39999, 20037) loses 20000, opens the second hand with 37, no buy-in, two permits."""
+    funding = short_funded(hero)
+    found, step, _, _, _, _ = metered(tmp_path, Budget(60, 2), 1, funding=funding, seeds=OUT, hero_may_bust=True)
+    hands = step.evidence[0]
+    assert found.outcome.hands == 2 and (step.state, step.busted, step.permits) == ("settled", None, (1, 2))
+    assert hands[0]["report"]["net"][0] == -20000 and hands[1]["stacks"][0] == second
+    score = step.result.scores[0]
+    numbers = [n for n, _ in score.equity_cents]
+    assert numbers == ([0, 2, 3] if second == 37 else [0, 2, 4])  # no buy-in: no number taken by one
+    assert [cents for _, cents in score.equity_cents][:2] == list(equity[:2])
+    assert score.equity_cents[2][1] == equity[1] + hands[1]["report"]["net"][0]
+    if second == 37:
+        assert hands[1]["report"]["net"][0] == -37 and score.equity_cents[2] == (3, 19962)
+    rebuilt, _ = step.verified_evidence(planned(tmp_path, seeds=OUT, funding=funding, plan=plan_of(6, 2)))
+    assert len(rebuilt) == 2
+
+
+def test_a_seat_that_loses_everything_in_the_only_hand_planned_has_finished_its_run(tmp_path):
+    funding = short_funded((20000, 20000))
+    found, step, _, _, _, _ = metered(tmp_path, Budget(60, 1), 1, funding=funding, seeds=OUT[:1], hero_may_bust=True)
+    assert found.outcome.hands == 1 and (step.state, step.busted, step.permits) == ("settled", None, (1,))
+    assert step.result.scores[0].equity_cents == ((0, 20000), (2, 0))
+    assert len(step.verified_evidence(planned(tmp_path, seeds=OUT[:1], funding=funding, plan=plan_of(6, 1)))[0]) == 1

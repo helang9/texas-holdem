@@ -109,11 +109,17 @@ def plan_error(mine, others=(), taken=()):
     return None
 
 
-def evaluation_sources(root: int, groups: dict) -> list:
+def evaluation_sources(root: int, groups: dict, hands: int = 0) -> list:
     """Every source that `root` derives outside the training: the three other partitions - screening, evaluation,
     sealed - each lineup, group and starting seat. `groups` is {lineup: [group, ...]}, lists or tuples.
 
-    With the training's own sources as `mine`, `plan_error(mine, evaluation_sources(...))` holds all four apart."""
+    With the training's own sources as `mine`, `plan_error(mine, evaluation_sources(...))` holds all four apart.
+
+    `hands` (CASH-03C): a group's hands are dealt one after another from sources of their own - hand n of a group
+    from (lineup, group, "deal", n), n from 1 - and with `hands` given those are among the sources returned. The
+    seed really used is, as everywhere, `derived >> 1`: of a deal and of a stream alike."""
+    if type(hands) is not int or not 0 <= hands <= 10**6:
+        raise BadSource("bad_hands")
     if type(groups) is not dict or set(groups) - set(LINEUPS) or any(type(numbers) not in (list, tuple) for numbers in groups.values()):
         raise BadSource("bad_groups")
     found = []
@@ -123,6 +129,7 @@ def evaluation_sources(root: int, groups: dict) -> list:
         for lineup, numbers in groups.items():
             for group in numbers:
                 found.append(derive(root, purpose, lineup, group, "deal"))
+                found.extend(derive(root, purpose, lineup, group, "deal", n) for n in range(1, hands + 1))
                 for seat in range(SEATS):
                     found.append(derive(root, purpose, lineup, group, "tested", seat))
                     found.extend(derive(root, purpose, lineup, group, "opponent", seat, n) for n in range(5))

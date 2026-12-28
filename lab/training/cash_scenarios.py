@@ -141,10 +141,13 @@ def _file_of(held):
 
 
 class ScenarioRun:
-    def __init__(self, root, scenarios, roles, groups, books, api, *, run_id, trial_id, live):
+    def __init__(self, root, scenarios, roles, groups, books, api, *, run_id, trial_id, live, evaluation_hands=0):
         self._root, self._scenarios = root, _whole(scenarios)
         self._roles = copy.deepcopy(roles) if type(roles) is Roles else roles
         self._groups = _design(groups)
+        # CASH-03C: how many hands a group of the other partitions plays - each from a source of its own, which the
+        # training must keep clear of too. Part of the design: fixed here, and held against what is expected.
+        self._evaluation_hands = evaluation_hands
         self._books = tuple(books) if type(books) in (list, tuple) else None
         self._entry = None
         self._api = api
@@ -204,7 +207,8 @@ class ScenarioRun:
         if self._groups is None:
             return "bad_design"
         try:
-            others = evaluation_sources(self._root, {lineup: list(numbers) for lineup, numbers in self._groups.items()})
+            others = evaluation_sources(self._root, {lineup: list(numbers) for lineup, numbers in self._groups.items()},
+                                        self._evaluation_hands)
         except BadSource:
             return "bad_design"
         once = list({one.label: mine for one, mine in zip(scenarios, sources, strict=True)}.values())  # arms share their scenario's
@@ -256,7 +260,7 @@ class ScenarioRun:
         if code := self._enter(request, train_seeds, train_opponents, permit):
             self._fail(code)
         granted = 0
-        for _ in range(min(request, len(self._flows) - self._done)):
+        while granted < request and self._done < len(self._flows):  # a table may have several hands
             number = self._done + 1
             flow, asked = self._flows[number - 1], []
 
@@ -275,12 +279,16 @@ class ScenarioRun:
                 code = "flow_failed"
             if code:
                 self._fail(code)  # outside the handler: nothing of another's error goes with it
+            if asked == [] and dealt == 0 and flow.state == "settled" and flow.busted is not None and flow.result is not None:
+                self._done += 1  # the tested seat had run out: its table is settled with the hands it had, no permit asked
+                continue
             if asked == [False] and dealt == 0 and flow.state == "short":
                 self.state = "short"  # stopped before this scenario: what was dealt before stays as it was booked
                 return granted
-            if asked != [True] or dealt != 1 or flow.state != "settled" or flow.result is None:
+            whole = flow.state == "settled" if flow.busted is not None else len(flow.permits) == len(flow.seeds)
+            if asked != [True] or dealt != 1 or flow.state != ("settled" if whole else "open") or (whole and flow.result is None):
                 self._fail("scenario_not_settled")
-            self._done += 1
+            self._done += whole
             granted += 1
         if self._done == len(self._flows):
             self.state, self.result = "settled", tuple(flow.result for flow in self._flows)
@@ -341,7 +349,8 @@ class ScenarioRun:
             design = _design(expected["groups"])
         except Exception:  # noqa: BLE001
             design = None
-        if design is None or design != self._groups:
+        if design is None or design != self._groups or expected.get("evaluation_hands", 0) != self._evaluation_hands \
+                or type(expected.get("evaluation_hands", 0)) is not int:
             raise BadEvidence("design_differs")
         if derived != self.sources:
             raise BadEvidence("sources_differ")  # another root, another label, or the scenarios in another order

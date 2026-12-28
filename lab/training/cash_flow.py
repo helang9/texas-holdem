@@ -50,6 +50,7 @@ One writer, virtual cents, the stand-in table. Nothing here starts a process.
 """
 
 import copy
+import dataclasses
 from types import SimpleNamespace
 
 from agents.seat_policy import SeatAgent, Snapshot
@@ -81,7 +82,7 @@ def _fixed(names, kind):
 
 class FullFlow:
     def __init__(self, table, funding, button, rules, roles, lineup, streams, hero, plan, store, ledger, api, *, run_id, trial_id,
-                 live):
+                 live, hero_may_bust=False):
         # Held as given at this moment, to the bottom: what is changed outside afterwards is not what is dealt
         # or settled (review 8143915667). Rows of the funding given as lists are taken as the tuples they were.
         if type(funding) in (tuple, list) and all(type(pair) in (tuple, list) for pair in funding):
@@ -101,6 +102,10 @@ class FullFlow:
         self._lineup = tuple(lineup) if type(lineup) in (tuple, list) and all(type(seat) is Snapshot for seat in lineup) else None
         self._streams = _fixed(streams, int)
         self._hero = hero
+        # CASH-03C (review 8144974326, rules 7865519363 / 7927358466): in an evaluation the tested seat may lawfully
+        # run out - nothing on the table and less than a buy-in off it. Its run ends there, settled with the hands
+        # it had, and no permit is asked for a hand that is never dealt. Any other seat that cannot pay is a failure.
+        self._may_bust, self._busted = hero_may_bust is True, None
         self._books = (plan, store, ledger, api)
         self._run_id, self._trial_id, self._live = run_id, trial_id, live
         self._deal, self._hands, self._at = None, [], None  # the referee, the hands dealt, and where the session stands
@@ -117,6 +122,11 @@ class FullFlow:
     def evidence(self):
         """(the hands dealt and checked so far, the talk of each): copies. `hand_evidence.rebuild_run` plays them again."""
         return copy.deepcopy((tuple(self._hands), tuple(self._talks)))
+
+    @property
+    def busted(self):
+        """After how many hands the tested seat ran out, when it did and that ended the run; None otherwise."""
+        return self._busted
 
     @property
     def built(self):
@@ -150,8 +160,14 @@ class FullFlow:
         # One permit a hand, in order, whole numbers - by the flow's own record as it is now (review 8145483454).
         if [type(n) for n in self._permits] != [int] * len(self._hands) or self._permits != list(range(1, len(self._hands) + 1)):
             raise BadEvidence("permits_differ")
-        if code := book_error(record, plan, self._trial_id, len(self._seeds), budget):
+        # A flow whose tested seat ran out had the hands it had (review 8145483454): the book is asked for those, and
+        # `run_evidence` - told that this flow may end so, by the flow and not by the caller - holds the short run to
+        # the chips. The plan stays the plan: every seed of it. A flow cut short in any other way is not settled.
+        busted = self._may_bust and self._busted is not None
+        if code := book_error(record, plan, self._trial_id, len(self._hands) if busted else len(self._seeds), budget):
             raise BadEvidence(code)
+        if type(expected) is dict and busted:
+            expected = {**expected, "hero_may_bust": True}
         return run_evidence(expected, *self.evidence, self.result, self.built)
 
     @property
@@ -228,8 +244,9 @@ class FullFlow:
         at, number = self._at, len(self._hands) + 1
         table, rules, seed = self._run[0], self._run[3], self._seeds[len(self._hands)]
         empty = [seat for seat, chips in enumerate(at["stacks"]) if chips == 0]
-        if any(at["bank"][seat] < at["buyin"][seat] for seat in empty):
-            return "deal_failed"  # a rebuy that cannot be paid: before the permit, nobody is charged
+        broke = [seat for seat in empty if at["bank"][seat] < at["buyin"][seat]]
+        if broke:  # a rebuy that cannot be paid: before the permit, nobody is charged
+            return "busted" if self._may_bust and broke == [self._hero] and self._hands else "deal_failed"
         if permit() is not True:
             return "no_permit"
         self._permits.append(number)
@@ -284,10 +301,13 @@ class FullFlow:
             if code == "no_permit":
                 self.state = "short"  # what was permitted and dealt stays counted; the run is never stored
                 return granted
+            if code == "busted":
+                self._busted = len(self._hands)
+                break
             if code:
                 self._fail(code)
             granted += 1
-        if len(self._hands) < len(self._seeds):
+        if len(self._hands) < len(self._seeds) and self._busted is None:
             return granted
         code, settled = self._close()
         if code:
@@ -329,6 +349,8 @@ class FullFlow:
             return "permits_differ", None
         dealt = RebuyDealt(COMPLETE, COMPLETE, None, None, hands, tuple(at["rebuys"]), tuple(at["bank"]), tuple(at["stacks"]), at["rake"])
         plan, store, ledger, api = self._books
+        if self._busted is not None and dataclasses.is_dataclass(plan):
+            plan = dataclasses.replace(plan, planned_hands=len(hands))  # the session is the hands the seat had: all of them
         try:
             # The batch path's own settling and reading back, and no other (review 8142318106): what is called
             # settled was written and found again by them, not by something handed in that says so.

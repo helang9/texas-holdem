@@ -182,8 +182,13 @@ def run_evidence(expected, hands, talks, settled, built) -> tuple:
         same = False
     if not same:
         raise BadEvidence("run_differs")
-    if type(hands) not in (tuple, list) or type(talks) not in (tuple, list) or len(hands) != len(seeds) or len(talks) != len(seeds):
+    # CASH-03C: with `hero_may_bust` in the plan a run may be shorter than its seeds - and is held, below, to have
+    # ended exactly where its tested seat had nothing on the table and less than a buy-in off it.
+    may_bust = type(expected) is dict and expected.get("hero_may_bust") is True
+    if type(hands) not in (tuple, list) or type(talks) not in (tuple, list) or len(hands) != len(talks) or not hands \
+            or len(hands) > len(seeds) or (len(hands) < len(seeds) and not may_bust):
         raise BadEvidence("run_not_whole")
+    seeds = seeds[:len(hands)]
     rebuilt = rebuild_run(hands, talks)
     try:
         referee = PolicyReferee([SeatAgent(frozen, stream) for frozen, stream in zip(lineup, streams, strict=True)])
@@ -203,6 +208,11 @@ def run_evidence(expected, hands, talks, settled, built) -> tuple:
             if [tuple(row) for row in talk] != [tuple(row) for row in referee.talk]:
                 raise BadEvidence("stream_differs")
             stacks = list(report["stacks"])
+        if len(hands) < len(expected["seeds"]):
+            hero = expected["hero"]
+            broke = [seat for seat, chips in enumerate(stacks) if chips == 0 and bank[seat] < funding[seat][1]]
+            if type(hero) is not int or broke != [hero]:
+                raise BadEvidence("run_not_whole")  # cut short, and not by the tested seat running out - or not by it alone
     except BadEvidence:
         raise
     except Exception:  # noqa: BLE001
