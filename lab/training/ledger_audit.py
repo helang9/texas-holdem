@@ -43,8 +43,10 @@ from dataclasses import dataclass
 from .t0_entry import (
     _SHA,
     SHARES,
+    Plan,
     _contradiction,
     _left,
+    _plan_error,
     _runs,
     _tails,
     _used,
@@ -78,6 +80,7 @@ class Audit:
     unknown: dict  # kind -> the runs whose use is only partly known
     waiting: str | None = None  # the settled run the next entry takes over; its account is judged again there
     names: tuple = ()  # the run ids and trial ids that are taken, in the book and on record
+    first_taken: bool = True  # the first small trial's one start is used, or cannot be told
 
 
 def _bad(one):
@@ -117,7 +120,7 @@ def audit(book, history) -> Audit:
                 records[one.run_id] = one  # the more that was said is still counted
         else:
             records[one.run_id] = one
-    db, waiting, trials = book._db, None, []
+    db, waiting, trials, first_taken = book._db, None, [], True
     try:
         tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
         notes = db.execute("SELECT count(*) FROM anomaly").fetchall()[0][0] if "anomaly" in tables else 0
@@ -133,11 +136,12 @@ def audit(book, history) -> Audit:
         stops.append(("book_unverifiable", ""))
         runs = []
     else:
-        # The one run that may wait: ended, settled, its reading left - and no other run not cleared, no other
-        # reading left. Anything else that is not cleared is a run left.
+        # The one run that may wait: the last one registered, ended, settled, its reading left - and no other run
+        # not cleared, no other reading left. A run before the last cannot wait for a run that came after it and
+        # is cleared (review 8153982617). Anything else that is not cleared is a run left.
         open_runs = [run for run in runs if run[8] != "cleared"]
-        if len(open_runs) == 1 and open_runs[0][8] == "ended" and tails.get(open_runs[0][0], (0, 0))[1] == 2 \
-                and set(left) == {open_runs[0][0]}:
+        if len(open_runs) == 1 and open_runs[0] is runs[-1] and open_runs[0][8] == "ended" \
+                and tails.get(open_runs[0][0], (0, 0))[1] == 2 and set(left) == {open_runs[0][0]}:
             waiting = open_runs[0][0]
         else:
             stops.extend(("run_left", run[0]) for run in open_runs)
@@ -159,8 +163,16 @@ def audit(book, history) -> Audit:
         for run in runs:
             try:
                 bound[run[0]] = (run[1], run[2], run[3], _texts(run[5]), _texts(run[6]))
+                # every row is held to what a plan is held to (review 8153982617): a task, a full version, full
+                # commits it depended on, inputs that are named - with or without a record of it beside the book
+                if _plan_error(Plan(run[3], run[1], run[2], run[0], "/", *bound[run[0]][3:], first=bool(run[4]), enabled=True)):
+                    raise ValueError
             except (ValueError, TypeError):
-                stops.append(("book_inconsistent", run[0]))  # what it depended on, what it was given: not readable
+                stops.append(("book_inconsistent", run[0]))  # what it was, depended on, was given: not readable, or not valid
+        try:
+            first_taken = "once" in tables and db.execute("SELECT count(*) FROM once").fetchall() != [(0,)]
+        except sqlite3.Error:
+            first_taken = True
         if notes:
             stops.append(("meter_went_back", ""))
         if unconfirmed:
@@ -179,9 +191,9 @@ def audit(book, history) -> Audit:
         except (ValueError, TypeError, IndexError, KeyError):
             total, failed = None, None
         same = total is not None and bound.get(run[0]) == (one.task, one.version, one.kind, one.depends_on, one.inputs) \
-            and failed is one.failed and (one.cpu_ms == total if one.complete else True)
-        if not same:
-            stops.append(("history_conflict", one.run_id))  # the book's run, said to be another, or to have used another sum
+            and failed is one.failed and (one.cpu_ms == total if one.complete else one.cpu_ms <= total)
+        if not same:  # the book's run, said to be another, to have used another sum, or at least more than the book has
+            stops.append(("history_conflict", one.run_id))
         if one.kind in SHARES and one.cpu_ms > (total or 0) and (bound.get(run[0]) or (None,) * 3)[2] == one.kind:
             used[one.kind] += one.cpu_ms - (total or 0)  # what the record says beyond the book: the least known
         if not one.complete:
@@ -194,9 +206,11 @@ def audit(book, history) -> Audit:
             else:
                 used[kind] += booked[0]
     balance = {kind: None if stops or unknown[kind] else SHARES[kind] * 1000 - used[kind] for kind in SHARES}
-    names = tuple(dict.fromkeys([*records, *in_book, *(trial for trial, _ in trials)]))
+    # every name that is taken: a run's, a trial's, and the trial a run was registered for - also one that was
+    # refused and never opened (review 8153982617)
+    names = tuple(dict.fromkeys([*records, *in_book, *(trial for trial, _ in trials), *(run[7] for run in runs)]))
     return Audit(used, balance, tuple(dict.fromkeys(stops)), {kind: tuple(runs_) for kind, runs_ in unknown.items()},
-                 waiting, names)
+                 waiting, names, first_taken)
 
 
 def entry_error(plan, book, name, budget, supervisor, history):
@@ -215,6 +229,8 @@ def entry_error(plan, book, name, budget, supervisor, history):
         return "run_on_record"  # a run is run once: under this name one already was, in the book or beside it
     if f"{plan.kind}:{name}" in found.names:
         return "trial_on_record"
+    if plan.first and found.first_taken:
+        return "started_before"  # the first small trial is started once
     left = found.left_ms[plan.kind]
     if left is None:
         return "balance_unknown"
