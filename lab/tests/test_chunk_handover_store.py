@@ -10,6 +10,7 @@ import sqlite3
 import threading
 from dataclasses import replace
 from fractions import Fraction
+from types import SimpleNamespace
 
 import pytest
 
@@ -314,7 +315,7 @@ def changed(text, field, value):
     """A receipt's text with one figure of the first table's settlement another."""
     receipt = unpack(text)
     number, hands, talks, permits, busted, state, result = receipt.tables[0]
-    if field in ("stored", "booked", "code", "path", "hand_no"):
+    if field in ("ok", "stored", "booked", "code", "path", "hand_no"):
         result = replace(result, **{field: value})
     else:
         result = replace(result, scores=(replace(result.scores[0], **{field: value}), *result.scores[1:]))
@@ -330,6 +331,9 @@ FIGURES = {"the score a big blind better": ("bb_per_100_planned", Fraction(-49))
            "two hands stored": ("stored", 2),
            "nothing booked": ("booked", 0),
            "booked less than nothing": ("booked", -1),
+           "one entry fewer booked": ("booked", 19),
+           "one entry more booked": ("booked", 21),
+           "a hand stored that is no count": ("stored", True),
            "another code": ("code", "ok"),
            "at a place": ("path", "target"),
            "at a hand": ("hand_no", 1)}
@@ -409,3 +413,131 @@ def test_ninety_tables_whose_first_two_are_changed_about_in_the_order_are_not_ev
     assert hands_in(files) == [2] * (done // 2) + [0] * (90 - done // 2) and made.state == "failed" and started == at
     assert not (type(found) is tuple and len(found) == 90) and getattr(found, "scored", False) is not True
     assert again.outcome.status == "refused" and len(host.channels) == started
+
+
+# ------------------------------------------------------------------------------------------------- review 8156346681
+
+
+def units_in(ledger_path):
+    """What the entries called on a ledger have left there, an entry each: its table, its hands, its events - a hand's
+    results, one a seat, being the one entry that booked the hand."""
+    db = sqlite3.connect(ledger_path)
+    try:
+        return db.execute("SELECT (SELECT count(*) FROM tables) + (SELECT count(*) FROM hands)"
+                          " + (SELECT count(*) FROM events WHERE type != 'HAND_RESULT')").fetchone()[0]
+    finally:
+        db.close()
+
+
+def plain(text, **change):
+    """A receipt's text whose first table's settlement is no record of the batch path's, only something with its fields."""
+    receipt = unpack(text)
+    number, hands, talks, permits, busted, state, result = receipt.tables[0]
+    fields = {**{name: getattr(result, name) for name in ("ok", "code", "path", "hand_no", "stored", "booked", "scores", "rake_cents")},
+              **change}
+    for name in [name for name, value in fields.items() if value is plain]:
+        del fields[name]  # `plain` for a value: the field is left out
+    return pack(replace(receipt, tables=((number, hands, talks, permits, busted, state, SimpleNamespace(**fields)), *receipt.tables[1:])))
+
+
+FORMS = {"the same figures in a plain form": {},
+         "a plain form that names a refusal": {"code": "rejected"},
+         "a plain form without its code": {"code": plain},
+         "a plain form without its counts": {"stored": plain, "booked": plain},
+         "a plain form that is not ok": {"ok": False}}
+
+
+@JOURNALS
+@pytest.mark.parametrize("what", list(FORMS))
+def test_a_settlement_on_real_books_is_the_batch_path_s_own_record_or_none(tmp_path, journal, what):
+    """P2: the first table's answer written as a plain object with `code="rejected"` and `ok=True` - its type decided
+    that nothing of it was checked: two permits, settled, the evidence passed, `rejected` in the result."""
+    host = Working()
+    host.back = lambda event: ("done", "returned", plain(event[2], **FORMS[what])) if len(host.receipts) == 1 else event
+    record, made, _, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.status, record.outcome.code, record.outcome.hands) == ("failed", "step_failed", 1)
+    assert given(host) == 1 and hands_in(files) == [1, 0] and len(host.channels) == 1 and made.state == "failed" and made.result is None
+    again, _, _, host, files = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and len(host.channels) == 1 and hands_in(files) == [1, 0]
+
+
+@JOURNALS
+@pytest.mark.parametrize("change", [{"ok": False}, {"code": "rejected"}, {"ok": False, "code": "rejected", "path": "target"}])
+def test_a_record_of_the_batch_path_that_contradicts_itself_is_not_taken(tmp_path, journal, change):
+    host = Working()
+
+    def back(event):
+        if len(host.receipts) != 1:
+            return event
+        text = event[2]
+        for field, value in change.items():
+            text = changed(text, field, value)
+        return ("done", "returned", text)
+
+    host.back = back
+    record, made, _, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.code, record.outcome.hands, given(host), hands_in(files), made.state) == ("step_failed", 1, 1, [1, 0], "failed")
+
+
+@JOURNALS
+@pytest.mark.parametrize("sent", [1, 8, 14, 19])
+def test_a_table_whose_booking_was_begun_before_is_finished_and_its_fewer_entries_are_the_ledger_s_own(tmp_path, journal, sent, monkeypatch):
+    """The lawful control: an earlier run's worker stored the first table's hand and was cut off after `sent` entries
+    of its ledger. Another run on the same books stores nothing new for that table and books the rest: 0 and
+    20 - sent, as its ledger shows - and is taken."""
+    import database.cash_rebuy_batch as batch
+
+    real, calls = batch._send, []
+
+    def cut(ledger, step):
+        if threading.current_thread() is not threading.main_thread():
+            calls.append(1)
+            if len(calls) > sent:
+                raise OSError("MARK-7")
+        return real(ledger, step)
+
+    monkeypatch.setattr(batch, "_send", cut)
+    record, made, _, _, files = ran(tmp_path, journal)
+    assert (record.outcome.status, record.outcome.hands, made.state, hands_in(files)) == ("failed", 1, "failed", [1, 0])
+    monkeypatch.setattr(batch, "_send", real)
+    os.remove(tmp_path / "t0.db")  # another trial book: another run, on the books the first left
+    seen = []
+    host = Working()
+
+    def back(event):
+        seen.append([(one[6].stored, one[6].booked) for one in unpack(event[2]).tables if one[6] is not None])
+        return event
+
+    host.back = back
+    had = units_in(files[0][1])  # what the entries that arrived left: fewer than were sent for - some went to a copy first
+    assert 0 < had < 20
+    record, made, _, host, files = ran(tmp_path, journal, host=host)
+    assert (record.outcome.hands, made.state, hands_in(files)) == (2, "settled", [1, 1])
+    assert seen == [[(0, 20 - had)], [(1, 20)]] and [(one.stored, one.booked) for one in made.result] == [(0, 20 - had), (1, 20)]
+    assert units_in(files[0][1]) == 20 == units_in(files[1][1])
+
+
+@JOURNALS
+def test_fewer_entries_than_the_ledger_shows_are_not_taken_after_a_lawful_start_either(tmp_path, journal, monkeypatch):
+    import database.cash_rebuy_batch as batch
+
+    real, calls = batch._send, []
+
+    def cut(ledger, step):
+        if threading.current_thread() is not threading.main_thread():
+            calls.append(1)
+            if len(calls) > 8:
+                raise OSError("MARK-7")
+        return real(ledger, step)
+
+    monkeypatch.setattr(batch, "_send", cut)
+    ran(tmp_path, journal)
+    monkeypatch.setattr(batch, "_send", real)
+    os.remove(tmp_path / "t0.db")
+    host = Working()
+    files = files_of(tmp_path, journal)
+    left = 20 - units_in(files[0][1])
+    assert 0 < left < 20
+    host.back = lambda event: ("done", "returned", changed(event[2], "booked", left - 1)) if len(host.receipts) == 1 else event
+    record, made, _, host, _ = ran(tmp_path, journal, host=host)
+    assert (record.outcome.code, record.outcome.hands, given(host), made.state) == ("step_failed", 1, 1, "failed")
