@@ -314,17 +314,21 @@ def _elsewhere(book):
         other.close()
 
 
-def run_in_progress(book_path, run_id):
-    """Whether `run_id` is registered in the book at `book_path` and has not ended, and no other run stands
-    unfinished beside it. Read by a connection of its own; anything unreadable is a no."""
+def run_in_progress(book_path, run_id, trial_id):
+    """Whether `run_id` is registered in the book at `book_path` for the trial `trial_id` and has not ended, no other
+    run stands unfinished beside it, no note stands, and that trial is open - not closed, whatever became of the
+    run's own row (review 8139590773). Read by a connection of its own; anything unreadable is a no."""
     try:
         other = sqlite3.connect(f"file:{book_path}?mode=ro", uri=True, isolation_level=None)
     except (sqlite3.Error, TypeError, ValueError):
         return False
     try:
         runs = _runs(other)
-        return bool(runs) and [row[0] for row in runs if row[8] == _PENDING] == [run_id] and all(
-            row[8] in (_PENDING, _CLEARED) for row in runs)
+        if not runs or [(row[0], row[7]) for row in runs if row[8] == _PENDING] != [(run_id, trial_id)]:
+            return False
+        if any(row[8] not in (_PENDING, _CLEARED) for row in runs) or other.execute("SELECT count(*) FROM anomaly").fetchall() != [(0,)]:
+            return False
+        return other.execute("SELECT state, code FROM trial WHERE trial_id = ?", (trial_id,)).fetchall() == [("open", "open")]
     except sqlite3.Error:
         return False
     finally:
