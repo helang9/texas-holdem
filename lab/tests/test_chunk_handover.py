@@ -33,6 +33,7 @@ from .test_cash_trial import SHA, TASK, Made, first_mark, table_changed
 from .test_cgroup_system import ROOT, Host, S
 
 JOURNALS = pytest.mark.parametrize("journal", ["delete", "wal"])
+pytestmark = pytest.mark.usefixtures("stand_in_books")  # stand-in plans and settling; the real books: test_chunk_handover_store.py
 
 
 class Worker:
@@ -143,7 +144,7 @@ def test_an_order_and_a_receipt_cross_as_text_and_come_out_equal_and_new(tmp_pat
     order = unpack(made.host.orders[0])
     assert type(order) is Order and order.made["scenarios"] == made.training.scenarios and order.receipts == ()
     assert order.made["scenarios"][0] is not made.training._scenarios[0] and order.book_path == made.path
-    assert order.books == ((None, None),) * len(made.scenarios)
+    assert order.books == order.files == ((None, None),) * len(made.scenarios)
 
 
 @pytest.mark.parametrize("value", [lambda: 1, print, 1.5, float("nan"), object(), {1, 2}, b"x", sqlite3.connect(":memory:"),
@@ -162,6 +163,14 @@ def test_nothing_that_is_not_plain_is_written(value):
     '{"format":"cash-chunk/1","value":{"#":"names","v":{"__class__":1}}}', '{"format":"cash-chunk/1","value":{"a":1}}',
     '{"format":"cash-chunk/1","value":{"#":"dict","v":[[1,2],[1,3]]}}', '{"format":"cash-chunk/1","value":{"#":"dict","v":[[[1],2]]}}',
     '{"format":"cash-chunk/1","value":{"#":"tuple","v":1}}', '{"format":"cash-chunk/1","value":1,"more":2}',
+    # one name with two values, at any depth: neither is taken (review 8154514861)
+    '{"format":"cash-chunk/1","value":1,"value":2}', '{"format":"cash-chunk/0","format":"cash-chunk/1","value":1}',
+    '{"format":"cash-chunk/1","value":{"#":"names","v":{"a":1,"a":1}}}', '{"format":"cash-chunk/1","value":{"#":"tuple","#":"tuple","v":[]}}',
+    '{"format":"cash-chunk/1","value":[{"#":"Roles","v":{"train_seeds":1,"eval_seeds":2,"train_opponents":3,"eval_opponents":4,"eval_seeds":5}}]}',
+    # a fraction is two whole numbers in lowest terms, the second above nothing
+    '{"format":"cash-chunk/1","value":{"#":"fraction","v":[2,4]}}', '{"format":"cash-chunk/1","value":{"#":"fraction","v":[1,0]}}',
+    '{"format":"cash-chunk/1","value":{"#":"fraction","v":[1,-2]}}', '{"format":"cash-chunk/1","value":{"#":"fraction","v":[1]}}',
+    '{"format":"cash-chunk/1","value":{"#":"fraction","v":[true,1]}}', '{"format":"cash-chunk/1","value":{"#":"fraction","v":"1/2"}}',
 ])
 def test_a_text_this_module_did_not_write_is_no_value(text):
     with pytest.raises(BadWire):
@@ -169,8 +178,15 @@ def test_a_text_this_module_did_not_write_is_no_value(text):
 
 
 def test_plain_values_keep_their_kinds():
-    value = {"a": (1, [2, (3,)], None, True), 2: SimpleNamespace(x=(), y={}), "roles": Roles((1,), (2,), ("a",), ("b",))}
+    from fractions import Fraction
+
+    from database.referee_rebuy_ledger import Settled
+
+    value = {"a": (1, [2, (3,)], None, True), 2: SimpleNamespace(x=(), y={}), "roles": Roles((1,), (2,), ("a",), ("b",)),
+             "exact": (Fraction(-45, 7), Fraction(3), Fraction(10**40 + 1, 10**40)),
+             "settled": Settled(True, "complete", "/x", 2, 2, 3, (SimpleNamespace(seat=0, net_cents=-45),), 45)}
     again = unpack(pack(value))
+    assert type(again["exact"][0]) is Fraction and again["exact"] == value["exact"] and type(again["settled"]) is Settled
     assert again == value and type(again["a"]) is tuple and type(again["a"][1]) is list and type(again["a"][1][1]) is tuple
     assert again["a"][3] is True and type(again[2]) is SimpleNamespace and type(again["roles"]) is Roles
 
@@ -356,3 +372,30 @@ def test_a_worker_that_fails_is_a_call_that_failed(tmp_path):
     found, trials = made.run(chunk=(1, 7))
     assert host.failures == ["order_differs"]  # the second worker: the receipt it is to start from is another run's
     stopped_there(made, found, trials, tmp_path, 1)
+
+
+# ------------------------------------------------------------------------------------------------- review 8154514861
+
+
+@pytest.mark.parametrize("first", ["run-x", "run-t"], ids=["the other one first", "the other one last"])
+@pytest.mark.parametrize("where", ["receipt", "order"])
+def test_a_text_that_names_its_run_twice_is_no_receipt_and_no_order(tmp_path, where, first):
+    """P1: the first receipt of (4, 180) with `"run_id":"run-x"` put before its own `"run_id":"run-t"`: the last one
+    was taken, the trial was valid, 184 permits and a report."""
+    made = handed(tmp_path)
+    host = made.host
+    second = "run-t" if first == "run-x" else "run-x"
+
+    def twice(text):
+        assert text.count('"run_id":"run-t"') == 1
+        return text.replace('"run_id":"run-t"', f'"run_id":"{first}","run_id":"{second}"')
+
+    if where == "receipt":
+        host.back = lambda event: ("done", "returned", twice(event[2])) if len(host.receipts) == 1 else event
+    else:
+        host.sent = lambda text: twice(text) if len(host.orders) == 1 else text
+    found, trials = made.run(chunk=(4, 180))
+    assert (found.valid, found.reason, found.report) == (False, "training:step_failed", None)
+    given = sum(channel.answers.count(True) for channel in host.channels)
+    assert given == trials[0][5] == (4 if where == "receipt" else 0) and groups(host, "run-e") == [] and len(trials) == 1
+    assert host.failures == ([] if where == "receipt" else ["bad_order"])

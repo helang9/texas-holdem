@@ -10,10 +10,18 @@ connections. A process of its own can be handed none of that. What goes across h
         table's store and ledger, every receipt taken over so far, and what this call is asked for;
   back  the `Receipt` of what the call did (`cash_scenarios.Receipt`).
 
-`pack` writes plain values and nothing else: None, True, False, whole numbers, text, lists, tuples, dicts, a
-namespace of such, and the few fixed record types named in `_RECORDS`. A callable, a connection, a file, a number
-that is not whole, a type that is not named: `BadWire`. `unpack` builds new objects from the text; nothing it makes
-is the caller's.
+`pack` writes plain values and nothing else: None, True, False, whole numbers, exact fractions, text, lists,
+tuples, dicts, a namespace of such, and the few fixed record types named in `_RECORDS` - with what the books
+answer when a table is settled (`Settled`, and its seats' scores where the cash-game chain is part of the
+checkout), every field of it and its fractions as they are. A callable, a connection, a file, a number that is
+neither whole nor a fraction, a type that is not named: `BadWire`. `unpack` builds new objects from the text;
+nothing it makes is the caller's. A text that says one thing twice - a name given two values, at any depth - is
+no text of this module's (review 8154514861).
+
+An order names each table's files twice: by path, for the worker to open, and by what the caller's own open store
+and ledger are on disk (device and file number). `Handing` holds the paths against its run's books before it
+starts anything, and the worker holds what it opened against the order before it asks for a permit: the paths in
+another order, a pair of another table's, one file under two names - no permit, nothing written.
 
 `work(text, permit)` is the worker: it makes a run of its own from the order - new tables, new agents, a
 connection of its own to the book and to every store - takes over the receipts in order (each hand of them dealt
@@ -27,14 +35,18 @@ run, the permits given stay booked, and no other call is made. Nothing is done a
 """
 
 import dataclasses
+import importlib
 import json
+import os
 import types
+from fractions import Fraction
 
 from agents.seat_policy import Snapshot
+from database.referee_rebuy_ledger import Settled
 from engine.game_engine import Rules
 
 from .cash_flow import FlowError
-from .cash_scenarios import Receipt, Scenario, ScenarioRun
+from .cash_scenarios import Receipt, Scenario, ScenarioRun, _file_of
 from .evaluation_run import EvaluationRun
 from .group_supervisor import Unsupervisable
 from .t0_entry import run_in_progress
@@ -57,24 +69,26 @@ class Order:
     trial_id: str
     book_path: str  # the trial book: the worker reads it by a connection of its own
     books: tuple  # (store path or None, ledger path or None) of each table, in order
+    files: tuple  # ((device, file number) or None, the same of the ledger) of each table: what the caller's own are
     receipts: tuple  # the text of every receipt taken over so far, in order
     request: int
     train_seeds: tuple
     train_opponents: tuple
 
 
-_RECORDS = {one.__name__: one for one in (Rules, Snapshot, Scenario, Roles, Receipt, Order)}
+_RECORDS = {one.__name__: one for one in (Rules, Snapshot, Scenario, Roles, Receipt, Order, Settled)}
 _MADE = {"training": ("root", "scenarios", "roles", "groups", "evaluation_hands"),
          "evaluation": ("manifest", "snapshots", "rules", "plans", "roles")}
 
 
 def _records():
     """The record types that may cross; with the feed plan of the cash-game chain where that is part of the checkout."""
-    try:
-        from database.cash_feed import FeedPlan
+    try:  # by name, when they are asked for: they are no part of this branch
+        FeedPlan = importlib.import_module("database.cash_feed").FeedPlan
+        SeatScore = importlib.import_module("database.cash_reconcile").SeatScore
     except ImportError:
         return _RECORDS
-    return {**_RECORDS, "FeedPlan": FeedPlan}
+    return {**_RECORDS, "FeedPlan": FeedPlan, "SeatScore": SeatScore}
 
 
 def _plain(value, records, depth=0):
@@ -90,6 +104,8 @@ def _plain(value, records, depth=0):
         return {"#": "tuple", "v": [_plain(one, records, step) for one in value]}
     if kind is dict:
         return {"#": "dict", "v": [[_plain(key, records, step), _plain(one, records, step)] for key, one in value.items()]}
+    if kind is Fraction:  # exact: the two whole numbers it is
+        return {"#": "fraction", "v": [value.numerator, value.denominator]}
     if kind is types.SimpleNamespace:
         return {"#": "names", "v": {name: _plain(one, records, step) for name, one in vars(value).items()}}
     if records.get(kind.__name__) is kind:
@@ -126,6 +142,13 @@ def _made(value, records, depth=0):
     tag, held = value["#"], value["v"]
     if tag == "tuple" and type(held) is list:
         return tuple(_made(one, records, step) for one in held)
+    if tag == "fraction":
+        if type(held) is not list or [type(x) for x in held] != [int, int] or held[1] < 1:
+            raise BadWire("bad_text")
+        found = Fraction(*held)
+        if [found.numerator, found.denominator] != held:
+            raise BadWire("bad_text")  # one number has one text: lowest terms
+        return found
     if tag == "dict" and type(held) is list and all(type(pair) is list and len(pair) == 2 for pair in held):
         found = {}
         for key, one in held:
@@ -148,12 +171,20 @@ def _no_floats(text):
     raise BadWire("bad_text")
 
 
+def _once(pairs):
+    """An object of the text as a dict - when no name in it is given twice."""
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise BadWire("bad_text")  # which of the two is meant cannot be told: neither is taken
+    return found
+
+
 def unpack(text):
     """The value a text of `pack` holds, made anew. BadWire for any other text."""
     if type(text) is not str or len(text) > _LIMIT:
         raise BadWire("bad_text")
     try:
-        held = json.loads(text, parse_float=_no_floats, parse_constant=_no_floats)
+        held = json.loads(text, parse_float=_no_floats, parse_constant=_no_floats, object_pairs_hook=_once)
         if type(held) is not dict or set(held) != {"format", "value"} or held["format"] != FORMAT:
             raise BadWire("bad_text")
         return _made(held["value"], _records())
@@ -163,32 +194,51 @@ def unpack(text):
         raise BadWire("bad_text") from None
 
 
-def _opened(pair):
-    """A table's store and ledger, opened anew from their paths. A table with neither has none (the stand-in path)."""
-    if type(pair) is not tuple or len(pair) != 2:
+def _on_disk(path):
+    found = os.stat(path)
+    return (found.st_dev, found.st_ino)
+
+
+def _open_pair(pair, files, opened):
+    """A table's store and ledger, opened anew from their paths and held against what the order says they are.
+    Whatever is opened is put in `opened` at once: it is the caller's to close, however this ends."""
+    if type(pair) is not tuple or len(pair) != 2 or type(files) is not tuple or len(files) != 2:
         raise FlowError("bad_order")
-    if pair == (None, None):
-        return (None, None), None
-    if any(type(path) is not str for path in pair):
+    if pair == (None, None) and files == (None, None):
+        return (None, None), None  # a table with neither (the stand-in path)
+    if any(type(path) is not str for path in pair) or any(type(one) is not tuple for one in files):
         raise FlowError("bad_order")
     try:
-        from database.hand_store import HandStore
-
-        from database import cash_ledger
+        cash_ledger = importlib.import_module("database.cash_ledger")
+        HandStore = importlib.import_module("database.hand_store").HandStore
     except ImportError:
         raise FlowError("stores_missing") from None  # the cash-game chain is not part of this checkout
-    return (HandStore(pair[0]), cash_ledger.CashLedger(pair[1])), cash_ledger
+    try:
+        if (_on_disk(pair[0]), _on_disk(pair[1])) != files:  # before anything is opened: opening may make a file
+            raise FlowError("books_differ")
+        store = HandStore(pair[0])
+        opened.append(store)
+        ledger = cash_ledger.CashLedger(pair[1])
+        opened.append(ledger)
+        if (_file_of(store), _file_of(ledger)) != files:
+            raise FlowError("books_differ")
+    except FlowError:
+        raise
+    except Exception:  # noqa: BLE001 - a path that is none, a file that is no store
+        raise FlowError("books_differ") from None
+    return (store, ledger), cash_ledger
 
 
-def _run_of(order):
+def _run_of(order, opened):
     """A run of the worker's own, made from the order and standing where its receipts leave it."""
     if type(order) is not Order or order.kind not in _MADE or type(order.made) is not dict \
             or tuple(order.made) != _MADE[order.kind] or type(order.books) is not tuple or type(order.receipts) is not tuple \
+            or type(order.files) is not tuple or len(order.files) != len(order.books) \
             or any(type(x) is not str or not x for x in (order.run_id, order.trial_id, order.book_path)):
         raise FlowError("bad_order")
-    opened = [_opened(pair) for pair in order.books]
-    api = next((api for _, api in opened if api is not None), None)
-    books, path = [pair for pair, _ in opened], order.book_path
+    pairs = [_open_pair(pair, files, opened) for pair, files in zip(order.books, order.files, strict=True)]
+    api = next((api for _, api in pairs if api is not None), None)
+    books, path = [pair for pair, _ in pairs], order.book_path
     live = lambda run_id, trial_id: run_in_progress(path, run_id, trial_id)
     made = order.made
     if order.kind == "training":
@@ -214,26 +264,30 @@ def work(text, permit) -> str:
 
     Every hand is asked of `permit` first, one at a time - the caller's, across whatever the two are apart by.
     Raises (a fixed code) when the order is none, when the run it describes cannot be made or does not stand where
-    its receipts say, or when the call fails; the host says of that only that the worker failed."""
+    its receipts say, when its files are not the caller's, or when the call fails; the host says of that only that
+    the worker failed. Whatever it opened is closed before it answers, however it ends - and a store that will not
+    close is a call that failed, whatever the call did (review 8154514861)."""
     try:
         order = unpack(text)
     except BadWire:
         raise FlowError("bad_order") from None
     if not callable(permit):
         raise FlowError("bad_order")
-    run = _run_of(order)
+    opened, done, shut = [], None, True
     try:
-        receipt = run._chunk(order.request, order.train_seeds, order.train_opponents, permit)
-        return pack(receipt)
+        run = _run_of(order, opened)
+        done = pack(run._chunk(order.request, order.train_seeds, order.train_opponents, permit))
     except BadWire:
         raise FlowError("bad_receipt") from None
     finally:
-        for pair in run._books or ():
-            for held in pair:
-                try:
-                    held.close()
-                except Exception:  # noqa: BLE001, S110 - a stand-in with nothing to close
-                    pass
+        for held in opened:
+            try:
+                held.close()
+            except Exception:  # noqa: BLE001 - the others are still closed
+                shut = False
+    if not shut:
+        raise FlowError("close_failed")
+    return done
 
 
 def made_of(run):
@@ -252,7 +306,11 @@ class Handing:
 
     `inner` is the supervisor that really starts and measures (`GroupSupervisor`); `book_path` the trial book;
     `books` the path of each table's store and ledger - `(None, None)` for a table with neither. The run still
-    takes every receipt over itself (its own relay does), dealing its hands again from what it had confirmed."""
+    takes every receipt over itself (its own relay does), dealing its hands again from what it had confirmed.
+
+    Before anything is started the paths are held against the run's own books, table by table: each path must be
+    the very file the run's store, and its ledger, has open. If not, nothing is started and the call is one that
+    failed - no permit asked, nothing written, the run failed by its relay."""
 
     def __init__(self, inner, book_path, books):
         self._inner, self._run, self._book_path, self._books = inner, None, book_path, tuple(books)
@@ -268,9 +326,15 @@ class Handing:
         if run is None or run is not self._run or len(args) != 4 or not callable(args[3]):
             raise Unsupervisable("bad_call")
         try:
+            files = self._bound(run)
+        except Exception:  # noqa: BLE001 - a path that leads nowhere, a store that cannot say what file it is
+            files = None
+        if files is None:
+            return Supervised("raised", None, True, 0)  # nothing was started: no group, no time, no permit
+        try:
             kind, made = made_of(run)
-            text = pack(Order(kind, made, run._run_id, run._trial_id, self._book_path, self._books, tuple(self._receipts),
-                              args[0], tuple(args[1]), tuple(args[2])))
+            text = pack(Order(kind, made, run._run_id, run._trial_id, self._book_path, self._books, files,
+                              tuple(self._receipts), args[0], tuple(args[1]), tuple(args[2])))
         except Exception:  # noqa: BLE001 - nothing was started on an order that cannot be written
             raise Unsupervisable("bad_order") from None
         said = self._inner.call(WORK, (text, args[3]), cpu_left, wall_left)
@@ -284,3 +348,23 @@ class Handing:
             return dataclasses.replace(said, value=None)  # no receipt: the run's relay fails the run on it
         self._receipts.append(said.value)
         return dataclasses.replace(said, value=receipt)
+
+    def _bound(self, run):
+        """What each table's files are, when the paths given are the run's own books in the run's own order; else None."""
+        mine = run._books
+        if mine is None or len(mine) != len(self._books):
+            return None
+        found = []
+        for pair, held in zip(self._books, mine, strict=True):
+            if type(pair) is not tuple or len(pair) != 2 or type(held) is not tuple or len(held) != 2:
+                return None
+            if pair == (None, None) and held == (None, None):
+                found.append((None, None))
+                continue
+            if any(type(path) is not str for path in pair) or None in held:
+                return None
+            files = (_on_disk(pair[0]), _on_disk(pair[1]))
+            if files != (_file_of(held[0]), _file_of(held[1])):
+                return None
+            found.append(files)
+        return tuple(found)
