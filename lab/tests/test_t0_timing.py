@@ -13,6 +13,7 @@ import pytest
 
 from database.referee_rebuy_deal import Rebuy, deal_rebuy_session
 from training import cash_flow
+from training.first_trial_drill import FIRST_BUDGET
 from training.ledger_audit import ON_RECORD, audit
 from training.t0_entry import Plan, run_t0
 from training.t0_timing import ARMS, CALLER, CASE, MISSING, SHOVE, Timing, timing
@@ -518,19 +519,65 @@ def test_a_last_look_that_fails_is_still_charged_to_arm_b(path, monkeypatch):
 # ------------------------------------------------------------------------------------------------- review 8158505423
 
 
-@pytest.mark.parametrize("less", [(0.125, 0.0), (0.0, 0.125)])
-def test_a_count_that_steps_back_between_the_arms_and_comes_up_again_begins_no_arm_b(tmp_path, monkeypatch, less):
-    """P1: arm a's last reading (1.5, 0); arm b's first 0.125 less in one count, the next right again. Both arms'
-    permits were given: valid, 1000 ms, nothing noted in the book."""
+def taken_over(path, clock, journal=None):
+    """Another run, the first of its kind, entered on the book by the same meter: its record and whether it was called."""
+    book = TrialBook(path)
+    watch = Inside(clock, "run-1", 0.25)
+    meter = lambda: (clock.own, clock.kids)
+    try:
+        record = run_t0(Plan("cash", CASE.task, SHA, "run-1", path, first=True, enabled=True), book, "x", FIRST_BUDGET, Roles((1,), (2,), ("x",), ("y",)),
+                        lambda *args: 0, supervisor=watch, meter=meter, outer_meter=meter, clock=lambda: clock.own + clock.late,
+                        cores=lambda: 1)
+        return record, watch.calls, audit(book, ())
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("less, lasting, kept", [((0.125, 0.0), 1, 500), ((0.0, 0.125), 1, 500), ((0.125, 0.0), 400, 500),
+                                                 ((0.0, 0.125), 400, 500), ((0.125, -0.125), 1, 625), ((-0.125, 0.125), 1, 625)])
+def test_a_count_that_steps_back_between_the_arms_begins_no_arm_b_and_stops_the_book(tmp_path, monkeypatch, journal, less, lasting, kept):
+    """P1: arm a's last reading (1.5, 0); arm b's first 0.125 less in one count, the next right again. This timing
+    stopped - and the book, opened again, showed no stop and a share left: another run took the first start on it.
+    `lasting`: for how many readings. A count that is 0.125 more with it, and stays so, is a's: 625."""
     first = b_starts_at(str(tmp_path / "way.db"), monkeypatch, "meter")
     path = str(tmp_path / "t0.db")
-    found, trials, watch, _ = ran(path, before=lambda clock, book: clock.less.update({first: less}))
+
+    def before(clock, book):
+        book._db.execute(f"PRAGMA journal_mode = {journal}")
+        for n in range(first, first + lasting):
+            clock.less[n] = tuple(x if x > 0 else 0.0 for x in less)
+        for n in range(first, first + 400):  # the count that is more stays more
+            if min(less) < 0:
+                clock.less[n] = tuple(x if n < first + lasting or x < 0 else 0.0 for x in less)
+
+    found, trials, watch, clock = ran(path, before=before)
     assert (found.valid, found.reason, found.cost_ms, found.used_ms) == (False, "a:usage_unknown", (), None)
     assert len(watch[0].calls) == 2 and watch[1].calls == [] and len(trials) == 1 and trials[0][6] == 500
+    record, calls, seen = taken_over(path, clock)
+    assert (record.outcome.status, record.outcome.code, calls) == ("refused", "halted", [])
+    assert seen.stops != () and seen.first_taken is False and seen.left_ms["speed"] is None and seen.used_ms["speed"] == kept
     book = TrialBook(path)
-    assert book._db.execute("SELECT ms, over FROM tail WHERE run_id = 'speed-a'").fetchall() == [(0, 1)]  # a's 500 kept, and marked
-    assert audit(book, ()).used_ms["speed"] == 500
+    assert book._db.execute("SELECT run_id FROM anomaly").fetchall() == [("speed-a",)]
+    assert book._db.execute("SELECT over FROM tail WHERE run_id = 'speed-a'").fetchall() == [(1,)]
     book.close()
+
+
+def test_a_timing_that_went_well_leaves_a_book_another_run_can_start_on_and_is_not_charged_again(path):
+    found, _, _, clock = ran(path)
+    record, calls, seen = taken_over(path, clock)
+    assert found.valid is True and record.outcome.status == "completed" and len(calls) == 1
+    assert seen.stops == () and seen.first_taken is True and seen.used_ms["speed"] == 1000
+
+
+@pytest.mark.parametrize("what", ["own", "late"])
+def test_an_arm_over_its_budget_with_a_use_that_is_known_does_not_stop_the_book(path, monkeypatch, what):
+    """A limit passed is not a reading that cannot be trusted: the use is known, and the book goes on."""
+    more = 60.0 if what == "own" else 61.0
+    found, _, _, clock = ran(path, before=last_look(monkeypatch, lambda clock: setattr(clock, what, getattr(clock, what) + more)))
+    monkeypatch.undo()
+    record, calls, seen = taken_over(path, clock)
+    assert found.reason == "b:over" and seen.stops == () and record.outcome.status == "completed" and len(calls) == 1
 
 
 def test_counts_that_stand_still_between_the_arms_are_a_timing(tmp_path, monkeypatch):

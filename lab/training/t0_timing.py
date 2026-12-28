@@ -38,7 +38,7 @@ from .cash_flow import FlowError, FullFlow
 from .cash_scenarios import _file_of
 from .hand_evidence import BadEvidence
 from .ledger_audit import ON_RECORD, audit, names_cross
-from .t0_entry import Plan, _plan_error, charge_after, run_in_progress
+from .t0_entry import Plan, _plan_error, charge_after, note_back, run_in_progress
 from .trial_guard import Budget, Roles, _reading, _tick
 
 SHOVE = snapshot("pressure", open_bps=0, reraise_bps=0, multiway_bps=0, versus_raiser_bps=0, bluff_bps=0, call_margin_bps=0,
@@ -153,6 +153,12 @@ class _OrderedCounts:
 
     def __init__(self):
         self.high, self.back = [None, None], False
+
+    def note(self, book, run_id):
+        """A count that went back is written into the book, to the run it was seen under: a reading that cannot be
+        trusted is not a limit passed with a use that is known. The book is stopped by it, as by the entry's own."""
+        if self.back:
+            note_back(book, run_id, [0.0 if x is None else x for x in self.high])
 
     def of(self, meter):
         def read():
@@ -276,6 +282,7 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
         if None in began or order.back or counts.back:
             if number:  # a clock or a count went back between the arms: arm a, begun, is marked for it where that is kept
                 charge_after(book, plans[0].run_id, measures[0]["meter"], over=True)
+                counts.note(book, plans[0].run_id)
             return Timing(False, f"{ARMS[number - 1] if number else arm}:usage_unknown", tuple(records))
         given["outer_start"] = began
         if number == 0:
@@ -331,6 +338,7 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             if not late and (order.back or counts.back):  # seen only by this last reading: marked all the same
                 late = True
                 charge_after(book, plan.run_id, measures[number]["meter"], over=True)
+            counts.note(book, plan.run_id)
         if code is None and (booked is None or tail is None):
             code = "usage_unknown"
         if code is None and (booked[1] or tail[1] or late):

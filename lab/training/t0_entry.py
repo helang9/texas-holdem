@@ -276,6 +276,33 @@ def _released(book):
         other.close()
 
 
+def note_back(book, run_id, high):
+    """Write into the book that the meter went back while `run_id` was this process's run, with the highest of each
+    count it had shown (review 8159595669) - for a caller that saw the step back in readings of its own, between
+    the entry's: a count that shows less once and more again at the next reading leaves `charge_after` nothing to
+    see. One note a run. While it is there no entry of any kind starts anything on this book, and what is left of
+    any share is not known. False when it could not be written."""
+    db = book._db
+    try:
+        own, children = (float(x) for x in high)
+        if db.in_transaction or not _storable((own, children)):
+            return False
+        db.execute(_ODD)
+        db.execute("BEGIN IMMEDIATE")
+        wrote = db.execute("UPDATE anomaly SET own = max(own, ?), children = max(children, ?) WHERE run_id = ?",
+                           (own, children, run_id)).rowcount \
+            or db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)", (run_id, own, children)).rowcount
+        db.execute("COMMIT")
+        return wrote == 1
+    except (sqlite3.Error, TypeError, ValueError, OverflowError):
+        try:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        return False
+
+
 def _change(book, *statements):
     """Statements that each change one row, in one transaction of their own. False when any did not, or it is not known."""
     db = book._db
