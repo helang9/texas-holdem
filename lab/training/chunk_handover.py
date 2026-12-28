@@ -386,32 +386,39 @@ class Handing:
 
     @staticmethod
     def _counts(run):
-        """Where each table's books stand, read by the run's own connections: the hands in its store, and the mark
-        of its ledger that moves when another connection has written to it. None for a table with neither."""
+        """Where each table's books stand, read by the run's own connections: the hands in its store, and what its
+        ledger holds that one call of an entry each leaves there (review 8156346681): a table, a hand, an event
+        that is not a seat's share of a hand - a hand's six results come of the one call that booked the hand.
+        None for a table with neither."""
         found = []
         for store, ledger in run._books:
             if not hasattr(store, "_db") or not hasattr(ledger, "_db"):
                 found.append(None)
                 continue
-            found.append((store._db.execute("SELECT count(*) FROM hands").fetchone()[0],
-                          ledger._db.execute("PRAGMA data_version").fetchone()[0]))
+            found.append((store._db.execute("SELECT count(*) FROM hands").fetchone()[0], ledger._db.execute(
+                "SELECT (SELECT count(*) FROM tables) + (SELECT count(*) FROM hands)"
+                " + (SELECT count(*) FROM events WHERE type != 'HAND_RESULT')").fetchone()[0]))
         return found
 
     def _written(self, run, receipt, before):
-        """Whether what the receipt says was written is what the books show was (review 8155082574): for every table
-        it says it settled, as many hands newly stored as its store has more, and something sent to the ledger
-        exactly when the ledger was written to; for every other table, nothing."""
+        """Whether what the receipt says was written is what the books show was (reviews 8155082574, 8156346681): for
+        every table it says it settled, as many hands newly stored as its store has more, and as many entries of
+        the ledger called as the ledger has more of what a call leaves; for every other table, nothing. A table
+        with books answers in the batch path's own record and in no other: what a receipt calls its answer does not
+        decide what it is held to. Only an answer that says it succeeded is held to this - a call that failed may
+        have sent what did not arrive."""
         after, said = self._counts(run), {}
         for number, _, _, _, _, state, result in receipt.tables:
             if state == "settled" and result is not None and type(number) is int and 0 <= number < len(before) \
                     and before[number] is not None:
+                if type(result) is not Settled:
+                    return False
                 said[number] = (result.stored, result.booked)
         for number, (was, now) in enumerate(zip(before, after, strict=True)):
             if was is None:
                 continue
             stored, booked = said.get(number, (0, 0))
-            if type(stored) is not int or type(booked) is not int or booked < 0 \
-                    or stored != now[0] - was[0] or (booked > 0) != (now[1] != was[1]):
+            if type(stored) is not int or type(booked) is not int or stored != now[0] - was[0] or booked != now[1] - was[1]:
                 return False
         return True
 
