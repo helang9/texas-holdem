@@ -44,14 +44,22 @@ names of what it depends on and is given. `run_t0` then
 Every call returns a `Record`: the plan, how it ended, what it used and what
 is left of the kind's share - for a refusal too.
 
-The checks before the trial are measured with it: the trial's meter and clock
-start from readings taken when the entry is entered. What is done after the
-trial is closed - reading the end back and clearing the run - is not.
+The whole run is measured. The trial's meter and clock start from readings
+taken when the entry is entered, so the checks before the trial are charged
+with it; a first reading that fails or says nothing starts nothing. What this
+process spends after the trial's last reading - settling, reading back,
+writing the end and having it confirmed - is read just before the clearing
+and written with it (table `tail`), and comes off the kind's share like the
+trial; a run whose trial was refused is charged all it spent since the door.
+Only this process's own time is taken there: a child that is reaped that late
+belongs to a group whose use was read from the group. Not measured: the one
+transaction that clears the run and the return from it, and a run that the
+entry refuses before it is registered.
 
 What the real thing still lacks (none of it is here): a host for
 `CgroupSystem` (fork into the group, empty environment, no network, one
 core, the channel); proof on the machine of those four; removal of a group's
-directory; a measure of the clearing after the trial is closed.
+directory.
 """
 
 import json
@@ -67,6 +75,8 @@ from .trial_guard import (
     Allowance,
     Budget,
     Outcome,
+    _reading,
+    _tick,
     process_meter,
     run_first_trial,
     run_trial,
@@ -100,6 +110,7 @@ class Record:
     outcome: Outcome
     halted: bool  # the book takes no further run of any kind
     kind_left_ms: int | None  # what is left of the kind's share after this call; None when not known
+    outside_ms: int | None = None  # what this process spent on the run outside its trial, once the run is cleared
 
 
 def _plan_error(plan):
@@ -142,6 +153,20 @@ def _runs(db):
     return rows
 
 
+_TAIL = "CREATE TABLE IF NOT EXISTS tail (run_id TEXT PRIMARY KEY, ms INTEGER NOT NULL)"
+
+
+def _tails(db):
+    """{run id: milliseconds this process spent on the run outside its trial}, or None when it cannot be read whole."""
+    try:
+        rows = db.execute("SELECT run_id, ms FROM tail").fetchall()
+    except sqlite3.Error:
+        return None
+    if any(type(run) is not str or type(ms) is not int or not 0 <= ms < 2**62 for run, ms in rows):
+        return None
+    return dict(rows)
+
+
 def _elsewhere(book):
     """(runs, trials and marks) as a connection of its own finds them in the file; either is None when it cannot be read."""
     try:
@@ -154,8 +179,8 @@ def _elsewhere(book):
         other.close()
 
 
-def _write(book, sql, args, wanted, confirm=True):
-    """One change of the run table. With `confirm`, it is taken as made only when a second connection finds `wanted`
+def _write(book, sql, args, wanted, confirm=True, also=None):
+    """One change of the run table - and, in the same transaction, `also`. With `confirm`, it is taken as made only when a second connection finds `wanted`
     and finds the trials as this connection has them."""
     db = book._db
     try:
@@ -163,6 +188,7 @@ def _write(book, sql, args, wanted, confirm=True):
             return False
         db.execute("BEGIN IMMEDIATE")
         done = db.in_transaction and db.execute(sql, args).rowcount == 1 and wanted in (_runs(db) or [])
+        done = done and (also is None or db.execute(*also).rowcount == 1)
         if not done:
             if db.in_transaction:
                 db.execute("ROLLBACK")
@@ -225,12 +251,16 @@ def _contradiction(book, runs):
             firsts.append((FIRST_TRIAL, run[7], run[1], run[2], run[0]))
     if set(trials) - owned:
         return "book_inconsistent"
+    tails = _tails(db)  # what each cleared run cost outside its trial: one number a run, and none for a run that is none
+    if tails is None or set(tails) != {run[0] for run in runs}:
+        return "book_inconsistent"
     # The first small trial, both ways: every first run that was opened has the one mark, and the mark is of such a run.
     return None if len(firsts) <= 1 and [tuple(mark) for mark in read[1]] == firsts else "book_inconsistent"
 
 
 def _used(book, kind):
-    """(milliseconds charged to this kind, to all kinds, hands of all), or None when any is not known."""
+    """(milliseconds charged to this kind, by the other kinds' trials, hands of all, this kind's outside its trials),
+    or None when any is not known. What a kind is charged is its trials and what its runs cost outside them."""
     read = book._history()
     if read is None:
         return None
@@ -238,20 +268,27 @@ def _used(book, kind):
     if any(":" not in row[0] or row[0].split(":", 1)[0] not in SHARES for row in read[0]):
         return None  # a trial of no kind: whose share it took is not known
     own, every = book.charged(mine), book.charged(read[0])
-    return None if own is None or every is None else (own[0], every[0], every[1])
+    runs, tails = _runs(book._db), _tails(book._db)
+    if own is None or every is None or runs is None or tails is None:
+        return None
+    outside = sum(tails.get(run[0], 0) for run in runs if run[3] == kind)
+    return own[0] + outside, every[0] - own[0], every[1], outside
 
 
-def _from_here(read):
-    """`read`, read once now; the reading is given out at the first call and every later call reads afresh."""
-    try:
-        early = [read()]
-    except Exception:  # noqa: BLE001 - the guard will ask again and judge the answer itself
-        return read
+class _Kept:
+    """A reader whose first reading was taken, and judged, at the door. That one is given out once; after it the
+    reader reads afresh. The last pair of numbers it gave is kept, so that what comes after the trial can be measured."""
 
-    def reader():
-        return early.pop() if early else read()
+    def __init__(self, read, first):
+        self._read, self._first, self.last = read, [first], first
 
-    return reader
+    def __call__(self):
+        if self._first:
+            return self._first.pop()
+        got = self._read()
+        if type(got) is tuple:
+            self.last = got
+        return got
 
 
 def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) -> Record:
@@ -259,16 +296,21 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) ->
     trial_id = f"{getattr(plan, 'kind', '')}:{name}"
     # The checks below are part of the run: the trial's meter and clock start from readings taken here, before
     # any of them, so that what this process spends on them is charged with the rest. A reading that cannot be
-    # taken is left to the guard, which refuses to start on a meter that does not answer.
+    # taken is left to taken is no start at all.
+    # The first reading stands as it was: one that failed or said nothing is not made good by asking again - that
+    # would move the start past what was spent before it (review 8133670177). Nothing starts on it.
     more = dict(more)
-    for key, default in (("meter", process_meter), ("clock", time.monotonic)):
-        more[key] = _from_here(more.get(key, default))
+    started = _reading(more.get("meter", process_meter)), _tick(more.get("clock", time.monotonic))
+    meter = more["meter"] = _Kept(more.get("meter", process_meter), started[0])
+    more["clock"] = _Kept(more.get("clock", time.monotonic), started[1])
 
     def refused(code, halted=False, left=None):
         return Record(plan, trial_id, Outcome(REFUSED, code), halted, left)
 
     if code := _plan_error(plan):
         return refused(code)
+    if None in started:
+        return refused("quota_unknown")  # no group, no permit, no trial opened, and the first start not taken
     if type(name) is not str or not _NAME.fullmatch(name):
         return refused("bad_name")
     if os.path.realpath(getattr(book, "_path", "")) != os.path.realpath(plan.book_path):
@@ -292,6 +334,7 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) ->
     # (review 8133289675 - another connection that gets in first is seen here, whole).
     try:
         db.execute(_RUN)
+        db.execute(_TAIL)
         if db.in_transaction:
             return refused("book_unverifiable", True)
         db.execute("BEGIN IMMEDIATE")
@@ -311,7 +354,7 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) ->
         used = _used(book, plan.kind)
         if used is None:
             return back("quota_unknown", True)
-        own, every_ms, every_hands = used
+        own, others_ms, every_hands, outside = used
         share = SHARES[plan.kind] * 1000
         if own + budget.cpu_seconds * 1000 > share:
             return back("share_exhausted", False, share - own)
@@ -329,7 +372,8 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) ->
     # `run_trial` holds the sum of all trials against one allowance: given what the other kinds have
     # used plus this kind's share, that is this kind's trials against this kind's share - no more, and
     # nothing of another's.
-    allowance = Allowance((every_ms - own) // 1000 + 1 + SHARES[plan.kind], every_hands + _HANDS)
+    # What this kind's runs cost outside their trials comes off its share before the guard sees it.
+    allowance = Allowance(others_ms // 1000 + 1 + SHARES[plan.kind] - -(-outside // 1000), every_hands + _HANDS)
     entry = run_first_trial if plan.first else run_trial
     outcome = entry(book, trial_id, budget, roles, allowance, step, supervisor=supervisor, **more)  # an exception leaves it pending
     after = _used(book, plan.kind)
@@ -346,8 +390,17 @@ def run_t0(plan, book, name, budget, roles, step, *, supervisor=None, **more) ->
     ended = json.dumps([outcome.status, outcome.code, outcome.hands, outcome.cpu_ms, rows[0][5] if rows else 0])
     # First the end is written and read back by a second connection, with the trials as they are here.
     # Only then is the run cleared. A clearing whose answer is lost clears a run that was read back whole.
-    cleared = (_write(book, "UPDATE run SET state = ?, ended = ? WHERE run_id = ? AND state = ?",
-                      (_ENDED, ended, plan.run_id, _PENDING), (*row[:8], _ENDED, ended))
-               and _write(book, "UPDATE run SET state = ? WHERE run_id = ? AND state = ?",
-                          (_CLEARED, plan.run_id, _ENDED), (*row[:8], _CLEARED, ended), confirm=False))
-    return Record(plan, trial_id, outcome, not cleared, share - after[0] if cleared else None)
+    if not _write(book, "UPDATE run SET state = ?, ended = ? WHERE run_id = ? AND state = ?",
+                  (_ENDED, ended, plan.run_id, _PENDING), (*row[:8], _ENDED, ended)):
+        return Record(plan, trial_id, outcome, True, None)
+    # What this process spent after the trial's last reading - the settling, the reading back, the writing of the
+    # end and its confirmation - is read now and written with the clearing. A trial that was refused had no
+    # reading of its own: all of the run since the door is outside it. Without the reading there is no clearing.
+    since = started[0] if outcome.status == REFUSED else meter.last
+    now = _reading(meter._read, since)
+    if now is None:
+        return Record(plan, trial_id, outcome, True, None)
+    tail = -(-round((now[0] - since[0]) * 1_000_000) // 1000)
+    cleared = _write(book, "UPDATE run SET state = ? WHERE run_id = ? AND state = ?", (_CLEARED, plan.run_id, _ENDED),
+                     (*row[:8], _CLEARED, ended), confirm=False, also=("INSERT INTO tail VALUES (?, ?)", (plan.run_id, tail)))
+    return Record(plan, trial_id, outcome, not cleared, share - after[0] - tail if cleared else None, tail if cleared else None)

@@ -26,9 +26,11 @@ def path(tmp_path):
 
 def earlier(book, trial_id, cpu_ms, ended=None):
     """A run of an earlier day, cleared, with its trial: written straight into the book."""
-    from training.t0_entry import _RUN
+    from training.t0_entry import _RUN, _TAIL
 
     book._db.execute(_RUN)
+    book._db.execute(_TAIL)
+    book._db.execute("INSERT INTO tail VALUES (?, 0)", ("old-" + trial_id,))
     book._db.execute("INSERT INTO trial VALUES (?, 'stopped', 'cpu_limit', 1800, 1000, 0, ?)", (trial_id, cpu_ms))
     book._db.execute("INSERT INTO run VALUES (?, 't', ?, ?, 0, '[]', '[]', ?, 'cleared', ?)",
                      ("old-" + trial_id, SHA, trial_id.split(":")[0], trial_id,
@@ -495,6 +497,7 @@ def test_a_second_first_run_or_a_mark_of_no_run_stops_everything(path):
             else None
         book._db.execute("DELETE FROM trial")
         book._db.execute("DELETE FROM once")
+        book._db.execute("DROP TABLE IF EXISTS tail")
         assert run(plan(path, first=True), book, Sim(hand(0.5))).halted is False
         book._db.execute(change)
         if "run-9" in change:
