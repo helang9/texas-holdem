@@ -751,3 +751,71 @@ def test_a_mark_that_is_let_go_leaves_a_book_to_go_on_with_and_what_was_used_bet
     assert found.valid is True and found.cost_ms == cost and found.used_ms == sum(cost)
     record, calls, seen = taken_over(path, clock, history=())
     assert record.outcome.status == "completed" and len(calls) == 1 and seen.used_ms["speed"] == sum(cost) and seen.stops == ()
+
+
+# ------------------------------------------------------------------------------------------------- review 8160613013
+
+
+def a_s_account(path):
+    book = TrialBook(path)
+    try:
+        seen = audit(book, ())
+        return seen.used_ms["speed"], seen.left_ms["speed"], seen.stops != (), seen.first_taken, [row[0] for row in book._db.execute("SELECT run_id FROM run")]
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("more", [(0.125, 0.0), (0.0, 0.125)])
+@pytest.mark.parametrize("then", ["raises", "an infinity", "less again"])
+def test_what_arm_b_s_first_reading_showed_is_kept_when_its_entry_then_turns_it_away(tmp_path, monkeypatch, journal, more, then):
+    """P1: arm b's first reading, a good one, showed 125 ms used since arm a was closed; the entry's next reading
+    raised, once. `b:quota_unknown` - and the book kept (1.5, 0): 500 ms, no stop, and another run took the first
+    start on it by a count lower than was shown."""
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch, "meter")
+    path = str(tmp_path / "t0.db")
+
+    def before(clock, book):
+        book._db.execute(f"PRAGMA journal_mode = {journal}")
+        clock.shown[first] = lambda clock: (clock.own + more[0], clock.kids + more[1])
+        clock.shown[first + 1] = raising if then == "raises" else (lambda clock: (clock.own, float("inf"))) if then == "an infinity" \
+            else (lambda clock: (clock.own, clock.kids))
+
+    found, trials, watch, clock = ran(path, before=before)
+    assert found.valid is False and found.cost_ms == () and found.reason.startswith("b:") and watch[1].calls == [] and len(trials) == 1
+    assert a_s_account(path) == (625, None, True, False, ["speed-a"])
+    stood = book_as_it_stands(path)
+    record, calls, _ = taken_over(path, clock, history=())
+    assert (record.outcome.status, calls) == ("refused", []) and book_as_it_stands(path) == stood
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("how", ["the reading after it is refused", "the delete is refused"])
+@pytest.mark.parametrize("first_shows, then_shows, kept", [
+    ((0.125, 0.0), "raises", 625), ((0.125, 0.0), (0.0, 0.0), 625),  # the next reading is none, or back where arm a left it
+    ((0.125, 0.0), (0.0, 0.25), 875),  # each count by what it is known to have reached: 500 + 125 + 250
+    ((0.125, 0.0), (0.25, 0.0), 750),  # the same count further on: once
+    ((0.0, 0.125), (0.0, 0.25), 750),
+])
+def test_what_the_readings_between_the_arms_showed_is_kept_when_the_mark_cannot_be_let_go(tmp_path, monkeypatch, journal, how, first_shows,
+                                                                                         then_shows, kept):
+    """P2: the mark could not be seen gone; the book was stopped, but what was booked depended on reading the meter
+    again - which raised, or showed (1.5, 0) again: 500 where at least 625 was known."""
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch, "meter")
+    path = str(tmp_path / "t0.db")
+
+    def reading(clock, book):
+        letting_go_fails(book, how)
+        return clock.own + first_shows[0], clock.kids + first_shows[1]
+
+    def before(clock, book):
+        book._db.execute(f"PRAGMA journal_mode = {journal}")
+        clock.shown[first] = lambda clock: reading(clock, book)
+        clock.shown[first + 1] = raising if then_shows == "raises" else lambda clock: (clock.own + then_shows[0], clock.kids + then_shows[1])
+
+    found, trials, watch, clock = ran(path, before=before)
+    assert (found.valid, found.reason, found.cost_ms) == (False, "a:usage_unknown", ()) and watch[1].calls == [] and len(trials) == 1
+    assert a_s_account(path) == (kept, None, True, False, ["speed-a"])
+    stood = book_as_it_stands(path)
+    record, calls, _ = taken_over(path, clock, history=())
+    assert (record.outcome.status, calls) == ("refused", []) and book_as_it_stands(path) == stood

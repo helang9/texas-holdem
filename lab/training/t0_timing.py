@@ -169,6 +169,22 @@ class _OrderedCounts:
         if self.back and not note_back(book, run_id, [0.0 if x is None else x for x in self.high]):
             hold_open(book, trial_id)  # the note could not be written: the book is stopped by the other mark - once
 
+    def keep(self, book, run_id, trial_id, meter, over):
+        """Book to the settled run `run_id` what the counts are known to have reached since the reading it left -
+        the highest of each that any reading showed, own time and children's each for itself, and not only what
+        the meter shows when asked again: it may raise then, or show less. `meter` is one of this order's readers. Asked twice, the second books only what
+        the first had not. A count that went back, or was no count, is noted with it and stops the book."""
+        try:
+            meter()  # once more, through this order: what it shows now counts where it is more, and tells where it is less
+        except Exception:  # noqa: BLE001 - seen, and marked, by the reader itself
+            self.back = True
+        high = tuple(self.high)
+        if None not in high:
+            charge_after(book, run_id, lambda: high, over=over is True or self.back)
+        elif self.back:
+            charge_after(book, run_id, lambda: None, over=True)  # nothing known but that it cannot be trusted
+        self.note(book, run_id, trial_id)
+
     def first(self, meter):
         """A reading taken here, or None - a meter that raises has shown nothing, and is not to be trusted."""
         try:
@@ -310,13 +326,12 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
         began = start if number == 0 else (counts.first(given["outer_meter"]), walls[number]())
         if None in began or order.back or counts.back:
             if number:  # arm a, begun, is marked for it where that is kept; what it is known to have used stays
-                charge_after(book, plans[0].run_id, measures[0]["meter"], over=True)
-                counts.note(book, plans[0].run_id, "speed:t0-a")
+                counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], True)
             return Timing(False, f"{ARMS[number - 1] if number else arm}:usage_unknown", tuple(records))
         if number and not let_go(book, "speed:t0-a"):
             # The mark is still there, and the book stopped by it. What arm b's first reading showed used since
             # arm a was closed is booked to arm a: seen, it is not lost with the refusal.
-            charge_after(book, plans[0].run_id, measures[0]["meter"], over=True)
+            counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], True)
             return Timing(False, "a:usage_unknown", tuple(records))
         given["outer_start"] = began
         if number == 0:
@@ -328,11 +343,18 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
                             live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
             record = flow.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisors[number], history=history, **given)
         except FlowError as failed:
+            if number:
+                counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], order.back)
             return Timing(False, f"{arm}:{failed.code}", tuple(records))
         records.append(record)
         outcome = record.outcome
         if outcome.status == "refused":
-            return Timing(False, f"{arm}:{outcome.code}", tuple(records))  # not begun: nothing of it to charge
+            # Not begun: nothing of it to charge. But what arm b's readings showed used since arm a was closed -
+            # its first, handed to the entry, and any the entry took before it turned the arm away - is arm a's
+            # still (review 8160613013): the entry, refusing, leaves the book as it found it.
+            if number:
+                counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], order.back)
+            return Timing(False, f"{arm}:{outcome.code}", tuple(records))
         try:
             # Whole: ended by itself, or stopped at its limit of hands and at nothing else - the budget is the case's hands.
             ended = outcome.status == "completed" or (outcome.status, outcome.code) == ("stopped", "hand_limit")
