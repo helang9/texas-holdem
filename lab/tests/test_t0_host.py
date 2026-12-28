@@ -516,7 +516,9 @@ def stage_of(statements):
     first = statements[0][0]
     if "DELETE FROM handover" in statements[-1][0]:
         return "taken back"
-    return "hold" if "INSERT INTO tail" in first else "settle" if len(statements) == 2 else "measure" if "SET ms" in first else None
+    if any("INSERT INTO handover" in sql for sql, _ in statements):
+        return "settle"
+    return "hold" if "INSERT INTO tail" in first else "measure" if "SET ms" in first else None
 
 
 def ending(path, costs=None, wall=None, fail_after=None, at=None, used=43_197_500, budget=None, first=False, settle_ms=0,
@@ -879,7 +881,8 @@ def test_a_meter_that_is_behind_the_reading_left_is_not_that_meter_and_stops_the
     found = run_t0(wanted, book, "b", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: (0.25, 0.0),
                    clock=lambda: late.now / S, cores=lambda: 1)
     book.close()
-    assert found.outcome == Outcome("refused", "handover_unmeasured") and found.halted is True and late.started() == []
+    # behind the highest reading the book keeps (which the settled run's own reading raised): a step back, and it stays noted
+    assert found.outcome == Outcome("refused", "meter_went_back") and found.halted is True and late.started() == []
     assert book_of(path) == ([(1000, 0, 2)], [("ended",)])
 
 
@@ -894,7 +897,7 @@ def test_a_settling_told_as_a_stop_is_a_stop_in_the_book_too(path, read, monkeyp
     assert again.outcome == Outcome("refused", "halted") and late.started() == []
 
 
-def direct(path, readings, run_id="run-2", name="b", kind="cash"):
+def direct(path, readings, run_id="run-2", name="b", kind="cash", budget=None):
     """B, asked straight with a meter that shows `readings` in turn (the last one from then on): no helper in between."""
     late, shown = Host(ONE, [("return", 0)]), []
     book = TrialBook(path)
@@ -906,7 +909,7 @@ def direct(path, readings, run_id="run-2", name="b", kind="cash"):
         return shown[-1]
 
     try:
-        found = run_t0(wanted, book, name, Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter,
+        found = run_t0(wanted, book, name, budget or Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter,
                        clock=lambda: late.now / S, cores=lambda: 1)
         return found, late, book.trials()
     finally:
@@ -1024,18 +1027,19 @@ def test_the_note_outlives_whatever_fails_after_the_meter_went_back(path, journa
 
     def refuse(action, one, two, *rest):
         if fault == "the reading cannot be added" and (action, one) == (sqlite3.SQLITE_UPDATE, "anomaly"):
+            commits.append(1)
             return sqlite3.SQLITE_DENY
         if fault == "the commit fails" and (action, one) == (sqlite3.SQLITE_TRANSACTION, "COMMIT"):
             commits.append(1)
-            return sqlite3.SQLITE_DENY if len(commits) > 1 else sqlite3.SQLITE_OK  # the note's own commit goes through
+            return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
-
-    book._db.set_authorizer(refuse)
 
     def meter():
         shown.append((3.001, 0.5) if not shown else (2.0, 0.5))
-        if len(shown) == 2 and fault == "interrupted":
-            raise KeyboardInterrupt
+        if len(shown) == 2:  # the reading under the lock: the note's own commit is behind us; from here one thing fails
+            book._db.set_authorizer(refuse)  # (set here, so that a statement prepared before is asked about again)
+            if fault == "interrupted":
+                raise KeyboardInterrupt
         return shown[-1]
 
     def ask():
@@ -1049,6 +1053,7 @@ def test_the_note_outlives_whatever_fails_after_the_meter_went_back(path, journa
         found = ask()
         assert found.outcome == Outcome("refused", "meter_went_back") and found.halted is True and found.stopped is True
     assert book._db.in_transaction is False and late.started() == []
+    assert fault == "interrupted" or len(commits) == 1  # the fault did strike, once
     book._db.set_authorizer(None)
     assert book._db.execute("SELECT run_id, own, children FROM anomaly").fetchall() == [("run-2", 3.001, 0.5)]
     book.close()
@@ -1057,6 +1062,114 @@ def test_the_note_outlives_whatever_fails_after_the_meter_went_back(path, journa
         assert after.outcome == Outcome("refused", "halted") and after.halted is True and c.started() == [] and c.channels == []
         assert len(trials) == 2
     assert book_of(path) == ([(1000, 0, 2)], [("ended",)]) and len(the_book(path)[1]) == 1  # A and its mark, kept
+
+
+REFUSED_HIGH = {  # B's readings at the door and under the lock, how B is refused, and what the book then keeps
+    "both high": ([(3.001, 0.5)], {"budget": Budget(3, 3)}, "share_exhausted", (3.001, 0.5)),
+    "high under the lock only": ([(2.0, 0.5), (3.001, 0.5)], {"budget": Budget(3, 3)}, "share_exhausted", (3.001, 0.5)),
+    "the children's number high": ([(2.0, 1.501)], {"budget": Budget(3, 3)}, "share_exhausted", (2.0, 1.501)),
+    "refused for its run id": ([(3.001, 0.5)], {"run_id": "run-1"}, "run_started_before", (3.001, 0.5)),
+}
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("how", list(REFUSED_HIGH))
+@pytest.mark.parametrize("kind", ["cash", "mtt"])
+def test_what_a_refused_entry_was_shown_is_kept_and_a_meter_behind_it_gets_nothing(path, journal, how, kind):
+    """Review 8137033977: 43196500 used, A leaves (2, 0.5) and 2000. B reads soundly, twice, and is refused in the
+    ordinary way. Reopened, C's meter is back at (2, 0.5): that is a step back between two entries."""
+    readings, more, code, high = REFUSED_HIGH[how]
+    spent = {"own": 1.0}
+    settled_run(path, spent, journal=journal)
+    b, late, _ = direct(path, readings, **more)
+    assert b.outcome == Outcome("refused", code) and b.halted is False and late.started() == []  # an ordinary refusal
+    book = TrialBook(path)
+    assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() == [(0,)]  # which stops nothing
+    assert book._db.execute("SELECT own, children FROM highest").fetchall() == [high]  # but what it read is kept
+    assert book._db.execute("SELECT own, children FROM handover").fetchall() == [(2.0, 0.5)]  # and the cost starts where it did
+    book.close()
+    c, late, trials = direct(path, [(2.0, 0.5)] * 5 + [(2.0, 1.0)], run_id="run-3", name="c", kind=kind)
+    assert c.outcome == Outcome("refused", "meter_went_back") and c.halted is True and late.started() == [] and late.channels == []
+    assert len(trials) == 2 and book_of(path) == ([(1000, 0, 2)], [("ended",)]) and len(the_book(path)[1]) == 1
+    book = TrialBook(path)
+    assert book._db.execute("SELECT run_id, own, children FROM anomaly").fetchall() == [("run-3", *high)]
+    book.close()
+    d, late, _ = direct(path, [(4.0, 3.0)], run_id="run-4", name="d")
+    assert d.outcome == Outcome("refused", "halted") and late.started() == []
+
+
+def test_after_an_ordinary_refusal_a_meter_that_holds_goes_on_and_pays_once_from_the_reading_left(path):
+    spent = {"own": 1.0}
+    settled_run(path, spent)
+    b, _, _ = direct(path, [(3.001, 0.5)], budget=Budget(3, 3))
+    assert b.outcome == Outcome("refused", "share_exhausted") and b.halted is False
+    c, late, trials = direct(path, [(3.001, 0.5)], run_id="run-3", name="c")  # the same high reading, kept up
+    assert late.started() == [] and trials[-1][6] == 1001 and c.kind_left_ms == 999 and c.halted is False
+    assert book_of(path) == ([(1000, 0, 0)], [("cleared",)])  # A taken over; the 1001 ms counted once, in C
+
+
+class Interrupting:
+    """The book's connection, but for one statement, at which the process is interrupted - before it, or after."""
+
+    def __init__(self, db, when):
+        self._db, self._when = db, when
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+    def execute(self, sql, *args):
+        if sql.startswith("INSERT INTO anomaly"):
+            if self._when == "before":
+                raise KeyboardInterrupt
+            self._db.execute(sql, *args)
+            raise KeyboardInterrupt
+        return self._db.execute(sql, *args)
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_an_entry_interrupted_while_it_makes_its_note_leaves_no_transaction_and_no_lock(path, journal, when):
+    import sqlite3
+
+    host = Host(ONE, [("return", 0)])
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    real = book._db
+    book._db = Interrupting(real, when)
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True, first=True)
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
+    with pytest.raises(KeyboardInterrupt):
+        run_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: (1.0, 0.0),
+               clock=lambda: host.now / S, cores=lambda: 1)
+    book._db = real
+    assert real.in_transaction is False and host.started() == []
+    assert real.execute("SELECT count(*) FROM anomaly").fetchall() == [(0,)]  # it was not committed: nothing of it is there
+    other = sqlite3.connect(path, timeout=0, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")  # at once
+    other.execute("ROLLBACK")
+    other.close()
+    book.close()
+    found, late, _ = direct(path, [(1.0, 0.0)], run_id="run-1", name="a")  # and the book goes on
+    assert found.halted is False and late.started() != []
+
+
+@pytest.mark.parametrize("door", [(2**63, 0), (1.0, 2**63), (10**400, 0)])
+def test_a_reading_the_book_cannot_hold_begins_nothing_and_holds_no_lock(path, door):
+    import sqlite3
+
+    host = Host(ONE, [("return", 0)])
+    book = TrialBook(path)
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True, first=True)
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
+    found = run_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: door,
+                   clock=lambda: host.now / S, cores=lambda: 1)
+    assert found.outcome == Outcome("refused", "quota_unknown") and host.started() == [] and book._db.in_transaction is False
+    assert book.started_once() == [] and book.trials() == []
+    other = sqlite3.connect(path, timeout=0, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    other.execute("ROLLBACK")
+    other.close()
+    book.close()
 
 
 BEFORE_THE_FIRST_GROUP = {  # door, under the lock, after the registration, and the guard's own first reading
@@ -1265,8 +1378,6 @@ def test_a_settling_this_call_could_not_confirm_nor_take_back_is_told_as_such_an
     assert a.halted is True and a.stopped is None and a.kind_left_ms is None  # not confirmed by this call; no more is claimed
     monkeypatch.undo()
     assert book_of(path) == ([(0, 0, 2)], [("ended",)])  # the book holds it settled, whole: run, tail and reading
-    b, late, _ = direct(path, [(0.5, 0.0)])  # reopened with a meter behind the reading left: nothing
-    assert b.outcome == Outcome("refused", "handover_unmeasured") and late.started() == []
     for broken in ("UPDATE handover SET limit_ms = 0", "DELETE FROM handover"):  # or with one of the three not whole: nothing
         book = TrialBook(path)
         kept = book._db.execute("SELECT * FROM handover").fetchall()
