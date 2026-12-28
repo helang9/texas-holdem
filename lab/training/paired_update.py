@@ -16,6 +16,10 @@ table and in books of its own, each for a permit of its own.
      (`ScenarioRun.verified_evidence`): the entry's own record and book, the
      permits in order, the derived sources, each table as planned, each hand
      rebuilt on the engine alone, each settlement the planned accounts';
+     and the plan itself, item for item, the one the run was made with -
+     arm names too (review 8144437254: a run made with its arms named the
+     other way round is not turned into a pairing by an `expected` that
+     names them rightly);
   2. the plan is a pairing: every scenario has exactly the arms "parent" and
      "trial", in that order, with `parent` and `parent.changed(name, value)`
      at the hero's seat and nothing else different (`bad_pairing`);
@@ -48,7 +52,11 @@ def paired_update(run, expected, parent, name, value):
         trial = parent.changed(name, value)
     except Exception:  # noqa: BLE001
         raise Refused("bad_trial") from None
-    planned, wanted = list(expected["scenarios"]), {"parent": parent, "trial": trial}
+    # Judged on the plan the run fixed when it was made - which the evidence has just held equal to `expected`,
+    # item for item - and on the tables as they were really seated, permit by permit.
+    planned, wanted = list(run.scenarios), {"parent": parent, "trial": trial}
+    if list(run.permits) != list(range(1, len(planned) + 1)):
+        raise Refused("bad_pairing")
     if len(planned) % 2 or len(planned) != len(found):
         raise Refused("bad_pairing")
     schedule, checked, records = [], [], []
@@ -56,8 +64,8 @@ def paired_update(run, expected, parent, name, value):
         pair = planned[at:at + 2]
         if [one.arm for one in pair] != list(ARMS) or pair[0].label != pair[1].label:
             raise Refused("bad_pairing")
-        for one in pair:
-            if one.lineup[one.hero] != wanted[one.arm]:
+        for one, flow in zip(pair, run.flows[at:at + 2], strict=True):
+            if one.lineup[one.hero] != wanted[one.arm] or flow.built["lineup"][one.hero] != wanted[one.arm].id:
                 raise Refused("bad_pairing")  # the arm did not seat the snapshot it is named for
         label, hero = pair[0].label, pair[0].hero
         for one, (mine, rebuilt, _), flow in zip(pair, found[at:at + 2], run.flows[at:at + 2], strict=True):

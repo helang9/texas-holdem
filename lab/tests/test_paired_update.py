@@ -178,3 +178,61 @@ def test_a_talk_changed_after_the_run_gives_no_update(tmp_path):
     made.flows[1]._talks[0] = made.flows[0]._talks[0]  # the trial said to have answered as the parent did
     with pytest.raises(BadEvidence):
         paired_update(made, expected(scenarios, path=path), PRESSURE, "open_bps", 5000)
+
+
+def misnamed(labels=BETTER):
+    """Every pair with its arms named the other way round - snapshots, sessions, accounts and order as they are."""
+    return [replace(one, arm={"parent": "trial", "trial": "parent"}[one.arm]) for one in paired(labels)]
+
+
+def test_a_run_made_with_its_arms_misnamed_is_not_made_a_pairing_by_what_is_expected_of_it(tmp_path):
+    """Review 8144437254: four permits; judged under its own names bad_pairing - and under an `expected` with the
+    names put right it gave +37240 and kept the trial."""
+    made_with = misnamed()
+    _, made, _, path, _ = played(tmp_path, scenarios=made_with)
+    assert made.permits == (1, 2, 3, 4) and made.state == "settled"
+    with pytest.raises(Refused) as raised:
+        paired_update(made, expected(made_with, path=path), PRESSURE, "open_bps", 5000)
+    assert str(raised.value) == "bad_pairing"
+    with pytest.raises(BadEvidence) as raised:
+        paired_update(made, expected(paired(BETTER), path=path), PRESSURE, "open_bps", 5000)
+    assert raised.value.code == "plan_differs"
+
+
+@pytest.mark.parametrize("arms", [("", ""), ("parent", ""), ("", "trial")])
+def test_arms_without_a_name_give_no_update_whatever_is_expected(tmp_path, arms):
+    made_with = [replace(one, arm=arms[number % 2]) for number, one in enumerate(paired(BETTER))]
+    _, made, inside, path, _ = played(tmp_path, scenarios=made_with)
+    if made.state != "settled":  # two arms of one scenario with one name: not a plan at all
+        assert inside.calls == ["bad_scenarios"] and made.permits == ()
+        return
+    for plan in (made_with, paired(BETTER)):
+        with pytest.raises((Refused, BadEvidence)):
+            paired_update(made, expected(plan, path=path), PRESSURE, "open_bps", 5000)
+
+
+def test_the_rightly_named_run_is_kept_as_before_and_a_plan_that_differs_only_in_an_arm_s_name_is_not_its_plan(tmp_path):
+    (found, _, _, _), made, _ = judged(tmp_path, BETTER)
+    assert found.kept is True and found.trial_net - found.parent_net == 37240
+    with pytest.raises(BadEvidence) as raised:
+        made.verified_evidence(expected(misnamed(), path=str(tmp_path / "t0.db")))
+    assert raised.value.code == "plan_differs"
+    assert made.scenarios == tuple(paired(BETTER)) and made.scenarios is not made.scenarios
+
+
+def test_a_hero_with_no_decision_in_a_scenario_refuses_the_whole_update_and_keeps_the_permits(tmp_path, monkeypatch):
+    """Ruling 8144437254: under the update's contract a scenario without a decision of the hero's refuses the batch -
+    the plan and the permits used stay; no hand is dropped and none is drawn again."""
+    from training import paired_update as module
+
+    _, made, _, path, scenarios = played(tmp_path, BETTER)
+    real = module.update
+
+    def none_decided(parent, name, value, schedule, checked, partitions):
+        checked[0]["decisions"], partitions["training"][0]["decisions"] = 0, []
+        return real(parent, name, value, schedule, checked, partitions)
+
+    monkeypatch.setattr(module, "update", none_decided)
+    with pytest.raises(Refused):
+        paired_update(made, expected(scenarios, path=path), PRESSURE, "open_bps", 5000)
+    assert made.permits == (1, 2, 3, 4) and made.done == 4 and len(made.scenarios) == 4

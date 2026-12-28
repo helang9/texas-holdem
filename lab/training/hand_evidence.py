@@ -252,37 +252,63 @@ def entry_error(record, rows, run_id, trial_id, hands):
     return None
 
 
-def book_error(record, plan, trial_id, hands):
-    """Why the book this run was registered in does not bear its record out, or None (review 8143915667).
+def book_error(record, plan, trial_id, hands, budget):
+    """Why the book this run was registered in does not bear its record out, or None (reviews 8143915667, 8144437254).
 
-    `record` is the entry's own answer to the run, `plan` the entry plan fixed beforehand. The record is of that
-    plan - task, version, inputs, book and all; and the book at the plan's path, read here by a connection of its
-    own, holds this run's registration as that plan, ended as the record says, its whole-run account settled and
-    not over, no note standing, and the trial's row as `entry_error` wants it. A record of another book's run of
-    the same name is not this book's."""
-    from .t0_entry import Plan, Record
+    `record` is the entry's own answer to the run, `plan` the entry plan and `budget` the budget it ran under. The
+    record is of that plan - task, version, inputs, book and all. The book at the plan's path is read here by a
+    connection of its own, everything in one read transaction, and must hold, without a contradiction:
 
-    if type(record) is not Record or type(plan) is not Plan or record.plan != plan or type(trial_id) is not str:
+      - this run's registration as that plan, ended as the record says;
+      - the first-trial mark of this run when the plan is a first one, and none of it otherwise;
+      - the trial's row as `entry_error` wants it, opened under this budget less the reserve, not unconfirmed;
+      - the whole-run account in one of its two lawful states: ended, held as settled, with the reading it left
+        and its budget beside it - or, once a later run has taken it over, cleared, no longer held, with nothing
+        left beside it. In both: not over, and the trial's time and the run's time outside it within the budget
+        (a hand-over adds what was spent in between, and may find the run over);
+      - no note standing.
+
+    A record of another book's run of the same name is not this book's."""
+    from .t0_entry import RESERVE_SECONDS, Plan, Record
+    from .trial_guard import Budget
+
+    if type(record) is not Record or type(plan) is not Plan or record.plan != plan or type(trial_id) is not str \
+            or type(budget) is not Budget:
         return "another_run"
     try:
         db = sqlite3.connect(f"file:{plan.book_path}?mode=ro", uri=True, isolation_level=None)
         try:
+            db.execute("BEGIN")
             runs = db.execute("SELECT * FROM run WHERE run_id = ?", (plan.run_id,)).fetchall()
-            tails = db.execute("SELECT over, held FROM tail WHERE run_id = ?", (plan.run_id,)).fetchall()
+            tails = db.execute("SELECT ms, over, held FROM tail WHERE run_id = ?", (plan.run_id,)).fetchall()
+            left = db.execute("SELECT limit_ms FROM handover WHERE run_id = ?", (plan.run_id,)).fetchall()
             trials = db.execute("SELECT * FROM trial ORDER BY rowid").fetchall()
+            marks = db.execute("SELECT trial_id, task, version, run_id FROM once WHERE run_id = ? OR trial_id = ?",
+                               (plan.run_id, trial_id)).fetchall()
+            open_still = db.execute("SELECT count(*) FROM unconfirmed").fetchall()
             odd = db.execute("SELECT count(*) FROM anomaly").fetchall()
+            db.execute("COMMIT")
         finally:
             db.close()
     except Exception:  # noqa: BLE001
         return "book_differs"
     if code := entry_error(record, trials, plan.run_id, trial_id, hands):
         return code
-    outcome = record.outcome
+    outcome, limit = record.outcome, budget.cpu_seconds * 1000
     registered = (plan.run_id, plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on), json.dumps(plan.inputs),
                   trial_id)
     ended = json.dumps([outcome.status, outcome.code, outcome.hands, outcome.cpu_ms, hands])
-    if len(runs) != 1 or tuple(runs[0][:8]) != registered or runs[0][8] not in ("ended", "cleared") or runs[0][9] != ended:
+    if len(runs) != 1 or tuple(runs[0][:8]) != registered or runs[0][9] != ended:
         return "book_differs"
-    if tails != [(0, 2)] or odd != [(0,)]:
+    if marks != ([(trial_id, plan.task, plan.version, plan.run_id)] if plan.first else []):
+        return "book_differs"
+    mine = [row for row in trials if row[0] == trial_id]
+    if len(mine) != 1 or tuple(mine[0][3:5]) != (budget.cpu_seconds - RESERVE_SECONDS, budget.hands):
+        return "book_differs"
+    if open_still != [(0,)] or odd != [(0,)] or len(tails) != 1 or any(type(x) is not int for x in tails[0]):
+        return "run_not_cleared"
+    outside, over, held = tails[0]
+    lawful = (runs[0][8], held, left) in (("ended", 2, [(limit,)]), ("cleared", 0, []))  # before a hand-over, and after one
+    if not lawful or over != 0 or outside < 0 or outcome.cpu_ms + outside > limit:
         return "run_not_cleared"
     return None

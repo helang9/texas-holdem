@@ -401,18 +401,18 @@ def test_a_run_that_went_over_cannot_borrow_the_whole_run_of_the_same_name_in_an
         a.verified_evidence(expected(path=b_path))
     assert raised.value.code == "another_run"
     # The check itself, with what could be put together by hand:
-    assert book_error(a_record, entry(a_path), "cash:a", 2) is None
-    assert book_error(a_record, entry(b_path), "cash:a", 2) == "another_run"  # A's record is not of B's plan
+    assert book_error(a_record, entry(a_path), "cash:a", 2, Budget(60, 2)) is None
+    assert book_error(a_record, entry(b_path), "cash:a", 2, Budget(60, 2)) == "another_run"  # A's record is not of B's plan
     as_b = replace(a_record, plan=entry(b_path))  # A's success, said to be of B's book
-    assert book_error(as_b, entry(b_path), "cash:a", 2) == "book_differs"
-    assert book_error(b_record, entry(b_path), "cash:a", 2) == "run_not_whole"
+    assert book_error(as_b, entry(b_path), "cash:a", 2, Budget(60, 2)) == "book_differs"
+    assert book_error(b_record, entry(b_path), "cash:a", 2, Budget(60, 2)) == "run_not_whole"
     other = replace(entry(a_path), version="d" * 40)  # the successful record with another version
-    assert book_error(replace(a_record, plan=other), other, "cash:a", 2) == "book_differs"
-    assert book_error(replace(a_record, plan=other), entry(a_path), "cash:a", 2) == "another_run"
-    assert book_error(a_record, replace(entry(a_path), inputs=("seeds",)), "cash:a", 2) == "another_run"
-    assert book_error(a_record, entry(a_path), "cash:b", 2) == "another_run"
-    assert book_error(a_record, entry(a_path), "cash:a", 3) == "hands_differ"
-    assert book_error(a_record, entry(str(tmp_path / "none.db")), "cash:a", 2) == "another_run"
+    assert book_error(replace(a_record, plan=other), other, "cash:a", 2, Budget(60, 2)) == "book_differs"
+    assert book_error(replace(a_record, plan=other), entry(a_path), "cash:a", 2, Budget(60, 2)) == "another_run"
+    assert book_error(a_record, replace(entry(a_path), inputs=("seeds",)), "cash:a", 2, Budget(60, 2)) == "another_run"
+    assert book_error(a_record, entry(a_path), "cash:b", 2, Budget(60, 2)) == "another_run"
+    assert book_error(a_record, entry(a_path), "cash:a", 3, Budget(60, 2)) == "hands_differ"
+    assert book_error(a_record, entry(str(tmp_path / "none.db")), "cash:a", 2, Budget(60, 2)) == "another_run"
 
 
 def test_the_same_book_opened_again_bears_the_run_out_and_a_later_refusal_is_not_its_record(tmp_path):
@@ -425,7 +425,7 @@ def test_the_same_book_opened_again_bears_the_run_out_and_a_later_refusal_is_not
         again = made.run(entry(path), book, "a", Budget(60, 2))  # asked again: refused, and its refusal is not the run's record
     finally:
         book.close()
-    assert again.outcome.status == "refused" and made._entry[1] is record and len(evidence(made, record, path)) == 2
+    assert again.outcome.status == "refused" and made._entry[2] is record and len(evidence(made, record, path)) == 2
 
 
 def test_a_book_changed_after_the_run_does_not_bear_it_out(tmp_path):
@@ -434,7 +434,20 @@ def test_a_book_changed_after_the_run_does_not_bear_it_out(tmp_path):
     record, made, _, path = ran(tmp_path)
     for sql, code in (("UPDATE run SET version = 'd'", "book_differs"), ("UPDATE tail SET over = 1", "run_not_cleared"),
                       ("INSERT INTO anomaly (run_id, own, children) VALUES ('run-1', 1.0, 0.0)", "run_not_cleared"),
-                      ("UPDATE trial SET hands = 1", "book_differs")):
+                      ("UPDATE trial SET hands = 1", "book_differs"),
+                      # review 8144437254 - one thing changed at a time, each a contradiction in the book:
+                      ("UPDATE tail SET ms = 61000", "run_not_cleared"),  # 61 s outside the trial, and not marked over
+                      ("INSERT INTO unconfirmed VALUES ('cash:a')", "run_not_cleared"),
+                      ("DELETE FROM once", "book_differs"),
+                      ("DELETE FROM handover", "run_not_cleared"),
+                      ("UPDATE trial SET budget_hands = 1", "book_differs"),
+                      ("UPDATE trial SET budget_cpu_seconds = 60", "book_differs"),
+                      ("UPDATE run SET state = 'cleared'", "run_not_cleared"),  # cleared, and still held with its reading beside it
+                      ("UPDATE tail SET held = 0", "run_not_cleared"),
+                      ("UPDATE tail SET held = 1", "run_not_cleared"),
+                      ("UPDATE handover SET limit_ms = 120000", "run_not_cleared"),
+                      ("UPDATE once SET version = 'd'", "book_differs"),
+                      ("DELETE FROM tail", "run_not_cleared")):
         db = sqlite3.connect(path)
         kept = "\n".join(db.iterdump())
         db.execute(sql)
@@ -553,3 +566,100 @@ def test_scenarios_that_share_a_label_without_being_arms_of_it_are_refused(tmp_p
     refused(tmp_path, "bad_scenarios", scenarios=[scenario("hand-63"), scenario("hand-63", table="U", plan=SimpleNamespace(
         session_id="X", seats=tuple((seat, f"x-P{seat}") for seat in range(6)), first_hand_seq=2))], roles=Roles(
             seeds_of(planned(LABELS[:1])), EVAL, (STATION.id,), ("station-b",)))
+
+
+def followed(path, inside, kind="cash", ahead=0.0):
+    """A later run in the same book - run-2, not a first one, the empty step, one hand - by the same meter."""
+    from training.first_trial_drill import empty_training
+    from training.t0_entry import run_t0
+
+    inside.own += ahead
+    inside.run_id = "run-2"
+    book = TrialBook(path)
+    try:
+        return run_t0(Plan(kind, inside.task, SHA, "run-2", path, enabled=True), book, "b", Budget(60, 1),
+                      Roles((9,), (8,), ("x",), ("y",)), empty_training, supervisor=inside, meter=inside.meter,
+                      outer_meter=lambda: (inside.own, 0.0), clock=lambda: inside.own, cores=lambda: 1, chunk=1)
+    finally:
+        book.close()
+
+
+def state_of(path):
+    import sqlite3
+
+    db = sqlite3.connect(path)
+    try:
+        return (db.execute("SELECT state FROM run WHERE run_id = 'run-1'").fetchall(),
+                db.execute("SELECT ms, over, held FROM tail WHERE run_id = 'run-1'").fetchall(),
+                db.execute("SELECT run_id FROM handover").fetchall())
+    finally:
+        db.close()
+
+
+def test_a_run_taken_over_by_the_next_one_in_the_same_book_is_still_borne_out(tmp_path):
+    """Review 8144437254: a lawful hand-over - ended and held becomes cleared and not held, the reading left moves
+    on to the next run - and the first run's evidence was refused as not cleared."""
+    record, made, inside, path = ran(tmp_path, chunk=2)
+    assert state_of(path) == ([("ended",)], [(0, 0, 2)], [("run-1",)]) and len(evidence(made, record, path)) == 2
+    later = followed(path, inside)
+    assert later.outcome.hands == 1 and later.halted is False
+    assert state_of(path) == ([("cleared",)], [(0, 0, 0)], [("run-2",)])
+    assert len(evidence(made, record, path)) == 2
+
+
+def test_a_run_found_over_when_it_is_taken_over_gives_no_evidence(tmp_path):
+    """The time between the reading a run left and a run of another kind is the first run's: 100 s of it are over 60."""
+    record, made, inside, path = ran(tmp_path, chunk=2)
+    assert len(evidence(made, record, path)) == 2
+    followed(path, inside, kind="mtt", ahead=100.0)
+    state = state_of(path)
+    assert state[0] == [("cleared",)] and state[1][0][0] >= 100000 and state[1][0][1:] == (1, 0)
+    with pytest.raises(BadEvidence) as raised:
+        evidence(made, record, path)
+    assert raised.value.code == "run_not_cleared"
+
+
+def test_a_little_time_added_at_a_hand_over_stays_within_the_budget_and_the_evidence(tmp_path):
+    record, made, inside, path = ran(tmp_path, chunk=2)
+    followed(path, inside, kind="mtt", ahead=2.0)
+    state = state_of(path)
+    assert state[0] == [("cleared",)] and state[1] == [(2000, 0, 0)] and len(evidence(made, record, path)) == 2
+
+
+@pytest.mark.parametrize("change", [{"first_hand_seq": 3}, {"first_hand_seq": 0}])
+def test_a_second_settling_plan_the_batch_path_will_refuse_stops_the_run_before_the_first_permit(tmp_path, change):
+    """Review 8144437254: the second scenario's feed plan begins at sequence 3 - the first was settled, then the second failed."""
+    asked = []
+
+    def settling(*args):
+        asked.append(1)
+        return settle(*args)
+
+    second = scenario("hand-64")
+    vars(second.plan).update(change)
+    record, made, inside, _ = ran(tmp_path, [scenario("hand-63"), second], settling=settling)
+    assert inside.calls == ["bad_plan"] and made.permits == () and made.done == 0 and asked == [] and record.outcome.hands == 0
+
+
+def test_a_hard_link_to_a_file_is_that_file(tmp_path):
+    """Review 8144437254: the second source opened by a hard link to the first settled both scenarios."""
+    import os
+
+    scenarios = planned()
+    files = [tmp_path / f"{name}.db" for name in "abcd"]
+    first = [(Held(files[0]), Held(files[1])), (Held(files[2]), Held(files[3]))]
+    for one in first:
+        for held in one:
+            held._db.execute("CREATE TABLE t (x)")  # the files are there
+            held._db.commit()
+    os.link(files[0], tmp_path / "hard.db")
+    for books, wanted in ((first, "settled"), ([first[0], (Held(tmp_path / "hard.db"), first[1][1])], "bad_books")):
+        made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, books, None, run_id="run-1", trial_id="cash:a", live=lambda *_: True)
+        asked = []
+        try:
+            with patch.object(cash_flow, "settle_run", settle), patch.object(cash_flow, "check_session", check):
+                made._step(2, seeds_of(scenarios), (STATION.id,), lambda asked=asked: asked.append(1) or True)
+            found = made.state
+        except FlowError as failed:
+            found = failed.code
+        assert (found, asked) == (wanted, [1, 1] if wanted == "settled" else [])
