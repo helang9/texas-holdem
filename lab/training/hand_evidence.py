@@ -21,12 +21,14 @@ answer changed, one hand left out, or another hand's talk is refused - also
 when the totals still add up.
 """
 
-import hashlib
 import json
 from dataclasses import dataclass
 
-from agents.seat_table import VIEW_KEYS, read_reply, view_of
+from agents.seat_policy import SeatAgent
+from agents.seat_table import VIEW_KEYS, PolicyReferee, read_reply, view_of
 from engine.game_engine import Hand
+
+from .candidate_update import digest
 
 
 class BadEvidence(Exception):
@@ -44,7 +46,7 @@ class Rebuilt:
     rake: int
     raises: tuple[int, ...]
     raise_opportunities: tuple[int, ...]
-    decisions: tuple[str, ...]  # seat by seat: a digest of every view it was handed and every answer it gave, in order
+    decisions: tuple[str, ...]  # seat by seat: `candidate_update.digest` of its [view, answer] pairs, in order
 
 
 def rebuild(hand, talk) -> Rebuilt:
@@ -56,7 +58,9 @@ def rebuild(hand, talk) -> Rebuilt:
         raise BadEvidence("bad_hand") from None
     if type(talk) not in (tuple, list) or any(type(row) not in (tuple, list) or len(row) != 2 for row in talk):
         raise BadEvidence("bad_talk")
-    could, did, said = [0 for _ in seats], [0 for _ in seats], [hashlib.sha256() for _ in seats]
+    if type(hand.get("hand_no")) is not int:  # a whole number: True is not hand 1
+        raise BadEvidence("bad_hand")
+    could, did, said = [0 for _ in seats], [0 for _ in seats], [[] for _ in seats]
     for asked, answer in talk:
         seat = engine.actor
         if seat is None:
@@ -74,7 +78,7 @@ def rebuild(hand, talk) -> Rebuilt:
                 engine.act(seat, action)
         except Exception:  # noqa: BLE001 - whatever the reading or the engine raised, its text is not passed on
             raise BadEvidence("answer_refused") from None
-        said[seat].update(json.dumps([asked, answer]).encode())
+        said[seat].append([asked, answer])
     if engine.actor is not None:
         raise BadEvidence("talk_too_short")
     net = tuple(after - before for after, before in zip(engine.stacks, stacks, strict=True))
@@ -86,7 +90,7 @@ def rebuild(hand, talk) -> Rebuilt:
         same = False
     if not same:
         raise BadEvidence("record_differs")
-    return Rebuilt(hand["hand_no"], net, engine.rake, tuple(did), tuple(could), tuple(one.hexdigest() for one in said))
+    return Rebuilt(hand["hand_no"], net, engine.rake, tuple(did), tuple(could), tuple(digest(one) for one in said))
 
 
 def rebuild_run(hands, talks) -> tuple:
@@ -106,3 +110,53 @@ def totals(rebuilt) -> dict:
             "raises": tuple(sum(one.raises[seat] for one in rebuilt) for seat in seats),
             "raise_opportunities": tuple(sum(one.raise_opportunities[seat] for one in rebuilt) for seat in seats),
             "rake": sum(one.rake for one in rebuilt)}
+
+
+def run_evidence(expected, hands, talks, settled) -> tuple:
+    """The evidence of one whole run, held against what was fixed before it and what was settled: (rebuilt, totals).
+
+    `rebuild_run` alone takes any hands and talks that agree with each other - the first hand of two, or another
+    run's hands with their own talks (review 8143245395). Here the run is the one that was planned and settled:
+
+      expected   {"table", "funding", "button", "rules", "seeds", "lineup", "streams"} as fixed before the first
+                 permit: the deal of every hand in order, a snapshot and a stream for every seat
+      settled    the batch path's answer for this run: ok, a score for every seat, the rake
+
+    Every hand is there, numbered 1..n in whole numbers, dealt from its own seed at this table under these rules;
+    every opening stack is what the hands before and the buy-ins make it; the talk is, to the byte, what new agents
+    of the fixed snapshots on the fixed streams say when the hands are played again in order - so each seat's
+    stream was the one fixed; and seat by seat the nets rebuilt are the nets settled, and the rake the rake.
+    Anything else: BadEvidence, and nothing to build an update or a score on."""
+    try:
+        seeds, funding = tuple(expected["seeds"]), tuple(expected["funding"])
+        lineup, streams = tuple(expected["lineup"]), tuple(expected["streams"])
+        table, button, rules = expected["table"], expected["button"], expected["rules"]
+        scores, rake = tuple(score.net_cents for score in settled.scores), settled.rake_cents
+        ok = settled.ok is True
+    except Exception:  # noqa: BLE001
+        raise BadEvidence("bad_expectation") from None
+    if not ok or not seeds or not len(lineup) == len(streams) == len(funding) == len(scores):
+        raise BadEvidence("bad_expectation")
+    if type(hands) not in (tuple, list) or type(talks) not in (tuple, list) or len(hands) != len(seeds) or len(talks) != len(seeds):
+        raise BadEvidence("run_not_whole")
+    rebuilt = rebuild_run(hands, talks)
+    try:
+        referee = PolicyReferee([SeatAgent(frozen, stream) for frozen, stream in zip(lineup, streams, strict=True)])
+        stacks = [pair[1] for pair in funding]
+        for number, (hand, talk, seed) in enumerate(zip(hands, talks, seeds, strict=True), 1):
+            stacks = [buy_in if chips == 0 else chips for chips, (_, buy_in) in zip(stacks, funding, strict=True)]
+            if type(hand["seed"]) is not int or (hand["table"], hand["hand_no"], hand["seed"], hand["rules"], hand["button"]) != (
+                    table, number, seed, rules, (button + number - 1) % len(funding)) or list(hand["stacks"]) != stacks:
+                raise BadEvidence("hand_not_the_planned_one")
+            report = referee(number, list(stacks), hand["button"], rules=rules, deal_seed=seed)
+            if [tuple(row) for row in talk] != [tuple(row) for row in referee.talk]:
+                raise BadEvidence("stream_differs")
+            stacks = list(report["stacks"])
+    except BadEvidence:
+        raise
+    except Exception:  # noqa: BLE001
+        raise BadEvidence("hand_not_the_planned_one") from None
+    found = totals(rebuilt)
+    if found["net"] != scores or found["rake"] != rake:
+        raise BadEvidence("settled_differs")
+    return rebuilt, found

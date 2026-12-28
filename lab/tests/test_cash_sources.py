@@ -103,6 +103,7 @@ def test_a_source_that_is_not_what_its_name_derives_makes_no_plan(bad):
              "derived": Source(**{**mine[0].__dict__, "derived": mine[0].derived ^ 1}), "none": 5}[bad]
     assert plan_error([wrong, *mine[1:]]) == "source_not_derived" and plan_error(mine, [wrong]) == "source_not_derived"
     assert plan_error([]) == "source_not_derived" and plan_error(mine, taken=(True,)) == "bad_taken"
+    assert plan_error(mine, taken=(-1,)) == "bad_taken" and plan_error(mine, taken=(2**63,)) == "bad_taken"
 
 
 def test_the_evaluation_s_sources_are_those_its_report_derives():
@@ -118,3 +119,29 @@ def test_the_evaluation_s_sources_are_those_its_report_derives():
                 assert {made["deal_source"], made["tested_stream"], *made["opponent_streams"]} <= theirs
     with pytest.raises(BadSource):
         evaluation_sources(4, {"no such lineup": [0]})
+
+
+def test_what_can_be_read_once_only_is_not_taken_for_a_list():
+    """Review 8143245395: the type check used the iterator up, and the seed in it was never held against the plan."""
+    mine = flat([hand_sources(1, "training", "hand-63")])
+    taken = (mine[0].seed,)
+    assert plan_error(mine, taken=taken) == "source_shared" and plan_error(mine, taken=list(taken)) == "source_shared"
+    assert plan_error(mine, taken=iter(taken)) == "bad_container" and plan_error(iter(mine)) == "bad_container"
+    assert plan_error(mine, iter([mine[0]])) == "bad_container" and plan_error(mine, (one for one in mine)) == "bad_container"
+    assert plan_error(mine, {mine[0]}) == "bad_container" and plan_error(mine, taken=set(taken)) == "bad_container"
+
+
+def test_the_groups_of_the_other_partitions_are_lists_and_all_three_are_derived(monkeypatch):
+    """Review 8143245395: with `iter([0])` only the screening's 37 sources came out, and a sealed one was missed."""
+    theirs = evaluation_sources(4, {"tight_weak": [0]})
+    assert len(theirs) == 111 and [sum(one.purpose == purpose for one in theirs) for purpose in ("screening", "evaluation", "sealed")] == [37] * 3
+    assert evaluation_sources(4, {"tight_weak": (0,)}) == theirs
+    for bad in (iter([0]), (n for n in [0]), {0}, 0):
+        with pytest.raises(BadSource):
+            evaluation_sources(4, {"tight_weak": bad})
+    real = cash_sources.source
+    low = {("training", ("hand-a", "deal")): 2, ("sealed", ("tight_weak", 0, "opponent", 2, 3)): 3}  # both give the seed 1
+    monkeypatch.setattr(cash_sources, "source", lambda root, purpose, *path: low.get((purpose, path), real(root, purpose, *path)))
+    mine = flat([hand_sources(4, "training", "hand-a")])
+    assert mine[0].seed == 1 and plan_error(mine, evaluation_sources(4, {"tight_weak": [0]})) == "source_shared"
+    assert plan_error(flat([hand_sources(4, "training", "hand-b")]), evaluation_sources(4, {"tight_weak": [0]})) is None

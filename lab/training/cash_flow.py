@@ -105,6 +105,22 @@ class FullFlow:
         """(the hands dealt and checked so far, the talk of each): copies. `hand_evidence.rebuild_run` plays them again."""
         return copy.deepcopy((tuple(self._hands), tuple(self._talks)))
 
+    def verified_evidence(self):
+        """(every hand rebuilt, the totals) of this flow's run - only when it is settled, and only as planned and
+        settled: `hand_evidence.run_evidence` against the schedule, seats and streams fixed here and the batch
+        path's own answer. BadEvidence otherwise."""
+        from .hand_evidence import (  # it reads this module's flows; not the other way round
+            BadEvidence,
+            run_evidence,
+        )
+
+        if self.state != "settled" or self.result is None:
+            raise BadEvidence("run_not_settled")
+        table, funding, button, rules = self._run
+        expected = {"table": table, "funding": funding, "button": button, "rules": rules, "seeds": self._seeds,
+                    "lineup": self._lineup, "streams": self._streams}
+        return run_evidence(expected, *self.evidence, self.result)
+
     @property
     def run_id(self):
         return self._run_id

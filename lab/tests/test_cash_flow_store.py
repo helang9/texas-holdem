@@ -310,3 +310,16 @@ def test_the_flow_takes_no_settling_or_reading_back_from_outside(tmp_path):
     ledger.close()
     assert found.outcome.hands == HANDS and step.result == wanted  # seat by seat: the batch path's own figures
     assert rows(src) == rows(plain_src) and books(dst) == books(plain_dst)  # and its own source and ledger
+
+
+def test_a_settled_flow_s_evidence_is_verified_against_its_plan_and_the_batch_path_s_answer(tmp_path):
+    """CASH-03A: the eight hands rebuilt on the engine alone give, seat by seat, the nets the batch path booked."""
+    from training.hand_evidence import BadEvidence
+
+    found, step, _, _, _, _ = metered(tmp_path, Budget(60, HANDS), 3)
+    rebuilt, totals = step.verified_evidence()
+    assert found.outcome.hands == HANDS == len(rebuilt) and totals["net"] == tuple(score.net_cents for score in step.result.scores)
+    assert totals["rake"] == step.result.rake_cents and sum(totals["net"]) == -totals["rake"]
+    step._talks[3] = step._talks[4]  # damaged inside: no evidence
+    with pytest.raises(BadEvidence):
+        step.verified_evidence()

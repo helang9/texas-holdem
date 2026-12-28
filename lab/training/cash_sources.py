@@ -91,10 +91,14 @@ def plan_error(mine, others=(), taken=()):
     in use besides - the roles' own. Each of `mine` must be what its name derives; no two of them may give one
     seed, whatever they are for - a deal's seed that is also a seat's stream is refused like two deals alike; and
     none may be a seed of `others` or of `taken`."""
-    mine, others = list(mine), list(others)
+    # What is judged is what was given, held once: a list or a tuple. Anything that can be read a single time - an
+    # iterator, a generator - would be used up by the first check and found empty by the next (review 8143245395).
+    if any(type(given) not in (list, tuple) for given in (mine, others, taken)):
+        return "bad_container"
+    mine, others, taken = tuple(mine), tuple(others), tuple(taken)
     if not mine or not all(verified(one) for one in (*mine, *others)):
         return "source_not_derived"
-    if any(type(seed) is not int or type(seed) is bool for seed in taken):
+    if any(type(seed) is not int or not 0 <= seed < SEED_LIMIT for seed in taken):
         return "bad_taken"
     if len({one.seed for one in mine}) != len(mine):
         return "source_collision"
@@ -104,8 +108,11 @@ def plan_error(mine, others=(), taken=()):
 
 
 def evaluation_sources(root: int, groups: dict) -> list:
-    """Every source the evaluation of `root` derives, in all its partitions: `groups` is {lineup: [group, ...]}."""
-    if type(groups) is not dict or set(groups) - set(LINEUPS):
+    """Every source that `root` derives outside the training: the three other partitions - screening, evaluation,
+    sealed - each lineup, group and starting seat. `groups` is {lineup: [group, ...]}, lists or tuples.
+
+    With the training's own sources as `mine`, `plan_error(mine, evaluation_sources(...))` holds all four apart."""
+    if type(groups) is not dict or set(groups) - set(LINEUPS) or any(type(numbers) not in (list, tuple) for numbers in groups.values()):
         raise BadSource("bad_groups")
     found = []
     for purpose in PURPOSES:

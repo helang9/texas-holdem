@@ -9,7 +9,13 @@ import json
 import pytest
 
 from agents.seat_table import VIEW_KEYS
-from training.hand_evidence import BadEvidence, rebuild, rebuild_run, totals
+from training.hand_evidence import (
+    BadEvidence,
+    rebuild,
+    rebuild_run,
+    run_evidence,
+    totals,
+)
 
 from .test_cash_flow import OPPONENTS, SEEDS, flow, permits
 
@@ -85,8 +91,10 @@ def changed(evidence, how):
         talks[0][0] = (asked, json.dumps({**reply, "target": None}, separators=(",", ":")))
     elif how == "a hand left out":
         hands, talks = hands[:1], talks[:2]
-    elif how == "the last hand left out of both":
+    elif how == "the first hand left out of both":
         hands, talks = hands[1:], talks[1:]
+    elif how == "a hand number that is a flag":
+        hands[0] = {**hands[0], "hand_no": True}
     elif how == "the talks the other way round":
         talks.reverse()
     elif how == "another deal under the same talk":
@@ -113,7 +121,7 @@ def changed(evidence, how):
     return hands, talks
 
 
-CHANGES = ["one answer of one seat", "a hand left out", "the last hand left out of both", "the talks the other way round",
+CHANGES = ["one answer of one seat", "a hand left out", "the first hand left out of both", "a hand number that is a flag", "the talks the other way round",
            "another deal under the same talk", "a view with another seat's cards", "an answer too many", "an answer too few",
            "two seats' nets exchanged in the record", "the rake moved to a seat", "a raise more in the counts"]
 
@@ -124,7 +132,7 @@ def test_one_seat_changed_one_hand_left_out_or_another_hand_s_talk_is_refused(ev
     with pytest.raises(BadEvidence) as raised:
         rebuild_run(hands, talks)
     assert raised.value.code in ("view_differs", "answer_refused", "record_differs", "talk_too_long", "talk_too_short",
-                                 "hands_and_talks_differ", "hands_not_in_order")
+                                 "hands_and_talks_differ", "hands_not_in_order", "bad_hand")
     assert rebuild_run(*evidence)  # and the evidence itself still stands
 
 
@@ -145,3 +153,157 @@ def test_the_rebuilding_asks_no_agent_and_no_referee(evidence, monkeypatch):
     monkeypatch.setattr(seat_policy.SeatAgent, "act", never)
     monkeypatch.setattr(seat_table.PolicyReferee, "__call__", never)
     assert totals(rebuild_run(*evidence))["net"] == NET
+
+
+# ---------------------------------------- review 8143245395: the whole run, as planned and as settled
+
+
+def expected(seeds=TWO, **change):
+    from .test_cash_flow import FUNDING, LINEUP, RULES, STREAMS
+
+    return {"table": "T", "funding": FUNDING, "button": 5, "rules": RULES, "seeds": seeds, "lineup": LINEUP, "streams": STREAMS, **change}
+
+
+def settled(net=NET, rake=409, ok=True):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(ok=ok, scores=tuple(SimpleNamespace(net_cents=cents) for cents in net), rake_cents=rake)
+
+
+@pytest.fixture(scope="module")
+def another():
+    """The same table with the deals 60 and 62: its second hand, with its own talk, is a hand that rebuilds."""
+    from unittest.mock import patch
+
+    from agents.seat_table import PolicyReferee
+    from training import cash_flow
+
+    with patch.object(cash_flow, "PolicyReferee", PolicyReferee):
+        step, _ = flow(seeds=(60, 62))
+        step(2, (60, 62), OPPONENTS, permits()[0])
+        return step.evidence
+
+
+def test_the_whole_run_as_planned_and_settled_gives_the_reviewed_figures(evidence):
+    rebuilt, found = run_evidence(expected(), *evidence, settled())
+    assert found["net"] == NET and found["rake"] == 409 and [one.rake for one in rebuilt] == [312, 97]
+    assert found["raises"][0] == 4 and found["raise_opportunities"][0] == 8
+
+
+def test_the_last_hand_left_out_of_both_rebuilds_alone_and_is_not_the_run(evidence):
+    """Review 8143245395: `rebuild_run(h[:1], t[:1])` gives seat 0 -3125 and a rake of 312 - a hand, not this run."""
+    hands, talks = evidence
+    alone = totals(rebuild_run(hands[:1], talks[:1]))
+    assert alone["net"][0] == -3125 and alone["rake"] == 312
+    for given in ((hands[:1], talks[:1]), (hands[1:], talks[1:]), (hands[:1], talks), (hands, talks[:1])):
+        with pytest.raises(BadEvidence) as raised:
+            run_evidence(expected(), *given, settled())
+        assert raised.value.code == "run_not_whole"
+    with pytest.raises(BadEvidence):  # nor against a settlement of that one hand's figures: the plan has two
+        run_evidence(expected(), hands[:1], talks[:1], settled(alone["net"], 312))
+
+
+def test_another_run_s_hand_with_its_own_talk_is_not_this_run_s(evidence, another):
+    """Review 8143245395: hand and talk exchanged together rebuilt, with seat 0 at +6087 for -3775 and a rake of 912."""
+    hands, talks = evidence
+    swapped = ([hands[0], another[0][1]], [talks[0], another[1][1]])
+    alone = totals(rebuild_run(*swapped))
+    assert alone["net"][0] == 6087 and alone["rake"] == 912
+    for given_settled in (settled(), settled(alone["net"], 912)):
+        with pytest.raises(BadEvidence) as raised:
+            run_evidence(expected(), *swapped, given_settled)
+        assert raised.value.code == "hand_not_the_planned_one"
+    assert run_evidence(expected((60, 62)), *another, settled(totals(rebuild_run(*another))["net"], totals(rebuild_run(*another))["rake"]))
+
+
+RUN_CHANGES = {
+    "the hands the other way round": lambda h, t: (h[::-1], t[::-1]),
+    "the first hand twice": lambda h, t: ([h[0], h[0]], [t[0], t[0]]),
+    "a hand number that is a flag": lambda h, t: ([{**h[0], "hand_no": True}, h[1]], t),
+    "a seed that is a flag's number": lambda h, t: ([{**h[0], "seed": 60.0}, h[1]], t),
+    "another table's name": lambda h, t: ([{**h[0], "table": "U"}, h[1]], t),
+}
+
+
+@pytest.mark.parametrize("how", list(RUN_CHANGES))
+def test_a_run_that_is_not_the_planned_one_in_order_gives_no_evidence(evidence, how):
+    hands, talks = copy.deepcopy(evidence)
+    with pytest.raises(BadEvidence):
+        run_evidence(expected(), *RUN_CHANGES[how](list(hands), list(talks)), settled())
+
+
+PLAN_CHANGES = {
+    "another stream at the hero's seat": ({"streams": (999, 102, 103, 104, 105, 106)}, "stream_differs"),
+    "another deal planned": ({"seeds": (60, 62)}, "hand_not_the_planned_one"),
+    "one hand planned": ({"seeds": (60,)}, "run_not_whole"),
+    "three hands planned": ({"seeds": (60, 61, 62)}, "run_not_whole"),
+    "another button": ({"button": 4}, "hand_not_the_planned_one"),
+    "another table": ({"table": "U"}, "hand_not_the_planned_one"),
+    "no streams": ({"streams": None}, "bad_expectation"),
+}
+
+
+@pytest.mark.parametrize("how", list(PLAN_CHANGES))
+def test_evidence_held_against_another_plan_is_refused(evidence, how):
+    change, code = PLAN_CHANGES[how]
+    with pytest.raises(BadEvidence) as raised:
+        run_evidence(expected(**change), *evidence, settled())
+    assert raised.value.code == code
+
+
+def test_the_seats_swapped_in_the_plan_are_not_the_seats_that_played(evidence):
+    from .test_cash_flow import LINEUP
+
+    lineup = (LINEUP[1], LINEUP[0], *LINEUP[2:])
+    with pytest.raises(BadEvidence) as raised:
+        run_evidence(expected(lineup=lineup), *evidence, settled())
+    assert raised.value.code == "stream_differs"
+
+
+SETTLED_CHANGES = {
+    "two seats' nets moved by 4000, the total kept": settled((225, 16, -650, 0, 0, 0)),
+    "another rake": settled(rake=408),
+    "not settled": settled(ok=False),
+    "a seat short": settled(NET[:5]),
+    "no answer": None,
+}
+
+
+@pytest.mark.parametrize("how", list(SETTLED_CHANGES))
+def test_evidence_that_is_not_what_was_settled_seat_by_seat_is_refused(evidence, how):
+    """Review 8142318106's figures: seat 0 at +225 for -3775 with the total still -409."""
+    with pytest.raises(BadEvidence) as raised:
+        run_evidence(expected(), *evidence, SETTLED_CHANGES[how])
+    assert raised.value.code in ("settled_differs", "bad_expectation")
+
+
+def test_a_flow_gives_verified_evidence_only_when_it_is_settled():
+    from .test_cash_flow import flow as made
+
+    step, _ = made(seeds=TWO)
+    with pytest.raises(BadEvidence) as raised:
+        step.verified_evidence()
+    assert raised.value.code == "run_not_settled"
+    step(1, TWO, OPPONENTS, permits()[0])
+    with pytest.raises(BadEvidence):
+        step.verified_evidence()  # one hand of two: open
+
+
+def test_the_digest_of_a_seat_s_decisions_is_the_update_s_own(evidence):
+    """Review 8143245395: the same four decisions of seat 0 in the first hand, named one way on both sides."""
+    from training.candidate_update import digest
+
+    hands, talks = evidence
+    mine = [[asked, answer] for asked, answer in talks[0] if json.loads(asked)["seat"] == 0]
+    first = rebuild(hands[0], talks[0])
+    assert len(mine) == 4 and first.decisions[0] == digest(mine) and first.decisions[0].startswith("9b9d8e6e7587")
+    other = copy.deepcopy(mine)
+    other[0][1] = other[0][1].replace("}", " }")
+    assert digest(other) != first.decisions[0]
+
+
+def test_a_stream_no_answer_of_these_hands_drew_on_cannot_be_told_apart_by_them(evidence):
+    """What the replay shows is what was said: the stations of these two hands answer without drawing a number, so
+    another stream at such a seat plays the same run. The streams are the flow's by construction - it makes the
+    agents itself; the replay proves it for every stream that an answer depended on."""
+    assert run_evidence(expected(streams=(101, 102, 103, 104, 105, 999)), *evidence, settled())[1]["net"] == NET
