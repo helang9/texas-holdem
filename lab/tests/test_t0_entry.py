@@ -9,7 +9,7 @@ from dataclasses import replace
 
 import pytest
 
-from training.t0_entry import AT_FIRST_READING, SHARES, Plan
+from training.t0_entry import SHARES, Plan
 from training.t0_entry import run_t0 as entry_t0
 from training.trial_guard import Budget, Outcome, TrialBook
 
@@ -17,10 +17,28 @@ from .test_group_supervisor import ROLES, Sim, hand, supervisor
 
 SHA, OTHER = "a" * 40, "b" * 40
 def run_t0(*args, **more):
-    """`run_t0` as these tests ask it: a meter of their own without an outer one is charged from its first reading, by name."""
-    if "meter" in more:
-        more.setdefault("outer_meter", AT_FIRST_READING)
+    """`run_t0` as these tests ask it. A test that gives a meter and says nothing of the outer start is given one
+    of this fixture's own, apart from the meter - which is not asked for it: where the book's meter was left
+    (the highest reading kept there, or handed over), and nothing in a book that has none."""
+    if "meter" in more and "outer_meter" not in more and "outer_start" not in more:
+        left = where_the_book_stands(getattr(args[0], "book_path", None))
+        more["outer_meter"] = lambda: left
     return entry_t0(*args, **more)
+
+
+def where_the_book_stands(path):
+    import sqlite3
+
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            left = db.execute("SELECT max(own), max(children) FROM (SELECT own, children FROM handover UNION ALL "
+                              "SELECT own, children FROM highest)").fetchone()
+        finally:
+            db.close()
+    except (sqlite3.Error, TypeError):
+        return (0.0, 0.0)
+    return (0.0, 0.0) if None in left else (float(left[0]), float(left[1]))
 
 
 SMALL = Budget(2, 1)
@@ -79,8 +97,9 @@ def plan(path, **more):
 
 def run(plan_, book, sim, name="a", budget=SMALL, meter=None, **labels):
     watcher = supervisor(sim, **{"task": plan_.task, "version": plan_.version, "run_id": plan_.run_id, **labels})
+    one = continued(plan_.book_path, meter or sim.meter)
     return run_t0(plan_, book, name, budget, ROLES, lambda *args: 0, supervisor=watcher,
-                  meter=continued(plan_.book_path, meter or sim.meter), clock=sim.clock, cores=lambda: 1)
+                  meter=one, outer_meter=lambda: one(), clock=sim.clock, cores=lambda: 1)
 
 
 def test_it_is_off_unless_the_plan_says_so_and_a_plan_that_is_not_one_starts_nothing(path):

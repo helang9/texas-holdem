@@ -8,7 +8,7 @@ import pytest
 
 from training.cgroup_system import CgroupSystem
 from training.group_supervisor import REQUIRED, GroupSupervisor
-from training.t0_entry import AT_FIRST_READING, Plan
+from training.t0_entry import Plan
 from training.t0_entry import run_t0 as entry_t0
 from training.trial_guard import Budget, Outcome, TrialBook
 
@@ -18,10 +18,28 @@ from .test_t0_entry import continued
 
 
 def run_t0(*args, **more):
-    """`run_t0` as these tests ask it: a meter of their own without an outer one is charged from its first reading, by name."""
-    if "meter" in more:
-        more.setdefault("outer_meter", AT_FIRST_READING)
+    """`run_t0` as these tests ask it. A test that gives a meter and says nothing of the outer start is given one
+    of this fixture's own, apart from the meter - which is not asked for it: where the book's meter was left
+    (the highest reading kept there, or handed over), and nothing in a book that has none."""
+    if "meter" in more and "outer_meter" not in more and "outer_start" not in more:
+        left = where_the_book_stands(getattr(args[0], "book_path", None))
+        more["outer_meter"] = lambda: left
     return entry_t0(*args, **more)
+
+
+def where_the_book_stands(path):
+    import sqlite3
+
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            left = db.execute("SELECT max(own), max(children) FROM (SELECT own, children FROM handover UNION ALL "
+                              "SELECT own, children FROM highest)").fetchone()
+        finally:
+            db.close()
+    except (sqlite3.Error, TypeError):
+        return (0.0, 0.0)
+    return (0.0, 0.0) if None in left else (float(left[0]), float(left[1]))
 
 
 SHA = "d" * 40
@@ -59,7 +77,9 @@ def entry(path, host, name="a", run_id="run-1", budget=SMALL, own=None, clock=No
         return own(), sum(used for folder, used in host.used.items() if not host.members[folder]) / S
 
     try:
-        found = run_t0(wanted, book, name, budget, ROLES, step, supervisor=watcher, meter=continued(path, meter),
+        # the outer start is this fake process's count as it stands before the entry: in a scripted meter, its first line
+        one = continued(path, meter)
+        found = run_t0(wanted, book, name, budget, ROLES, step, supervisor=watcher, meter=one, outer_meter=lambda: one(),
                        clock=clock or (lambda: host.now / S), cores=lambda: len(host.cores))
         return found, book.trials(), watcher
     finally:
@@ -302,7 +322,7 @@ def test_a_run_whose_trial_the_guard_refused_is_charged_all_it_spent_since_the_d
     watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
     book = TrialBook(path)
     found = run_t0(wanted, book, "a", SMALL, ROLES, nothing, supervisor=watcher, meter=lambda: (own(), 0.0),
-                   clock=lambda: host.now / S, cores=lambda: 2)
+                   outer_meter=lambda: (own(), 0.0), clock=lambda: host.now / S, cores=lambda: 2)
     assert found.outcome == Outcome("refused", "cores_unbound") and found.halted is False and book.trials() == []
     assert found.outside_ms == 250 and found.kind_left_ms == 43_200_000 - 250 and host.started() == []
     book.close()
@@ -390,7 +410,7 @@ def inside(path, step, budget=SMALL, sim=None):
     book = TrialBook(path)
     try:
         found = run_t0(wanted, book, "a", budget, ROLES, step, supervisor=supervisor(sim, task=wanted.task, version=SHA),
-                       meter=sim.meter, clock=sim.clock, cores=lambda: 1)
+                       meter=sim.meter, outer_meter=lambda: sim.meter(), clock=sim.clock, cores=lambda: 1)
         return found, sim, book.trials()
     finally:
         book.close()
@@ -920,8 +940,9 @@ def direct(path, readings, run_id="run-2", name="b", kind="cash", budget=None, w
         return shown[-1]
 
     try:
+        # the outer start is what the script begins with: the script itself is not asked for it
         found = run_t0(wanted, book, name, budget or Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter,
-                       clock=lambda: late.now / S, cores=lambda: 1)
+                       outer_meter=lambda: readings[0], clock=lambda: late.now / S, cores=lambda: 1)
         return found, late, book.trials()
     finally:
         book.close()
@@ -1139,8 +1160,8 @@ def crossed(path, where, how, kind, journal="delete", others=True):
 
     wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True, first=True)
     watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
-    found = run_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=lambda: host.now / S,
-                   cores=cores)
+    found = run_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter,
+                   outer_meter=lambda: shown["now"], clock=lambda: host.now / S, cores=cores)  # A's count, without B's coming
     mine = (found.outcome, found.halted, found.kind_left_ms, found.over, book.trials(), book.started_once(), host.started(),
             len(host.channels), book._db.execute("SELECT run_id, own, children FROM anomaly").fetchall(),
             book._db.execute("SELECT own, children FROM highest").fetchall(), book_of(path, "run-1"))
@@ -1373,8 +1394,8 @@ def test_what_the_checks_and_the_opening_of_the_trial_cost_is_counted_before_the
 
     wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True, first=True)
     watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
-    found = run_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter, clock=lambda: host.now / S,
-                   cores=cores)
+    found = run_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=meter,
+                   outer_meter=lambda: (spent["own"], 0.0), clock=lambda: host.now / S, cores=cores)
     trials = book.trials()
     book.close()
     assert host.started() == [] and host.channels == [] and found.outcome.hands == 0  # no group, no permit
@@ -1603,7 +1624,10 @@ def test_an_outer_start_that_is_not_before_the_first_readings_is_no_start(path, 
                    outer_meter=lambda: outer, clock=lambda: host.now / S, outer_clock=lambda: clock0, cores=lambda: 1)
     top = book._db.execute("SELECT own, children FROM highest").fetchall()
     book.close()
-    assert found.outcome == Outcome("refused", "quota_unknown") and host.started() == [] and top == [(2.5, 0.5)]  # read, and kept
+    assert found.outcome == Outcome("refused", "quota_unknown") and host.started() == []
+    # a start that is none at all is refused before the book's meter is read; one that turns out later than the
+    # first readings is refused after it, and that reading is kept
+    assert top == ([(2.0, 0.5)] if outer is None or clock0 is None else [(2.5, 0.5)])
     assert book_of(path) == ([(1000, 0, 2)], [("ended",)])
 
 
@@ -2114,3 +2138,29 @@ def test_an_outer_start_handed_over_is_taken_as_it_is_and_judged_like_the_entry_
         assert found.outcome == Outcome("refused", "quota_unknown") and host.started() == [] and trials == []
     else:
         assert host.started() != [] and trials[-1][6] == cpu_ms
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("outer_meter", [None, object(), "first", 0])
+@pytest.mark.parametrize("handed", [None, ((0.7, 0.0), "now"), ((1.1, 0.0), "now"), ((0.7,), "now")])
+def test_no_run_is_charged_from_its_first_reading_under_the_lock(path, journal, outer_meter, handed):
+    """Review 8140177142: an outer meter that is no reader is no start, whatever readings are handed in with it -
+    nothing is read of the book's meter, no group, no trial, and the first start is not taken."""
+    asked = []
+    host = Host(ONE, [("return", 0)])
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    if handed:
+        handed = (handed[0], host.now / S - 0.3)
+    wanted = Plan("cash", "CASH-02 host", SHA, "run-1", path, enabled=True, first=True)
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True), wanted.task, SHA, "run-1")
+    found = entry_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: asked.append(1) or (1.0, 0.0),
+                     outer_meter=outer_meter, outer_start=handed, clock=lambda: host.now / S, cores=lambda: 1)
+    assert found.outcome == Outcome("refused", "quota_unknown") and found.halted is False
+    assert asked == [] and host.started() == [] and book.trials() == [] and book.started_once() == []
+    again = entry_t0(wanted, book, "a", Budget(2, 3), ROLES, nothing, supervisor=watcher, meter=lambda: (1.0, 0.0),
+                     outer_meter=lambda: asked.append("outer"), outer_start=((0.7, 0.0), host.now / S - 0.3), clock=lambda: host.now / S,
+                     cores=lambda: 1)
+    trials = book.trials()
+    book.close()
+    assert asked == [] and host.started() != [] and trials[-1][6] == 800 and again.kind_left_ms == 43_199_200  # the lawful hand-over

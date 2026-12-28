@@ -14,7 +14,7 @@ cl = pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py
 
 from database.referee_batch import settle_run
 from training.cash_flow import FullFlow
-from training.t0_entry import AT_FIRST_READING, Plan, run_in_progress
+from training.t0_entry import Plan, run_in_progress
 from training.t0_entry import run_t0 as entry_t0
 from training.trial_guard import Budget, Roles, Supervised, TrialBook
 
@@ -28,10 +28,28 @@ from .test_seat_table import LINEUP, table
 
 
 def run_t0(*args, **more):
-    """`run_t0` as these tests ask it: a meter of their own without an outer one is charged from its first reading, by name."""
-    if "meter" in more:
-        more.setdefault("outer_meter", AT_FIRST_READING)
+    """`run_t0` as these tests ask it. A test that gives a meter and says nothing of the outer start is given one
+    of this fixture's own, apart from the meter - which is not asked for it: where the book's meter was left
+    (the highest reading kept there, or handed over), and nothing in a book that has none."""
+    if "meter" in more and "outer_meter" not in more and "outer_start" not in more:
+        left = where_the_book_stands(getattr(args[0], "book_path", None))
+        more["outer_meter"] = lambda: left
     return entry_t0(*args, **more)
+
+
+def where_the_book_stands(path):
+    import sqlite3
+
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            left = db.execute("SELECT max(own), max(children) FROM (SELECT own, children FROM handover UNION ALL "
+                              "SELECT own, children FROM highest)").fetchone()
+        finally:
+            db.close()
+    except (sqlite3.Error, TypeError):
+        return (0.0, 0.0)
+    return (0.0, 0.0) if None in left else (float(left[0]), float(left[1]))
 
 
 SHA = "e" * 40
