@@ -161,26 +161,36 @@ class _Seen:
     other count shows, and writes it down. `back` says that any did, for good."""
 
     def __init__(self):
-        self._last, self._made, self.back = {}, {}, False
+        self._cells, self._made, self.back = {}, {}, False
 
-    def clock(self, read):
-        if read not in self._made:
+    def _cell(self, readers, new):
+        """One history for the readers of one phase that tell one thing - the clock and the outer clock, the meter
+        and the outer meter (review 8152607273): what one showed, the other may not show less than, in the order
+        they are really read. A reader that is in two phases brings them together."""
+        cell = next((self._cells[read] for read in readers if read in self._cells), None) or new
+        for read in readers:
+            self._cells.setdefault(read, cell)
+        return cell
+
+    def clocks(self, readers):
+        cell = self._cell(readers, {"last": None, "gone": False})
+
+        def make(read):
             def reader():
-                last = self._last.get(read)
                 now = _first(read)
-                sound = _finite(now) and (last is None or now >= last)
-                if (read in self._last and last is None) or not sound:
-                    self._last[read], self.back = None, True
+                if cell["gone"] or not _finite(now) or (cell["last"] is not None and now < cell["last"]):
+                    cell["gone"] = self.back = True
                     return None
-                self._last[read] = now
+                cell["last"] = now
                 return now
-            self._made[read] = reader
-        return self._made[read]
+            return reader
+        return [self._made.setdefault((read, id(cell)), make(read)) for read in readers]
 
-    def meter(self, read):
-        if read not in self._made:
-            high, low = [None, None], [None, None]
+    def meters(self, readers):
+        cell = self._cell(readers, {"high": [None, None], "low": [None, None]})
+        high, low = cell["high"], cell["low"]
 
+        def make(read):
             def reader():
                 now = read()  # one that raises, raises to whoever asked
                 if type(now) is not tuple or len(now) != 2:
@@ -199,8 +209,8 @@ class _Seen:
                     else:
                         high[i] = now[i]
                 return tuple(out)
-            self._made[read] = reader
-        return self._made[read]
+            return reader
+        return [self._made.setdefault((read, id(cell)), make(read)) for read in readers]
 
 
 def _default_meter():
@@ -281,11 +291,10 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         if "meter" not in given:
             given["meter"] = given["outer_meter"] = _default_meter
         given.setdefault("clock", _default_clock)
-        for key in ("meter", "outer_meter"):
-            given[key] = seen.meter(given[key])
-        for key in ("clock", "outer_clock"):
-            if key in given:
-                given[key] = seen.clock(given[key])
+        given["meter"], given["outer_meter"] = seen.meters([given["meter"], given["outer_meter"]])
+        keys = [key for key in ("clock", "outer_clock") if key in given]
+        for key, reader in zip(keys, seen.clocks([given[key] for key in keys]), strict=True):
+            given[key] = reader
     wall, wall_later = measures["clock"], evaluating["clock"]
     meter, meter_later = measures["meter"], evaluating["meter"]
     # The training's start: its own meter and clock as they read now, before anything else is done - read by the

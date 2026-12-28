@@ -1899,3 +1899,50 @@ def test_charge_after_takes_a_count_no_float_can_hold_for_no_reading(tmp_path, w
     finally:
         book.close()
     assert booked(made.path)[0] == ("run-e", before[1] + 1000, 1, 2) and noted(made.path) == [("run-e", made.clock.own + 1.0, 0.0)]
+
+
+# --- review 8152607273 -------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("third, valid", [(1.0, False), (0.875, False), (1.125, True), (1.25, True)],
+                         ids=["back to the first", "behind the first", "equal", "on"])
+def test_two_readers_of_one_clock_are_held_to_one_order_before_the_first_start(tmp_path, third, valid):
+    """P1: `clock` and `outer_clock` reading one clock: 1.000 to the outer one, 1.125 to the other, 1.000 to the
+    outer one again, 1.125 under the lock. Neither reader went back by itself: 4 + 180 permits and a report."""
+    made = Made(tmp_path)
+    count, plain = [0], made.clock.wall
+
+    def wall():
+        count[0] += 1
+        return {1: 1.0, 2: 1.125, 3: third}.get(count[0], plain() + 0.25)
+
+    made.clock.wall = wall
+    plain_measures = made.measures
+    made.measures = lambda chunk: {**plain_measures(chunk), **({"outer_clock": lambda: wall()} if chunk == 4 else {})}
+    found, trials = made.run(chunk=(4, 180))
+    if valid:
+        assert found.valid is True and [row[5] for row in trials] == [4, 180]
+    else:
+        nothing_begun(made, found, trials, "training:usage_unknown")
+        assert not first_mark(made.path)
+
+
+@pytest.mark.parametrize("dip, valid", [(0.125, False), (0.0, True)], ids=["behind", "equal"])
+def test_two_readers_of_one_clock_are_held_to_one_order_at_the_evaluation_s_door(tmp_path, dip, valid):
+    """P1: 1.375 where this entry opened the evaluation, 1.250 at its own outer reading right after, 1.375 again
+    under the lock: 180 permits and a report."""
+    made = Made(tmp_path)
+    asked, plain_measures = [], made.measures
+
+    def outer():
+        asked.append(1)
+        return made.clock.wall() - (dip if len(asked) == 1 else 0.0)
+
+    made.measures = lambda chunk: {**plain_measures(chunk), **({"outer_clock": outer} if chunk == 180 else {})}
+    found, trials = made.run(chunk=(4, 180))
+    if valid:
+        assert found.valid is True and [row[5] for row in trials] == [4, 180]
+        return
+    assert found.valid is False and found.report is None and trials[0][5] == 4
+    assert made.watch[1].calls == [] and made.evaluation.permits == () and [row[5] for row in trials][1:] in ([], [0])
+    assert Made(tmp_path).renamed().run()[0].valid is False
