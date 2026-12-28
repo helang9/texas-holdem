@@ -76,7 +76,7 @@ def _fixed(names, kind):
 
 class FullFlow:
     def __init__(self, table, funding, button, rules, roles, lineup, streams, hero, plan, store, ledger, api, *, run_id, trial_id,
-                 live, settle=settle_run, check=check_session):
+                 live):
         self._run = (table, funding, button, rules)
         known = type(roles) is Roles
         self._roles = roles
@@ -87,7 +87,6 @@ class FullFlow:
         self._streams = _fixed(streams, int)
         self._hero = hero
         self._books = (plan, store, ledger, api)
-        self._settle, self._check = settle, check
         self._run_id, self._trial_id, self._live = run_id, trial_id, live
         self._deal, self._hands, self._at = None, [], None  # the referee, the hands dealt, and where the session stands
         self._permits = []
@@ -248,10 +247,12 @@ class FullFlow:
         dealt = RebuyDealt(COMPLETE, COMPLETE, None, None, hands, tuple(at["rebuys"]), tuple(at["bank"]), tuple(at["stacks"]), at["rake"])
         plan, store, ledger, api = self._books
         try:
-            settled = self._settle(dealt, plan, self._run[1], store, ledger, api)  # plays the run again, hand by hand, on its own
+            # The batch path's own settling and reading back, and no other (review 8142318106): what is called
+            # settled was written and found again by them, not by something handed in that says so.
+            settled = settle_run(dealt, plan, self._run[1], store, ledger, api)  # plays the run again, hand by hand, on its own
             if settled.ok is not True:
                 return "settle_failed", None
-            if self._check(store, plan.session_id, list(hands)).status != MATCHED:
+            if check_session(store, plan.session_id, list(hands)).status != MATCHED:
                 return "reread_failed", None
         except Exception:  # noqa: BLE001 - whatever it is, a FlowError of another's making too: its text is not passed on
             return "flow_failed", None

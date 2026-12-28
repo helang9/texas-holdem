@@ -7,6 +7,7 @@ books are in test_cash_flow_store.py, which needs the cash-game chain.
 
 import traceback
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -56,18 +57,21 @@ def flow(books=None, seeds=SEEDS, live=lambda run_id, trial_id: (run_id, trial_i
     if roles is None:
         roles = Roles(seeds, EVAL, OPPONENTS if named is None else named, ("another",))
     return Asked(FullFlow("T", FUNDING, 5, RULES, roles, lineup, streams, hero, PLAN, None, None, None, run_id="run-1",
-                          trial_id="cash:a", live=live, settle=books.settle, check=books.check)), books
+                          trial_id="cash:a", live=live), books), books
 
 
 class Asked:
     """A flow's step as the guard asks it. A flow is not called from outside - `flow.run` hands the step to the
     entry (review 8141635027); these tests of the step alone reach for it."""
 
-    def __init__(self, made):
-        self.__dict__["made"] = made
+    def __init__(self, made, books):
+        self.__dict__.update(made=made, books=books)
 
     def __call__(self, *args):
-        return self.made._step(*args)
+        # The flow settles with the batch path's own functions, taken from nowhere else (review 8142318106); these
+        # tests of the step alone put their stand-ins in the module's place for the length of the call.
+        with patch.object(cash_flow, "settle_run", self.books.settle), patch.object(cash_flow, "check_session", self.books.check):
+            return self.made._step(*args)
 
     def __getattr__(self, name):
         return getattr(self.made, name)
@@ -397,7 +401,7 @@ def test_a_stream_that_is_not_the_seat_s_own_and_the_training_s_deals_no_hand(ho
 def test_the_flow_takes_no_referee_from_outside():
     import inspect
 
-    assert "referee" not in inspect.signature(FullFlow.__init__).parameters and "table_of" not in inspect.signature(FullFlow.__init__).parameters
+    assert not {"referee", "table_of", "settle", "check"} & set(inspect.signature(FullFlow.__init__).parameters)
     with pytest.raises(TypeError):
         FullFlow("T", FUNDING, 5, RULES, Roles(SEEDS, EVAL, OPPONENTS, ("another",)), LINEUP, STREAMS, 0, PLAN, None, None, None,
                  run_id="run-1", trial_id="cash:a", live=lambda *a: True, referee=PolicyReferee)
