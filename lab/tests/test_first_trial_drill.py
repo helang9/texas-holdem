@@ -149,7 +149,7 @@ def test_a_whole_rehearsal_can_be_followed_from_the_training_to_the_report(path,
                                                                            ("cash:a-evaluation", "stopped", 180, 1800)]
     assert [row[:5] for row in book._db.execute("SELECT * FROM run")] == [
         ("run-1", "CASH-02 first small trial", SHA, "cash", 1), ("run-1-evaluation", "CASH-02 first small trial", SHA, "cash", 0)]
-    assert len(book.started_once()) == 1 and found.evaluation.kind_left_ms == 43_200_000 - 3800 - 2000  # and a reserved second each
+    assert len(book.started_once()) == 1 and found.evaluation.kind_left_ms == 43_200_000 - 3800
     book.close()
 
 
@@ -531,6 +531,46 @@ def test_a_run_id_or_trial_name_the_book_has_already_stops_both_halves_before_th
     book = TrialBook(path)  # reopened and put right - other names, other ids - the first trial can still be run
     found, _, _ = rehearse(path, fixture, book, name="b", run="run-2", evaluation={"run_id": "run-2-evaluation", "runs": judged()})
     assert found.valid and len(book.started_once()) == 1
+    book.close()
+
+
+class Late(Seen):
+    """A training system at whose first reading of the meter - after the rehearsal's own look at the book, before
+    the training is registered - another connection completes a run."""
+
+    def __init__(self, path, run_id, name, *scripts):
+        super().__init__(*scripts)
+        self.path, self.run_id, self.name, self.kept = path, run_id, name, None
+
+    def meter(self):
+        if self.kept is None:
+            self.kept = an_old_run(self.path, self.run_id, self.name)
+        return super().meter()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("how", ["the evaluation's run id", "the evaluation's trial name", "the training's run id"])
+def test_a_run_id_or_name_taken_between_the_look_and_the_registration_starts_nothing(path, fixture, journal, how):
+    (run_id, name), reason = TAKEN[how]
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    train = Late(path, run_id, name, *[hand(0.25)] * 8)
+    found, _, judge = rehearse(path, fixture, book, train=train)
+    assert (found.valid, found.reason, found.update_text, found.report) == (False, reason, None, None)
+    assert train.groups == [] and judge.groups == []  # no permit, no candidate
+    assert book.trials() == train.kept and book.started_once() == []  # the other's record as it was, and no mark
+    book.close()
+    book = TrialBook(path)  # reopened and put right, the first trial can still be run
+    found, _, _ = rehearse(path, fixture, book, name="b", run="run-2", evaluation={"run_id": "run-2-evaluation", "runs": judged()})
+    assert found.valid and len(book.started_once()) == 1
+    book.close()
+
+
+def test_a_run_of_other_names_that_gets_in_between_is_in_nobody_s_way(path, fixture):
+    book = TrialBook(path)
+    train = Late(path, "run-old", "old", *[hand(0.25)] * 8)
+    found, _, _ = rehearse(path, fixture, book, train=train)
+    assert found.valid and len(book.trials()) == 3 and len(book.started_once()) == 1
     book.close()
 
 

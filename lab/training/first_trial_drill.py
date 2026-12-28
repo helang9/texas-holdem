@@ -247,8 +247,13 @@ def drill(plan, book, name, roles, *, parent, parameter, value, schedule, checke
     if code := _sources_error(roles, schedule, manifest):
         return Drill(False, f"freeze:{code}")
     # Permits end with the frozen schedule: the guard gives out as many as the schedule has hands and no more.
-    trained = run_t0(plan, book, name, budgets[0], roles, step, supervisor=training_supervisor,
+    # The evaluation's run id and trial name are looked at once more by the entry, in the very transaction that
+    # registers the training: whoever took one of them since the look above is seen there, before anything starts.
+    later = ((evaluation_plan.run_id, f"{evaluation_plan.kind}:{name}-evaluation"),)
+    trained = run_t0(plan, book, name, budgets[0], roles, step, supervisor=training_supervisor, with_free=later,
                      **(training or {}))
+    if trained.outcome.code in ("later_run_started_before", "later_trial_exists"):
+        return Drill(False, "evaluation:" + trained.outcome.code[len("later_"):])  # nothing was started: no record to keep
     if not _whole(trained):
         return Drill(False, f"training:{trained.outcome.code}", trained)
     if trained.over is not False:  # charged in full, and nothing is built on it
