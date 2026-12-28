@@ -37,7 +37,7 @@ from engine.game_engine import Rules
 from .cash_flow import FlowError, FullFlow
 from .cash_scenarios import _file_of
 from .hand_evidence import BadEvidence
-from .ledger_audit import ON_RECORD, audit
+from .ledger_audit import ON_RECORD, audit, names_cross
 from .t0_entry import Plan, charge_after, run_in_progress
 from .trial_guard import Budget, Roles, _reading, _tick
 
@@ -144,8 +144,26 @@ def _wrote(pair, result):
 
 
 def _since(clock, start):
-    now = _tick(clock)
+    now = clock()
     return None if now is None or start is None or now < start else now - start
+
+
+class _Ordered:
+    """The readings of one wall clock, in the order they are taken, whoever takes them."""
+
+    def __init__(self):
+        self.last, self.back = None, False
+
+    def of(self, clock):
+        def read():
+            now = _tick(clock)
+            if now is None or (self.last is not None and now < self.last):
+                self.back = True
+                return now
+            self.last = now
+            return now
+
+        return read
 
 
 def _tail(book, run_id):
@@ -177,9 +195,13 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             or any(not isinstance(given, dict) or "history" in given or "outer_start" in given or "outer_seen" in given
                    or not all(callable(given.get(key)) for key in ("meter", "outer_meter", "clock")) for given in measures):
         return Timing(False, "bad_arms")
-    walls = [given.get("outer_clock", given["clock"]) for given in measures]
-    start = _reading(measures[0]["outer_meter"]), _tick(walls[0])  # arm a's start: before anything else is done
-    if None in start:
+    # One wall clock for the whole timing, read in one order (review 8157444699): the arms' clocks are that clock,
+    # and every reading of it - this entry's, the run's entry's, the guard's - is held to the one before, across the
+    # arms too. A reading that is none, or less than the last, is remembered: nothing is begun or given out after it.
+    order = _Ordered()
+    walls = [order.of(given.get("outer_clock", given["clock"])) for given in measures]
+    start = _reading(measures[0]["outer_meter"]), walls[0]()  # arm a's start: before anything else is done
+    if None in start or order.back:
         return Timing(False, "a:quota_unknown")
     try:
         history = tuple(history)  # once; what reading them costs is arm a's
@@ -199,19 +221,30 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             return Timing(False, f"{arm}:run_on_record")
         if f"speed:t0-{arm}" in seen.names:
             return Timing(False, f"{arm}:trial_on_record")
+    if names_cross(plans[0], "t0-a", ((plans[1].run_id, "speed:t0-b"),)):
+        return Timing(False, "b:names_cross")  # one arm's run called as the other's trial is: taken once a is registered
     left = seen.left_ms["speed"]
     if left is None or left < 2 * CASE.budget.cpu_seconds * 1000:
         return Timing(False, "a:balance_unknown" if left is None else "a:share_exhausted")
     if code := _apart_and_empty(books):
         return Timing(False, code)
-    records, wanted, whole, inside = [], [], [], []
+    records, wanted, whole, inside, used = [], [], [], [], None
     roles = Roles(CASE.seeds, CASE.apart, (CALLER.id,), ("t0-timing-apart",))
     for number, arm in enumerate(ARMS):
         plan, given = plans[number], dict(measures[number])
-        began = start[1] if number == 0 else _tick(walls[number])
+        given["clock"] = order.of(given["clock"])
+        given["outer_clock"] = walls[number]
+        # Each arm's start is read here, once, and handed to its entry: the entry and the guard time the arm from
+        # it, and hold their first readings against it. Arm b's is read when arm a has been closed.
+        began = start if number == 0 else (_reading(given["outer_meter"]), walls[number]())
+        if None in began or order.back:
+            if number:  # the clock went back between the arms: arm a, begun, is marked for it where that is kept
+                charge_after(book, plans[0].run_id, measures[0]["meter"], over=True)
+            return Timing(False, f"{ARMS[number - 1] if number else arm}:usage_unknown", tuple(records))
+        given["outer_start"] = began
         if number == 0:
-            given["outer_start"], given["outer_seen"] = start, (_reading(given["outer_meter"]), _tick(walls[0]))
-        code = None
+            given["outer_seen"] = (_reading(given["outer_meter"]), walls[0]())
+        code = tail = booked = None
         try:
             flow = FullFlow(CASE.table, CASE.funding, CASE.button, CASE.rules, roles, _LINEUP, CASE.streams, CASE.hero,
                             feed_plans[number], *books[number], api, run_id=plan.run_id, trial_id=f"speed:t0-{arm}",
@@ -240,15 +273,25 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
                     code = "not_written_whole"
                 else:
                     wanted.append(tuple(totals["net"]))
+            if code is None and number == 1:
+                # The last look at the book, which the timing cannot do without, is the last arm's cost like its
+                # evidence: done here, before that arm is closed. It sees everything but what closing it books.
+                code = "book_differs"
+                after = audit(book, history)
+                used = None if before is None or after.stops else after.used_ms["speed"] - before
+                code = None if used is not None else "book_differs"
         except BadEvidence as failed:
             code = failed.code
+        except Exception:  # noqa: BLE001 - the last look failing: the arm is closed and charged all the same
+            code = code or "book_differs"
         finally:
-            # However the arm ends, what was spent on it since its last reading is its own, booked now - with the
-            # wall clock held to the arm's seconds like the processor.
-            lasted = _since(walls[number], began)
-            late = lasted is None or lasted > CASE.budget.cpu_seconds
+            # The arm is closed here, however it ends: what was spent on it since its last reading is booked to
+            # it now, with the wall clock held to the arm's seconds like the processor. This is where the timing's
+            # account ends - after it nothing is read but what this call answers.
+            tail = _tail(book, plan.run_id)
+            lasted = _since(walls[number], began[1])
+            late = lasted is None or lasted >= CASE.budget.cpu_seconds or order.back
             booked = charge_after(book, plan.run_id, measures[number]["meter"], over=late)
-        tail = _tail(book, plan.run_id)
         if code is None and (booked is None or tail is None):
             code = "usage_unknown"
         if code is None and (booked[1] or tail[1] or late):
@@ -256,18 +299,13 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
         if code is not None:
             return Timing(False, f"{arm}:{code}", tuple(records))
         inside.append(outcome.cpu_ms)
-        whole.append(outcome.cpu_ms + tail[0])
+        whole.append(outcome.cpu_ms + tail[0] + booked[0])
     difference = tuple(b - a for a, b in zip(*wanted, strict=True))
     if any(difference):
         return Timing(False, "b:arms_differ", tuple(records), tuple(wanted), difference)
-    # The book once more, as it now is: the share shows the two arms' cost more than before - or nothing is given out.
-    try:
-        after = audit(book, history)
-        used = None if before is None or after.stops else after.used_ms["speed"] - before
-    except Exception:  # noqa: BLE001
-        used = None
-    if used is None or used != sum(whole):
+    # The share showed, at the last look, the two arms' cost more than before, less what closing arm b then booked.
+    if used is None or used + booked[0] != sum(whole):
         return Timing(False, "book_differs", tuple(records), tuple(wanted), difference)
     done = tuple(record.outcome.hands for record in records)
     return Timing(True, None, tuple(records), tuple(wanted), difference, done, tuple(whole), tuple(inside),
-                  tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), used)
+                  tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole))

@@ -59,7 +59,15 @@ def ran(path, costs=(0.25, 0.25), chunk=1, run_ids=("speed-a", "speed-b"), settl
     clock = SimpleNamespace(own=1.0, kids=0.0, late=0.0)  # `late`: what the wall clock is ahead of the processor
     watch = tuple(Inside(clock, run_id, cost) for run_id, cost in zip(run_ids, costs, strict=True))
     meter = lambda: (clock.own, clock.kids)
-    measures = {"meter": meter, "outer_meter": meter, "clock": lambda: clock.own + clock.late, "cores": lambda: 1, "chunk": chunk}
+    clock.reads, clock.said = 0, {}  # the wall clock's readings, counted; `said`: what a test has one of them answer
+
+    def wall():
+        clock.reads += 1
+        if callable(clock.said.get(clock.reads)):
+            clock.said[clock.reads](clock)
+        return clock.said.get(clock.reads, clock.own + clock.late) if not callable(clock.said.get(clock.reads)) else clock.own + clock.late
+
+    measures = {"meter": meter, "outer_meter": meter, "clock": wall, "cores": lambda: 1, "chunk": chunk}
     book = TrialBook(path)
     if before is not None:
         before(clock, book)
@@ -360,7 +368,7 @@ def test_no_cost_is_given_out_when_the_book_cannot_be_read_back_whole(path, monk
             state.update(book=book)
     found, _, _, _ = ran(path, before=before)
     assert found.valid is False and found.cost_ms == () and found.per_hand_ms == () and found.used_ms is None
-    assert found.reason == ("b:usage_unknown" if how == "the book is closed" else "book_differs") and len(found.records) == 2
+    assert found.reason == ("book_differs" if how.endswith("another sum") else "b:book_differs") and len(found.records) == 2
 
 
 @pytest.mark.parametrize("taken, reason", [("speed-b", "b:run_on_record"), ("speed:t0-b", "b:trial_on_record"),
@@ -374,3 +382,126 @@ def test_a_name_of_either_arm_on_record_begins_neither(path, taken, reason):
     assert (found.valid, found.reason, found.records, trials) == (False, reason, (), []) and [one.calls for one in watch] == [[], []]
     free, trials, _, _ = ran(path, history=(Earlier("speed", "older", SHA, "speed-c", 30, True),))
     assert free.valid is True and len(trials) == 2 and free.used_ms == 1000
+
+
+# ------------------------------------------------------------------------------------------------- review 8157444699
+
+
+@pytest.mark.parametrize("run_ids, reason", [(("speed-a", "speed:t0-a"), "b:names_cross"), (("speed:t0-b", "speed-b"), "b:names_cross"),
+                                             (("speed:t0-a", "speed-b"), "b:names_cross"), (("speed-a", "speed:t0-b"), "b:names_cross")])
+def test_one_arm_s_run_called_as_a_trial_of_the_timing_is_begins_neither(path, run_ids, reason):
+    """P2: arm b's run called as arm a's trial is: arm a's two hands were dealt before that was said."""
+    found, trials, watch, _ = ran(path, run_ids=run_ids)
+    assert (found.valid, found.reason, found.records, trials) == (False, reason, (), []) and [one.calls for one in watch] == [[], []]
+
+
+def b_starts_at(path, monkeypatch):
+    """Arm b's first reading of the wall clock: the one after arm a is closed."""
+    import training.t0_timing as module
+
+    real, at, state = module.charge_after, [], {}
+
+    def charged(book, run_id, meter, **more):
+        found = real(book, run_id, meter, **more)
+        at.append(state["clock"].reads + 1)
+        return found
+
+    monkeypatch.setattr(module, "charge_after", charged)
+    found, _, _, _ = ran(path, before=lambda clock, book: state.update(clock=clock))
+    monkeypatch.setattr(module, "charge_after", real)
+    assert found.valid is True
+    return at[0]
+
+
+@pytest.mark.parametrize("more", [60.0, 61.0])
+def test_a_wall_clock_that_is_at_arm_b_s_limit_by_its_second_reading_gives_b_no_permit(tmp_path, monkeypatch, more):
+    """P1: b's first reading 1.5, and sixty seconds more from its second on: both of b's permits were given before
+    `b:over` was said - b was timed from its entry's reading, not from the timing's."""
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch)
+
+    def before(clock, book):
+        clock.said[first + 1] = lambda clock: setattr(clock, "late", clock.late + more)
+
+    found, trials, watch, _ = ran(str(tmp_path / "t0.db"), before=before)
+    assert found.valid is False and found.reason.startswith("b:") and found.cost_ms == () and watch[1].calls == []
+    assert len(watch[0].calls) == 2 and trials[0][5] == 2 and (len(trials) == 1 or trials[1][5] == 0)
+
+
+@pytest.mark.parametrize("where, back", [("b's second reading", 0.125), ("a's last reading to b's first", 0.125)])
+def test_a_wall_clock_that_goes_back_about_arm_b_s_start_begins_no_arm_b(tmp_path, monkeypatch, where, back):
+    """P1: b's first three readings 1.625, 1.5, 1.625 - valid; a's last reading 1.5 and b's first 1.375 - b went on."""
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch)
+    path = str(tmp_path / "t0.db")
+    number = first + 1 if where.startswith("b's") else first
+
+    found, trials, watch, _ = ran(path, before=lambda clock, book: clock.said.update({number: 1.5 - back}))
+    assert found.valid is False and found.cost_ms == () and watch[1].calls == [] and len(trials) == 1
+    assert found.reason in ("a:usage_unknown", "b:quota_unknown", "b:usage_unknown")
+    if where.startswith("a's"):  # arm a, which was begun and closed, is marked where that is kept
+        book = TrialBook(path)
+        assert book._db.execute("SELECT over FROM tail WHERE run_id = 'speed-a'").fetchall() == [(1,)]
+        book.close()
+
+
+def test_a_wall_clock_that_goes_back_as_arm_b_s_evidence_is_checked_is_no_timing(path, monkeypatch):
+    """P1: at the end of the check of b's evidence the wall clock went from 2.0 to 1.875: valid, 1000 ms."""
+    before = evidence_costing(monkeypatch, "b", lambda clock: setattr(clock, "late", clock.late - 0.125))
+    found, _, _, _ = ran(path, before=before)
+    assert (found.valid, found.reason, found.cost_ms) == (False, "b:over", ())
+    book = TrialBook(path)
+    assert book._db.execute("SELECT over FROM tail WHERE run_id = 'speed-b'").fetchall() == [(1,)]
+    book.close()
+
+
+def test_a_wall_clock_that_stands_still_or_goes_on_is_a_timing(path, monkeypatch):
+    still = evidence_costing(monkeypatch, "b", lambda clock: None)
+    assert ran(path, before=still)[0].valid is True
+
+
+def last_look(monkeypatch, then):
+    """`t0_timing.audit` as it is, and at its second call - the last look - `then(clock)` first."""
+    import training.t0_timing as module
+
+    real, looks, state = module.audit, [], {}
+
+    def looked(book, history):
+        looks.append(1)
+        if len(looks) == 2:
+            then(state["clock"])
+        return real(book, history)
+
+    monkeypatch.setattr(module, "audit", looked)
+    return lambda clock, book: state.update(clock=clock)
+
+
+def test_what_the_last_look_at_the_book_costs_is_arm_b_s(path, monkeypatch):
+    """P1: 125 ms spent in the last audit were in no account: 1000 where 1125 was spent."""
+    found, _, _, clock = ran(path, before=last_look(monkeypatch, lambda clock: setattr(clock, "own", clock.own + 0.125)))
+    assert found.valid is True and found.cost_ms == (500, 625) and found.used_ms == 1125 == used(path)
+    assert found.per_hand_ms == (Fraction(250), Fraction(625, 2))
+    book = TrialBook(path)  # and whoever takes the book over next is not charged them again
+    watch = Inside(clock, "run-1", 0.25)
+    meter = lambda: (clock.own, clock.kids)
+    later = run_t0(Plan("cash", CASE.task, SHA, "run-1", path, enabled=True), book, "x", Budget(10, 1), Roles((1,), (2,), ("x",), ("y",)),
+                   lambda *args: 0, supervisor=watch, meter=meter, outer_meter=meter, clock=lambda: clock.own + clock.late, cores=lambda: 1)
+    assert later.outcome.status == "completed" and audit(book, ()).used_ms["speed"] == 1125
+    book.close()
+
+
+@pytest.mark.parametrize("what", ["own", "late"])
+def test_a_last_look_that_takes_arm_b_over_its_budget_is_no_timing(path, monkeypatch, what):
+    more = 60.0 if what == "own" else 61.0
+    found, _, _, _ = ran(path, before=last_look(monkeypatch, lambda clock: setattr(clock, what, getattr(clock, what) + more)))
+    assert (found.valid, found.reason, found.cost_ms, found.used_ms) == (False, "b:over", (), None)
+    assert used(path) == (61_000 if what == "own" else 1000)
+
+
+def test_a_last_look_that_fails_is_still_charged_to_arm_b(path, monkeypatch):
+    import sqlite3
+
+    def then(clock):
+        clock.own += 0.125
+        raise sqlite3.OperationalError("MARK-7")
+
+    found, _, _, _ = ran(path, before=last_look(monkeypatch, then))
+    assert (found.valid, found.reason, found.cost_ms) == (False, "b:book_differs", ()) and used(path) == 1125
