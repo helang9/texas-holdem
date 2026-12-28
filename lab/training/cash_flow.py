@@ -50,10 +50,12 @@ One writer, virtual cents, the stand-in table. Nothing here starts a process.
 """
 
 import copy
+from types import SimpleNamespace
 
 from agents.seat_policy import SeatAgent, Snapshot
 from agents.seat_table import PolicyReferee
-from database.referee_batch import settle_run
+from database.referee_batch import _chain, settle_run
+from database.referee_batch import _plan_error as _feed_error
 from database.referee_deal import COMPLETE, _one_hand, _plan_error
 from database.referee_rebuy_deal import Rebuy, RebuyDealt, _funding_error
 from database.referee_session import MATCHED, check_session
@@ -138,14 +140,14 @@ class FullFlow:
 
         if self.state != "settled" or self.result is None or self._built is None or self._entry is None:
             raise BadEvidence("run_not_settled")
-        plan, record = self._entry
+        plan, budget, record = self._entry
         try:
             same = expected["entry"] == plan and type(expected["entry"]) is type(plan)
         except Exception:  # noqa: BLE001
             same = False
         if not same:
             raise BadEvidence("another_run")
-        if code := book_error(record, plan, self._trial_id, len(self._seeds)):
+        if code := book_error(record, plan, self._trial_id, len(self._seeds), budget):
             raise BadEvidence(code)
         return run_evidence(expected, *self.evidence, self.result, self.built)
 
@@ -198,8 +200,18 @@ class FullFlow:
             return "deal_failed"
         if _plan_error(table, buyin, button, rules, self._seeds, deal):
             return "deal_failed"  # a seed, the rules, the button or the table's name: nothing of this run may be dealt
-        self._deal = deal
+        # What the settling is known to ask of its plan is asked now, before a permit (review 8144437254): a plan
+        # the batch path will refuse at the end is not dealt on first.
         plan = self._books[0]
+        try:
+            asked = SimpleNamespace(hands=[{"table": table, "rules": rules}] * len(self._seeds))
+            chain = _chain()
+            bad = getattr(plan, "first_hand_seq", 2) != 2 or (chain is not None and _feed_error(asked, plan, funding, chain) is not None)
+        except Exception:  # noqa: BLE001
+            bad = True
+        if bad:
+            return "bad_plan"
+        self._deal = deal
         self._built = copy.deepcopy({  # what this table and its settling are made with, as they are now (CASH-03A)
             "run_id": self._run_id, "trial_id": self._trial_id, "table": table,
             "funding": tuple(tuple(pair) for pair in funding), "button": button, "rules": rules, "seeds": self._seeds,
@@ -246,10 +258,10 @@ class FullFlow:
             raise FlowError("run_differs")
         fresh = self.state == "open" and not self._permits
         if fresh:
-            self._entry = (plan, None)
+            self._entry = (plan, budget, None)
         record = run_t0(plan, book, name, budget, self._roles, self._step, **measures)
         if fresh:  # the record of the run that dealt: an entry asked again later does not put its answer in its place
-            self._entry = (plan, record)
+            self._entry = (plan, budget, record)
         return record
 
     def _step(self, request, train_seeds, train_opponents, permit):

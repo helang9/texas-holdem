@@ -116,3 +116,44 @@ def test_one_source_file_opened_twice_refuses_the_run_before_anything_is_dealt(t
             for store, ledger in books:
                 store.close()
                 ledger.close()
+
+
+def refused_whole(tmp_path, scenarios, books_of=None):
+    from training.cash_flow import FlowError
+
+    files = []
+    for n in range(2):
+        (tmp_path / f"books-{n}").mkdir()
+        files.append(fresh(tmp_path / f"books-{n}", "DELETE"))
+    books = [(opened(src), cl.CashLedger(dst)) for src, dst in files] if books_of is None else books_of(files)
+    made = ScenarioRun(ROOT, scenarios, roles_of(scenarios), GROUPS, books, cl, run_id="run-1", trial_id="cash:a", live=lambda *_: True)
+    asked = []
+    try:
+        with pytest.raises(FlowError) as raised:
+            made._step(2, roles_of(scenarios).train_seeds, roles_of(scenarios).train_opponents, lambda: asked.append(1) or True)
+        assert asked == [] and made.permits == () and made.done == 0
+        assert all(rows(src)["hands"] == [] for src, _ in files)  # nothing of any scenario was written
+        return raised.value.code
+    finally:
+        for store, ledger in books:
+            store.close()
+            ledger.close()
+
+
+@pytest.mark.parametrize("change", [{"first_hand_seq": 3}, {"planned_hands": 2}, {"table_id": "elsewhere"}])
+def test_a_second_feed_plan_the_batch_path_refuses_is_found_before_the_first_scenario_writes(tmp_path, change):
+    """Review 8144437254: the first scenario was settled, and only then did the second say settle_failed."""
+    scenarios = stored_plan()
+    scenarios[1] = replace(scenarios[1], plan=replace(scenarios[1].plan, **change))
+    assert refused_whole(tmp_path, scenarios) == "bad_plan"
+
+
+def test_a_source_opened_by_a_hard_link_is_the_same_source(tmp_path):
+    """Review 8144437254, DELETE journal: two independent targets, and the second source a hard link to the first."""
+    import os
+
+    def linked(files):
+        os.link(files[0][0], tmp_path / "hard.db")
+        return [(opened(files[0][0]), cl.CashLedger(files[0][1])), (opened(str(tmp_path / "hard.db")), cl.CashLedger(files[1][1]))]
+
+    assert refused_whole(tmp_path, stored_plan(), linked) == "bad_books"

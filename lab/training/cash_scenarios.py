@@ -119,10 +119,11 @@ def _design(groups):
 def _file_of(held):
     """The file a store or ledger really writes, when it can be told; else the thing itself."""
     try:
-        files = [os.path.realpath(path) for _, name, path in held._db.execute("PRAGMA database_list").fetchall() if name == "main" and path]
+        files = [path for _, name, path in held._db.execute("PRAGMA database_list").fetchall() if name == "main" and path]
+        on_disk = os.stat(files[0])  # the file itself, whatever name it was opened by: a link is the same file
+        return (on_disk.st_dev, on_disk.st_ino)
     except Exception:  # noqa: BLE001
-        files = []
-    return files[0] if files else id(held)
+        return id(held)
 
 
 class ScenarioRun:
@@ -277,10 +278,10 @@ class ScenarioRun:
             raise FlowError("run_differs")
         fresh = self.state == "open" and not self._permits
         if fresh:
-            self._entry = (plan, None)
+            self._entry = (plan, budget, None)
         record = run_t0(plan, book, name, budget, self._roles, self._step, **measures)
         if fresh:  # the record of the run that dealt: an entry asked again later does not put its answer in its place
-            self._entry = (plan, record)
+            self._entry = (plan, budget, record)
         return record
 
     def verified_evidence(self, expected):
@@ -292,14 +293,14 @@ class ScenarioRun:
 
         if self.state != "settled" or self.result is None or self._entry is None:
             raise BadEvidence("run_not_settled")
-        plan, record = self._entry
+        plan, budget, record = self._entry
         try:
             same = expected["entry"] == plan and type(expected["entry"]) is type(plan)
         except Exception:  # noqa: BLE001
             same = False
         if not same:
             raise BadEvidence("another_run")
-        if code := book_error(record, plan, self._trial_id, len(self._flows)):
+        if code := book_error(record, plan, self._trial_id, len(self._flows), budget):
             raise BadEvidence(code)
         if list(self._permits) != list(range(1, len(self._flows) + 1)):
             raise BadEvidence("permits_differ")
@@ -319,6 +320,7 @@ class ScenarioRun:
             raise BadEvidence("design_differs")
         if derived != self.sources:
             raise BadEvidence("sources_differ")  # another root, another label, or the scenarios in another order
+        whole = planned != self._scenarios  # judged last, after the checks that say what differs: every field of every scenario
         found = []
         for one, mine, flow in zip(planned, derived, self._flows, strict=True):
             plan = {"run_id": run_id, "trial_id": trial_id, "table": one.table, "funding": one.funding, "button": one.button,
@@ -328,4 +330,6 @@ class ScenarioRun:
                 raise BadEvidence("run_not_settled")
             rebuilt, totals = run_evidence(plan, *flow.evidence, flow.result, flow.built)
             found.append((mine, rebuilt, totals))
+        if whole:
+            raise BadEvidence("plan_differs")  # the plan this run was made with is not the one expected, item for item
         return tuple(found)
