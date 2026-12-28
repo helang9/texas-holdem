@@ -304,23 +304,40 @@ def note_back(book, run_id, high):
         return False
 
 
+def _marked(book, change, trial_id, then):
+    """One change of the marks and the reading of them again, in one transaction (review 8160330965): what is
+    answered is what is in the book. The marks are read before the change is committed; if they are not `then`,
+    or anything fails, the change is taken back - a mark that could not be seen gone is still there. A commit that
+    fails leaves it for the rollback, and False."""
+    db = book._db
+    try:
+        if db.in_transaction:
+            return False
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute(change, (trial_id,)).rowcount == 1 and book.unconfirmed(db) == then:
+            db.execute("COMMIT")
+            return True
+        db.execute("ROLLBACK")
+    except Exception:  # noqa: BLE001
+        try:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+    return False
+
+
 def hold_open(book, trial_id):
     """Mark `trial_id`'s closing as not confirmed, before a step whose failing must leave the book stopped (review
     8160068315): a stop that is only written once something has gone wrong is not written when that write is what
     goes wrong. While the mark is there no entry starts anything on this book; `let_go` takes it away when the
     step has gone well. True when the mark is there, read again."""
-    try:
-        return _change(book, ("INSERT INTO unconfirmed VALUES (?)", (trial_id,))) is True and book.unconfirmed() == [trial_id]
-    except Exception:  # noqa: BLE001
-        return False
+    return _marked(book, "INSERT INTO unconfirmed VALUES (?)", trial_id, [trial_id])
 
 
 def let_go(book, trial_id):
     """Take `hold_open`'s mark away. True when it is gone, read again; else the book stays stopped."""
-    try:
-        return _change(book, ("DELETE FROM unconfirmed WHERE trial_id = ?", (trial_id,))) is True and book.unconfirmed() == []
-    except Exception:  # noqa: BLE001
-        return False
+    return _marked(book, "DELETE FROM unconfirmed WHERE trial_id = ?", trial_id, [])
 
 
 def _change(book, *statements):
@@ -922,6 +939,11 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         runs, tails, left = _runs(db), _tails(db), _left(db)
         if runs is None or tails is None or left is None:
             return back("book_unverifiable", True)
+        # A closing that is not confirmed stops the book here, under the lock, before the run that waits is taken
+        # over and before this one is registered (review 8160330965) - with or without records bound: found only
+        # when the trial is opened, it had cleared the one and left the other pending.
+        if book.unconfirmed(db) != []:
+            return back("settle_unconfirmed", True)
         # A run that settled and stayed held is taken over here, under the lock and together with this run's
         # registration: at most one, whole and consistent - ended, held as settled, its last reading beside it -
         # and by a the meter that left that reading. From that reading on, this run measures.

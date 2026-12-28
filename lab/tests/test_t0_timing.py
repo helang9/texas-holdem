@@ -523,7 +523,7 @@ def test_a_last_look_that_fails_is_still_charged_to_arm_b(path, monkeypatch):
 # ------------------------------------------------------------------------------------------------- review 8158505423
 
 
-def taken_over(path, clock, journal=None):
+def taken_over(path, clock, journal=None, **more):
     """Another run, the first of its kind, entered on the book by the same meter: its record and whether it was called."""
     book = TrialBook(path)
     watch = Inside(clock, "run-1", 0.25)
@@ -531,7 +531,7 @@ def taken_over(path, clock, journal=None):
     try:
         record = run_t0(Plan("cash", CASE.task, SHA, "run-1", path, first=True, enabled=True), book, "x", FIRST_BUDGET, Roles((1,), (2,), ("x",), ("y",)),
                         lambda *args: 0, supervisor=watch, meter=meter, outer_meter=meter, clock=lambda: clock.own + clock.late,
-                        cores=lambda: 1)
+                        cores=lambda: 1, **more)
         return record, watch.calls, audit(book, ())
     finally:
         book.close()
@@ -666,7 +666,7 @@ def test_a_note_of_the_step_back_that_cannot_be_written_leaves_the_book_stopped_
         return
     stopped_and_not_to_be_started_on(path, clock, found, trials, watch)
     book = TrialBook(path)
-    assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() == [(0,)] and "speed:t0-a" in book.unconfirmed()
+    assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() == [(0,)] and book.unconfirmed() == ["speed:t0-a"]  # the one mark
     book.close()
 
 
@@ -675,3 +675,79 @@ def test_a_timing_that_goes_well_leaves_no_mark_between_its_arms(path):
     book = TrialBook(path)
     assert found.valid is True and book.unconfirmed() == [] and audit(book, ()).stops == ()
     book.close()
+
+
+# ------------------------------------------------------------------------------------------------- review 8160330965
+
+
+def book_as_it_stands(path):
+    db = sqlite3.connect(path)
+    try:
+        return {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                for table in ("run", "handover", "once", "tail", "unconfirmed", "trial")}
+    finally:
+        db.close()
+
+
+def letting_go_fails(book, how):
+    """From now on, on the book's connection: the mark between the arms cannot be deleted - or is deleted, and the
+    reading of the marks that follows is refused, once."""
+    state = {"deleted": False, "refused": False}
+
+    def judge(action, one, *rest):
+        if action == sqlite3.SQLITE_DELETE and one == "unconfirmed":
+            state["deleted"] = True
+            return sqlite3.SQLITE_DENY if how == "the delete is refused" else sqlite3.SQLITE_OK
+        if how == "the reading after it is refused" and state["deleted"] and not state["refused"] and action == sqlite3.SQLITE_SELECT:
+            state["refused"] = True
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    book._db.set_authorizer(judge)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("how", ["the reading after it is refused", "the delete is refused"])  # (SQLite deletes all the same when told to pass a delete over)
+@pytest.mark.parametrize("more, kept", [((0.0, 0.0), 500), ((0.125, 0.0), 625), ((0.0, 0.125), 625)])
+@pytest.mark.parametrize("history", [None, ()])
+def test_a_mark_between_the_arms_that_is_not_seen_gone_is_still_there(tmp_path, monkeypatch, journal, how, more, kept, history):
+    """P1: arm b's first reading was good; the mark was deleted and the delete committed, and the reading of the marks
+    after it failed. `a:usage_unknown`, arm b not begun - and the book, opened again, had no mark and no stop: another
+    run completed on it and took the first start. With 125 ms more shown by that first reading, they were in no account.
+    P2: a run entered then with no records bound was refused - having cleared arm a's run and registered its own."""
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch, "meter")
+    path = str(tmp_path / "t0.db")
+
+    def reading(clock, book):
+        letting_go_fails(book, how)
+        clock.own, clock.kids = clock.own + more[0], clock.kids + more[1]  # used since arm a was closed, and it stays
+        return clock.own, clock.kids
+
+    def before(clock, book):
+        book._db.execute(f"PRAGMA journal_mode = {journal}")
+        clock.shown[first] = lambda clock: reading(clock, book)
+
+    found, trials, watch, clock = ran(path, before=before)
+    assert (found.valid, found.reason, found.cost_ms, found.used_ms) == (False, "a:usage_unknown", (), None)
+    assert len(watch[0].calls) == 2 and watch[1].calls == [] and len(trials) == 1
+    stood = book_as_it_stands(path)
+    assert stood["unconfirmed"] == [("speed:t0-a",)] and [row[0] for row in stood["run"]] == ["speed-a"] and stood["once"] == []
+    record, calls, seen = taken_over(path, clock, **({} if history is None else {"history": history}))
+    assert (record.outcome.status, calls) == ("refused", []) and record.outcome.code in ("halted", "settle_unconfirmed", "halted:settle_unconfirmed")
+    assert seen.stops != () and seen.first_taken is False and seen.left_ms["speed"] is None and seen.used_ms["speed"] == kept
+    assert book_as_it_stands(path) == stood  # arm a's run as it was, its reading left, no run registered, the one mark
+
+
+@pytest.mark.parametrize("more, cost", [((0.0, 0.0), (500, 500)), ((0.125, 0.0), (500, 625)), ((0.0, 0.125), (500, 625))])
+def test_a_mark_that_is_let_go_leaves_a_book_to_go_on_with_and_what_was_used_between_the_arms_is_arm_b_s_once(tmp_path, monkeypatch, more, cost):
+    first = b_starts_at(str(tmp_path / "way.db"), monkeypatch, "meter")
+    path = str(tmp_path / "t0.db")
+
+    def reading(clock):
+        clock.own, clock.kids = clock.own + more[0], clock.kids + more[1]
+        return clock.own, clock.kids
+
+    found, _, _, clock = ran(path, before=lambda clock, book: clock.shown.update({first: reading}))
+    assert found.valid is True and found.cost_ms == cost and found.used_ms == sum(cost)
+    record, calls, seen = taken_over(path, clock, history=())
+    assert record.outcome.status == "completed" and len(calls) == 1 and seen.used_ms["speed"] == sum(cost) and seen.stops == ()

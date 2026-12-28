@@ -163,11 +163,11 @@ class _OrderedCounts:
     def __init__(self):
         self.high, self.back = [None, None], False
 
-    def note(self, book, run_id):
+    def note(self, book, run_id, trial_id):
         """A count that went back is written into the book, to the run it was seen under: a reading that cannot be
         trusted is not a limit passed with a use that is known. The book is stopped by it, as by the entry's own."""
         if self.back and not note_back(book, run_id, [0.0 if x is None else x for x in self.high]):
-            hold_open(book, str(run_id))  # the note could not be written: the book is stopped by the other mark
+            hold_open(book, trial_id)  # the note could not be written: the book is stopped by the other mark - once
 
     def first(self, meter):
         """A reading taken here, or None - a meter that raises has shown nothing, and is not to be trusted."""
@@ -311,9 +311,12 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
         if None in began or order.back or counts.back:
             if number:  # arm a, begun, is marked for it where that is kept; what it is known to have used stays
                 charge_after(book, plans[0].run_id, measures[0]["meter"], over=True)
-                counts.note(book, plans[0].run_id)
+                counts.note(book, plans[0].run_id, "speed:t0-a")
             return Timing(False, f"{ARMS[number - 1] if number else arm}:usage_unknown", tuple(records))
         if number and not let_go(book, "speed:t0-a"):
+            # The mark is still there, and the book stopped by it. What arm b's first reading showed used since
+            # arm a was closed is booked to arm a: seen, it is not lost with the refusal.
+            charge_after(book, plans[0].run_id, measures[0]["meter"], over=True)
             return Timing(False, "a:usage_unknown", tuple(records))
         given["outer_start"] = began
         if number == 0:
@@ -369,7 +372,7 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             if not late and (order.back or counts.back):  # seen only by this last reading: marked all the same
                 late = True
                 charge_after(book, plan.run_id, measures[number]["meter"], over=True)
-            counts.note(book, plan.run_id)
+            counts.note(book, plan.run_id, f"speed:t0-{arm}")
         if code is None and (booked is None or tail is None):
             code = "usage_unknown"
         if code is None and (booked[1] or tail[1] or late):
