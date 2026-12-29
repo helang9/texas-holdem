@@ -74,13 +74,16 @@ def continued(path, meter):
         got = meter()
         if type(got) is not tuple or len(got) != 2 or any(type(x) not in (int, float) or not 0 <= x < float("inf") for x in got):
             return got  # no reading: it is passed on as it is
+        db = None
         try:
             db = sqlite3.connect(path)
             left = db.execute("SELECT max(own), max(children) FROM (SELECT own, children FROM handover UNION ALL "
                               "SELECT own, children FROM highest)").fetchone()
-            db.close()
         except sqlite3.Error:
             left = (None, None)
+        finally:
+            if db is not None:
+                db.close()  # also when the tables are not there yet: a connection let go of unclosed keeps its locks
         if None not in left and all(now >= before for now, before in zip(got, last)):  # its own step back is left to be seen
             for i in (0, 1):
                 base[i] = max(base[i], left[i] - got[i])
