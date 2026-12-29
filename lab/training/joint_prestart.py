@@ -7,9 +7,15 @@ and then the two are held against each other:
 
     one book, one task, one full version, one set of dependencies;
     each with inputs named - what it is really given: schedule, line-up, snapshot, stream - a run of none is not bound;
-    four names - two run ids, two trial names - all different, and at most one first start;
+    one kind, and one of the two pairs there are (review 8174635870): a cash trial's training, the first start,
+    and its evaluation, which is none - or a timing's two arms, of the speed share, neither a first start;
+    four names - two run ids, two trial names - all different;
     one state of the book under both answers (names, first start, used and left of every share);
     the share each is of with enough left for both budgets together, as frozen, before either is begun.
+
+The two stages are fixed as they are handed in, before anything outside is read or asked (review 8174635870): what
+the caller's list, a supervisor or the records' reader does to it afterwards changes nothing of what is checked -
+each stage by itself and the two together are the same two. Nothing is raised for it either.
 
 `together(...)` only reads. Its answer is not a leave to start and nothing takes it for one: an entry asks again,
 itself, at the time, and registers under the book's lock on what it reads there then. A change of the book between
@@ -23,7 +29,7 @@ from .prestart_check import CONFLICT, GAP, HELD, Checked, Listed, prestart
 from .t0_entry import Plan
 from .trial_guard import Budget
 
-TOGETHER = ("stages", "book", "task", "version", "depends_on", "inputs", "names", "first", "state", "share")
+TOGETHER = ("stages", "kind", "book", "task", "version", "depends_on", "inputs", "names", "first", "state", "share")
 
 
 @dataclass(frozen=True)
@@ -70,14 +76,33 @@ def _joint(stages, items, made_up):
     return Joint(clear, tuple(stages), tuple((item, *items[item]) for item in TOGETHER), tuple(gaps), made_up)
 
 
+_PAIRS = {"cash": [True, False], "speed": [False, False]}  # the kind, and which of the two is a first start
+
+
 def together(stages, book, history, made_up=False) -> Joint:
     """See the module. Never raises for what it is given."""
     made_up = made_up is True
     items = dict.fromkeys(TOGETHER, (GAP, "not_checked"))
-    if type(stages) not in (tuple, list) or len(stages) != 2 or any(type(one) is not Stage for one in stages) \
-            or any(type(one.listed) is not Listed or type(one.plan) is not Plan for one in stages):
+    try:
+        # fixed here, first: the two stages, and of each what it is made of - every one a value that does not change
+        fixed = tuple(stages) if type(stages) in (tuple, list) else ()
+        fixed = tuple(Stage(one.listed, one.plan, one.name, one.budget, one.supervisor) for one in fixed if type(one) is Stage)
+        whole = len(fixed) == 2 and type(stages) in (tuple, list) and len(stages) == 2 and all(
+            type(one.listed) is Listed and type(one.plan) is Plan and type(one.budget) is Budget for one in fixed)
+    except Exception:  # noqa: BLE001
+        whole = False
+    if not whole:
         items["stages"] = (GAP, "bad_input")
         return _joint((), items, made_up)
+    try:
+        return _together(fixed, book, history, made_up, items)
+    except Exception:  # noqa: BLE001 - whatever went wrong in the asking: not checked is not clear
+        items = {item: state if state[0] != HELD else (GAP, "not_checked") for item, state in items.items()}
+        items["stages"] = (GAP, "check_failed")
+        return _joint((), items, made_up)
+
+
+def _together(stages, book, history, made_up, items):
     items["stages"] = (HELD, "")
     read = _Read(history)
     found = tuple(prestart(one.listed, one.plan, book, one.name, one.budget, one.supervisor, read, made_up=made_up) for one in stages)
@@ -87,6 +112,8 @@ def together(stages, book, history, made_up=False) -> Joint:
         mine, theirs = getattr(first, key), getattr(second, key)
         return (HELD, "") if type(mine) is type(theirs) and mine == theirs else (CONFLICT, what)
 
+    kinds = [one.plan.kind for one in stages]
+    items["kind"] = (CONFLICT, "kinds_differ") if kinds[0] != kinds[1] else (HELD, "") if kinds[0] in _PAIRS else (CONFLICT, "not_a_pair")
     items["book"] = same("book_path", "another_book")
     items["task"], items["version"], items["depends_on"] = same("task", "differs"), same("version", "differs"), same("depends_on", "differs")
     given = [one.plan.inputs for one in stages]
@@ -99,7 +126,8 @@ def together(stages, book, history, made_up=False) -> Joint:
         items["names"] = (GAP, "not_said")
     firsts = [one.plan.first for one in stages]
     items["first"] = (GAP, "not_said") if any(type(x) is not bool for x in firsts) else \
-        (CONFLICT, "two_first_starts") if all(firsts) else (HELD, "")
+        (CONFLICT, "two_first_starts") if all(firsts) else \
+        (HELD, "") if kinds[0] == kinds[1] and firsts == _PAIRS.get(kinds[0]) else (CONFLICT, "not_the_pair_s_first")
     # one state of the book under both answers
     seen = [dict(one.evidence) for one in found]
     keys = ("names", "first_taken", "used_ms", "left_ms")

@@ -29,7 +29,7 @@ def path(tmp_path):
     return str(tmp_path / "t0.db")
 
 
-def pair(path, kind="cash", budgets=(TRAIN, EVAL), second=None, second_listed=None, under=None, first=None):
+def pair(path, kind="cash", budgets=(TRAIN, EVAL), second=None, second_listed=None, under=None, first=None, first_listed=None):
     """A trial's training and its evaluation as their list has them; `second` changes the later plan, `second_listed`
     its line of the list, `under` the run its groups are really made under, `first` the first stage's plan."""
     hosts, stages = [], []
@@ -40,8 +40,8 @@ def pair(path, kind="cash", budgets=(TRAIN, EVAL), second=None, second_listed=No
         plan = Plan(kind, TASK, SHA, run, path, (DEP,), inputs, first=number == 0 and kind == "cash", enabled=True)
         if number == 1:
             line, plan = replace(line, **(second_listed or {})), replace(plan, **(second or {}))
-        elif first:
-            plan = replace(plan, **first)
+        else:
+            line, plan = replace(line, **(first_listed or {})), replace(plan, **(first or {}))
         host = Host()
         system_run = under if number == 1 and under else plan.run_id
         watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id=system_run, enabled=True), plan.task, plan.version, plan.run_id)
@@ -190,6 +190,79 @@ def test_the_records_are_read_once_for_both_and_a_reading_broken_off_is_broken_o
     found = asked(path, history=records(True))
     assert len(reads) == 2 and found.clear is False
     assert where(found)[(0, "records")] == where(found)[(1, "records")] == (GAP, "bad_history")
+
+
+def test_the_two_stages_are_fixed_before_anything_is_asked_whatever_is_done_to_the_caller_s_list(path):
+    """P1 (review 8174635870): 1859999 ms left, 1800 and 60 seconds - short for both. The caller's list had its second
+    stage changed, as the second supervisor was asked what it lacks, for a copy of 59 seconds: each stage was
+    checked as it had been, the two together as they then were - clear. The two are fixed first."""
+    TrialBook(path).close()
+    records = (*ON_RECORD, *used(CASH - 1_859_999))
+    stages, _ = pair(path)
+    mine = list(stages)
+
+    class Changing(GroupSupervisor):
+        def missing(self):
+            mine[1] = replace(mine[1], budget=Budget(59, 180))
+            return super().missing()
+
+    watcher = Changing(CgroupSystem(Host(), root=ROOT, run_id="run-e", enabled=True), TASK, SHA, "run-e")
+    mine[1] = replace(mine[1], supervisor=watcher)
+    book = TrialBook(path)
+    try:
+        found = together(mine, book, records)
+        assert mine[1].budget == Budget(59, 180)  # it was changed - and nothing came of it
+        assert found.clear is False and where(found) == {("together", "share"): (CONFLICT, "share_short_for_both")}
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("then", ["one taken away", "one more", "none in its place", "another's budget"])
+def test_a_list_changed_as_the_records_are_read_to_their_end_raises_nothing_and_changes_nothing(path, then):
+    TrialBook(path).close()
+    stages, _ = pair(path)
+    mine = list(stages)
+
+    def records():
+        yield from ON_RECORD
+        yield from used(CASH - 1_859_999)
+        if then == "one taken away":
+            del mine[1]
+        elif then == "one more":
+            mine.append(mine[0])
+        elif then == "none in its place":
+            mine[1] = None
+        else:
+            mine[1] = replace(mine[1], budget=Budget(59, 180))
+
+    book = TrialBook(path)
+    try:
+        found = together(mine, book, records())
+        assert found.clear is False and where(found) == {("together", "share"): (CONFLICT, "share_short_for_both")}
+    finally:
+        book.close()
+
+
+def test_the_two_are_a_cash_trial_s_training_and_evaluation_or_a_timing_s_two_arms_and_nothing_else(path):
+    """P2 (review 8174635870): one millisecond short of both in the cash share - and the later run, plan and line,
+    made an mtt run: held against another share, clear. And two cash runs neither of them the first start, or
+    the later one the first: clear. Two pairs there are."""
+    TrialBook(path).close()
+    records = (*ON_RECORD, *used(CASH - 1_859_999))
+    other = asked(path, history=records, second={"kind": "mtt"}, second_listed={"kind": "mtt", "trial": "mtt:eval"})
+    assert other.clear is False and where(other)[("together", "kind")] == (CONFLICT, "kinds_differ")
+    neither = asked(path, history=ON_RECORD, first={"first": False}, first_listed={"first": False})
+    assert neither.clear is False and where(neither) == {("together", "first"): (CONFLICT, "not_the_pair_s_first")}
+    later = asked(path, history=ON_RECORD, first={"first": False}, first_listed={"first": False},
+                  second={"first": True}, second_listed={"first": True})
+    assert later.clear is False and where(later)[("together", "first")] == (CONFLICT, "not_the_pair_s_first")
+    mtt = asked(path, history=ON_RECORD, kind="mtt")
+    assert mtt.clear is False and where(mtt)[("together", "kind")] == (CONFLICT, "not_a_pair")
+    arms = asked(path, history=(), on_record=(), made_up=True, kind="speed", budgets=(Budget(60, 2), Budget(60, 2)))
+    assert arms.clear is True
+    one_first = asked(path, history=(), on_record=(), made_up=True, kind="speed", budgets=(Budget(60, 2), Budget(60, 2)),
+                      second={"first": True}, second_listed={"first": True})
+    assert one_first.clear is False
 
 
 @pytest.mark.parametrize("stages", [None, (), "ab", [1, 2]], ids=["none", "no stages", "text", "not stages"])
