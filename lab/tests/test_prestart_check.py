@@ -74,8 +74,6 @@ def content(path):
     db = sqlite3.connect(path)
     try:
         return db.serialize()
-    except sqlite3.OperationalError:  # a file of no bytes has nothing to serialize
-        return open(path, "rb").read()
     finally:
         db.close()
 
@@ -386,14 +384,15 @@ def first_run_by_another(path, journal):
 
 def checked_on(book, path, **change):
     """The project's check asked on a connection the caller holds; what the caller holds is left as it was."""
-    wanted = change.pop("listed", listed())
+    change = dict(change)
+    wanted, read = change.pop("listed", listed()), change.pop("read", content)
     plan = Plan(**{"kind": "cash", "task": TASK, "version": SHA, "run_id": "run-2", "book_path": path, "depends_on": (DEP,),
                    "inputs": ("seeds-1",), "enabled": True, **change})
     host = Host()
     watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-2", enabled=True), TASK, SHA, "run-2")
-    before = content(path), book._db.in_transaction, book._db.total_changes
+    before = read(path), book._db.in_transaction, book._db.total_changes
     found = prestart(wanted, plan, book, "b", TEN, watcher, ON_RECORD)
-    assert (content(path), book._db.in_transaction, book._db.total_changes) == before
+    assert (read(path), book._db.in_transaction, book._db.total_changes) == before
     assert watcher.records == [] and not [call for call in host.calls if call[0] != "read"]
     return found
 
@@ -462,7 +461,7 @@ def test_an_empty_book_a_cursor_over_nothing_changed_and_a_caller_with_writing_o
         book._db.execute("INSERT INTO once VALUES ('first', 'cash:a', 't', ?, 'run-1')", (SHA,))
         mine = checked_on(book, path, **FIRST)  # what the caller has written is not in the file: not told to be free
         assert mine.clear is False and states(mine)["book"][0] == GAP
-        assert states(mine)["book"][1] in ("book_in_transaction", "book_unverifiable")
+        assert states(mine)["book"][1] == {"delete": "book_being_written", "wal": "book_in_transaction"}[journal]
         assert book._db.in_transaction is True and book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)]
         book._db.execute("ROLLBACK")
         assert checked_on(book, path, **FIRST).clear is True
@@ -532,16 +531,142 @@ def test_a_file_that_lacks_a_table_or_a_column_of_a_trial_book_is_not_an_empty_b
         book.close()
 
 
-def test_a_file_of_no_bytes_is_not_an_empty_book(path):
-    open(path, "wb").close()
-    book = object.__new__(TrialBook)  # a caller's book on that file, however it came by it
+def bytes_of(path):
+    """The file and what lies beside it, byte for byte. Only for files nobody here holds a lock on: opening and
+    closing a file drops this process's locks on it."""
+    return tuple(open(path + beside, "rb").read() if os.path.exists(path + beside) else None for beside in ("", "-journal", "-wal"))
+
+
+def held(path):
+    """A caller's book on a file as it is, however it came by it: no table is made."""
+    book = object.__new__(TrialBook)
     book._path, book._db = path, sqlite3.connect(path, isolation_level=None)
     book._file = (os.stat(path).st_dev, os.stat(path).st_ino)
+    return book
+
+
+def test_a_file_of_no_bytes_is_not_an_empty_book(path):
+    """Review 8173363720 (P2): the bytes are read as bytes here - `serialize()` of a file of none made it 4096."""
+    open(path, "wb").close()
+    book = held(path)
     try:
-        found = checked_on(book, path, **FIRST)
-        assert found.clear is False and states(found)["book"] == (GAP, "book_unverifiable") and os.path.getsize(path) == 0
+        found = checked_on(book, path, read=bytes_of, **FIRST)
+        assert found.clear is False and states(found)["book"] == (GAP, "book_unverifiable")
+        assert os.path.getsize(path) == 0 and bytes_of(path) == (b"", None, None)
     finally:
         book.close()
+
+
+def test_a_book_whose_writing_was_broken_off_is_left_with_its_journal_as_they_are_and_is_not_clear(tmp_path, path):
+    """P1 (review 8173363720): a book in DELETE with a transaction that had spilled to the file - a `once`, a trial
+    of 65536 characters - copied with its journal before the commit: nobody holds it, and whoever opens it to
+    write plays the journal back. The check did: 86016 bytes became 28672, the journal was gone, and the answer
+    was `clear`. It is not opened; the two files are what they were, byte for byte."""
+    import shutil
+
+    book = TrialBook(path)
+    copy = str(tmp_path / "broken.db")
+    try:
+        book._db.execute("PRAGMA cache_size = 2")
+        book._db.execute("BEGIN")
+        book._db.execute("INSERT INTO once VALUES ('first', 'cash:a', 't', ?, 'run-1')", (SHA,))
+        book._db.execute("INSERT INTO trial VALUES ('cash:a', ?, 'none', 1, 1, 0, 0)", ("x" * 65536,))
+        assert os.path.getsize(path + "-journal") > 0
+        shutil.copyfile(path, copy)
+        shutil.copyfile(path + "-journal", copy + "-journal")
+        book._db.execute("ROLLBACK")
+    finally:
+        book.close()
+    before = bytes_of(copy)
+    assert before[1] and len(before[0]) > 28672
+    caller = held(copy)
+    plan = Plan("cash", TASK, SHA, "run-2", copy, (DEP,), ("seeds-1",), first=True, enabled=True)
+    host = Host()
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-2", enabled=True), TASK, SHA, "run-2")
+    try:
+        found = prestart(FIRST["listed"], plan, caller, "b", TEN, watcher, ON_RECORD)
+        assert bytes_of(copy) == before
+        assert found.clear is False and states(found)["book"] == states(found)["share"] == (GAP, "book_being_written")
+        assert states(found)["entry"] == (CONFLICT, "book_unverifiable") and "left_ms" not in dict(found.evidence)
+        assert not [call for call in host.calls if call[0] != "read"]
+    finally:
+        caller.close()
+
+
+def test_a_log_ahead_of_the_file_with_no_index_of_it_is_not_opened_either(tmp_path, path):
+    """The same in WAL: the file and its log copied while a connection held them, the copy with no index."""
+    import shutil
+
+    book = TrialBook(path)
+    copy = str(tmp_path / "broken.db")
+    try:
+        book._db.execute("PRAGMA journal_mode = wal")
+        book._db.execute("INSERT INTO once VALUES ('first', 'cash:a', 't', ?, 'run-1')", (SHA,))
+        assert os.path.getsize(path + "-wal") > 0
+        shutil.copyfile(path, copy)
+        shutil.copyfile(path + "-wal", copy + "-wal")
+    finally:
+        book.close()
+    before = bytes_of(copy)
+    plan = Plan("cash", TASK, SHA, "run-2", copy, (DEP,), ("seeds-1",), first=True, enabled=True)
+    found = prestart(FIRST["listed"], plan, None, "b", TEN, None, ON_RECORD)
+    assert bytes_of(copy) == before and not os.path.exists(copy + "-shm")
+    assert found.clear is False and states(found)["book"] == (GAP, "book_being_written")
+
+
+def test_a_path_made_to_name_another_file_while_the_book_is_being_opened_is_not_that_book_s_file(tmp_path, path, monkeypatch):
+    """P1 (review 8173363720): the used book opened - and, before the opening had returned, moved away and an empty
+    book put at the path. The connection is on the used book; the path's file, looked at afterwards, is the empty
+    one - and was taken for the book's: clear, the first start free. What is held is the file the opening itself
+    brought into the process."""
+    from training import trial_guard
+
+    first_run_by_another(path, "delete")
+    spare = str(tmp_path / "spare.db")
+    TrialBook(spare).close()
+    used = (os.stat(path).st_dev, os.stat(path).st_ino)
+    real = sqlite3.connect
+
+    def connect(*args, **more):
+        made = real(*args, **more)
+        monkeypatch.setattr(trial_guard.sqlite3, "connect", real)  # once
+        os.rename(path, str(tmp_path / "moved.db"))
+        os.rename(spare, path)
+        return made
+
+    monkeypatch.setattr(trial_guard.sqlite3, "connect", connect)
+    book = TrialBook(path)
+    try:
+        assert book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)] and book._file == used
+        found = checked_on(book, path, **FIRST)
+        assert found.clear is False and states(found)["book"] == (GAP, "book_mismatch")
+    finally:
+        book.close()
+    moved = TrialBook(str(tmp_path / "moved.db"))
+    try:
+        taken(checked_on(moved, str(tmp_path / "moved.db"), **FIRST))
+    finally:
+        moved.close()
+
+
+def test_a_book_made_new_or_opened_again_is_the_file_its_path_names(tmp_path, path):
+    made = TrialBook(path)
+    try:
+        assert made._file == (os.stat(path).st_dev, os.stat(path).st_ino) and checked_on(made, path, **FIRST).clear is True
+    finally:
+        made.close()
+    again, other = TrialBook(path), TrialBook(str(tmp_path / "other.db"))  # another book open beside it: each its own file
+    try:
+        assert again._file == (os.stat(path).st_dev, os.stat(path).st_ino) != other._file
+        assert checked_on(again, path, **FIRST).clear is True
+        second = TrialBook(path)  # the same file opened a second time in one process: the same file
+        try:
+            assert second._file == again._file and checked_on(second, path, **FIRST).clear is True
+        finally:
+            second.close()
+    finally:
+        again.close()
+        other.close()
 
 
 @pytest.mark.parametrize("journal", ["delete", "wal"])

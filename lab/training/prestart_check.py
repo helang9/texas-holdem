@@ -41,9 +41,13 @@ them against each other:
                           (review 8173122495): a caller's book that is not known to be the very file the path
                           names now - the file it opened is held by device and inode from its opening, and a path
                           that has come to name another, either way round, is not it; a caller with a transaction
-                          open, or anyone at all with writing in the file not yet finished - a statement that
-                          writes and has not been read to its end holds the file's write lock, which is asked for
-                          here for an instant and given straight back, nothing written; a file that cannot be
+                          open, or anyone at all with writing in the file not yet finished; a file that has a
+                          journal beside it, or a write-ahead log and no index of it - writing that is going on,
+                          or that was broken off and would be undone by whoever next opens the file to write:
+                          such a file is not opened here at all, by anything, and it and its journal are left
+                          byte for byte (review 8173363720). Only where no journal is there to be played back is
+                          the file's write lock asked for, for an instant, and given straight back with nothing
+                          written - a statement that writes and has not been read to its end holds it. A file that cannot be
                           read, or that lacks one of a trial book's own tables or columns: such a file is not an
                           empty book, and no table is made for it.
   reclaimed               every call this supervisor has on record is a whole line as the supervisor writes them -
@@ -154,6 +158,14 @@ def _opened(plan, book):
             doubt = "book_in_transaction"  # what the caller has begun, and may have written, is not in the file
     except Exception:  # noqa: BLE001
         doubt = "book_mismatch"
+    # A journal beside the file: someone is writing, or was and never finished. Whoever opens such a file to write -
+    # or only asks for its write lock - plays the journal back and so changes the file. It is not opened.
+    size = lambda beside: os.stat(path + beside).st_size if os.path.exists(path + beside) else 0
+    try:
+        if size("-journal") > 0 or (size("-wal") > 0 and not os.path.exists(path + "-shm")):
+            return None, "book_being_written"
+    except OSError:
+        return None, "book_unverifiable"
     view = object.__new__(TrialBook)  # no table is made: nothing is written by looking
     view._path, view._file, name = path, None, f"file:{quote(os.path.realpath(path))}"
     try:
