@@ -3,8 +3,8 @@
 Issue #1, plan 8196768765 (3). `linux_ops.LinuxOps.fork` leaves a child that has become this file, run by path with
 an empty environment: it holds three descriptors - the order's way down, the answers' way up, and the gate - and
 does nothing but read the gate. The gate closed with nothing said: it ends, having run nothing. One line said, and
-that line the one entry a host may start (`chunk_handover.WORK`): it serves that entry on its two ways, and ends.
-Anything else said: it ends, having run nothing.
+that line the one entry a host may start (`chunk_handover.WORK`), and the gate then closed: it serves that entry on
+its two ways, and ends. Anything else said, before or after: it ends, having run nothing.
 
 No test runs this file as a process and nothing in the project starts one; `gate` is called by the tests with
 made-up readings, and `main` is not called at all.
@@ -15,20 +15,23 @@ LINE = 256
 
 
 def gate(read, serve):
-    """Read the gate - `read()` gives bytes, b"" once it is closed - and serve the one entry, or nothing: 0 when the
-    gate closed with nothing said, 2 when what was said is not the entry, else what `serve()` gives."""
+    """Read the gate to its end - `read()` gives bytes, b"" once it is closed - and only then judge all that was
+    said, however it came in pieces: 0 when nothing was said, `serve()`'s answer when it was the entry's name and a
+    line end and nothing else, else 2. A reading that breaks off is 2. Nothing is served before the gate is closed."""
     said = b""
-    while b"\n" not in said:
-        more = read()
-        if not more:
-            return 0 if said == b"" else 2
-        said += more
-        if len(said) > LINE:
-            return 2
-    line, _, rest = said.partition(b"\n")
-    if line != WORK.encode() or rest != b"":
+    try:
+        while True:
+            more = read()
+            if not more:
+                break
+            said += more
+            if len(said) > LINE:
+                return 2
+    except Exception:  # noqa: BLE001
         return 2
-    return serve()
+    if said == b"":
+        return 0
+    return serve() if said == WORK.encode() + b"\n" else 2
 
 
 def main(argv):  # pragma: no cover - a process's entry: never run by a test, and by nothing in the project

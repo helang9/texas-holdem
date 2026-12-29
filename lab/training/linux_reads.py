@@ -100,6 +100,10 @@ class SystemReads:
 
         return os.path.exists(path)
 
+    def empty(self, path):
+        with open(path, "rb") as file:
+            return file.read(1) == b""  # whether there is anything, and none of it
+
     def owner(self, path):
         import os
 
@@ -229,6 +233,10 @@ class LinuxReads:
 
     def clock_us(self):
         return self._on().clock_us()
+
+    def is_empty(self, path):
+        """Whether a file has nothing in it - asked without taking what it has."""
+        return self._on().empty(path) is True
 
     # ------------------------------------------------------------- the survey
 

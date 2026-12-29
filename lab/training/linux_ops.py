@@ -15,14 +15,16 @@ What each operation does with the calls, for one worker:
                        else. The ready pipe closes by itself as the child becomes the gate: the parent waits for
                        that once, within a limit, before it says there is a worker. A child that could not get so far
                        says a byte on it instead and ends; it is ended and waited for here, and there is no worker.
-    join(path, w)      the worker's number written to `cgroup.procs` of a group this object made - no other
+    join(path, w)      the worker's number written to `cgroup.procs` of a group this object made - no other; then
+                       what the worker has used so far is read from its own `stat`
     confine(w)         the worker bound to the one core this process is on
     state(w)           read back from the worker's own files in /proc: its group, its cores, whether anything but
                        the loopback is in its network, whether its environment is empty. What cannot be read is
                        not said to be fine.
     release(w, step)   the one entry's name said through the gate, and the gate closed. No other step is said.
     discard(w)         the gate closed with nothing said, that one process ended, and waited for: it ran nothing
-    reap(w)            the processor time of a worker that has exited and been waited for; None before
+    reap(w)            of a worker that has exited and been waited for: its time less what it had used when it
+                       was put in its group - the part that is the group's too; None before
     read_fd/write_fd   what can be read or written just now: b"" or 0 when nothing can, None when the other side
                        has closed; a short write is said as short
     close_fd(fd)       closed
@@ -39,7 +41,7 @@ group there and makes none either.
 """
 
 from .cgroup_system import _NAME
-from .linux_reads import Blocked, Meter, NotEnabled
+from .linux_reads import Blocked, Meter, NotEnabled, _members, _usage, placed
 from .worker_gate import WORK
 
 OPS = ("write_file", "mkdir", "pipes", "fork", "join", "confine", "state", "close_fd", "release", "discard", "read_fd", "write_fd", "reap")
@@ -59,6 +61,7 @@ class Refused(Exception):
 class Worker:
     def __init__(self, pid, gate):
         self.pid, self.gate, self.used, self.released = pid, gate, None, False
+        self.joined, self.before_us = False, None  # whether it was put in a group, and what it had used by then
 
 
 class SystemCalls:  # pragma: no cover - never made, never run: what the calls would be
@@ -154,6 +157,11 @@ class SystemCalls:  # pragma: no cover - never made, never run: what the calls w
 
         os.sched_setaffinity(pid, cores)
 
+    def ticks(self):
+        import os
+
+        return os.sysconf("SC_CLK_TCK")
+
     def kill(self, pid):
         import os
         import signal
@@ -175,8 +183,54 @@ class LinuxOps:
         self._enabled = enabled is True and calls is not None and reads is not None and said and (root == mount or root.startswith(mount.rstrip("/") + "/"))
         self._calls, self._reads, self._root, self._mount, self._python, self._gate = calls, reads, root, mount, python, gate
         self._made, self._gone, self._meters, self.frozen = [], set(), {}, None
-        for name in ("read_file", "exists", "environ", "network", "clock_us"):
+        self._retired, self._owed, self._surveyed = set(), [], None  # groups taken away; children not known gone; the survey
+        for name in ("exists", "environ", "network", "clock_us"):
             setattr(self, name, self._reading(name))
+
+    def _checked(self):
+        """The one survey of this object's root, taken when it is first asked for anything that is not a reading,
+        and what the worker would become: ready, by the same mount, with the interpreter and the gate there - or
+        nothing is made, forked or released (review 8197417560)."""
+        if self._surveyed is None:
+            try:
+                survey = self._reads.survey(self._root)
+                mount = getattr(self._reads, "_mount", None)
+                self._surveyed = survey.ready is True and mount is not None and mount[0] == self._mount \
+                    and self._gate.endswith("/training/worker_gate.py") and self._reads.exists(self._python) is True and self._reads.exists(self._gate) is True
+                self._mount_root = mount[1] if self._surveyed else None
+            except Exception:  # noqa: BLE001
+                self._surveyed = False
+        if self._surveyed is not True:
+            raise Refused("not_surveyed")
+
+    def _owing(self):
+        """How many children this object forked are not known to be gone. Each is waited for again when asked."""
+        still = []
+        for pid in self._owed:
+            try:
+                gone = self._calls.wait(pid) is not None
+            except Exception:  # noqa: BLE001
+                gone = False
+            if not gone:
+                still.append(pid)
+        self._owed = still
+        if not still and self.frozen == "child_left":
+            self.frozen = None
+        return len(still)
+
+    def read_file(self, path):
+        """The reading - and, of a group this object made, held to what was read of it before: a usage that is not
+        one whole line, or less than one read earlier, and an exit said twice or not whole, are `Blocked` for
+        whoever asks, the supervisor too (review 8197417560)."""
+        self._on()
+        text = self._reads.read_file(path)
+        folder, _, name = path.rpartition("/") if type(path) is str else ("", "", "")
+        if folder in self._made:
+            if name == "cpu.stat":
+                self._meter(folder).noted(text)
+            elif name == "cgroup.events":
+                _members("" if "populated 0" in text.split("\n") else "1\n", text)  # said once and whole, whatever it says
+        return text
 
     def affinity(self):
         """This process's cores - unless a group stands under the root that this object did not make, or this
@@ -184,8 +238,9 @@ class LinuxOps:
         registered, so none is. (A group of this object's own is the adapter's and the system's to ask after: the
         one being started has its worker in it when this is asked.)"""
         calls = self._on()
+        self._checked()
         there = calls.groups(self._root)
-        if self.frozen is not None or type(there) is not tuple or any(self._root + "/" + one not in self._made for one in there):
+        if self._owing() or self.frozen is not None or type(there) is not tuple or any(self._root + "/" + one not in self._made for one in there):
             raise Refused("groups_left")
         return self._reads.affinity()
 
@@ -217,15 +272,16 @@ class LinuxOps:
 
     def _meter(self, path):
         if path not in self._meters:
-            self._meters[path] = Meter(_Through(self._reads), path)
+            self._meters[path] = _Noting(_Through(self._reads), path)
         return self._meters[path]
 
     def mkdir(self, path):
         calls = self._on()
         folder, _, name = path.rpartition("/") if type(path) is str else ("", "", "")
-        if folder != self._root or not _NAME.fullmatch(name) or path in self._made:
+        if folder != self._root or not _NAME.fullmatch(name) or path in self._made or path in self._retired:
             raise Refused("not_our_group")
-        if self.frozen is not None:
+        self._checked()
+        if self._owing() or self.frozen is not None:
             raise Refused("frozen")
         there = calls.groups(self._root)
         if type(there) is not tuple or any(self._root + "/" + one not in self._made for one in there):
@@ -246,7 +302,10 @@ class LinuxOps:
         """See the module. True when the directory was taken away; else the reason, and the object is frozen."""
         calls = self._on()
         if path not in self._made:
-            raise Refused("not_our_group")
+            raise Refused("not_our_group")  # never this object's, or taken away already: not its to take away
+        self._owing()
+        if self.frozen is not None:
+            return self.frozen  # frozen is frozen: what could not be read before is not tried again into a yes
         try:
             meter = self._meter(path)
             if meter.gone() is not True:
@@ -263,7 +322,10 @@ class LinuxOps:
         except Exception:  # noqa: BLE001
             self.frozen = "retire_failed"
             return self.frozen
-        self._gone.add(path)
+        self._made.remove(path)  # no longer this object's: a directory of the same name is another group
+        self._retired.add(path)
+        self._gone.discard(path)
+        del self._meters[path]
         return True
 
     # ------------------------------------------------------------- the two ways
@@ -325,7 +387,7 @@ class LinuxOps:
 
     def fork(self, keep):
         calls = self._on()
-        if type(keep) is not tuple or len(keep) != 2 or self.frozen is not None or not self._made:
+        if type(keep) is not tuple or len(keep) != 2 or self._surveyed is not True or self._owing() or self.frozen is not None or not self._made:
             return None
         gate_read = gate_write = ready_read = ready_write = pid = None
         try:
@@ -348,8 +410,11 @@ class LinuxOps:
             for end in (gate_read, gate_write, ready_read, ready_write):
                 if end is not None:
                     self._close(end)
-            if pid:
-                self._end(pid)
+            if pid and not self._end(pid):
+                # A child there is, and it is not known to be gone (review 8197417560): it is this object's to answer
+                # for. Nothing is ready, made or taken away until it has been waited for.
+                self._owed.append(pid)
+                self.frozen = self.frozen or "child_left"
             return None
 
     def _end(self, pid):
@@ -371,6 +436,15 @@ class LinuxOps:
         if path not in self._made or type(worker) is not Worker or worker.released:
             raise Refused("not_our_group")
         calls.write_text(path + "/cgroup.procs", str(worker.pid))
+        worker.joined = True
+        # What it had used by now is not the group's: read after the join, so never less than what went before it.
+        try:
+            stat = self._reads.read_file(f"/proc/{worker.pid}/stat").rpartition(")")[2].split()
+            ticks = calls.ticks()
+            if type(ticks) is int and ticks > 0 and len(stat) > 13 and stat[11].isdigit() and stat[12].isdigit():
+                worker.before_us = -(-(int(stat[11]) + int(stat[12])) * 1_000_000 // ticks)
+        except Exception:  # noqa: BLE001, S110 - not read: what is the group's of its time is then not known
+            pass
 
     def confine(self, worker):
         calls = self._on()
@@ -386,8 +460,8 @@ class LinuxOps:
         proc, found = f"/proc/{worker.pid}", {"group": None, "cores": None, "network": True, "environ": ("?",)}
         try:
             mine = [line[3:] for line in self._reads.read_file(proc + "/cgroup").split("\n") if line.startswith("0::")]
-            if len(mine) == 1 and mine[0].startswith("/"):
-                found["group"] = self._mount.rstrip("/") + mine[0]
+            if len(mine) == 1 and mine[0].startswith("/") and self._surveyed is True:
+                found["group"] = placed(self._mount_root, self._mount, mine[0])
         except Exception:  # noqa: BLE001, S110
             pass
         try:
@@ -405,7 +479,7 @@ class LinuxOps:
         except Exception:  # noqa: BLE001, S110
             pass
         try:
-            found["environ"] = () if self._reads.read_file(proc + "/environ") == "" else ("?",)  # never a name, never a value
+            found["environ"] = () if self._reads.is_empty(proc + "/environ") is True else ("?",)  # only whether there is any: none is taken
         except Exception:  # noqa: BLE001, S110
             pass
         return found
@@ -436,13 +510,41 @@ class LinuxOps:
             raise Refused("not_gone")
 
     def reap(self, worker):
+        """What of a waited-for worker's time is its group's too - and so counted twice by a trial that counts both.
+        The wait gives its whole life (once: it is kept); what it had used when it was put in the group is taken
+        off, and a worker that was never put in one has nothing of any group's. Where what it had used by then was
+        not read, how much is the group's is not known: `Refused`, and this object is frozen (review 8197417560)."""
         calls = self._on()
         if worker.used is None:
             used = calls.wait(worker.pid)
             if used is None:
                 return None
+            if type(used) is not int or used < 0:
+                self.frozen = self.frozen or "overlap_unknown"
+                raise Refused("overlap_unknown")
             worker.used = used
-        return worker.used
+        if not worker.joined:
+            return 0
+        if worker.before_us is None:
+            self.frozen = self.frozen or "overlap_unknown"
+            raise Refused("overlap_unknown")
+        return max(0, worker.used - worker.before_us)
+
+
+class _Noting(Meter):
+    """A meter that also takes a reading somebody else made of the same file: one history for all who read it."""
+
+    def noted(self, text):
+        if self._last == "broken":
+            raise Blocked("usage_went_back")
+        used = _usage(text)
+        if used is None:
+            raise Blocked("usage_missing")
+        if self._last is not None and used < self._last:
+            self._last = "broken"
+            raise Blocked("usage_went_back")
+        self._last = used
+        return used
 
 
 class _Through:
