@@ -55,7 +55,7 @@ MISSING = (
     "the two byte ends: real pipes or a socket pair, made before the worker is started and closed on every other process",
     "closing one direction and reading on: the supervisor's `shut` after its count, the worker's close after `ended`",
     "starting the worker inside its control group, with the run and nothing else of the environment handed to it",
-    "a `read` that waits no longer than `poll`'s timeout, and a `write` that cannot block the supervisor on a worker that does not read",
+    "the real `read`, `write` and clock behind the ones handed in: non-blocking descriptors, and a monotonic clock in microseconds",
     "telling a closed end from a worker that is gone: the group's own `populated` file stays the judge of that",
     "the processor time the messages themselves cost, on the supervisor's side: counted by the trial's meter, not here",
     "killing the group when an end breaks: the supervisor's `_end` does it; nothing here can",
@@ -124,33 +124,52 @@ def decode(line: bytes) -> dict:
     return message
 
 
+PIECE = 64 * 1024  # bytes handed to one `write` at the most
+
+
 class _Lines:
-    """Whole lines out of bytes that come cut anywhere. Never reads past the line asked for."""
+    """Whole lines out of bytes that come cut anywhere. Never reads past the line asked for, and looks at every
+    byte for its newline once (CASH-07A): `looked` counts them."""
 
     def __init__(self, read, limit):
-        self._read, self._limit, self._held, self.closed = read, limit, b"", False
+        self._read, self._limit, self.closed = read, limit, False
+        self._held, self._seen, self.looked, self.reads = bytearray(), 0, 0, 0
 
-    def next(self):
-        """The next line without its newline; None when none is whole yet. Raises WireFault: "cut_off" when the
-        other end closed on half a line, "closed" when it closed on none, "too_long", "bad_read"."""
-        while b"\n" not in self._held:
+    def _more(self):
+        self.reads += 1
+        try:
+            more = self._read()
+        except Exception:  # noqa: BLE001
+            raise WireFault("bad_read") from None
+        if more is None:
+            self.closed = True
+            return None
+        if type(more) is not bytes:
+            raise WireFault("bad_read")
+        self._held += more
+        return len(more)
+
+    def next(self, may=None):
+        """The next line without its newline; None when none is whole yet - nothing has come, or `may()` said no
+        more is to be read just now. Raises WireFault: "cut_off" when the other end closed on half a line,
+        "closed" when it closed on none, "too_long", "bad_read"."""
+        while True:
+            at = self._held.find(b"\n", self._seen)
+            self.looked += (len(self._held) if at < 0 else at + 1) - self._seen
+            if at >= 0:
+                break
+            self._seen = len(self._held)
             if len(self._held) >= self._limit:
                 raise WireFault("too_long")
             if self.closed:
                 raise WireFault("cut_off" if self._held else "closed")
-            try:
-                more = self._read()
-            except Exception:  # noqa: BLE001
-                raise WireFault("bad_read") from None
-            if more is None:
-                self.closed = True
-                continue
-            if type(more) is not bytes:
-                raise WireFault("bad_read")
-            if not more:
+            if may is not None and not may():
                 return None
-            self._held += more
-        line, _, self._held = self._held.partition(b"\n")
+            if self._more() == 0:
+                return None
+        line = bytes(self._held[:at])
+        del self._held[:at + 1]
+        self._seen = 0
         if len(line) + 1 > self._limit:
             raise WireFault("too_long")
         return line
@@ -159,16 +178,7 @@ class _Lines:
         """Whether nothing is there that was not read: nothing held, and nothing come just now. Raises WireFault
         "unasked" for bytes that are, "closed" for an end that is closed."""
         if not self._held and not self.closed:
-            try:
-                more = self._read()
-            except Exception:  # noqa: BLE001
-                raise WireFault("bad_read") from None
-            if more is None:
-                self.closed = True
-            elif type(more) is not bytes:
-                raise WireFault("bad_read")
-            else:
-                self._held += more
+            self._more()
         if self._held:
             raise WireFault("unasked")
         if self.closed:
@@ -181,21 +191,53 @@ class _End:
         if not callable(read) or not callable(write) or type(limit) is not int or limit < 2:
             raise ValueError("bad_end")
         self._lines, self._write, self.broken = _Lines(read, limit), write, None
+        self._out, self._sent, self.writes = b"", 0, 0  # what is still to be written, how much of it was, the calls made
+        self._wait = lambda: None
 
     def _break(self, code):
         if self.broken is None:
             self.broken = code
         return self.broken
 
-    def _send(self, run_id, chunk, kind, **more):
+    def _queue(self, run_id, chunk, kind, **more):
+        """One more message to be written, after what is still waiting to be. Nothing is written here."""
+        self._out = self._out[self._sent:] + encode(run_id, chunk, kind, **more)
+        self._sent = 0
+
+    def _put(self):
+        """One call of `write`, with what comes next of what is waiting - a piece of it at the most. How many bytes
+        it took: all of the piece (it said nothing), some, or none just now. What it took is not offered again."""
+        piece = self._out[self._sent:self._sent + PIECE]
+        self.writes += 1
         try:
-            self._write(encode(run_id, chunk, kind, **more))
+            took = self._write(piece)
         except Exception:  # noqa: BLE001
             raise WireFault("bad_write") from None
+        took = len(piece) if took is None else took
+        if type(took) is not int or not 0 <= took <= len(piece):
+            raise WireFault("bad_write")
+        self._sent += took
+        if self._sent == len(self._out):
+            self._out, self._sent = b"", 0
+        return took
 
-    def _next(self, run_id, chunk, kinds):
+    def _flush(self, may):
+        """Write what is waiting, while `may()` and while the other end takes any. Whether none is left."""
+        while self._out:
+            if not may() or self._put() == 0:
+                return False
+        return True
+
+    def _send(self, run_id, chunk, kind, **more):
+        """The worker's way: the message, whole, however long the other end takes to take it."""
+        self._queue(run_id, chunk, kind, **more)
+        while self._out:
+            if self._put() == 0:
+                self._wait()
+
+    def _next(self, run_id, chunk, kinds, may=None):
         """The next message, of this run and chunk and one of `kinds`; None when none is whole yet."""
-        line = self._lines.next()
+        line = self._lines.next(may)
         if line is None:
             return None
         message = decode(line)
@@ -210,20 +252,56 @@ class _End:
 
 class SupervisorEnd(_End):
     """The supervisor's end for one call: what `host.start` hands back, with `poll` and `answer` as the supervisor's
-    loop uses them. Making it sends the order. One question is open at a time; `answer` answers that one, once."""
+    loop uses them. Making it queues the order. One question is open at a time; `answer` answers that one, once.
 
-    def __init__(self, read, write, shut, run_id, chunk, text, limit=LIMIT):
+    Neither call waits (CASH-07A). `read` and `write` are asked what they can do just now; `poll(timeout_us)` goes
+    on asking only while `clock()` - microseconds, handed in - says less than `timeout_us` have gone by since it
+    was called, and with no clock asks each once. A line that has not all come, a message that could not all be
+    written: `("idle",)`, and the supervisor's loop looks at its limits before it polls again. What was written of
+    a message is not written again, a permit is counted when it is given and once, and no question is handed on
+    while a permit is still on its way out."""
+
+    def __init__(self, read, write, shut, run_id, chunk, text, limit=LIMIT, clock=None):
         super().__init__(read, write, limit)
-        if type(run_id) is not str or not run_id or type(chunk) is not int or chunk < 1 or type(text) is not str or not callable(shut):
+        if type(run_id) is not str or not run_id or type(chunk) is not int or chunk < 1 or type(text) is not str or not callable(shut) \
+                or not (clock is None or callable(clock)):
             raise ValueError("bad_end")
-        self._shut = shut  # closes what this end writes on, and nothing else: it goes on reading
+        self._shut, self._clock = shut, clock  # `shut` closes what this end writes on, and nothing else: it goes on reading
         self._run_id, self._chunk, self._asked, self._open, self._done = run_id, chunk, 0, False, None
         self._closing = None  # the receipt, held until the call is known to have ended with it; then how far that is
+        self._to_shut = False  # the count is queued: what this end writes on is closed when it has all gone out
         self.permits = 0  # how many times this end said yes
         try:
-            self._send(run_id, chunk, "order", text=text)
+            self._queue(run_id, chunk, "order", text=text)
+            self._flush(self._bound(None)[1])
         except (WireFault, ValueError) as failed:
             self._break(getattr(failed, "code", "bad_message"))
+
+    def _now(self):
+        try:
+            now = self._clock()
+        except Exception:  # noqa: BLE001
+            raise WireFault("bad_clock") from None
+        if type(now) is not int:
+            raise WireFault("bad_clock")
+        return now
+
+    def _bound(self, timeout_us):
+        """(may read, may write) for one call: by the clock while less than `timeout_us` have gone by; with no clock
+        or no time, once each."""
+        if self._clock is not None and type(timeout_us) is int and timeout_us > 0:
+            began = self._now()
+            within = lambda: 0 <= self._now() - began < timeout_us
+            return within, within
+
+        def once():
+            left = [1]
+
+            def may():
+                left[0] -= 1
+                return left[0] >= 0
+            return may
+        return once(), once()
 
     def poll(self, timeout_us=None):
         """("idle",) | ("ask", word) | ("ask",) | ("done", "returned", text) | ("done", "raised", None) | ("lost",).
@@ -233,66 +311,70 @@ class SupervisorEnd(_End):
             return ("lost",)
         if self._done is not None:
             return self._done
-        if self._open:
-            return ("idle",)  # the question is the supervisor's to answer: nothing is read past it
-        if self._closing is not None:
-            return self._close()
         try:
-            message = self._next(self._run_id, self._chunk, ("ask", "receipt", "failed"))
+            return self._turn(*self._bound(timeout_us))
         except WireFault as failed:
             self._break(failed.code)
             return ("lost",)
+
+    def _turn(self, may_read, may_write):
+        if not self._flush(may_write):
+            return ("idle",)  # something is still on its way out - a permit, the count: nothing is handed on before it
+        if self._to_shut:
+            self._to_shut = False
+            try:
+                self._shut()  # this end's last word has gone out: the worker reads the close after it, and nothing else
+            except Exception:  # noqa: BLE001
+                raise WireFault("bad_write") from None
+        if self._open:
+            return ("idle",)  # the question is the supervisor's to answer: nothing is read past it
+        if self._closing is not None:
+            return self._close(may_read)
+        message = self._next(self._run_id, self._chunk, ("ask", "receipt", "failed"), may_read)
         if message is None:
             return ("idle",)
         if message["kind"] == "ask":
             if message["seq"] != self._asked + 1:
-                self._break("out_of_turn")
-                return ("lost",)
+                raise WireFault("out_of_turn")
             self._asked, self._open = message["seq"], True
             return ("ask",) if message["word"] is None else ("ask", message["word"])
         if message["kind"] == "failed":
             self._done = ("done", "raised", None)
             return self._done
         self._closing = [message["text"], False]
-        try:
-            self._send(self._run_id, self._chunk, "end", asked=self._asked, yes=self.permits)
-            try:
-                self._shut()  # this end's last word: the worker reads the close after it, and nothing else
-            except Exception:  # noqa: BLE001
-                raise WireFault("bad_write") from None
-        except WireFault as failed:
-            self._break(failed.code)
-            return ("lost",)
-        return self._close()
+        self._queue(self._run_id, self._chunk, "end", asked=self._asked, yes=self.permits)
+        self._to_shut = True
+        return self._turn(may_read, may_write)
 
-    def _close(self):
+    def _close(self, may_read):
         """After the receipt: the worker's `ended`, and then its close with nothing after. ("idle",) until then."""
         try:
             if self._closing[1] is False:
-                if self._next(self._run_id, self._chunk, ("ended",)) is None:
+                if self._next(self._run_id, self._chunk, ("ended",), may_read) is None:
                     return ("idle",)
                 self._closing[1] = True
-            if self._lines.next() is None:
+            if self._lines.next(may_read) is None:
                 return ("idle",)  # nothing has come: not the same as closed
             raise WireFault("out_of_turn")  # a line after the last word
         except WireFault as failed:
             if failed.code == "closed" and self._closing[1] is True:
                 self._done = ("done", "returned", self._closing[0])
                 return self._done
-            self._break(failed.code)
-            return ("lost",)
+            raise
 
     def answer(self, yes):
-        """Answer the open question, once. With none open, or the end broken, nothing is written."""
+        """Answer the open question, once. With none open, or the end broken, nothing is written. The permit is
+        this end's from here on: counted now, written as far as the other end takes it now, and the rest by the
+        polls that follow - never from its beginning again."""
         if self.broken is not None or not self._open:
             return
         self._open = False
+        self.permits += yes is True
         try:
-            self._send(self._run_id, self._chunk, "permit", seq=self._asked, yes=yes is True)
+            self._queue(self._run_id, self._chunk, "permit", seq=self._asked, yes=yes is True)
+            self._flush(self._bound(None)[1])
         except WireFault as failed:
             self._break(failed.code)
-            return
-        self.permits += yes is True
 
 
 def serve(read, write, run_id, work, idle=None, limit=LIMIT):
@@ -307,6 +389,7 @@ def serve(read, write, run_id, work, idle=None, limit=LIMIT):
         raise ValueError("bad_end")
     end = _End(read, write, limit)
     wait = idle if callable(idle) else (lambda: None)
+    end._wait = wait
     chunk, asked, yes = [None], [0], [0]
 
     def take(kinds):

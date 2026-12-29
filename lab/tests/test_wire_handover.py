@@ -14,6 +14,7 @@ from training.chunk_handover import WORK
 from training.chunk_handover import work as real_work
 from training.wire_handover import SupervisorEnd, WireFault, decode, encode, serve
 
+from .test_cgroup_system import ROOT as ROOT_OF
 from .test_chunk_handover import Working, handed
 
 pytestmark = pytest.mark.usefixtures("stand_in_books")
@@ -209,7 +210,8 @@ def test_half_a_message_from_the_worker_and_then_the_end_is_a_call_that_is_lost(
 
 def permit_twice(turn, down, up, end):
     if turn == 1:
-        end.poll(1)
+        while end.poll(1) == ("idle",):
+            pass
         end.answer(True)
         down.write(down.all.splitlines(keepends=True)[-1])  # the first permit, once more
 
@@ -606,7 +608,9 @@ def test_anything_after_the_supervisor_s_count_is_no_ending(cut, extra, pause):
     it - the first permit again, half a line, the count again, another chunk's permit: sixteen calls returned. It
     reads on to the close first, and anything between is a call that is lost - in one piece with the count, or
     after any number of looks that found nothing. One hand permitted, one played, none after."""
-    more = {"late": EXTRA[extra](b"")} if pause and extra != "the end again" else {"change": after_the_end(EXTRA[extra])}
+    # the count again, a while after the count: the bytes the supervisor's end wrote for it (review 8181621703)
+    again = encode("run-t", 1, "end", asked=1, yes=1)
+    more = {"late": again if extra == "the end again" else EXTRA[extra](b"")} if pause else {"change": after_the_end(EXTRA[extra])}
     heard, said, played, end, (down, up) = crossed(1, cut, **more)
     assert played == [1] and end.permits == 1 and heard[-1] == ("lost",) and said in ("out_of_turn", "cut_off", "another_chunk")
     assert [decode(line)["kind"] for line in up.all.splitlines()] == ["ask", "receipt"]  # no `ended`
@@ -666,3 +670,264 @@ def test_a_first_chunk_with_anything_around_the_supervisor_s_count_ends_the_tria
     assert len(made.host.channels) == 1 and made.host.receipts == []
     assert made.host.channels[0].answers == [True] and made.host.channels[0].end.permits == 1
     assert [(row[0], row[5], row[6]) for row in trials] == [("cash:a", 1, 10)]
+
+
+# ------------------------------------------- CASH-07A: neither call waits (plan 8181621703, item 1)
+
+
+class Slow:
+    """Two made-up ends that never wait, and a clock in microseconds. A read hands over one byte - whatever is there -
+    and costs one microsecond; a write takes what its script says (a number of bytes, 0 for none just now, an
+    exception to raise; all of it when the script is out) and costs one microsecond."""
+
+    def __init__(self, takes=()):
+        self.now, self.coming, self.closed, self.reads = 0, b"", False, 0
+        self.takes, self.out, self.offered, self.shuts = list(takes), b"", [], 0
+
+    def read(self):
+        self.now += 1
+        self.reads += 1
+        if not self.coming:
+            return None if self.closed else b""
+        one, self.coming = self.coming[:1], self.coming[1:]
+        return one
+
+    def write(self, data):
+        self.now += 1
+        self.offered.append(bytes(data))
+        take = self.takes.pop(0) if self.takes else len(data)
+        if isinstance(take, Exception):
+            raise take
+        self.out += data[:take]
+        return min(take, len(data))
+
+    def shut(self):
+        self.shuts += 1
+
+    def end(self, **more):
+        return SupervisorEnd(self.read, self.write, self.shut, "run-t", 1, "the order", clock=lambda: self.now, **more)
+
+
+@pytest.mark.parametrize("word, length", [("w", 64), ("w" * 128, 191)])
+def test_a_poll_reads_no_longer_than_it_was_given_and_the_question_is_handed_on_once(word, length):
+    """Plan 8181621703: a question coming a byte at a time. One `poll(7)` read 64 times - 191 for a longer word. It
+    reads while the clock says less than seven microseconds have gone by: seven times; says idle; and goes on where
+    it was at the next. The question is handed on once, when its line is whole; every byte is read once and looked
+    at once."""
+    slow = Slow()
+    end = slow.end()
+    line = encode("run-t", 1, "ask", seq=1, word=word)
+    assert len(line) == length
+    slow.coming = line
+    events, per = [], []
+    while not events or events[-1] == ("idle",):
+        before = slow.reads
+        events.append(end.poll(7))
+        per.append(slow.reads - before)
+    assert max(per) <= 7 and per[:-1] == [7] * (len(per) - 1) and sum(per) == length == end._lines.looked
+    assert events == [("idle",)] * (len(per) - 1) + [("ask", word)]
+    assert [end.poll(7) for _ in range(5)] == [("idle",)] * 5 and end.permits == 0  # open: not handed on again
+
+
+def test_bytes_that_keep_coming_and_are_no_line_never_hold_a_poll():
+    slow = Slow()
+    end = slow.end(limit=200)
+    slow.coming = b"x" * 1000
+    events, per = [], []
+    while not events or events[-1] == ("idle",):
+        before = slow.reads
+        events.append(end.poll(7))
+        per.append(slow.reads - before)
+    assert max(per) <= 7 and events[-1] == ("lost",) and end.broken == "too_long" and slow.reads == 200 == end._lines.looked
+
+
+@pytest.mark.parametrize("budget", [1, 7, 1000])
+def test_a_poll_with_nothing_to_read_ends_when_its_time_is_up(budget):
+    slow = Slow()
+    end = slow.end()
+    for _ in range(3):
+        began = slow.now
+        assert end.poll(budget) == ("idle",) and slow.now - began <= budget
+
+
+@pytest.mark.parametrize("takes", [[3] * 40, [0, 0, 5, 0, 1] * 20, [1] * 200, [0] * 30 + [1000]], ids=["three bytes", "now and then", "a byte", "after a while"])
+def test_a_permit_that_goes_out_in_pieces_is_one_permit(takes):
+    """Plan 8181621703: a write that takes some of a permit, or none just now. The permit is counted when it is given,
+    once; what was taken is not offered again; and the next question - there already - is not handed on while any
+    of the permit is still to go out. No poll writes longer than it was given."""
+    slow = Slow()
+    end = slow.end()
+    slow.coming = encode("run-t", 1, "ask", seq=1, word="w") + encode("run-t", 1, "ask", seq=2, word="w")
+    while end.poll(1000) == ("idle",):
+        pass
+    order = slow.out
+    slow.takes = list(takes)
+    end.answer(True)
+    permit = encode("run-t", 1, "permit", seq=1, yes=True)
+    assert end.permits == 1 and len(slow.offered) == 2  # the order, and one try at the permit: `answer` does not wait
+    events = []
+    while not events or events[-1] == ("idle",):
+        began, wrote = slow.now, len(slow.offered)
+        events.append(end.poll(4))
+        assert slow.now - began <= 5 and len(slow.offered) - wrote <= 4
+        assert events[-1] == ("idle",) or slow.out == order + permit  # no question before the permit is out, whole
+    assert events[-1] == ("ask", "w") and end.permits == 1 and slow.out == order + permit
+    assert b"".join(one[:take] for one, take in zip(slow.offered[1:], takes, strict=False)) == permit[:sum(takes[:len(slow.offered) - 1])]
+    assert all(permit.endswith(one) for one in slow.offered[1:])  # each try offers what is left, never from the start again
+
+
+def test_an_end_that_takes_nothing_is_idle_for_as_long_as_it_is_asked_and_gives_no_second_permit():
+    slow = Slow()
+    end = slow.end()
+    slow.coming = encode("run-t", 1, "ask", seq=1, word="w") + encode("run-t", 1, "ask", seq=2, word="w")
+    while end.poll(1000) == ("idle",):
+        pass
+    slow.takes = [0] * 10_000
+    end.answer(True)
+    for _ in range(500):
+        began = slow.now
+        assert end.poll(7) == ("idle",) and slow.now - began <= 8
+    end.answer(True)  # no question is open: nothing
+    assert end.permits == 1 and slow.out.count(b'"permit"') == 0 and end.broken is None
+
+
+@pytest.mark.parametrize("fails", [OSError("gone"), BrokenPipeError(), ValueError("x")], ids=lambda one: type(one).__name__)
+@pytest.mark.parametrize("after", [0, 2])
+def test_a_write_that_fails_part_way_loses_the_call_and_the_permit_stays_given(fails, after):
+    slow = Slow()
+    end = slow.end()
+    slow.coming = encode("run-t", 1, "ask", seq=1, word="w") + encode("run-t", 1, "ask", seq=2, word="w")
+    while end.poll(1000) == ("idle",):
+        pass
+    slow.takes = [3] * after + [fails]
+    end.answer(True)
+    events = [end.poll(7) for _ in range(5)]
+    assert events[-1] == ("lost",) and end.broken == "bad_write" and end.permits == 1
+    written = len(slow.offered)
+    end.answer(True)
+    assert [end.poll(7) for _ in range(3)] == [("lost",)] * 3 and len(slow.offered) == written  # and nothing more is written
+
+
+@pytest.mark.parametrize("took", [-1, 10_000, True, "3", 2.0])
+def test_a_write_that_says_it_took_what_it_cannot_have_is_a_write_that_failed(took):
+    wrote = []
+
+    def write(data):
+        wrote.append(data)
+        return took
+
+    end = SupervisorEnd(lambda: b"", write, lambda: None, "run-t", 1, "the order")
+    assert end.broken == "bad_write" and end.poll(7) == ("lost",) and len(wrote) == 1
+
+
+@pytest.mark.parametrize("clock", [lambda: None, lambda: 1.5, lambda: True, lambda: 1 / 0], ids=["none", "a fraction", "a truth", "raises"])
+def test_a_clock_that_tells_no_time_loses_the_call(clock):
+    slow = Slow()
+    end = SupervisorEnd(slow.read, slow.write, slow.shut, "run-t", 1, "the order", clock=clock)
+    slow.coming = encode("run-t", 1, "ask", seq=1, word="w")
+    assert end.poll(7) == ("lost",) and end.broken == "bad_clock" and slow.reads == 0
+
+
+def test_a_clock_that_goes_back_ends_the_poll():
+    slow = Slow()
+    times = iter([100, 50, 100, 100])
+    end = SupervisorEnd(slow.read, slow.write, slow.shut, "run-t", 1, "the order", clock=lambda: next(times))
+    slow.coming = encode("run-t", 1, "ask", seq=1, word="w")
+    assert end.poll(7) == ("idle",) and slow.reads == 0
+
+
+def test_an_order_that_goes_out_in_pieces_is_one_order_and_the_call_goes_on():
+    slow = Slow(takes=[0, 4, 0, 0, 9, 1])
+    end = slow.end()
+    assert len(slow.offered) == 1 and slow.out == b""  # making the end does not wait either
+    line = encode("run-t", 1, "order", text="the order")
+    slow.coming = encode("run-t", 1, "ask", seq=1, word="w")
+    events = []
+    while not events or events[-1] == ("idle",):
+        events.append(end.poll(3))
+        assert events[-1] == ("idle",) or slow.out == line  # nothing is read for before the order is out
+    assert events[-1] == ("ask", "w") and slow.out == line
+
+
+@pytest.mark.parametrize("takes", [[], [5] * 30, [0] * 9 + [1] * 100])
+@pytest.mark.parametrize("ending", ["as it should be", "half closed and then nothing", "the worker closed on half a line"])
+def test_the_count_goes_out_whole_before_this_end_shuts_and_the_call_ends_as_before(takes, ending):
+    slow = Slow()
+    end = slow.end()
+    slow.coming = encode("run-t", 1, "ask", seq=1, word="w")
+    while end.poll(1000) == ("idle",):
+        pass
+    end.answer(True)
+    while end._out:
+        end.poll(1000)
+    slow.coming, slow.takes = encode("run-t", 1, "receipt", text="the receipt"), list(takes)
+    count, events = encode("run-t", 1, "end", asked=1, yes=1), []
+    for _ in range(400):
+        events.append(end.poll(5))
+        assert slow.shuts == (1 if slow.out.endswith(count) else 0)  # shut when the count is out, whole - and once
+    assert slow.out.endswith(count) and set(events) == {("idle",)} and end.broken is None  # nothing yet is not the close
+    if ending == "as it should be":
+        slow.coming, slow.closed = encode("run-t", 1, "ended"), True
+        wanted = ("done", "returned", "the receipt")
+    elif ending == "half closed and then nothing":
+        slow.closed, wanted = True, ("lost",)
+    else:
+        slow.coming, slow.closed, wanted = encode("run-t", 1, "ended")[:-1], True, ("lost",)
+    while events[-1] == ("idle",):
+        events.append(end.poll(5))
+    assert events[-1] == wanted and end.poll(5) == wanted and slow.shuts == 1 and end.permits == 1
+
+
+def test_the_supervisor_s_loop_gets_its_limits_back_from_a_worker_that_never_finishes_a_line():
+    """Through the supervisor's own loop (`group_supervisor`), on the made-up host: a worker whose bytes keep coming
+    and are never a line. Every poll comes back in the time it was given, the loop reads its limits in between, and
+    the call is stopped at its wall-clock limit - 5000 microseconds - with the group killed."""
+    from training.group_supervisor import GroupSupervisor
+
+    from .test_cgroup_system import Host, system
+
+    class Stuck(Host):
+        def start(self, path, step, args):
+            self.calls.append(("start", path))
+            self.members[path] = 1
+            host = self
+
+            def read():
+                host.now += 1
+                return b"x"
+
+            self.channels.append(SupervisorEnd(read, lambda data: None, lambda: None, "run-1", 1, "the order", clock=lambda: host.now))
+            return self.channels[-1]
+
+    host = Stuck()
+    watcher = GroupSupervisor(system(host), "t", "v", "run-1", tick_us=100)
+    began = host.now
+    found = watcher.call(None, (1, lambda: True), 10**9, 5000)
+    assert found.ended == "stopped" and 5000 <= host.now - began <= 5100
+    assert host.channels[0].permits == 0 and host.channels[0]._lines.reads == host.now - began
+    assert ("write", ROOT_OF + "/run-1-1/cgroup.kill", "1") in host.calls
+
+
+def test_a_worker_s_message_goes_out_whole_through_an_end_that_takes_a_little_at_a_time():
+    """The worker's end may wait - it is the one that is supervised: a question and a receipt through a write that
+    takes three bytes, or none, a call. Each crosses whole, once."""
+    down, up, waits = Way(), Way(), []
+    takes = [0, 3, 3, 0, 0, 1] * 200
+
+    def write(data):
+        take = min(takes.pop(0), len(data))
+        up.write(data[:take])
+        return take
+
+    def idle():
+        waits.append(1)
+        if b'"ask"' in up.all and up.all.endswith(b"\n") and b'"permit"' not in down.all:
+            down.write(encode("run-t", 1, "permit", seq=1, yes=True))
+        elif b'"receipt"' in up.all and up.all.endswith(b"\n") and b'"end"' not in down.all:
+            down.write(encode("run-t", 1, "end", asked=1, yes=1))
+            down.shut()
+
+    down.write(encode("run-t", 1, "order", text="the order"))
+    work, played = worked(1)
+    assert serve(down.read, write, "run-t", work, idle=idle) is None and played == [1] and waits
+    assert up.all == encode("run-t", 1, "ask", seq=1, word="w") + encode("run-t", 1, "receipt", text="the receipt") + encode("run-t", 1, "ended")
