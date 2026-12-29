@@ -89,6 +89,7 @@ import contextlib
 import copy
 import dataclasses
 import hashlib
+import importlib
 import math
 import os
 from dataclasses import dataclass, replace
@@ -327,10 +328,13 @@ class _Seats:
     from a table as it happens to stand: a stream that has been drawn from, a snapshot that is another, a button moved, between the hands or
     between the calls, is not what was noted. A table is looked at whole only when it is its turn or a call begins."""
 
-    def __init__(self, run, laid, books):
+    def __init__(self, run, laid, books, lays):
+        # `lays`: what an order would say this run is made with -> its tables, laid as `laid` is (review 8191996874):
+        # a run handed over is made again from what the run holds to be sent, which is not the tables it holds
         # `books`: for each table, in order, its hand store and its ledger, each with the file it writes as the entry
         # found it when it held the runs' files apart (review 8189376659) - not read off the tables again
         self._run, self._laid, self._kept, self._swept, self._books = run, laid, None, None, books
+        self._lays, self._word = lays, None
         self.others = ()  # notes of other runs, gone through with this one's whenever all of its tables are
 
     def open(self):
@@ -340,12 +344,32 @@ class _Seats:
             if len(flows) != len(self._laid) or kept != [_unplayed(one) for one in self._laid] or len(self._books) != len(flows) \
                     or not all(self._written(at) for at in range(len(flows))):
                 return False
+            word = self._said()
+            if word is None:
+                return False
             for flow in flows:
                 flow._bound = self.bound  # asked again where the table writes
         except Exception:  # noqa: BLE001
             return False
-        self._kept = kept
+        self._kept, self._word = kept, word
         return True
+
+    def _said(self):
+        """What the run would be sent as, now, to the letter - when its tables, laid from that, are the entry's."""
+        handover = importlib.import_module("training.chunk_handover")
+        kind, made = handover.made_of(self._run)
+        word = handover.pack((kind, made))
+        sent = handover.unpack(word)
+        return word if self._lays(sent[1]) == self._laid else None
+
+    def sends(self, kind, made):
+        """Asked of an order as it was written, before anything is started on it: it says the run is made with what
+        was noted when the note was made - all of it, to the letter - and its tables are the entry's."""
+        try:
+            handover = importlib.import_module("training.chunk_handover")
+            return self._word is not None and handover.pack((kind, made)) == self._word and self._lays(made) == self._laid
+        except Exception:  # noqa: BLE001
+            return False
 
     def bound(self, flow):
         """At the writing: the plan, the store, the ledger and the interface this table is to write by - the note's
@@ -372,7 +396,7 @@ class _Seats:
         try:
             flows = self._run.flows
             return self._kept is not None and len(flows) == len(self._kept) == len(self._laid) \
-                and all(self._one(at) for at in range(self._run.done, len(flows)))
+                and all(self._one(at) for at in range(self._run.done, len(flows))) and self._said() == self._word
         except Exception:  # noqa: BLE001
             return False
 
@@ -777,7 +801,16 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
             laid.append({"table": one.table, "funding": one.funding, "button": one.button, "rules": one.rules, "lineup": one.lineup,
                          "streams": tuple(stream.seed for stream in mine["streams"]), "seeds": (mine["deal"].seed,), "hero": one.hero,
                          "plan": one.plan})
-        sitting = _Seats(training, laid, placed[0])
+        def relaid(made):
+            found = []
+            for one in made["scenarios"]:
+                mine = scenario_sources(made["root"], one)
+                found.append({"table": one.table, "funding": one.funding, "button": one.button, "rules": one.rules, "lineup": one.lineup,
+                              "streams": tuple(stream.seed for stream in mine["streams"]), "seeds": (mine["deal"].seed,),
+                              "hero": one.hero, "plan": one.plan})
+            return found
+
+        sitting = _Seats(training, laid, placed[0], relaid)
         seated = sitting.open() and _plays(training, laid)
         if seated:
             training._watch = sitting
@@ -789,7 +822,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # plays from and where it really writes, noted here and gone through again with the training's own tables under
     # its registration's lock and when each of its calls begins. One that is amiss uses nothing of the training's.
     try:
-        watching = {end: _Seats(evaluation[end], lays[end], placed[1 if end == "trial" else 2]) for end in ENDS}
+        watching = {end: _Seats(evaluation[end], lays[end], placed[1 if end == "trial" else 2],
+                                 lambda made: tables(made["manifest"], made["snapshots"], made["rules"], made["plans"])) for end in ENDS}
         seated = all(_as_laid(evaluation[end], lays[end]) and watching[end].open() for end in ENDS)
         if seated:
             for end in ENDS:
