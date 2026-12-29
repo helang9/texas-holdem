@@ -395,3 +395,123 @@ def test_files_put_in_the_place_of_a_run_s_after_its_hands_are_no_report(tmp_pat
             book.close()
     finally:
         made.close()
+
+
+# ---------- the hands in the files are the hands of the report; nothing read after the last reading (review 8178729259)
+
+
+def cash_left(made, history):
+    from training.ledger_audit import audit
+
+    book = TrialBook(made.path)
+    try:
+        seen = audit(book, history)
+        return seen.first_taken, seen.left_ms["cash"]
+    finally:
+        book.close()
+
+
+def hand_out(path):
+    """Another connection takes the first hand out of the store at `path`, and commits: the same file, one hand less."""
+    db = sqlite3.connect(path)
+    try:
+        assert db.execute("DELETE FROM hands WHERE hand_no = 1").rowcount == 1
+        db.commit()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("table", [0, TRAINED], ids=["a training table", "the first evaluation table"])
+@pytest.mark.parametrize("at", [190, 191])
+def test_a_hand_taken_out_of_a_run_s_store_is_no_report(tmp_path, journal, table, at):
+    """P1 (review 8178729259): all 4 + 180 permits given; at the evaluation's 190th reading another connection
+    takes hand 1 out of a table's store and commits. The file is the file it was, both supervisors' records the
+    records they were, and the marks taken before the report were of the store as it then stood: valid, with a
+    report of a hand no file holds. Every table of both runs is read again, from its files, against the evidence
+    the report is made of - where that is counted. At the 191st, the last: the files were written to since."""
+    made = Stored(tmp_path, journal).handed()
+    try:
+        _, more = to_the_end(made, at, lambda: hand_out(made.files[table][0]))
+        found, trials = made.run(chunk=(4, 180), **more)
+        assert (found.valid, found.reason, found.report) == (False, "report:files_differ", None)
+        assert [(row[0], row[5]) for row in trials] == [("cash:a", 4), ("cash:a-evaluation", 180)]
+        assert given(made.host, "run-t") == 4 and given(made.host, "run-e") == 180  # none again
+        taken, left = cash_left(made, more["measures"]["history"])
+        assert taken is True and (left is None or left <= 1_858_160)  # the first start, and all that was used
+    finally:
+        made.close()
+
+
+def reading_again(monkeypatch, made, read, at=None, seconds=0.0, fails=False):
+    """The real readings of a file whole and of a table against its evidence, each noted with the number of
+    readings of the evaluation's meter taken before it; the `at`-th costs `seconds` first, or - `fails` - says no."""
+    from training import chunk_handover, t0_timing
+
+    calls = []
+
+    def noted(real, kind):
+        def one(*args, **more):
+            calls.append((kind, len(read)))
+            said = real(*args, **more)
+            if len(calls) == at:
+                made.own += seconds
+                return False if fails else said
+            return said
+        return one
+
+    raw = noted(chunk_handover._raw, "raw")
+    monkeypatch.setattr(chunk_handover, "_raw", raw)
+    monkeypatch.setattr(t0_timing, "_raw", raw)
+    monkeypatch.setattr(t0_timing, "_reads_again", noted(t0_timing._reads_again, "table"))
+    return calls
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+def test_no_file_is_read_after_the_evaluation_s_last_reading(tmp_path, journal, monkeypatch):
+    """P1 (review 8178729259): of 564 whole readings of files 188 came after the 191st reading - an eighth of a
+    second there was in no one's count, and sixty seconds left a valid trial at 61800 ms. Every table is read
+    again, once, before it; after it none is, whole or by hand."""
+    made = Stored(tmp_path, journal).handed()
+    try:
+        read, more = to_the_end(made, None, None)
+        calls = reading_again(monkeypatch, made, read)
+        found, _ = made.run(chunk=(4, 180), **more)
+        assert found.valid is True and len(read) == LAST
+        tables = [before for kind, before in calls if kind == "table"]
+        assert len(tables) == TRAINED + EVALUATED and max(before for _, before in calls) < LAST
+        assert cash_left(made, more["measures"]["history"]) == (True, 1_858_160)
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("which", ["first", "last"])
+@pytest.mark.parametrize("seconds, fails, reason, left", [(0.125, False, None, 1_858_035), (60.0, False, "report:over_limit", 1_798_160),
+                                                         (0.0, True, "report:files_differ", 1_858_160)],
+                         ids=["an eighth of a second", "sixty seconds", "it cannot be read"])
+def test_what_reading_the_tables_again_costs_is_the_evaluation_s(tmp_path, monkeypatch, which, seconds, fails, reason, left):
+    """... and what one of those readings costs - the first or the last - is booked, the same wherever it falls:
+    125 ms more used; sixty seconds, past the evaluation's limit - no result, no report, all of it booked or the
+    book stopped on it; a table that cannot be read - none either. Nothing is played or booked twice."""
+    (tmp_path / "plain").mkdir()
+    made = Stored(tmp_path / "plain").handed()
+    try:
+        read, more = to_the_end(made, None, None)
+        calls = reading_again(monkeypatch, made, read)
+        made.run(chunk=(4, 180), **more)
+        places = [n for n, (kind, _) in enumerate(calls, 1) if kind == "table"]
+    finally:
+        made.close()
+    monkeypatch.undo()
+    made = Stored(tmp_path).handed()
+    try:
+        read, more = to_the_end(made, None, None)
+        calls = reading_again(monkeypatch, made, read, places[0] if which == "first" else places[-1], seconds, fails)
+        found, trials = made.run(chunk=(4, 180), **more)
+        assert (found.valid, found.reason, found.report is None) == (reason is None, reason, reason is not None)
+        assert [(row[0], row[5]) for row in trials] == [("cash:a", 4), ("cash:a-evaluation", 180)]
+        assert given(made.host, "run-t") == 4 and given(made.host, "run-e") == 180
+        taken, now = cash_left(made, more["measures"]["history"])
+        assert taken is True and (now == left or (reason == "report:over_limit" and now is None))
+    finally:
+        made.close()

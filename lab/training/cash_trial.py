@@ -727,21 +727,35 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     if _booked(book, judged) != had:
         return replace(kept, reason="evaluation:permit_not_finished", evaluation=judged)
     def stand():
-        """Both runs' files as they are now - every table's hands and ledger, by what moves when anyone writes to
-        them or puts others in their place - and whether both supervisors' records are the ones confirmed (review
-        8177947356). (marks, True) while nothing is amiss; cheap: it reads no hand."""
-        from .t0_timing import _intact, _mark
+        """Both runs' files as they are now - every table's hands and ledger: which files, when each was last
+        written to, what their own connections changed - and whether both supervisors' records are the ones
+        confirmed (reviews 8177947356, 8178472751). (marks, True) while nothing is amiss. It opens no file and
+        reads no page: it is what may be done after the last reading, counted to no one."""
+        from .t0_timing import _intact, _light_mark
 
         try:
-            marks = tuple(_mark(pair) for run in (training, evaluation) for pair in (run._books or ()))
+            marks = tuple(_light_mark(pair) for run in (training, evaluation) for pair in (run._books or ()))
             return marks, False not in marks and _intact(training_supervisor) and _intact(evaluation_supervisor)
         except Exception:  # noqa: BLE001
             return None, False
 
-    # What the report is made of is read here, where it is counted to the evaluation; the files it is read from are
-    # marked before, and must stand so after it - and after the last reading, below.
+    def written():
+        """Whether every table of both runs, read now from its files, is the table its run settled - the hands in
+        the store the hands of the evidence the report is made of, to the chips, and no more and no fewer (review
+        8178472751: a hand taken out of an evaluation table by another connection left files that were the same
+        files and records that were the same records). Work: done before the evaluation's last reading."""
+        from .t0_timing import _reads_again
+
+        try:
+            return all(_reads_again(pair, flow, case=False)
+                       for run in (training, evaluation) for pair, flow in zip(run._books or (), run.flows, strict=True))
+        except Exception:  # noqa: BLE001
+            return False
+
+    # What the report is made of is read here, where it is counted to the evaluation: the files are marked, then
+    # read whole against the evidence, and must stand as marked after it - and after the last reading, below.
     marks, sound = stand()
-    if not sound:
+    if not sound or not written():
         return replace(kept, reason="report:files_differ", evaluation=judged)
     try:
         found, _ = evaluated(evaluation, theirs)
@@ -779,9 +793,9 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # After the last reading taken of anything, and before there is a result: both supervisors and the book.
     if (why := apart()) is not None:
         return replace(kept, reason=why, evaluation=judged, pending_ms=booked[0])
-    # ... and both runs' files and records (reviews 8177432439, 8177947356): as they stood when the report was made
-    # of them - or there is no result, and no report. Only that: reading the evidence again would be work no one
-    # is charged for. What was used stays used.
+    # ... and both runs' files and records (reviews 8177432439, 8177947356, 8178472751): as they stood when they
+    # were read whole and the report made of them - or there is no result, and no report. Only that: reading them
+    # again would be work no one is charged for. What was used stays used.
     if stand() != (marks, True):
         return replace(kept, reason="report:files_differ", evaluation=judged, pending_ms=booked[0])
     return replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])
