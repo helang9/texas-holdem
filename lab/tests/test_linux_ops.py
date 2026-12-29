@@ -14,7 +14,7 @@ from training.linux_ops import (
     LinuxOps,
     Refused,
 )
-from training.linux_reads import DEDICATED, LinuxReads, NotEnabled
+from training.linux_reads import DEDICATED, LIMIT, LinuxReads, NotEnabled
 from training.worker_gate import WORK
 
 MOUNT = "/sys/fs/cgroup"
@@ -458,7 +458,7 @@ def test_a_group_is_taken_away_only_when_gone_and_its_line_written_with_what_it_
 
     assert ops.retire(path, written) == "members_present" and asked == [] and "rmdir" not in sim.names()
     assert ops.frozen == "members_present"
-    ops.frozen = None  # (made up: the same object, to go on with the case)
+    ops._why = None  # (made up: the same object, to go on with the case)
     group.kill()
     assert ops.retire(path, written) is True and asked == [(path, 500_000)] and sim.log[-1] == ("rmdir", path) and ops.frozen is None
     with pytest.raises(Refused):
@@ -1060,3 +1060,111 @@ def test_a_released_worker_not_ended_yet_and_then_waited_for_is_as_before():
     group.kill()
     assert group.waited_us() == 200_000 and group.waited_us() == 200_000 and ops.frozen is None and system.missing() == ()
     assert ops.retire(ROOT + "/run-t-1", lambda where, used: True) is True
+
+
+# ------------------------------------------------------------- review 8198938959
+
+
+@pytest.mark.parametrize("name, code", [("cpu.stat", "usage_missing"), ("cgroup.events", "exit_evidence_missing"), ("cgroup.procs", "exit_evidence_missing")])
+@pytest.mark.parametrize("late", [True, False])
+def test_a_child_that_goes_at_last_lifts_its_own_freeze_and_no_other(name, code, late):
+    """The start fails and the child stays; then a last reading is not there. The file is put back and the child
+    goes: that it was there is over - that the reading was missing is not."""
+    sim = Sim()
+    sim.lingers = late
+    sim.fail.add("bind")
+    ops, adapter, system, broke = spawn_fails(sim)
+    path = ROOT + "/run-t-1"
+    assert broke is not None and ops.frozen == ("child_left" if late else None)
+    sim.fail.clear()
+    kept = sim.files.pop(path + "/" + name)
+    with pytest.raises(FileNotFoundError):
+        adapter.read(path + "/" + name)
+    assert ops.frozen == code
+    sim.files[path + "/" + name] = kept
+    if late:
+        sim.lingers = False
+        sim._gone(101)
+    asked = []
+    assert system.missing() != () and ops.retire(path, lambda where, used: asked.append(used) or True) == code
+    assert asked == [] and "rmdir" not in sim.names() and ops._owing() == 0 and ops.frozen == code
+
+
+def test_a_child_that_goes_at_last_with_nothing_else_amiss_lifts_the_freeze():
+    sim = Sim()
+    sim.lingers = True
+    sim.fail.add("bind")
+    ops, _adapter, system, _broke = spawn_fails(sim)
+    assert ops.frozen == "child_left" and system.missing() != ()
+    sim.fail.clear()
+    sim.lingers = False
+    sim._gone(101)
+    assert system.missing() == () and ops.frozen is None and ops.retire(ROOT + "/run-t-1", lambda where, used: True) is True
+
+
+@pytest.mark.parametrize("ends", ["late", "never", "at nought"])
+def test_an_empty_group_whose_child_was_not_waited_for_is_not_taken_away_nor_another_made(ends):
+    """The group says nobody is there and used 200 ms; the wait says the child has not ended. While a call goes on
+    that is a passing nought - it is no last account: the group stays, its line is not written, nothing is started."""
+    sim = Sim()
+    ops, _adapter, system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    sim.files[path + "/cpu.stat"] = "usage_usec 200000\n"
+    if ends == "at nought":
+        sim.procs[101]["used"] = 0
+    group.kill()
+    sim.unwaited = True
+    asked = []
+    assert group.gone() is True and group.waited_us() == 0
+    for _ in range(2):
+        assert ops.retire(path, lambda where, used: asked.append(used) or used == 200_000) == "child_not_settled"
+    assert asked == [] and "rmdir" not in sim.names() and system.missing() != () and ops.frozen is None
+    with pytest.raises(Exception):  # noqa: B017
+        system.spawn(WORK, ("the order",))
+    for name in ("run-t-2", "run-u-1"):
+        with pytest.raises(Refused):
+            ops.mkdir(ROOT + "/" + name)
+    assert sim.names().count("fork") == 1 and sim.names().count("mkdir") == 1
+    if ends == "never":
+        return
+    sim.unwaited = False
+    assert group.waited_us() == (0 if ends == "at nought" else 200_000) and system.missing() == ()
+    assert ops.retire(path, lambda where, used: asked.append(used) or used == 200_000) is True and asked == [200_000]
+    assert system.spawn(WORK, ("the order",)) is not None and sim.names().count("fork") == 2
+
+
+PADDED = [("cpu.stat", "usage_usec 200000\n", "cpu_us", "usage_missing"), ("cgroup.events", "populated 0\n", "gone", "exit_evidence_missing")]
+
+
+@pytest.mark.parametrize("name, text, asks, code", PADDED)
+@pytest.mark.parametrize("over", [0, 1, LIMIT])
+def test_the_supervisor_takes_no_reading_longer_than_the_meter_does(name, text, asks, code, over):
+    sim = Sim()
+    ops, _adapter, _system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    group.kill()
+    kept = sim.files[path + "/" + name]
+    sim.files[path + "/" + name] = text + "x" * (LIMIT + over - len(text))
+    if not over:
+        assert getattr(group, asks)() in (200_000, True) and ops.frozen is None
+        return
+    with pytest.raises(Exception) as blocked:
+        assert getattr(group, asks)() is None
+    assert blocked.type is not AssertionError and ops.frozen == code
+    sim.files[path + "/" + name] = kept
+    assert ops.retire(path, lambda where, used: True) == code and "rmdir" not in sim.names()
+
+
+@pytest.mark.parametrize("procs", ["\n", " \n", " ", "x\n", "\n\n"])
+def test_a_list_of_members_that_is_blank_and_not_empty_is_no_exit_for_the_supervisor(procs):
+    sim = Sim()
+    ops, _adapter, _system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    group.kill()
+    assert sim.files[path + "/cgroup.procs"] == "" and group.gone() is True and ops.frozen is None
+    sim.files[path + "/cgroup.procs"] = procs
+    with pytest.raises(Exception) as blocked:
+        ops.read_file(path + "/cgroup.procs")
+    assert blocked.type is not AssertionError and ops.frozen == "exit_evidence_conflict"
+    sim.files[path + "/cgroup.procs"] = ""
+    assert ops.retire(path, lambda where, used: True) == "exit_evidence_conflict" and "rmdir" not in sim.names()

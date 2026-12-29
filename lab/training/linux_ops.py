@@ -44,7 +44,7 @@ import os
 import sys
 
 from .cgroup_system import _NAME
-from .linux_reads import Blocked, Meter, NotEnabled, _members, _usage, placed
+from .linux_reads import LIMIT, Blocked, Meter, NotEnabled, _members, _usage, placed
 from .worker_gate import WORK
 
 OPS = ("write_file", "mkdir", "pipes", "fork", "join", "confine", "state", "close_fd", "release", "discard", "read_fd", "write_fd", "reap")
@@ -70,14 +70,15 @@ class _Child:
     """One fork. What its one wait gave is kept here and nowhere by its number: a number is given again once its
     child has been waited for, and the next child of that number is another (review 8198421806)."""
 
-    def __init__(self, pid):
+    def __init__(self, pid, path):
         self.pid, self.used, self.bad = pid, None, False  # `bad`: its wait broke or gave no time - what it used is lost
+        self.path, self.joined, self.before_us = path, False, None  # the group it was made for, whether it was put
+        # there, and what it had used by then
 
 
 class Worker:
     def __init__(self, child, gate):
         self.child, self.pid, self.gate, self.released = child, child.pid, gate, False
-        self.joined, self.before_us = False, None  # whether it was put in a group, and what it had used by then
 
 
 class SystemCalls:  # pragma: no cover - never made, never run: what the calls would be
@@ -198,11 +199,39 @@ class LinuxOps:
         said = all(type(text) is str and text.startswith("/") for text in (root, mount, python, gate))
         self._enabled = enabled is True and calls is not None and reads is not None and said and (root == mount or root.startswith(mount.rstrip("/") + "/"))
         self._calls, self._reads, self._root, self._mount, self._python, self._gate = calls, reads, root, mount, python, gate
-        self._made, self._gone, self._meters, self.frozen = [], set(), {}, None
+        self._made, self._gone, self._meters, self._why = [], set(), {}, None
         self._retired, self._owed, self._surveyed = set(), [], None  # groups taken away; children not known gone; the survey
         self._children = []  # every fork this object made
         for name in ("exists", "environ", "network", "clock_us"):
             setattr(self, name, self._reading(name))
+
+    @property
+    def frozen(self):
+        """Why nothing more is made or taken away, or None. What could not be read or made out is for good; a child
+        not known gone is so until it is - and its going lifts that alone, never the other (review 8198938959)."""
+        return self._why or ("child_left" if self._owed else None)
+
+    def _freeze(self, code):
+        self._why = self._why or code
+
+    def _settled(self, child):
+        """None when a child has ended and what of its time is its group's is made out; else why not. Not ended, or
+        not waited for yet, is `child_not_settled` and may be asked again; the rest freezes."""
+        used = self._waited(child)
+        if child.bad:
+            return "wait_unknown"
+        if used is None:
+            return "child_not_settled"
+        if child.joined and (child.before_us is None or child.before_us > used):
+            self._freeze("overlap_unknown")
+            return "overlap_unknown"
+        return None
+
+    def _unsettled(self):
+        """How many children were put in a group that is empty now and have not been waited for: the group says
+        nobody is there, and what the child used is not known yet - nothing is ready or made beside that."""
+        return sum(1 for child in self._children if child.joined and child.used is None and not self._still(child.path)
+                   and self._settled(child) is not None)
 
     def _checked(self, fresh=False):
         """The survey of this object's root and what the worker would become: ready, by the same mount, the
@@ -236,7 +265,7 @@ class LinuxOps:
                 return None
             if type(used) is not int or used < 0:
                 child.bad = True
-                self.frozen = "wait_unknown" if self.frozen in (None, "child_left") else self.frozen
+                self._freeze("wait_unknown")
                 return None
             child.used = used
         return child.used
@@ -246,13 +275,10 @@ class LinuxOps:
         made or taken away until it has been waited for - however it came to be left."""
         if child not in self._owed:
             self._owed.append(child)
-        self.frozen = self.frozen or "child_left"
 
     def _owing(self):
         """How many children this object forked are not known to be gone. Each is waited for again when asked."""
         self._owed = [child for child in self._owed if self._waited(child) is None]
-        if not self._owed and self.frozen == "child_left":
-            self.frozen = None
         return len(self._owed)
 
     def read_file(self, path):
@@ -262,25 +288,28 @@ class LinuxOps:
         self._on()
         folder, _, name = path.rpartition("/") if type(path) is str else ("", "", "")
         ours = folder in self._made and name in ("cpu.stat", "cgroup.events", "cgroup.procs")
+        missing = "usage_missing" if name == "cpu.stat" else "exit_evidence_missing"
         try:
             text = self._reads.read_file(path)
         except Exception:
             if ours:
                 # Not there, or not to be read, is found too (review 8198421806): as a bad field is.
-                self.frozen = self.frozen or ("usage_missing" if name == "cpu.stat" else "exit_evidence_missing")
+                self._freeze(missing)
             raise
-        if ours and type(text) is not str:
-            self.frozen = self.frozen or ("usage_missing" if name == "cpu.stat" else "exit_evidence_missing")
-            raise Blocked("usage_missing" if name == "cpu.stat" else "exit_evidence_missing")
+        if ours and (type(text) is not str or len(text) > LIMIT):
+            self._freeze(missing)  # no text, or longer than a reading is taken whole: as the meter has it
+            raise Blocked(missing)
         if folder in self._made:
             try:
                 if name == "cpu.stat":
                     self._meter(folder).noted(text)
                 elif name == "cgroup.events":
                     _members("" if "populated 0" in text.split("\n") else "1\n", text)  # said once and whole, whatever it says
+                elif name == "cgroup.procs":
+                    _members(text, "populated 1\n" if text else "populated 0\n")  # numbers, a line each, or nothing at all
             except Blocked as blocked:
                 # Whoever found it, it was found (review 8197950186): the file put right afterwards does not unsay it.
-                self.frozen = self.frozen or blocked.code
+                self._freeze(blocked.code)
                 raise
         return text
 
@@ -292,7 +321,7 @@ class LinuxOps:
         calls = self._on()
         self._checked()
         there = calls.groups(self._root)
-        if self._owing() or self.frozen is not None or type(there) is not tuple or any(self._root + "/" + one not in self._made for one in there):
+        if self._owing() or self.frozen is not None or self._unsettled() or type(there) is not tuple or any(self._root + "/" + one not in self._made for one in there):
             raise Refused("groups_left")
         return self._reads.affinity()
 
@@ -340,6 +369,8 @@ class LinuxOps:
             raise Refused("groups_left")  # one this object did not make - an earlier run's, under whatever name
         if any(self._still(one) for one in self._made if one.rpartition("/")[2] in there):
             raise Refused("groups_left")
+        if any(self._settled(child) is not None for child in self._children):
+            raise Refused("child_not_settled")  # one before is not known to have ended, or what it used is not
         calls.mkdir(path)
         self._made.append(path)
 
@@ -362,6 +393,9 @@ class LinuxOps:
             meter = self._meter(path)
             if meter.gone() is not True:
                 raise Blocked("members_present")
+            for child in self._children:  # empty is not ended: each child made for it, waited for and made out
+                if child.path == path and (why := self._settled(child)) is not None:
+                    return why  # not frozen for not having ended yet; the group stays, and may be asked for again
             used = meter.usage_us()
             if written(path, used) is not True:
                 raise Blocked("line_not_written")
@@ -369,10 +403,10 @@ class LinuxOps:
                 raise Blocked("changed_while_retired")
             calls.rmdir(path)
         except Blocked as blocked:
-            self.frozen = blocked.code
+            self._freeze(blocked.code)
             return blocked.code
         except Exception:  # noqa: BLE001
-            self.frozen = "retire_failed"
+            self._freeze("retire_failed")
             return self.frozen
         self._made.remove(path)  # no longer this object's: a directory of the same name is another group
         self._retired.add(path)
@@ -441,6 +475,8 @@ class LinuxOps:
         calls = self._on()
         if type(keep) is not tuple or len(keep) != 2 or self._owing() or self.frozen is not None or not self._made:
             return None
+        if any(self._settled(child) is not None for child in self._children):
+            return None  # one before is not known to have ended, or what it used is not
         try:
             self._checked(fresh=True)
         except Refused:
@@ -451,7 +487,7 @@ class LinuxOps:
             ready_read, ready_write = calls.pipe(cloexec=True)
             pid = calls.fork()
             if pid:
-                child = _Child(pid)
+                child = _Child(pid, self._made[-1])
                 self._children.append(child)
             if pid == 0:
                 self._child(keep, gate_read, ready_write, self._made[-1].rpartition("/")[2].rpartition("-")[0])
@@ -486,7 +522,7 @@ class LinuxOps:
         if path not in self._made or type(worker) is not Worker or worker.released:
             raise Refused("not_our_group")
         calls.write_text(path + "/cgroup.procs", str(worker.pid))
-        worker.joined = True
+        worker.child.joined, worker.child.path = True, path
         # What it had used by now is not the group's. Read from the process's own clock, in nanoseconds - `stat`
         # counts in ticks and loses what does not fill one (review 8197950186) - and after the join, so that it is
         # never less than what went before it; rounded up, so that what is taken off is never too much.
@@ -497,9 +533,9 @@ class LinuxOps:
         if type(used_ns) is not int or used_ns < 0:
             # Not read: what of its time is the group's cannot be made out later. It is in the group and has used
             # something there already, so this object is frozen now - and it is not released (review 8198421806).
-            self.frozen = self.frozen or "overlap_unknown"
+            self._freeze("overlap_unknown")
             raise Refused("overlap_unknown")
-        worker.before_us = -(-used_ns // 1000)
+        worker.child.before_us = -(-used_ns // 1000)
 
     def confine(self, worker):
         calls = self._on()
@@ -571,18 +607,13 @@ class LinuxOps:
         off, and a worker that was never put in one has nothing of any group's. Where what it had used by then was
         not read, how much is the group's is not known: `Refused`, and this object is frozen (review 8197417560)."""
         self._on()
-        used = self._waited(worker.child)  # the one wait, whoever made it: a start that failed has it too
-        if worker.child.bad:
-            raise Refused("wait_unknown")  # ended, and what it used is lost: not the same as not ended yet
-        if used is None:
+        child = worker.child
+        why = self._settled(child)  # the one wait, whoever made it: a start that failed has it too
+        if why == "child_not_settled":
             return None
-        if not worker.joined:
-            return 0
-        if worker.before_us is None or worker.before_us > used:
-            # Not read - or more by then than in its whole life: the two do not agree, and nothing is taken off.
-            self.frozen = self.frozen or "overlap_unknown"
-            raise Refused("overlap_unknown")
-        return used - worker.before_us
+        if why is not None:
+            raise Refused(why)  # ended, and what it used is lost, or does not agree: not the same as not ended yet
+        return child.used - child.before_us if child.joined else 0
 
 
 class _Noting(Meter):
