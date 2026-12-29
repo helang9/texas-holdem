@@ -48,7 +48,7 @@ class Sim:
     def __init__(self, cost=S // 100, piece=0, take=None, waits=None, **at):
         self.files = {ROOT + "/cgroup.subtree_control": "cpu memory\n", ROOT + "/cgroup.procs": "", ROOT + "/cpu.stat":
                       "usage_usec 0\nuser_usec 0\n", ROOT + "/cgroup.kill": "", ROOT + "/cgroup.events": "populated 0\n"}
-        self.cost, self.piece, self.take, self.at, self.waits = cost, piece, take or len, at, waits or (lambda worker: self.used[worker.group])
+        self.cost, self.piece, self.take, self.at, self.waits = cost, piece, take or len, at, waits or (lambda worker: self.used.get(worker.group, 0))
         self.now, self.used, self.members, self.log, self.workers, self.ways, self.fds = 5 * S, {}, {}, [], [], {}, 10
         self.own, self.others, self.failures, self.stubborn, self.lingers, self.wait = 1.0, 0.0, [], False, False, S
         self.core, self.closed, self.crash, self.dead = (0,), set(), None, None  # `crash(worker)`: gone at its first receipt

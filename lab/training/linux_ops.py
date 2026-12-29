@@ -215,7 +215,7 @@ class LinuxOps:
         self._made, self._gone, self._meters, self._why = [], set(), {}, None
         self._retired, self._owed, self._surveyed = set(), [], None  # groups taken away; children not known gone; the survey
         self._children = []  # every fork this object made
-        self._emptied, self._again = set(), set()  # groups read as empty once their worker had been in; of those, with somebody in now
+        self._emptied, self._again = set(), set()  # groups read as empty since a worker was last put in them; of those, with somebody in now
         self._asked = {}  # group -> what was last read of it from outside, where that was `said to be empty`
         self._voids = []  # what this object is held to beside itself: see `hold`
         for name in ("exists", "environ", "network", "clock_us"):
@@ -267,8 +267,7 @@ class LinuxOps:
             self._gone.discard(path)
         else:
             self._again.discard(path)
-            if any(child.path == path and child.joined for child in self._children):
-                self._emptied.add(path)
+            self._emptied.add(path)  # (a group whose own worker is put in it later is taken out again as that is done)
         return there
 
     def _back(self):

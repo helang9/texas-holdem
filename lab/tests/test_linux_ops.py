@@ -1898,3 +1898,26 @@ def test_the_adapter_says_from_memory_whether_the_operations_do_nothing_more():
     assert adapter.frozen() is None
     ops._freeze("usage_missing")
     assert adapter.frozen() == "usage_missing" and len(sim.log) == before
+
+
+@pytest.mark.parametrize("what", ["fork", "readable", "no_wait"])
+@pytest.mark.parametrize("who", ["the same system", "another on the adapter"])
+def test_somebody_read_in_a_group_whose_start_failed_before_a_worker_was_in_it_starts_nothing_either(what, who):
+    sim = Sim()
+    ops, adapter, supervisor = supervised(sim)
+    ops.mkdir(ROOT + "/run-b-1")  # another's group, made before: a worker started in it asks for no new one
+    sim.fail.add(what)
+    with pytest.raises(StartFailed):
+        supervisor.call(WORK, ("the order", lambda: True), 10**9, 10**9)
+    sim.fail.clear()
+    system = on(adapter, supervisor.system, who)
+    assert supervisor.records[-1]["group_gone"] is True and system.missing() == ()
+    occupied(sim, ROOT + "/run-t-1")
+    ops.read_file(ROOT + "/run-t-1/cgroup.procs")
+    forks = sim.names().count("fork")
+    assert system.missing() == ("one_core",) and ops.frozen is None
+    with pytest.raises(StartFailed, match="not_forked"):
+        adapter.start(ROOT + "/run-b-1", WORK, ("the order",))
+    assert sim.names().count("fork") == forks
+    occupied(sim, ROOT + "/run-t-1", "")
+    assert system.missing() == () and system.spawn(WORK, ("the order",)) is not None
