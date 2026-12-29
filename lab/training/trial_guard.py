@@ -237,12 +237,47 @@ def _open_files():
     return found
 
 
-def _named(path):
+_SHARED, _RESERVED = 0x40000002, 0x40000001  # where the library locks a database file
+
+
+def _locks(kind):
+    """The files this process holds a lock of `kind` on, by the byte it starts at: {(file, first byte)} - or None
+    where the table of locks cannot be read."""
     try:
-        found = os.stat(path)
-    except (OSError, TypeError, ValueError):
+        with open("/proc/locks") as table:
+            lines = [line.split() for line in table]
+        found = set()
+        for line in lines:
+            if line[1:4] == ["POSIX", "ADVISORY", kind] and line[4] == str(os.getpid()):
+                major, minor, inode = line[5].split(":")
+                found.add(((os.makedev(int(major, 16), int(minor, 16)), int(inode)), int(line[6])))
+        return found
+    except (OSError, ValueError, IndexError):
         return None
-    return (found.st_dev, found.st_ino) if stat.S_ISREG(found.st_mode) else None
+
+
+def _locked_by(db):
+    """The file a connection is on, by the locks it takes itself - or None. Outside the log's mode: the one file a
+    lock to write appears on as this connection begins to. In the log's mode a connection keeps a shared lock on
+    its file, as every other of this process does on its own: the file, when this process holds such on one only."""
+    try:
+        if db.in_transaction:
+            return None
+        if db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal":
+            db.execute("SELECT count(*) FROM sqlite_master").fetchall()
+            held = _locks("READ")
+            new = None if held is None else {file for file, first in held if first == _SHARED}
+        else:
+            before = _locks("WRITE")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                after = _locks("WRITE")
+            finally:
+                db.execute("ROLLBACK")
+            new = None if before is None or after is None else {file for file, first in after - before if first == _RESERVED}
+    except Exception:  # noqa: BLE001 - a book that cannot be begun in, a table that cannot be read: not known
+        return None
+    return next(iter(new)) if new is not None and len(new) == 1 else None
 
 
 class TrialBook:
@@ -250,7 +285,7 @@ class TrialBook:
 
     def __init__(self, path):
         self._path = path
-        before, named = _open_files(), _named(path)
+        before = _open_files()
         self._db = sqlite3.connect(path, isolation_level=None)
         opened = _open_files()
         self._db.execute(
@@ -276,10 +311,10 @@ class TrialBook:
         if new is not None and not new:
             # Nothing new: the library opens a file this process has open already - by another connection, or one
             # that was closed while another still held it - on the descriptor it has (found by a second run of a
-            # book in the log's mode, review 8175502618). Then the path's file is the one, when it named the same
-            # file before the opening and after it and that file is open here.
-            after = _named(path)
-            self._file = named if named is not None and named == after and named in opened.values() else None
+            # book in the log's mode, review 8175502618). What the path named before and after says nothing of
+            # what it named as the connection was made (review 8175893470): the file is the one this connection's
+            # own locks are seen on, or it is not known.
+            self._file = _locked_by(self._db)
 
     def close(self):
         self._db.close()

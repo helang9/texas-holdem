@@ -864,6 +864,71 @@ def test_a_path_made_to_name_another_file_while_the_book_is_being_opened_is_not_
         moved.close()
 
 
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("empty_too", [False, True], ids=["the empty book held by a plain handle", "and by a connection"])
+def test_a_book_opened_on_a_kept_descriptor_of_another_file_is_not_its_path_s(tmp_path, path, monkeypatch, journal, empty_too):
+    """P1 (review 8175893470): an empty book at the path, kept open here; a used book beside it, held by a connection
+    in a read, with a descriptor of it left to the library. As the path's book was opened the two files changed
+    names, and changed back when the connection was made: nothing new was opened, the path named the empty book
+    before and after and this process had it open - `_file` the empty book's, on a connection that reads the used
+    one: clear, the first start free, 43200000 ms left. The file is the one the connection's own locks are on."""
+    from training import trial_guard
+
+    used_path, aside = str(tmp_path / "used.db"), str(tmp_path / "aside.db")
+    TrialBook(path).close()
+    first_run_by_another(used_path, journal)
+    empty, used = [(os.stat(one).st_dev, os.stat(one).st_ino) for one in (path, used_path)]
+    plain = open(path, "rb")  # noqa: SIM115 - the empty book, kept open
+    also = None
+    if empty_too:
+        also = sqlite3.connect(path)
+        also.execute("PRAGMA journal_mode = wal")
+        also.execute("SELECT count(*) FROM once").fetchall()
+    holder = sqlite3.connect(used_path, isolation_level=None)
+    holder.execute("BEGIN")
+    holder.execute("SELECT count(*) FROM once").fetchall()
+    passing = sqlite3.connect(used_path)
+    passing.execute("SELECT count(*) FROM sqlite_master").fetchall()
+    passing.close()  # its descriptor is the library's to use again
+    real = sqlite3.connect
+
+    def connect(*args, **more):
+        monkeypatch.setattr(trial_guard.sqlite3, "connect", real)  # once
+        for one, other in ((path, aside), (used_path, path)):
+            for side in ("", "-wal", "-shm"):
+                if os.path.exists(one + side):
+                    os.rename(one + side, other + side)
+        made = real(*args, **more)
+        made.execute("SELECT count(*) FROM sqlite_master").fetchall()
+        for one, other in ((path, used_path), (aside, path)):
+            for side in ("", "-wal", "-shm"):
+                if os.path.exists(one + side):
+                    os.rename(one + side, other + side)
+        return made
+
+    monkeypatch.setattr(trial_guard.sqlite3, "connect", connect)
+    book = TrialBook(path)
+    holder.execute("ROLLBACK")
+    try:
+        assert book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)]  # the used book, at the empty one's path
+        assert book._file != empty and (journal == "wal" or book._file == used)  # never the path's
+        assert (os.stat(path).st_dev, os.stat(path).st_ino) == empty
+        found = checked_on(book, path, **FIRST)
+        assert found.clear is False and states(found)["book"] == (GAP, "book_mismatch")
+    finally:
+        book.close()
+        holder.close()
+        plain.close()
+        if also is not None:
+            also.close()
+    alone = TrialBook(used_path)  # the used book, asked of by its own path: its first start taken, 700 ms gone
+    try:
+        assert alone._file == used
+        taken(checked_on(alone, used_path, **FIRST))
+    finally:
+        alone.close()
+
+
 def test_a_book_opened_on_a_descriptor_the_library_kept_is_still_known_to_be_its_path_s_file(path):
     """Found by CASH-06B's full run: a connection closed while another of this process held the file leaves its
     descriptor with the library, which opens the next connection on it - nothing new is opened, and the book's
