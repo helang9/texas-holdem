@@ -39,7 +39,9 @@ import hashlib
 import importlib
 import json
 import os
+import sqlite3
 import types
+import urllib.parse
 from fractions import Fraction
 
 from agents.seat_policy import Snapshot
@@ -51,6 +53,8 @@ from .cash_scenarios import Receipt, Scenario, ScenarioRun, _file_of
 from .evaluation_run import EvaluationRun, tables
 from .group_supervisor import Unsupervisable
 from .t0_entry import run_in_progress
+from .table_run import MADE as _TABLE_MADE
+from .table_run import TableRun
 from .trial_guard import Roles, Supervised
 
 FORMAT = "cash-chunk/1"
@@ -79,7 +83,7 @@ class Order:
 
 _RECORDS = {one.__name__: one for one in (Rules, Snapshot, Scenario, Roles, Receipt, Order, Settled)}
 _MADE = {"training": ("root", "scenarios", "roles", "groups", "evaluation_hands"),
-         "evaluation": ("manifest", "snapshots", "rules", "plans", "roles")}
+         "evaluation": ("manifest", "snapshots", "rules", "plans", "roles"), "table": _TABLE_MADE}
 
 
 def _records():
@@ -200,6 +204,77 @@ def _on_disk(path):
     return (found.st_dev, found.st_ino)
 
 
+def _stat(path):
+    """What a database file is on disk without its being opened: the file and, where there is one, its write-ahead
+    log and its rollback journal - which file and how long (not when written: a store is written to, to no
+    change, by being opened). Opening and closing the file itself, to read it, lets go of every lock this process
+    holds on it (review 8167235565): the locks of the connections that are using it."""
+    found = []
+    for name in (path, path + "-wal", path + "-journal"):
+        try:
+            one = os.stat(name)
+        except FileNotFoundError:
+            if name == path:
+                raise
+            found.append(None)
+            continue
+        found.append((one.st_dev, one.st_ino, one.st_size))
+    return tuple(found)
+
+
+def _raw(path):
+    """What a database file is and holds now (review 8166177579): what `_stat` says of it, and its every page as it
+    is committed, read on a connection opened for the reading and closed after - not on one held from before,
+    which with a statement left open goes on seeing the file as it was when that began. The file is never opened
+    but by SQLite, which keeps this process's locks on it whole (review 8167235565); and a page read is the page,
+    the count of changes at its head with it - a row written over with itself is a change."""
+    db = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=rw", uri=True)
+    try:
+        db.execute("SELECT count(*) FROM sqlite_master").fetchone()  # the file as it stands, read before it is copied
+        return (_stat(path), hashlib.sha256(db.serialize()).hexdigest())
+    finally:
+        db.close()
+
+
+def _path_of(held):
+    """The path of the file a store or ledger was opened on."""
+    files = [path for _, name, path in held._db.execute("PRAGMA database_list").fetchall() if name == "main"]
+    if len(files) != 1 or not files[0]:
+        raise OSError("no main database")
+    return files[0]
+
+
+def _looked(path, query):
+    """One answer of the file at `path` as it is committed now, on a connection opened for it and closed after
+    (review 8166177579) - not one held from before. A path with no file is not made one."""
+    db = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=rw", uri=True)
+    try:
+        return db.execute(query).fetchone()[0]
+    finally:
+        db.close()
+
+
+class _Fresh:
+    """A table's store and ledger opened anew from their paths, for one reading, and closed after it."""
+
+    def __init__(self, pair):
+        self._pair, self._opened = pair, []
+
+    def __enter__(self):
+        store_path, ledger_path = self._pair
+        _on_disk(store_path), _on_disk(ledger_path)  # before anything is opened: opening may make a file
+        store = importlib.import_module("database.hand_store").HandStore(store_path)
+        self._opened.append(store)
+        ledger = importlib.import_module("database.cash_ledger").CashLedger(ledger_path)
+        self._opened.append(ledger)
+        return store, ledger
+
+    def __exit__(self, *failed):
+        for held in self._opened:
+            held.close()
+        return False
+
+
 def _open_pair(pair, files, opened):
     """A table's store and ledger, opened anew from their paths and held against what the order says they are.
     Whatever is opened is put in `opened` at once: it is the caller's to close, however this ends."""
@@ -255,7 +330,10 @@ def _run_of(order, opened):
     books, path = [pair for pair, _ in pairs], order.book_path
     live = lambda run_id, trial_id: run_in_progress(path, run_id, trial_id)
     made = order.made
-    if order.kind == "training":
+    if order.kind == "table":  # CASH-05A: the one table of a `FullFlow`
+        run = TableRun(*(made[name] for name in _TABLE_MADE[:-1]), books, api, run_id=order.run_id, trial_id=order.trial_id, live=live,
+                       hero_may_bust=made["hero_may_bust"])
+    elif order.kind == "training":
         run = ScenarioRun(made["root"], made["scenarios"], made["roles"], made["groups"], books, api, run_id=order.run_id,
                           trial_id=order.trial_id, live=live, evaluation_hands=made["evaluation_hands"])
     else:
@@ -313,7 +391,15 @@ def made_of(run):
     if type(run) is EvaluationRun and run._given is not None:
         manifest, snapshots, rules, plans = run._given
         return "evaluation", {"manifest": manifest, "snapshots": snapshots, "rules": rules, "plans": plans, "roles": run._roles}
+    if type(run) is TableRun:
+        return "table", dict(run._made)
     raise BadWire("not_plain")
+
+
+def _to_the_letter(records):
+    """Records as they are held to be compared: every word of each with what kind of value it is (review
+    8168972633) - 1 is not True and 250000.0 not 250000, though each equals the other."""
+    return [tuple(sorted((repr(name), type(value).__qualname__, repr(value)) for name, value in dict(one).items())) for one in records]
 
 
 class Handing:
@@ -330,6 +416,88 @@ class Handing:
     def __init__(self, inner, book_path, books):
         self._inner, self._run, self._book_path, self._books = inner, None, book_path, tuple(books)
         self._receipts = []
+        # What the supervisor that starts and measures is the supervisor of, as it was when the run was handed this
+        # one (review 8163540338): the entry holds that to its plan before anything is begun, and it is held to
+        # here at every call, with every permit, and when a call comes back - a supervisor that is another task's,
+        # version's or run's by then starts nothing more, and what it brings back is not taken.
+        self._named = self._names()
+        # ... and what it is held to from its first call on (review 8164316715): the files its paths were when that
+        # call was handed on, and every record its supervisor has made of a call of this run, each as it was made.
+        self._pinned, self._seen, self._spare = None, [], None
+        try:
+            # ... the files, from here: what the paths are as this supervisor is made, before any check of them
+            # and any call (review 8165272768) - a path looked up again later says what is there then.
+            self._pinned = self._on_disk()
+        except Exception:  # noqa: BLE001
+            # Paths whose files could not be told when it was made are held to nothing (review 8166177579): this
+            # supervisor starts no call, now or when they can be told.
+            self._pinned = False
+
+    def intact(self):
+        """Whether what this supervisor confirmed still stands (review 8164316715): every path is the file it was
+        at the first call - not another put in its place, not gone - and the records of the calls before are the
+        records that were made of them, all of them, in their order."""
+        try:
+            if self._pinned is False or self._on_disk() != self._pinned:
+                return False
+            records = self._inner.records
+            return len(records) == len(self._seen) and _to_the_letter(records) == self._seen
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _on_disk(self):
+        return tuple((None, None) if pair == (None, None) else (_on_disk(pair[0]), _on_disk(pair[1])) for pair in self._books)
+
+    def _names(self):
+        try:
+            names = tuple(getattr(self._inner, name) for name in ("task", "version", "run_id"))
+        except Exception:  # noqa: BLE001
+            return None
+        return names if all(type(name) is str and name for name in names) else None
+
+    def _recorded(self, said, wall_left):
+        """Take the supervisor's record of the call that has just come back into what is held: True; "unmeasured"
+        where what the call used and whether what it started is gone is not known; False where it is known and the
+        call is no call of this run's all the same.
+
+        First, and whatever else is wrong (review 8168442794), the call's own record: one and no more (review
+        8165272768), with every word a record has (review 8167235565), and saying of the call what the supervisor
+        answered of it - how it ended, that its group is gone, what it used, a time it lasted that is a count
+        (review 8166177579) and within what the call was given (review 8167235565). Then that it is this run's,
+        task's and version's, the records before it as they were, and the files the files."""
+        try:
+            records = [dict(one) for one in self._inner.records]
+            added = records[len(self._seen):]
+            keys = ("task", "version", "run_id", "ended", "group_gone", "cpu_us", "least_cpu_us", "wall_us")
+            if len(added) != 1 or any(name not in added[0] for name in keys):
+                return "unmeasured"
+            one = added[0]
+            if type(said) is Supervised and (one["ended"] != said.ended or one["group_gone"] is not said.group_gone
+                                             or type(one["cpu_us"]) is not int or type(one["least_cpu_us"]) is not int
+                                             or not one["cpu_us"] == one["least_cpu_us"] == said.cpu_us
+                                             or type(one["wall_us"]) is not int or one["wall_us"] < 0
+                                             or type(wall_left) is not int or one["wall_us"] > wall_left):
+                return "unmeasured"
+        except Exception:  # noqa: BLE001 - records that cannot be read at all
+            return "unmeasured"
+        try:
+            letters = _to_the_letter(records)
+            if tuple(one[name] for name in ("task", "version", "run_id")) != self._named or letters[:len(self._seen)] != self._seen \
+                    or self._pinned is False or self._on_disk() != self._pinned:
+                return False
+        except Exception:  # noqa: BLE001 - files that cannot be told
+            return False
+        self._seen = letters
+        if type(said) is Supervised:
+            # What the next call can at most be given to last (review 8167931720): the calls of a run come one
+            # after another, and the time one lasted is gone from what the run has.
+            self._spare = wall_left - one["wall_us"]
+        return True
+
+    def _same(self, run):
+        """Whether the supervisor is still the one of this run, task and version."""
+        names = self._names()
+        return names is not None and names == self._named and names[2] == run._run_id
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -340,12 +508,20 @@ class Handing:
             self._run = run  # the one run this supervisor hands on: its receipts are that run's
         if run is None or run is not self._run or len(args) != 4 or not callable(args[3]):
             raise Unsupervisable("bad_call")
+        if not self._same(run) or not self.intact():
+            return Supervised("raised", None, True, 0)  # nothing was started under another name, or on other files
         try:
             files = self._bound(run)
         except Exception:  # noqa: BLE001 - a path that leads nowhere, a store that cannot say what file it is
             files = None
-        if files is None:
+        if files is None or self._pinned not in (None, files):
             return Supervised("raised", None, True, 0)  # nothing was started: no group, no time, no permit
+        if self._spare is not None and (type(wall_left) is not int or wall_left > self._spare):
+            # Given more time than the calls before, as recorded, have left (review 8167931720): the supervisor's
+            # clock and the guard's do not tell one time. Nothing is started; how long what was started ran, and
+            # so whether it is done with, is not known - the guard stops the account on that.
+            return Supervised("raised", None, False, 0)
+        self._pinned = files
         try:
             kind, made = made_of(run)
             text = pack(Order(kind, made, run._run_id, run._trial_id, self._book_path, self._books, files,
@@ -359,7 +535,7 @@ class Handing:
         word, differs, real = shown(text, files), [], args[3]
 
         def permit(said=None):
-            if differs or type(said) is not str or said != word:
+            if differs or type(said) is not str or said != word or not self._same(run) or not self.intact():
                 differs.append(said)
                 return False
             return real()
@@ -369,6 +545,15 @@ class Handing:
         except Exception:  # noqa: BLE001 - a book that cannot be read is not handed on
             return Supervised("raised", None, True, 0)
         said = self._inner.call(WORK, (text, permit), cpu_left, wall_left)
+        recorded = self._recorded(said, wall_left)  # its measure first: a supervisor under another name has still run it
+        if recorded is True and not self._same(run):
+            recorded = False
+        if recorded is not True:
+            differs.append(None)  # what comes back under another name, or to other files, is no receipt of this run's
+        if recorded == "unmeasured" and type(said) is Supervised:
+            # ... and is not known to have left nothing running: the guard stops the account on that, as on any
+            # call whose group is not known gone.
+            return dataclasses.replace(said, ended="raised", value=None, group_gone=False)
         if differs and type(said) is Supervised:
             return dataclasses.replace(said, ended="raised", value=None) if said.ended == "returned" else said
         if type(said) is not Supervised or said.ended != "returned" or said.group_gone is not True:
@@ -384,23 +569,24 @@ class Handing:
         self._receipts.append(said.value)
         return dataclasses.replace(said, value=receipt)
 
-    @staticmethod
-    def _counts(run):
-        """Where each table's books stand, read by the run's own connections: the hands in its store, and what its
-        ledger holds that one call of an entry each leaves there (review 8156346681): a table, a hand, an event
-        that is not a seat's share of a hand - a hand's six results come of the one call that booked the hand.
-        None for a table with neither."""
+    def _counts(self, run):
+        """Where each table's books stand, as they are committed now - read on connections opened for the reading,
+        not on the run's own, which may hold a view from before (review 8166177579): the hands in its store, and
+        what its ledger holds that one call of an entry each leaves there (review 8156346681): a table, a hand, an
+        event that is not a seat's share of a hand - a hand's six results come of the one call that booked the
+        hand. None for a table with neither."""
         found = []
-        for store, ledger in run._books:
-            if not hasattr(store, "_db") or not hasattr(ledger, "_db"):
+        for (store, ledger), paths in zip(run._books, self._books, strict=True):
+            if not hasattr(store, "_db") or not hasattr(ledger, "_db") or paths == (None, None):
                 found.append(None)
                 continue
-            # ... and the mark of each file that moves when another connection has written to it at all
-            # (review 8156797047): a row changed where no row was added is seen by that, and by nothing else here.
-            found.append((store._db.execute("SELECT count(*) FROM hands").fetchone()[0], ledger._db.execute(
-                "SELECT (SELECT count(*) FROM tables) + (SELECT count(*) FROM hands)"
-                " + (SELECT count(*) FROM events WHERE type != 'HAND_RESULT')").fetchone()[0],
-                store._db.execute("PRAGMA data_version").fetchone()[0], ledger._db.execute("PRAGMA data_version").fetchone()[0]))
+            # ... and each file as it is and holds (reviews 8156797047, 8166177579): a row changed where no row
+            # was added is seen by that, whoever changed it and whatever any connection still sees
+            found.append((_looked(paths[0], "SELECT count(*) FROM hands"), _looked(
+                paths[1], "SELECT (SELECT count(*) FROM tables) + (SELECT count(*) FROM hands)"
+                " + (SELECT count(*) FROM events WHERE type != 'HAND_RESULT')"), _raw(paths[0]), _raw(paths[1]),
+                # ... and what the run's connections have themselves changed (review 8164316715)
+                store._db.total_changes, ledger._db.total_changes))
         return found
 
     def _written(self, run, receipt, before):
@@ -438,22 +624,27 @@ class Handing:
         own reading of both files against the plan, which sends nothing, is done by the parent on its connections,
         and its figures are the answer's figures or the answer is not taken."""
         # The plan and the funding as the parent was given them - not as a worker made them.
-        if type(run) is ScenarioRun:
+        if type(run) is TableRun:
+            laid = [(run._made["plan"], run._made["funding"])]
+        elif type(run) is ScenarioRun:
             laid = [(one.plan, one.funding) for one in run._scenarios]
         else:
             laid = [(one["plan"], one["funding"]) for one in tables(*run._given)]
         if not 0 <= number < len(laid) or len(laid) != len(run._books):
             return False
-        (plan, funding), (store, ledger), api = laid[number], run._books[number], run._api
+        (plan, funding), held, api = laid[number], run._books[number], run._api
         if not dataclasses.is_dataclass(plan):
             return False  # books with no plan of the chain's to be read against
         reconcile_left = importlib.import_module("database.cash_rebuy_reconcile").reconcile_left
-        read = reconcile_left(store, ledger, plan, funding, api)
-        if read.ok is not True and result.scores and type(plan.planned_hands) is int:
-            # A session a seat's running out ended early is settled as the hands it had (CASH-03C): read as that.
-            had = store._db.execute("SELECT count(*) FROM hands").fetchone()[0]
-            if 0 < had < plan.planned_hands:
-                read = reconcile_left(store, ledger, dataclasses.replace(plan, planned_hands=had), funding, api)
+        # Read on a store and a ledger opened for it (review 8166177579): what is committed now, whatever the
+        # connections held since before still see.
+        with _Fresh((_path_of(held[0]), _path_of(held[1]))) as (store, ledger):
+            read = reconcile_left(store, ledger, plan, funding, api)
+            if read.ok is not True and result.scores and type(plan.planned_hands) is int:
+                # A session a seat's running out ended early is settled as the hands it had (CASH-03C): read as that.
+                had = store._db.execute("SELECT count(*) FROM hands").fetchone()[0]
+                if 0 < had < plan.planned_hands:
+                    read = reconcile_left(store, ledger, dataclasses.replace(plan, planned_hands=had), funding, api)
         return read.ok is True and tuple(read.scores) == tuple(result.scores) and read.rake_cents == result.rake_cents
 
     def _bound(self, run):

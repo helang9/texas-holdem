@@ -277,6 +277,24 @@ class FullFlow:
                       "streams": self._streams, "hero": self._hero, "plan": self._books[0],
                       "hero_may_bust": self._may_bust}, tuple(self._hands), tuple(self._talks), result, self.built)
 
+    @staticmethod
+    def _alike(one, other):
+        """Whether two values are the same to the letter (review 8169517874): equal, and of one kind all the way
+        down - True is no 1 and 1.0 no 1, though each equals the other, and a hand numbered True is no hand. A
+        list is no tuple either (review 8170047163): a row of a hand's history that is a list is a row the
+        evidence refuses, and is refused here as it was before."""
+        alike = FullFlow._alike
+        if type(one) is not type(other):
+            return False
+        if type(one) in (list, tuple):
+            return len(one) == len(other) and all(alike(a, b) for a, b in zip(one, other, strict=True))
+        if type(one) is dict:
+            return len(one) == len(other) and all(any(alike(key, name) and alike(value, other[name]) for name in other if name == key)
+                                                  for key, value in one.items())
+        if dataclasses.is_dataclass(one):
+            return all(alike(getattr(one, field.name), getattr(other, field.name)) for field in dataclasses.fields(one))
+        return one == other
+
     def _adopt(self, hands, talks, permits, busted, state, result):
         """Take over what a call of the step that ran on a copy of this flow says it did (review 8145994092): the
         hands it adds are dealt again here, from where this flow stands, with no permit asked - they were given to
@@ -285,8 +303,16 @@ class FullFlow:
         try:
             if [type(n) for n in permits] != [int] * len(permits):
                 return "receipt_differs"
-            if (self.state, tuple(self._permits), busted, list(hands), [tuple(talk) for talk in talks], result) == \
-                    (state, tuple(permits), self._busted, self._hands, self._talks, self.result):
+            alike = self._alike
+            # The rows a receipt brings its hands, talks and permits in are made the rows held here, as they always
+            # were - and nothing inside them is.
+            # ... which they must first be (review 8170583897): a dictionary made a list is its keys, and what it
+            # held is gone before it is looked at.
+            if any(type(row) not in (list, tuple) for row in (hands, talks, permits, *(talks if type(talks) in (list, tuple) else ()))):
+                return "receipt_differs"
+            hands, talks, permits = list(hands), [tuple(talk) for talk in talks], list(permits)
+            if alike((self.state, list(self._permits), busted, hands, talks, result),
+                     (state, permits, self._busted, self._hands, self._talks, self.result)):
                 # This flow is the one that was stepped. What it settled in this call is held to its hands all the
                 # same (review 8147712514): the call that settled a table wrongly is the last, on either path.
                 if state == "settled" and not self._held:
@@ -298,16 +324,18 @@ class FullFlow:
             # confirmed before is there again whole, hands and talks alike.
             if [type(n) for n in permits] != [int] * len(hands) or list(permits) != list(range(1, len(hands) + 1)):
                 return "receipt_differs"
-            if self.state != "open" or len(hands) < had or len(talks) != len(hands) or list(hands[:had]) != self._hands \
-                    or [tuple(talk) for talk in talks[:had]] != self._talks:
+            # ... and to the letter (review 8169517874): a hand that equals the hand dealt here and is not it - its
+            # number True for 1 - is no hand of this table's, before this call or in it.
+            if self.state != "open" or len(hands) < had or len(talks) != len(hands) or not alike(hands[:had], self._hands) \
+                    or not alike(talks[:had], self._talks):
                 return "receipt_differs"
             for number in range(had, len(hands)):
-                if self._next(lambda: True) is not None or self._hands[-1] != hands[number] \
-                        or self._talks[-1] != tuple(talks[number]):
+                if self._next(lambda: True) is not None or not alike(self._hands[-1], hands[number]) \
+                        or not alike(tuple(self._talks[-1]), talks[number]):
                     return "receipt_differs"
-            if tuple(self._permits) != tuple(permits):
+            if not alike(list(self._permits), permits):
                 return "receipt_differs"
-            if busted is not None and (busted != len(self._hands) or self._next(lambda: False) != "busted"):
+            if busted is not None and (type(busted) is not int or busted != len(self._hands) or self._next(lambda: False) != "busted"):
                 return "receipt_differs"
             whole = busted is not None or len(self._hands) == len(self._seeds)
             if state == "settled" and whole and result is not None:

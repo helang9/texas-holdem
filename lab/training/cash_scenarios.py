@@ -381,12 +381,20 @@ class ScenarioRun:
         try:
             if type(receipt) is not Receipt or (receipt.run_id, receipt.trial_id) != (self._run_id, self._trial_id):
                 return "receipt_unknown"
-            if self.state == "failed" or receipt.before != self._confirmed:
+            # (where it starts from is two counts, and False no 0: review 8169517874)
+            if self.state == "failed" or not FullFlow._alike(receipt.before, self._confirmed) or type(receipt.before) is not tuple:
                 return "receipt_out_of_order"
             if self._flows is None and self._plan():
                 return "receipt_differs"
             confirmed = self._permits[:self._confirmed[1]]
+            # What a receipt is made of, before any of it is gone over (review 8170814704): its permits and its
+            # tables tuples, and a table the seven things a table is. A dictionary gone over is its keys.
+            if type(receipt.permits) is not tuple or type(receipt.tables) is not tuple \
+                    or any(type(table) is not tuple or len(table) != 7 for table in receipt.tables):
+                return "receipt_differs"
             numbers = [table[0] for table in receipt.tables]
+            if any(type(number) is not int for number in numbers):
+                return "receipt_differs"
             if receipt.state not in ("open", "short", "settled") or numbers != list(range(self._confirmed[0], self._confirmed[0] + len(numbers))) \
                     or (numbers and numbers[-1] >= len(self._flows)) or self._permits not in (confirmed, confirmed + list(receipt.permits)):
                 return "receipt_differs"

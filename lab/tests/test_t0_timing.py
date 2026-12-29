@@ -961,8 +961,9 @@ def test_a_count_that_is_no_count_takes_neither_the_other_s_rise_nor_what_was_sh
 WRONG = {"another kind": ("cash", "run-1", "x", True), "another run": ("speed", "speed-c", "t0-b", False),
          "another trial": ("speed", "speed-b", "t0-c", False)}
 # (review 8162225121) arm b's run id, trial and kind - and another plan: one field of it changed
-CHANGED = {"other inputs": {"inputs": ("other",)}, "other depends_on": {"depends_on": ("other",)}, "other version": {"version": "b" * 40},
-           "other task": {"task": "other-task"}}
+# (review 8162722153: what a run depends on is a full SHA - "other" is no plan at all, and was turned away as that)
+CHANGED = {"other inputs": {"inputs": ("other",)}, "other depends_on": {"depends_on": ("c" * 40,)}, "other version": {"version": "b" * 40},
+           "other task": {"task": "other-task"}, "no depends_on at all": {"depends_on": ("other",)}}
 B = ("speed", "speed-b", "t0-b", False)
 
 
@@ -1015,6 +1016,8 @@ def test_the_mark_is_taken_away_by_the_run_it_names_and_by_no_other__after_a_cut
                                      **given)
     assert (record.outcome.status, calls) == ("refused", []) and book_as_it_stands(path) == stood
     assert seen.first_taken is False and seen.left_ms["speed"] is None and seen.stops != ()
+    if wrong in CHANGED:  # turned away by the hand-over's own check - or, with what is no plan, before the book is looked at
+        assert record.outcome.code == "bad_plan" if wrong == "no depends_on at all" else "settle_unconfirmed" in record.outcome.code
 
 
 @pytest.mark.parametrize("journal", ["DELETE", "WAL"])
@@ -1064,6 +1067,8 @@ def test_the_mark_is_taken_away_by_the_run_it_names_and_by_no_other__on_another_
                                           change=CHANGED.get(wrong), releasing="speed:t0-a" if wrong == "another text" else the_one_mark(path),
                                           **({} if history is None else {"history": history}))
             came.append((record.outcome.status, calls, book_as_it_stands(path) == stood))
+            if wrong in CHANGED:
+                assert record.outcome.code == "bad_plan" if wrong == "no depends_on at all" else "settle_unconfirmed" in record.outcome.code
         return real(plan, *args, **more)
 
     def before(clock, book):
