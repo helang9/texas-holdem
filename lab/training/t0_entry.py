@@ -1122,13 +1122,6 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         names = [plan.run_id, trial_id, *(one for pair in with_free for one in pair)]
         if len(set(names)) != len(names):
             return back("later_names_cross")
-        if held is not None:
-            try:
-                why = held()
-            except Exception:  # noqa: BLE001 - what cannot be asked is not known to hold
-                why = "held_unknown"
-            if why is not None:
-                return back(why if type(why) is str and why else "held_unknown")
         if with_free:
             # The first of runs that go together (review 8174635870): the book this connection is on is the file the
             # plan's path names now - the one the runs to follow will be registered in.
@@ -1166,6 +1159,15 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
 
             if found := registration_error(plan, book, name, budget, history, with_free, reserve):
                 return back(*found)
+        # Last before the row is written (review 8176299883): after every reading taken and every record read
+        # under this lock - what the caller holds this run to may have changed at any of them.
+        if held is not None:
+            try:
+                why = held()
+            except Exception:  # noqa: BLE001 - what cannot be asked is not known to hold
+                why = "held_unknown"
+            if why is not None:
+                return back(why if type(why) is str and why else "held_unknown")
         row = (plan.run_id, plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on),
                json.dumps(plan.inputs), trial_id, _PENDING, "")
         if db.execute("INSERT INTO run VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row).rowcount != 1 or row not in (_runs(db) or []):
@@ -1212,6 +1214,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     # behind that is a step back at once, and what lay before it is kept (review 8136641248).
     meter._first, meter.last = [started[0]], started[0]
     more["seen"] = lambda: meter.high
+    if held is not None:
+        more["held"] = held  # ... and after every reading the guard takes for a hand (review 8176299883)
     outcome = entry(book, trial_id, within, roles, allowance, step, supervisor=supervisor, **more)  # an exception leaves it pending
     after = _used(book, plan.kind)
     read = book._history()  # one reading: the trial's row, and the hands booked, are taken from it or from nothing

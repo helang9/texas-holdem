@@ -243,7 +243,13 @@ class _Watching:
                 if self.broke or not self._still():
                     self.broke = True
                     return False
-                return real(*said)
+                leave = real(*said)
+                # ... and once more when the guard has answered (review 8176299883): it reads the meter to, and
+                # what was confirmed may have changed at that reading. A leave is given on what stands after it.
+                if leave and not self._still():
+                    self.broke = True
+                    return False
+                return leave
 
             args = (*args[:3], permit)
         return self._inner.call(step, args, cpu_left, wall_left)
@@ -551,6 +557,8 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             ended = outcome.status == "completed" or (outcome.status, outcome.code) == ("stopped", "hand_limit")
             if watch is not None and watch.broke:
                 code = _LOOSE if loose() else "arm_a_differs" if number and _all_intact(supervisors) else "files_differ"
+            elif (ended or outcome.code == "not_held") and loose():
+                code = _LOOSE  # the guard asked, after a reading of its own, and gave no more leave
             elif not ended or outcome.hands != CASE.hands or flow.state != "settled":
                 code = "not_settled" if ended else outcome.code
             elif record.halted or record.over:
@@ -618,6 +626,10 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             return Timing(False, f"{arm}:{code}", tuple(records))
         inside.append(outcome.cpu_ms)
         whole.append(outcome.cpu_ms + tail[0] + booked[0])
+    # After the last reading taken of anything (review 8176299883), and before there is a result: both arms'
+    # supervisors asked whose they are. What was used stays used; it is no timing.
+    if loose():
+        return Timing(False, ":".join(loose()[0]), tuple(records))
     difference = tuple(b - a for a, b in zip(*wanted, strict=True))
     if any(difference):
         return Timing(False, "b:arms_differ", tuple(records), tuple(wanted), difference)

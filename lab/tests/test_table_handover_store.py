@@ -1156,33 +1156,62 @@ def test_the_project_s_entry_is_not_this_fixture_s(tmp_path):
         book.close()
 
 
-@pytest.mark.parametrize("at, reason, permits", [(None, None, 4), (1, "b:run_id:system_of_another_run", 0), (2, "b:run_id:system_of_another_run", 0),
-                                                 ("b's first", "b:run_id:system_of_another_run", 1)],
-                         ids=["not changed", "before the entry's first reading", "at arm a's second reading", "at arm b's first reading"])
-def test_a_supervisor_whose_system_is_made_another_run_s_makes_no_group_for_this_timing(tmp_path, at, reason, permits):
-    """P1 (review 8175502618): 120000 ms left, two hands a call. Arm b's supervisor given a system of `speed-x` on the
-    same host - as arm a's second outer reading is taken, or arm b's first: valid, four permits, groups made as
-    `speed-x-1` and recorded as `speed-b`. Before arm a is registered: nothing is, and no permit is given. After
-    arm a began: no hand more is given leave for - arm a's second is not - arm b is not begun, what arm a used
-    stays, and there is no valid timing."""
-    read = []
+def reopened(path):
+    book = TrialBook(path)
+    try:
+        made = book._db.execute("SELECT count(*) FROM sqlite_master WHERE name = 'run'").fetchall() == [(1,)]
+        return book.trials(), [row[0] for row in book._db.execute("SELECT run_id FROM run ORDER BY rowid")] if made else []
+    finally:
+        book.close()
+
+
+SPEED_X = [
+    # at reading; arm; registered runs; calls to a worker; hands given leave for; used ms
+    (None, None, ["speed-a", "speed-b"], 2, 4, 1000),
+    (1, "b", [], 0, 0, 0), (2, "b", [], 0, 0, 0),
+    (3, "b", [], 0, 0, 0),  # under arm a's registration lock
+    (7, "b", ["speed-a"], 1, 0, 0), (8, "b", ["speed-a"], 1, 1, 250),  # as arm a's first, second hand is given leave for
+    (15, "b", ["speed-a"], 1, 2, 500),  # arm b's first reading: arm a is done
+    (26, "b", ["speed-a", "speed-b"], 2, 4, 1000), (27, "b", ["speed-a", "speed-b"], 2, 4, 1000),  # as arm b is closed: after all of it
+]
+
+
+@JOURNALS
+@pytest.mark.parametrize("at, arm, runs, calls, hands, used", SPEED_X, ids=[f"reading {case[0]}" for case in SPEED_X])
+@pytest.mark.parametrize("item, to", [("system", "speed-x"), ("version", "e" * 40), ("task", "another task")])
+def test_arm_b_s_supervisor_made_another_s_at_a_reading_gives_no_leave_after_it(tmp_path, journal, at, arm, runs, calls, hands, used, item, to):
+    """P1 (reviews 8175502618, 8176299883): 120000 ms left, two hands a call, 250 ms a hand. Arm b's supervisor given a
+    system of `speed-x` on the same host - or another whole version, or another task - as the n-th reading of the
+    meter is taken. Before arm a's row is written, also under its lock: nothing registered, no worker called. As
+    a hand of arm a is given leave for: that hand is not, what was used before stays. As arm b is to begin:
+    it is not. As arm b is closed, after all of it: what was used stays used, and it is no valid timing. In none
+    of them a group under another run's name."""
+    read, turned = [], []
 
     def reading(host):
         read.append(len(host.channels))
-        turn = len(read) == at if type(at) is int else at is not None and len(host.channels) == 1 and not turned
-        if turn:
-            turned.append(1)
-            host.watch[1]._inner.system = CgroupSystem(host, root=GROUP_ROOT, run_id="speed-x", enabled=True)
+        if len(read) == at:
+            turned.append(given(host))
+            if item == "system":
+                host.watch[1]._inner.system = CgroupSystem(host, root=GROUP_ROOT, run_id=to, enabled=True)
+            else:
+                setattr(host.watch[1]._inner, item, to)
 
-    turned = []
-    found, trials, _, _, host = ran(tmp_path, "DELETE", 2, history=spent(120_000), reading=reading)
-    assert (found.valid, found.reason) == (reason is None, reason)
-    assert not any("speed-x" in folder for folder in host.used)  # no group under another run's name
-    assert sum(row[5] for row in trials) == permits  # the hands given leave for
-    if reason:
-        assert host.watch[1]._inner.records == []  # arm b's supervisor was asked for nothing
-        assert [row[0] for row in trials] == ["speed:t0-a"][:permits]
-        assert all(row[6] > 0 for row in trials)  # what arm a used is kept, and not built on
+    found, _, _, path, host = ran(tmp_path, journal, 2, history=spent(120_000), reading=reading)
+    trials, registered = reopened(path)
+    assert (turned != []) is (at is not None)  # the reading was taken, and the change made at it
+    if at is None:
+        assert found.valid is True and found.reason is None and found.used_ms == used and len(read) == 27
+    else:
+        where = {"system": "run_id:system_of_another_run", "version": "version:supervisor_of_another_version",
+                 "task": "task:supervisor_of_another_task"}[item]
+        early = {"version": "b:version:differs", "task": "b:task:differs"}.get(item) if at < 3 else None
+        assert found.valid is False and found.reason in (f"b:{where}", early), found.reason
+    assert registered == runs and len(host.channels) == calls and given(host) == hands
+    assert (sum(row[5] for row in trials), sum(row[6] for row in trials)) == (hands, used), trials
+    assert not any("speed-x" in folder for folder in host.used)
+    if at in (7, 8):
+        assert turned == [at - 7]  # leave given before the change: none after it
 
 
 @pytest.mark.parametrize("at", [1, 2, 3, 4, 5, 6])
@@ -1199,7 +1228,7 @@ def test_arm_a_s_supervisor_given_another_version_or_task_before_it_is_registere
             setattr(host.watch[0]._inner, item, to)
 
     found, trials, _, _, host = ran(tmp_path, "DELETE", 2, history=spent(120_000), reading=reading)
-    reasons = (f"a:{item}:differs", f"a:{item}:supervisor_of_another_{item}") if at < 5 else ("a:step_failed",)
+    reasons = (f"a:{item}:differs", f"a:{item}:supervisor_of_another_{item}")
     assert found.valid is False and found.reason in reasons
     # by the fifth reading arm a is registered: it stays so, with nothing begun under it and no hand given leave for
     assert [row[0] for row in trials] == ["speed:t0-a"][: at > 4] and sum(row[5] + row[6] for row in trials) == 0
