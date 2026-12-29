@@ -86,7 +86,8 @@ class TableRun:
             flow = self._flow
             if type(receipt) is not Receipt or (receipt.run_id, receipt.trial_id) != (self._run_id, self._trial_id):
                 return "receipt_unknown"
-            if self.state == "failed" or receipt.before != self._confirmed:
+            # (where it starts from is two counts, and False no 0: review 8169517874)
+            if self.state == "failed" or not FullFlow._alike(receipt.before, self._confirmed) or type(receipt.before) is not tuple:
                 return "receipt_out_of_order"
             if receipt.state not in ("open", "short", "settled") or type(receipt.tables) is not tuple or len(receipt.tables) != 1 \
                     or type(receipt.permits) is not tuple or any(type(n) is not int or n != 1 for n in receipt.permits):
@@ -94,7 +95,7 @@ class TableRun:
             if flow._deal is None and flow.state == "open" and flow._start():
                 return "receipt_differs"
             number, hands, talks, permits, busted, state, result = receipt.tables[0]
-            if number != 0 or state != receipt.state:
+            if type(number) is not int or number != 0 or state != receipt.state:
                 return "receipt_differs"
             if code := flow._adopt(hands, talks, permits, busted, state, result):
                 return code
