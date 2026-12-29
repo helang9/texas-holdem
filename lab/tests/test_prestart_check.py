@@ -8,6 +8,7 @@ from dataclasses import replace
 
 import pytest
 
+from training import prestart_check
 from training.cgroup_system import CgroupSystem
 from training.group_supervisor import REQUIRED, GroupSupervisor
 from training.ledger_audit import ON_RECORD, Earlier, entry_error
@@ -41,18 +42,21 @@ def listed(**change):
     return replace(Listed("cash", TASK, SHA, "run-2", "cash:b", (DEP,), ("seeds-1",), 10, 2), **change)
 
 
-def asked(path, host=None, history=(), on_record=(), name="b", budget=TEN, lines=None, **change):
-    """The check of run-2, as the list has it, but for `change` - of the plan, or under `listed=` of the list."""
+def asked(path, host=None, history=(), on_record=(), name="b", budget=TEN, lines=None, under=None, made_up=False, **change):
+    """The check of run-2, as the list has it, but for `change` - of the plan, or under `listed=` of the list. The
+    records on file are `on_record` for the call: made up, like everything here, but held to as the file's are."""
     wanted = change.pop("listed", listed())
     plan = Plan(**{"kind": "cash", "task": TASK, "version": SHA, "run_id": "run-2", "book_path": path, "depends_on": (DEP,),
                    "inputs": ("seeds-1",), "enabled": True, **change})
     host = host or Host()
-    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id=plan.run_id, enabled=True), plan.task, plan.version, plan.run_id)
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id=under or plan.run_id, enabled=True), plan.task, plan.version, plan.run_id)
     if lines is not None:
         watcher.records = lines
     book = TrialBook(path)
     try:
-        return prestart(wanted, plan, book, name, budget, watcher, history, on_record=on_record), host, watcher
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setattr(prestart_check, "ON_RECORD", on_record)
+            return prestart(wanted, plan, book, name, budget, watcher, history, made_up=made_up), host, watcher
     finally:
         book.close()
 
@@ -87,6 +91,7 @@ def test_complete_records_and_a_run_that_is_what_its_list_says_give_a_result_and
     TrialBook(path).close()
     before = content(path)
     found, host, watcher = asked(path, history=history, on_record=history)
+    assert found.made_up is False
     assert type(found) is Checked and found.clear is True and found.gaps == () and [item for item, _, _ in found.items] == list(ITEMS)
     assert all(state == HELD for _, state, _ in found.items)
     assert content(path) == before and watcher.records == [] and not [call for call in host.calls if call[0] != "read"]
@@ -101,7 +106,7 @@ def test_complete_records_and_a_run_that_is_what_its_list_says_give_a_result_and
 def test_a_record_given_twice_is_counted_once_and_a_run_that_failed_is_counted(path):
     one, failed = earlier("old-1", 1000), earlier("old-2", 2500, failed=True)
     found, _, _ = asked(path, history=(one, failed, one, failed, one), on_record=(one, failed))
-    assert found.clear is True and of(found, "records") == (5, 2) and dict(of(found, "used_ms"))["cash"] == 3500
+    assert found.clear is True and of(found, "records") == (5, 5, 2) and dict(of(found, "used_ms"))["cash"] == 3500
 
 
 # ------------------------------------------------------------------------------------------------- gaps and conflicts
@@ -159,30 +164,39 @@ def test_a_supervisor_with_no_system_or_none_at_all_lacks_everything(path):
     book = TrialBook(path)
     plan = Plan("cash", TASK, SHA, "run-2", path, (DEP,), ("seeds-1",), enabled=True)
     try:
-        none = prestart(listed(), plan, book, "b", TEN, None, (), on_record=())
-        bare = prestart(listed(), plan, book, "b", TEN, GroupSupervisor(None, TASK, SHA, "run-2"), (), on_record=())
+        none = prestart(listed(), plan, book, "b", TEN, None, (), made_up=True)
+        bare = prestart(listed(), plan, book, "b", TEN, GroupSupervisor(None, TASK, SHA, "run-2"), (), made_up=True)
     finally:
         book.close()
     assert states(none)["isolation"] == (GAP, ",".join(REQUIRED)) and states(none)["task"] == (GAP, "not_said")
     assert states(none)["reclaimed"] == (GAP, "no_record") and none.clear is False
-    assert states(bare)["isolation"] == (GAP, "system") and bare.clear is False
+    assert states(bare)["isolation"] == (GAP, "system") and states(bare)["run_id"] == (GAP, "system_not_told") and bare.clear is False
 
 
 @pytest.mark.parametrize("history, on_record, item, state, what", [
     ((), (earlier(),), "records", GAP, "records_left_out"),
     (None, (), "records", GAP, "bad_history"),
     (("old",), (), "records", GAP, "bad_history"),
+    (([],), (), "records", GAP, "bad_history"),
+    (({},), (), "records", GAP, "bad_history"),
+    ((earlier(inputs=[]),), (), "records", GAP, "bad_history"),
+    ((earlier("old-1"), earlier(inputs=[]), {}), (), "records", GAP, "bad_history"),
     ((earlier(complete=False),), (), "share", GAP, "balance_unknown"),
     ((earlier(cpu_ms=1000), earlier(cpu_ms=2000)), (), "book", CONFLICT, "history_conflict"),
     ((earlier(cpu_ms=CASH - 9_999),), (), "share", CONFLICT, "share_exhausted"),
     ((earlier("run-2"),), (), "run_id", CONFLICT, "run_on_record"),
     ((earlier("cash:b"),), (), "run_id", CONFLICT, "trial_on_record"),
-], ids=["a record on file left out", "no records", "a record that is none", "a use not known whole", "two records of one run",
+], ids=["a record on file left out", "no records", "a record that is none", "a list for a record", "a dictionary for a record",
+        "a record whose inputs are a list", "a good record among bad ones", "a use not known whole", "two records of one run",
         "the share used up", "the run on record", "the trial's name on record"])
 def test_records_missing_partly_known_or_at_odds_are_named_and_nothing_is_clear(path, history, on_record, item, state, what):
     found, host, watcher = asked(path, history=history, on_record=on_record)
     assert found.clear is False and states(found)[item] == (state, what)
     assert watcher.records == [] and not [call for call in host.calls if call[0] != "read"]
+    if what == "records_left_out":  # left out, and counted all the same
+        assert dict(of(found, "used_ms"))["cash"] == 1000 and of(found, "left_out") == ("old",)
+    if len(history or ()) == 3:  # the one that is well made is counted; the two that are not are told, not dropped
+        assert of(found, "records") == (3, 1, 1) and dict(of(found, "used_ms"))["cash"] == 1000
     if what == "balance_unknown":  # the least that is known is still told
         assert dict(of(found, "used_ms"))["cash"] == 1000 and dict(of(found, "left_ms"))["cash"] is None
         assert dict(of(found, "unknown"))["cash"] == ("old",)
@@ -190,25 +204,58 @@ def test_records_missing_partly_known_or_at_odds_are_named_and_nothing_is_clear(
         assert dict(of(found, "used_ms"))["cash"] == 2000 and states(found)["share"] == (GAP, "balance_not_told")
 
 
-def test_the_record_on_file_is_at_least_64820_ms_of_the_speed_share_and_an_empty_history_is_not_it(path):
-    """The one real record: 64820 ms at the least, the whole not known. Given, it leaves the speed share's balance
-    unknown - a gap, whatever is asked of that share; left out, the records are not the project's."""
-    assert [(one.kind, one.cpu_ms, one.complete, one.identified) for one in ON_RECORD] == [("speed", 64820, False, False)]
-    speed = {"kind": "speed", "listed": listed(kind="speed", trial="speed:b")}
-    given, _, _ = asked(path, history=ON_RECORD, on_record=ON_RECORD, **speed)
-    assert given.clear is False and states(given)["share"] == (GAP, "balance_unknown") and states(given)["entry"] == (CONFLICT, "balance_unknown")
-    assert dict(of(given, "used_ms"))["speed"] == 64820 and dict(of(given, "left_ms"))["speed"] is None
-    assert dict(of(given, "unknown"))["speed"] == (ON_RECORD[0].run_id,)
-    left_out, _, _ = asked(path, history=(), on_record=ON_RECORD, **speed)
-    assert left_out.clear is False and states(left_out)["records"] == (GAP, "records_left_out")
-    book, plan = TrialBook(path), Plan("speed", TASK, SHA, "run-2", path, (DEP,), ("seeds-1",), enabled=True)
-    try:  # the default is the file's: nothing has to be passed for it to be held to
-        assert states(prestart(speed["listed"], plan, book, "b", TEN, None, ()))["records"] == (GAP, "records_left_out")
+SPEED = {"kind": "speed", "listed": listed(kind="speed", trial="speed:b")}
+
+
+def the_project_s(path, history, made_up=False, **change):
+    """The check as the project's entry is given it: the file's own records, not a stand-in for them."""
+    wanted = change.pop("listed", listed())
+    plan = Plan(**{"kind": "cash", "task": TASK, "version": SHA, "run_id": "run-2", "book_path": path, "depends_on": (DEP,),
+                   "inputs": ("seeds-1",), "enabled": True, **change})
+    host = Host()
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-2", enabled=True), TASK, SHA, "run-2")
+    book = TrialBook(path)
+    before = content(path)
+    try:
+        found = prestart(wanted, plan, book, "b", TEN, watcher, history, made_up=made_up)
     finally:
         book.close()
-    # the cash share is another share: its balance is the book's and the cash records' own
-    cash, _, _ = asked(path, history=ON_RECORD, on_record=ON_RECORD)
-    assert "share" not in states(cash) and dict(of(cash, "left_ms"))["cash"] == CASH and dict(of(cash, "left_ms"))["speed"] is None
+    assert content(path) == before and watcher.records == [] and not [call for call in host.calls if call[0] != "read"]
+    return found
+
+
+@pytest.mark.parametrize("history, records", [((), (GAP, "records_left_out")), (None, (GAP, "bad_history")), (ON_RECORD, None),
+                                              ((*ON_RECORD, *ON_RECORD), None)],
+                         ids=["left out", "no history at all", "given", "given twice"])
+def test_the_record_on_file_is_at_least_64820_ms_of_the_speed_share_whether_it_is_given_or_not(path, history, records):
+    """P1 (review 8172356987): with an empty history the speed share was shown whole - 0 used, 7200000 ms left,
+    `share` and `entry` held. The one real record is 64820 ms at the least, the whole not known: given, given
+    twice or left out, the speed share has used that at the least and its balance is not known; left out is a
+    gap besides."""
+    assert [(one.kind, one.cpu_ms, one.complete, one.identified) for one in ON_RECORD] == [("speed", 64820, False, False)]
+    found = the_project_s(path, history, **SPEED)
+    assert found.clear is False and found.made_up is False and states(found).get("records") == records
+    assert states(found)["share"] == (GAP, "balance_unknown") and states(found)["entry"] == (CONFLICT, "balance_unknown")
+    assert dict(of(found, "used_ms"))["speed"] == 64820 and dict(of(found, "left_ms"))["speed"] is None
+    assert dict(of(found, "unknown"))["speed"] == (ON_RECORD[0].run_id,)
+    assert of(found, "left_out") == (() if records is None else (ON_RECORD[0].run_id,))
+
+
+def test_a_made_up_book_with_no_history_says_that_it_is_made_up_and_the_project_s_never_is_clear_so(path):
+    """... and with both emptied - no history, no record on file - it was `clear`. The file's records are not the
+    caller's to give: a check that is not held to them has to say `made_up=True`, and its answer says it back."""
+    made = the_project_s(path, (), made_up=True, **SPEED)
+    assert made.clear is True and made.made_up is True and dict(of(made, "left_ms"))["speed"] == 7_200_000
+    real = the_project_s(path, (), **SPEED)
+    assert real.clear is False and real.made_up is False
+    with pytest.raises(TypeError):
+        prestart(SPEED["listed"], None, None, "b", TEN, None, (), on_record=())  # there is no such thing to pass
+    # the cash share is another share (8172356987): with the record kept, its balance is its own - and a use of its
+    # own that is not known whole stops it
+    cash = the_project_s(path, ON_RECORD)
+    assert cash.clear is True and dict(of(cash, "left_ms")) == {"cash": CASH, "mtt": 36_000_000, "speed": None}
+    unknown = the_project_s(path, (*ON_RECORD, earlier(complete=False)))
+    assert states(unknown)["share"] == (GAP, "balance_unknown") and states(unknown)["entry"] == (CONFLICT, "balance_unknown")
 
 
 # ------------------------------------------------------------------------------------------------- calls on record
@@ -218,16 +265,93 @@ LINE = {"task": TASK, "version": SHA, "run_id": "run-2", "ended": "returned", "c
         "wall_us": 500_000, "group_gone": True}
 
 
-@pytest.mark.parametrize("lines, state", [
-    ([LINE], HELD), ([LINE, {**LINE, "ended": "raised"}, {**LINE, "ended": "stopped"}], HELD),
-    ([{**LINE, "group_gone": False}], CONFLICT), ([{**LINE, "group_gone": None}], CONFLICT), ([{**LINE, "ended": "not_started"}], CONFLICT),
-    ([{**LINE, "cpu_us": None}], CONFLICT), ([{**LINE, "run_id": "run-1"}], CONFLICT), ([{"task": TASK}], CONFLICT), ([None], CONFLICT),
-    ((), GAP),
-], ids=["gone", "three ends, all gone", "not gone", "not known gone", "never started", "no reading", "another run's", "half a line",
-        "no line", "no list"])
-def test_calls_on_the_supervisor_s_record_are_held_to_have_left_their_groups_gone(path, lines, state):
-    found, _, _ = asked(path, lines=lines)
-    assert states(found).get("reclaimed", (HELD, ""))[0] == state and found.clear is (state == HELD)
+NEARLY_USED = (earlier("old", CASH - 10_000),)  # the cash share with exactly the ten seconds asked for left
+UNBOOKED = (GAP, "calls_unaccounted")
+BAD = (GAP, "bad_call_record")
+
+
+@pytest.mark.parametrize("lines, reclaimed, share", [
+    ([], None, None),
+    ([LINE], (CONFLICT, "calls_unaccounted"), UNBOOKED),
+    ([LINE, LINE], (CONFLICT, "calls_unaccounted"), UNBOOKED),
+    ([LINE, {**LINE, "ended": "raised"}, {**LINE, "ended": "stopped"}], (CONFLICT, "calls_unaccounted"), UNBOOKED),
+    ([{**LINE, "group_gone": False}], (CONFLICT, "group_not_known_gone"), UNBOOKED),
+    ([{**LINE, "group_gone": None}], (CONFLICT, "group_not_known_gone"), UNBOOKED),
+    ([{**LINE, "ended": "not_started"}], BAD, UNBOOKED),
+    ([{**LINE, "ended": "unknown"}], BAD, UNBOOKED),
+    ([{**LINE, "cpu_us": None}], BAD, UNBOOKED),
+    ([{**LINE, "cpu_us": -1}], BAD, UNBOOKED),
+    ([{**LINE, "least_cpu_us": 500_001}], BAD, UNBOOKED),
+    ([{**LINE, "cpu_us": True, "least_cpu_us": True}], BAD, UNBOOKED),
+    ([{key: value for key, value in LINE.items() if key != "least_cpu_us"}], BAD, UNBOOKED),
+    ([{key: value for key, value in LINE.items() if key != "wall_us"}], BAD, UNBOOKED),
+    ([{**LINE, "wall_us": True}], BAD, UNBOOKED),
+    ([{**LINE, "wall_us": -1}], BAD, UNBOOKED),
+    ([{**LINE, "more": 1}], BAD, UNBOOKED),
+    ([{**LINE, "run_id": "run-1"}], (CONFLICT, "another_run_s_call"), UNBOOKED),
+    ([{"task": TASK}], BAD, UNBOOKED),
+    ([None], BAD, UNBOOKED),
+    ([LINE, {**LINE, "cpu_us": -1}, {**LINE, "group_gone": False}], (CONFLICT, "group_not_known_gone"), UNBOOKED),
+    ((), (GAP, "no_record"), None),
+], ids=["no call yet", "a call", "the same call twice", "three ends, all gone", "not gone", "not known gone", "never started",
+        "an end not known", "no reading", "a reading below nothing", "a least that is not the reading", "True for a reading",
+        "no least", "no wall time", "True for the wall time", "a wall time below nothing", "a word too many", "another run's",
+        "half a line", "no line", "one good, one bad, one not gone", "no list"])
+def test_calls_on_the_supervisor_s_record_before_a_start_are_a_use_nobody_has_booked(path, lines, reclaimed, share):
+    """P1 (review 8172356987): the cash share with ten seconds left and ten asked for; `run-2`, in no book and on no
+    record, with a call of 500000 microseconds on its supervisor's record - `clear`, 10000 ms to be had. And so
+    with a reading of -1, a least of 500001, no least, no wall time, True for one. A call on record is a use: of
+    a run nobody knows, it is booked nowhere - the balance is not known, and it is not put on top of any sum
+    either. Only a supervisor that has called nothing has nothing against it."""
+    found, host, _ = asked(path, lines=lines, history=NEARLY_USED, on_record=NEARLY_USED)
+    assert states(found).get("reclaimed") == reclaimed and states(found).get("share") == share
+    assert found.clear is (lines == []) and dict(of(found, "used_ms"))["cash"] == CASH - 10_000  # nothing charged twice
+    assert not [call for call in host.calls if call[0] != "read"]
+    if type(lines) is list and lines:
+        whole = [line for line in lines if type(line) is dict and type(line.get("least_cpu_us")) is int and line["least_cpu_us"] > 0]
+        assert of(found, "calls")[0] == len(lines) and of(found, "calls")[2] == sum(line["least_cpu_us"] for line in whole)
+
+
+def test_calls_of_a_run_that_a_record_knows_are_that_record_s_and_are_not_charged_again(path):
+    """The same line, of a run that is on record with what it used: the record's sum stands, once - and the run's
+    name is taken, which is the conflict."""
+    history = (*NEARLY_USED, Earlier("cash", TASK, SHA, "run-2", 500, True))
+    found, _, _ = asked(path, lines=[LINE], history=history, on_record=history)
+    assert "reclaimed" not in states(found) and states(found)["run_id"] == (CONFLICT, "run_on_record")
+    assert dict(of(found, "used_ms"))["cash"] == CASH - 10_000 + 500 and states(found)["share"] == (CONFLICT, "share_exhausted")
+
+
+# ------------------------------------------------------------------------------------------------- the system's own run
+
+
+def test_a_system_that_makes_its_groups_under_another_run_s_name_or_cannot_say_is_not_this_run_s(path):
+    """P2 (review 8172356987): list, plan and supervisor all `run-2`, the system under them `run-1` - where the
+    groups are really made - was clear."""
+    assert asked(path)[0].clear is True and asked(path, under="run-2")[0].clear is True
+    other, host, _ = asked(path, under="run-1")
+    assert other.clear is False and states(other)["run_id"] == (CONFLICT, "system_of_another_run")
+    assert not [call for call in host.calls if call[0] != "read"]
+    plan = Plan("cash", TASK, SHA, "run-2", path, (DEP,), ("seeds-1",), enabled=True)
+
+    class Silent:
+        def missing(self):
+            return ()
+
+    class Failing(Silent):
+        @property
+        def run_id(self):
+            raise OSError
+
+    class Numbered(Silent):
+        run_id = 2
+
+    book = TrialBook(path)
+    try:
+        for system in (Silent(), Failing(), Numbered()):
+            found = prestart(listed(), plan, book, "b", TEN, GroupSupervisor(system, TASK, SHA, "run-2"), (), made_up=True)
+            assert found.clear is False and states(found) == {"run_id": (GAP, "system_not_told")}
+    finally:
+        book.close()
 
 
 # ------------------------------------------------------------------------------------------------- a book that holds runs
@@ -281,7 +405,7 @@ def test_the_check_agrees_with_the_entry_s_own_where_the_entry_has_a_say(path):
     try:
         watcher = GroupSupervisor(CgroupSystem(Host(), root=ROOT, run_id="run-2", enabled=True), TASK, SHA, "run-2")
         code = entry_error(plan, book, "b", TEN, watcher, history)
-        found = prestart(listed(), plan, book, "b", TEN, watcher, history, on_record=())
+        found = prestart(listed(), plan, book, "b", TEN, watcher, history, made_up=True)
     finally:
         book.close()
     assert code == "balance_unknown" and states(found)["entry"] == (CONFLICT, code) and found.clear is False
