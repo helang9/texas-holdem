@@ -755,3 +755,59 @@ def test_an_importer_handed_on_or_given_a_name_worked_out_is_said_and_not_passed
         assert amiss(made.judged()) == [("imports", "entry.py", "not_literal")]
     finally:
         made.close()
+
+
+# ------------------------------------------------------------- sealed once judged (review 8199644533)
+
+
+def sealed(made):
+    made.watch()
+    made.load(late=False)
+    asked = vm.standing(made.record, made.manifest, lambda: made.versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert asked() is None and asked.light() is None
+    return asked
+
+
+def test_a_sealed_record_lets_the_first_load_of_a_listed_file_by_and_asks_for_a_judgment_again(made):
+    asked = sealed(made)
+    assert importlib.import_module(made.pk + ".lazy").VALUE == 2
+    assert asked.light() == "loaded_changed" and asked() is None and asked.light() is None and made.record.odd == {}
+
+
+@pytest.mark.parametrize("how", ["reload", "other bytes", "from elsewhere", "again from its place", "not listed", "not source", "stopped first"])
+def test_a_sealed_record_runs_nothing_else(made, tmp_path, how):
+    asked = sealed(made)
+    pk, package = made.pk, sys.modules[made.pk]
+    core, name = sys.modules[pk + ".core"], pk + ".core"
+    if how == "stopped first":
+        vm.unwatch(made.record)
+    if how in ("reload", "stopped first"):
+        with pytest.raises(vm.Sealed):
+            importlib.reload(core)
+        assert sys.modules[name] is core and core.VALUE == 1 and made.record.objects[name] is core
+    else:
+        if how == "other bytes":
+            name = pk + ".lazy"
+            made.write("lazy.py", "VALUE = 9\n")
+        if how == "from elsewhere":
+            (tmp_path / "elsewhere").mkdir()
+            (tmp_path / "elsewhere" / "core.py").write_text(made.texts[pk + "/core.py"])
+            package.__path__.insert(0, str(tmp_path / "elsewhere"))
+        if how in ("from elsewhere", "again from its place"):
+            del sys.modules[name]
+        if how == "not listed":
+            name = pk + ".more"
+            made.write("more.py", "VALUE = 9\n")
+        if how == "not source":
+            name = pk + ".bare"
+            (made.root / pk / "bare").mkdir()
+        importlib.invalidate_caches()
+        with pytest.raises(vm.Sealed):
+            importlib.import_module(name)
+        assert name not in sys.modules
+    assert made.record.odd == {name: "refused_sealed" if how != "not source" else "not_source"}
+    assert asked.light() is not None and asked() is not None
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module(pk + ".nowhere")  # what is not there is not there, as ever
+    with pytest.raises(RuntimeError):
+        vm.watch(str(made.root), (pk,))

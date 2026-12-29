@@ -462,6 +462,25 @@ class Record:
         self.loaded, self.odd, self._finder = {}, {}, None  # `loaded`: the last load of each name
         self.history, self.objects, self.before = [], {}, ()  # every load, in order; the module each ran in; what was there first
         self.loaders, self.ended = {}, None  # the loader each name was loaded by; why this record is over, once it is
+        self.sealed = None  # {path: sha256} once sealed: see `seal`
+
+
+class Sealed(ImportError):
+    """A load that a sealed record does not let happen: nothing of it was run."""
+
+
+def seal(record, manifest):
+    """From now on a module of the watched packages is loaded only if it is the first of its name, from its own
+    file of the manifest, with the bytes listed: anything else is `Sealed` as it is imported, before a line of it
+    is run, and is amiss for good (review 8199644533).
+
+    An asking can only say what had been loaded by then, and one more asking only moves the gap after it. This
+    turns it round: once what is loaded has been judged, what would make the judgment untrue does not happen, at
+    whatever point between two askings it is tried. Stopping the watch does not lift it, and no other watch of the
+    packages is begun over it. It holds for imports and reloads - what Python loads modules by. It is no guard
+    against code of this process that writes over a module's names, or puts an object or a finder of its own into
+    `sys.modules` or `sys.meta_path`: those are only seen, at the next asking."""
+    record.sealed = {path: digest for path, _, digest in manifest}
 
 
 class _Loader(SourceFileLoader):
@@ -472,14 +491,34 @@ class _Loader(SourceFileLoader):
     def get_code(self, fullname):
         path = self.get_filename(fullname)
         data = self.get_data(path)  # read once: these bytes are noted, and these are compiled - no cached bytecode
+        if self._record.sealed is not None:
+            self._allowed(fullname, path, data)
         self._record.loaded[fullname] = (os.path.realpath(path), hashlib.sha256(data).hexdigest())
         self._record.history.append((fullname, *self._record.loaded[fullname]))  # a later load does not take an earlier one away
         return compile(data, path, "exec", dont_inherit=True)
 
+    def _allowed(self, name, path, data):
+        record = self._record
+        mine = _path_of(name, record.sealed)
+        place = None if mine is None else _inside(record.root, mine)
+        if name in record.loaded or place is None or os.path.realpath(path) != os.path.realpath(place) \
+                or hashlib.sha256(data).hexdigest() != record.sealed[mine]:
+            record.odd[name] = "refused_sealed"
+            raise Sealed(f"{name}: sealed", name=name)
+
     def exec_module(self, module):
-        self._record.objects[module.__name__] = module
-        self._record.loaders[module.__name__] = self
-        super().exec_module(module)
+        record, name = self._record, module.__name__
+        before = [(kept, name in kept, kept.get(name)) for kept in (record.objects, record.loaders)]
+        record.objects[name], record.loaders[name] = module, self
+        try:
+            super().exec_module(module)
+        except Sealed:  # nothing was run: what was noted of the one before stands
+            for kept, had, was in before:
+                if had:
+                    kept[name] = was
+                else:
+                    del kept[name]
+            raise
 
 
 class _Finder(MetaPathFinder):
@@ -496,6 +535,8 @@ class _Finder(MetaPathFinder):
             spec.loader = _Loader(name, spec.origin, self._record)
         else:
             self._record.odd[name] = "not_source"
+            if self._record.sealed is not None:
+                raise Sealed(f"{name}: sealed", name=name)
         return spec
 
 
@@ -504,6 +545,8 @@ def watch(root, packages=PACKAGES):
     record = Record(root, packages)
     for finder in sys.meta_path:
         if type(finder) is _Finder and set(finder._record.packages) & set(record.packages):
+            if finder._record.sealed is not None:
+                raise RuntimeError("sealed")
             finder._record.ended = finder._record.ended or "overtaken"  # what is loaded now is noted elsewhere: for good
     record.before = tuple(sorted(name for name in list(sys.modules) if type(name) is str and name.partition(".")[0] in record.packages))
     record._finder = _Finder(record)
@@ -513,7 +556,7 @@ def watch(root, packages=PACKAGES):
 
 def unwatch(record):
     record.ended = record.ended or "stopped"  # whatever is loaded from now on, this record does not know of it
-    if record._finder in sys.meta_path:
+    if record.sealed is None and record._finder in sys.meta_path:  # (sealed, it stays where it is and refuses still)
         sys.meta_path.remove(record._finder)
 
 
@@ -702,6 +745,8 @@ def standing(record, manifest, versions, wanted, entries, **more):
     """For `copy_evidence.Source.loaded`: asked with nothing, it judges anew - what the process holds now, the
     disk now, `versions()` now - and gives None when that is clear, else the first thing amiss as one word.
 
+    The record is sealed as it is first asked, and stays so (`seal`).
+
     Its `light()` is for between whole judgments: None while nothing has been loaded since the last one that was
     clear and every module noted then is still the object under its name - no file is read - else a word."""
     last = {"marks": None}
@@ -714,6 +759,7 @@ def standing(record, manifest, versions, wanted, entries, **more):
 
     def asked():
         last["marks"] = None
+        seal(record, manifest)  # before it is judged: nothing is loaded otherwise between the judgment and the seal
         found = judged(record, manifest, sys.modules, versions(), wanted, entries, **more)
         if found.clear:
             last["marks"] = marks()
