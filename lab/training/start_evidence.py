@@ -8,20 +8,28 @@ a gap; an answer with nothing missing is a list checked and no more - no leave t
 `listing(stages, book, history, files, host)` gives lines `(section, item, state, what, basis)`:
 
   files      `Files` handed in - a list of files, not read here. For the version and every dependency the two runs
-             name: what that commit holds (`held`: (commit, ((path, digest), ...))). For each run: what it would
-             really load (`loaded`). A commit with no list is a gap; a run with none, a gap; a file loaded that no
-             named commit holds, or holds with another digest, a conflict - so two runs that name one commit and
-             load two different files are found, whichever of them has the other file. A path two named commits
-             hold differently is a conflict of the list itself.
+             name: what that commit holds (`held`: (commit, ((path, digest), ...))). For each run: the paths it
+             needs (`needed` - an entry says its own) and what it would really load (`loaded`). Each run's commits
+             are listed, and each file it loads with its digest. A commit with no list, or an empty one, is a gap;
+             so is a run that does not say what it needs, that loads nothing, or that does not load a path it
+             needs (review 8182162803: lists with no file of the version in them were complete). A file loaded
+             that no named commit holds, or holds with another digest, is a conflict - so two runs that name one
+             commit and load two different files are found, whichever of them has the other file. A path two
+             named commits hold differently is a conflict of the list itself.
   inputs     each input a run's plan names - schedule, line-up, snapshot, stream - with the digest it has
-             (`inputs`: per run ((name, digest), ...)). One not shown is a gap; one shown that the plan does not
-             name, a conflict; one name the two runs share with two digests, a conflict.
+             (`inputs`: per run ((name, digest), ...)), which is shown: two sets of material are two lists. One
+             not shown is a gap; one shown that the plan does not name, a conflict; one name the two runs share
+             with two digests, a conflict.
   history    the records handed in, read once: where each is from, the least each share is known to have used and
              what is left of it - or that this is not known. A record of a use only partly known is a gap where
              one of the two runs is of its share, and shown as the bound it is where neither is. Such a share has no balance:
              the least known of it is shown and nothing is worked out from it, nor taken from another share
              (8129000724 shows 64820 ms of the speed share, and no more). The share the two runs are of with no
              balance, the project's own record left out, records that could not be read to their end: gaps.
+             Records are read once; what was read before a reading broke off is kept and counted - by the two
+             runs' checks and by this list alike - and no balance is made of records that are not whole. A record
+             that does not say where it is from is a gap, its use kept.
+  every item of the two runs' checks and of the two together is under one of the headings, with what it found.
   names      the two runs' names and trials against the book and the records; a run left unfinished, a trial open,
              a first start already used.
   host       `Seen` handed in - one core, no network, no credentials, a whole group's time metered, its end known
@@ -37,7 +45,7 @@ the project however complete it is. `complete` is every line held; it is never a
 
 from dataclasses import dataclass
 
-from .joint_prestart import Joint, Stage, together
+from .joint_prestart import Joint, Stage, _Read, together
 from .prestart_check import CONFLICT, GAP, HELD
 from .t0_entry import _SHA
 
@@ -47,8 +55,11 @@ HOST = ("single_core", "no_network", "no_credentials", "group_metering", "group_
 # the supervisor's system's own names for what it lacks (`group_supervisor.REQUIRED`), beside each of `HOST`
 _LACK = {"single_core": ("one_core",), "no_network": ("no_network",), "no_credentials": ("no_credentials",),
          "group_metering": ("group_cpu",), "group_exit": ("confirmed_kill", "process_groups")}
-_STAGE = {"names": ("run_id", "book", "entry"), "history": ("records", "share")}
-_JOINT = {"names": ("names", "first", "state"), "history": ("share",)}
+# every item of a stage's check (`prestart_check.ITEMS`) and of the two together (`joint_prestart.TOGETHER`), by heading
+_STAGE = {"files": ("version", "depends_on"), "inputs": ("inputs",), "history": ("records", "share", "budget"),
+          "names": ("task", "run_id", "book", "entry"), "host": ("isolation", "reclaimed")}
+_JOINT = {"files": ("version", "depends_on"), "inputs": ("inputs",), "history": ("share",),
+          "names": ("stages", "kind", "book", "task", "names", "first", "state")}
 
 
 @dataclass(frozen=True)
@@ -56,6 +67,7 @@ class Files:
     """A list of files as someone made it: nothing here opens one."""
 
     held: tuple = ()  # (commit, ((path, digest), ...)): what each commit holds of what is run
+    needed: tuple = ()  # per run: the paths it needs - each entry its own
     loaded: tuple = ()  # per run: ((path, digest), ...) it would really load
     inputs: tuple = ()  # per run: ((name, digest), ...) of what it is given
     simulated: bool = False
@@ -108,12 +120,18 @@ def _files(stages, files, lines, basis):
     if bad:
         line("list", GAP, "bad_list")
     loaded = files.loaded if type(files.loaded) is tuple and len(files.loaded) == len(stages) else None
+    needed = files.needed if type(files.needed) is tuple and len(files.needed) == len(stages) else None
     seen = []
     for number, stage in enumerate(stages):
         named = (stage.plan.version, *stage.plan.depends_on)
-        for commit in named:
+        for place, commit in enumerate(named):
+            item = f"{number}:{'version' if place == 0 else 'depends_on'}:{commit}"
             if commit not in held:
-                line(f"{number}:{commit}", GAP, "commit_not_listed")
+                line(item, GAP, "commit_not_listed")
+            elif not held[commit]:
+                line(item, GAP, "commit_list_empty")
+            else:
+                line(item, HELD, f"files:{len(held[commit])}")
         whole = {}
         for commit in named:
             for path, digest in held.get(commit, {}).items():
@@ -123,12 +141,18 @@ def _files(stages, files, lines, basis):
         seen.append(mine)
         if not mine:
             line(f"{number}:loaded", GAP, "not_shown")
+        for path, digest in mine or ():
+            if whole.get(path) == digest:
+                line(f"{number}:{path}", HELD, digest)
+            else:
+                line(f"{number}:{path}", CONFLICT, "file_differs" if path in whole else "file_of_no_commit")
+        want = needed[number] if needed is not None else None
+        if type(want) is not tuple or not want or not all(type(path) is str and path for path in want) or len(set(want)) != len(want):
+            line(f"{number}:needed", GAP, "not_said")
             continue
-        wrong = [path for path, digest in mine if whole.get(path) != digest]
-        for path in wrong:
-            line(f"{number}:{path}", CONFLICT, "file_differs" if path in whole else "file_of_no_commit")
-        if not wrong and all(commit in held for commit in named):
-            line(f"{number}:loaded", HELD)
+        for path in want:
+            if path not in dict(mine or ()):
+                line(f"{number}:needed:{path}", GAP, "not_loaded")
     if len(stages) == 2 and all(seen) and stages[0].plan.version == stages[1].plan.version:
         first, second = dict(seen[0]), dict(seen[1])
         for path in sorted(first.keys() & second.keys()):
@@ -147,7 +171,7 @@ def _inputs(stages, files, lines, basis):
             lines.append(("inputs", f"{number}:named", GAP, "not_said", UNKNOWN))
         for name in names:
             if name in shown[-1]:
-                lines.append(("inputs", f"{number}:{name}", HELD, "", basis))
+                lines.append(("inputs", f"{number}:{name}", HELD, shown[-1][name], basis))
             else:
                 lines.append(("inputs", f"{number}:{name}", GAP, "not_shown", basis if basis == SIMULATED else UNKNOWN))
         for name in shown[-1]:
@@ -159,37 +183,53 @@ def _inputs(stages, files, lines, basis):
                 lines.append(("inputs", f"both:{name}", CONFLICT, "ends_differ", basis))
 
 
-def _checked(joint, stages, history, lines, basis):
-    """What `together` found, under the sections it belongs to; and of the records, where each is from."""
-    try:
-        ours = {one.plan.kind for one in stages}
-        for one in history:  # a use only partly known is a gap for the share it is of - where a run here is of that share
+def _checked(joint, stages, read, lines, basis):
+    """What `together` found, every item of it under the heading it belongs to; and of the records, where each is from."""
+    ours = {one.plan.kind for one in stages}
+    for one in read.given:
+        try:
+            use = f"{one.kind}:{'all' if one.complete is True else 'at_least'}:{one.cpu_ms}ms"
+            if type(one.source) is not str or not one.source:  # nowhere to look it up: not known to be the project's
+                lines.append(("history", f"record:{one.run_id}", GAP, f"{use}:no_source", UNKNOWN))
+                continue
+            # a use only partly known is a gap for the share it is of - where a run here is of that share
             lines.append(("history", f"record:{one.run_id}", HELD if one.complete is True or one.kind not in ours else GAP,
-                          f"{one.kind}:{'all' if one.complete is True else 'at_least'}:{one.cpu_ms}ms:{one.source or 'no_source'}",
-                          SIMULATED if basis == SIMULATED else PROJECT))
-    except Exception:  # noqa: BLE001
+                          f"{use}:{one.source}", SIMULATED if basis == SIMULATED else PROJECT))
+        except Exception:  # noqa: BLE001
+            lines.append(("history", "record", GAP, "not_a_record", UNKNOWN))
+    if read.broken:
         lines.append(("history", "records", GAP, "not_read_to_the_end", UNKNOWN))
     if type(joint) is not Joint or len(joint.stages) != 2:
         for section in ("history", "names", "host"):
             lines.append((section, "checked", GAP, "not_checked", UNKNOWN))
+        for gap in joint.gaps if type(joint) is Joint else ():
+            lines.append(("names", f"{gap[0]}:{gap[1]}", gap[2], gap[3], UNKNOWN if basis != SIMULATED else basis))
         return
+
+    def put(section, item, state, what):
+        lines.append((section, item, state, what, basis if state != GAP or basis == SIMULATED else UNKNOWN))
+
     for number, one in enumerate(joint.stages):
         found = {item: (state, what) for item, state, what in one.items}
         seen = dict(one.evidence)
         for section, items in _STAGE.items():
+            if section == "host":
+                continue  # set out with what was seen of the host
             for item in items:
-                state, what = found.get(item, (GAP, "not_checked"))
-                lines.append((section, f"{number}:{item}", state, what, basis if state == HELD or basis == SIMULATED else UNKNOWN))
+                put(section, f"{number}:{item}", *found.get(item, (GAP, "not_checked")))
         kind = stages[number].plan.kind
         used, left = dict(seen.get("used_ms", ())).get(kind), dict(seen.get("left_ms", ())).get(kind)
-        known = type(left) is int
-        lines.append(("history", f"{number}:{kind}:balance", HELD if known else GAP,
-                      f"left:{left}ms" if known else f"not_known:used_at_least:{used}ms", basis if known or basis == SIMULATED else UNKNOWN))
-    together_ = {item: (state, what) for item, state, what in joint.items}
+        known = type(left) is int and not read.broken
+        put("history", f"{number}:{kind}:balance", HELD if known else GAP, f"left:{left}ms" if known else f"not_known:used_at_least:{used}ms")
+    both = {item: (state, what) for item, state, what in joint.items}
     for section, items in _JOINT.items():
         for item in items:
-            state, what = together_.get(item, (GAP, "not_checked"))
-            lines.append((section, f"both:{item}", state, what, basis if state == HELD or basis == SIMULATED else UNKNOWN))
+            put(section, f"both:{item}", *both.get(item, (GAP, "not_checked")))
+    shown = {(one[1], one[2], one[3]) for one in lines}
+    for where, item, state, what in joint.gaps:  # and whatever else it found - a supervisor that is another run's
+        name = f"{'both' if where == 'together' else where}:{item}"
+        if (name, state, what) not in shown:
+            put("host" if item in _STAGE["host"] else "names", f"{name}:supervisor" if where != "together" else name, state, what)
 
 
 def _host(joint, host, lines):
@@ -226,19 +266,13 @@ def listing(stages, book, history, files, host, made_up=False) -> Listing:
         if len(fixed) != 2 or not all(type(one) is Stage for one in fixed) or type(files) is not Files or type(host) is not Seen:
             raise TypeError
         made_up = made_up is True
-        try:
-            read = tuple(history)
-            broken = False
-        except Exception:  # noqa: BLE001
-            read, broken = (), True
+        read = _Read(history)  # once: what was read before a reading broke off is kept, for the two runs' checks and for this list
         joint = together(fixed, book, read, made_up=made_up)
         ours = SIMULATED if made_up else PROJECT
         theirs = SIMULATED if made_up or files.simulated is not False else PROJECT
         _files(fixed, files, lines, theirs)
         _inputs(fixed, files, lines, theirs)
         _checked(joint, fixed, read, lines, ours)
-        if broken:
-            lines.append(("history", "records", GAP, "not_read_to_the_end", UNKNOWN))
         _host(joint, host if not made_up else Seen(*(getattr(host, key) for key in HOST), simulated=True), lines)
     except Exception:  # noqa: BLE001 - not listed is not complete
         lines = [(section, "listed", GAP, "bad_input", UNKNOWN) for section in SECTIONS]

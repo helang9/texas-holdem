@@ -35,8 +35,13 @@ LIB = (("database/store.py", C),)
 HELD_BY = ((SHA, CODE), (DEP, LIB))
 GIVEN = (tuple((name, A) for name in ("schedule-t", "lineup-t", "snapshot-0", "stream-t")),
          tuple((name, B) for name in ("schedule-e", "lineup-e", "snapshot-1", "stream-e")))
-FILES = Files(HELD_BY, (CODE + LIB, CODE + LIB), GIVEN)
+PATHS = tuple(path for path, _ in CODE + LIB)
+FILES = Files(HELD_BY, (PATHS, PATHS), (CODE + LIB, CODE + LIB), GIVEN)
 ALL = Seen(True, True, True, True, True)
+
+
+def NOT_LOADED(*runs):
+    return {("files", f"{n}:needed:{path}"): (GAP, "not_loaded", UNKNOWN) for n in runs for path in PATHS}
 
 
 @pytest.fixture
@@ -116,18 +121,31 @@ def test_both_runs_loading_the_same_wrong_file_is_found_as_well(path):
 
 
 @pytest.mark.parametrize("files, wanted", [
-    (replace(FILES, held=((SHA, CODE),)), {("files", f"{n}:{DEP}"): (GAP, "commit_not_listed", UNKNOWN) for n in (0, 1)}
+    (replace(FILES, held=((SHA, CODE),)), {("files", f"{n}:depends_on:{DEP}"): (GAP, "commit_not_listed", UNKNOWN) for n in (0, 1)}
      | {("files", f"{n}:database/store.py"): (CONFLICT, "file_of_no_commit", PROJECT) for n in (0, 1)}),
-    (replace(FILES, loaded=(CODE + LIB,)), {("files", f"{n}:loaded"): (GAP, "not_shown", UNKNOWN) for n in (0, 1)}),
-    (replace(FILES, loaded=(CODE + LIB, ())), {("files", "1:loaded"): (GAP, "not_shown", UNKNOWN)}),
+    (replace(FILES, loaded=(CODE + LIB,)), {("files", f"{n}:loaded"): (GAP, "not_shown", UNKNOWN) for n in (0, 1)} | NOT_LOADED(0, 1)),
+    (replace(FILES, loaded=(CODE + LIB, ())), {("files", "1:loaded"): (GAP, "not_shown", UNKNOWN)} | NOT_LOADED(1)),
     (replace(FILES, loaded=(CODE + LIB, CODE + LIB + (("extra.py", A),))), {("files", "1:extra.py"): (CONFLICT, "file_of_no_commit", PROJECT)}),
     (replace(FILES, held=((SHA, CODE), (DEP, LIB + (("training/t0_timing.py", C),)))),
      {("files", f"{n}:training/t0_timing.py"): (CONFLICT, "commits_differ", PROJECT) for n in (0, 1)}),
     (replace(FILES, held=((SHA, CODE), (DEP, LIB), (SHA, CODE))), {("files", "list"): (GAP, "bad_list", UNKNOWN)}),
     (replace(FILES, held=((SHA[:7], CODE), (SHA, CODE), (DEP, LIB))), {("files", "list"): (GAP, "bad_list", UNKNOWN)}),
-    (replace(FILES, loaded=(CODE + LIB, CODE + CODE[:1] + LIB)), {("files", "1:loaded"): (GAP, "not_shown", UNKNOWN)}),
+    (replace(FILES, loaded=(CODE + LIB, CODE + CODE[:1] + LIB)), {("files", "1:loaded"): (GAP, "not_shown", UNKNOWN)} | NOT_LOADED(1)),
+    # review 8182162803 (1): the version's list empty and only the dependency's file loaded; and the other way round
+    (replace(FILES, held=((SHA, ()), (DEP, LIB)), loaded=(LIB, LIB)),
+     {("files", f"{n}:version:{SHA}"): (GAP, "commit_list_empty", UNKNOWN) for n in (0, 1)}
+     | {("files", f"{n}:needed:{path}"): (GAP, "not_loaded", UNKNOWN) for n in (0, 1) for path, _ in CODE}),
+    (replace(FILES, held=((SHA, CODE), (DEP, ())), loaded=(CODE, CODE)),
+     {("files", f"{n}:depends_on:{DEP}"): (GAP, "commit_list_empty", UNKNOWN) for n in (0, 1)}
+     | {("files", f"{n}:needed:database/store.py"): (GAP, "not_loaded", UNKNOWN) for n in (0, 1)}),
+    (replace(FILES, needed=(PATHS,)), {("files", f"{n}:needed"): (GAP, "not_said", UNKNOWN) for n in (0, 1)}),
+    (replace(FILES, needed=(PATHS, ())), {("files", "1:needed"): (GAP, "not_said", UNKNOWN)}),
+    (replace(FILES, needed=(PATHS, PATHS + PATHS[:1])), {("files", "1:needed"): (GAP, "not_said", UNKNOWN)}),
+    (replace(FILES, needed=(PATHS + ("training/other.py",), PATHS)), {("files", "0:needed:training/other.py"): (GAP, "not_loaded", UNKNOWN)}),
+    (replace(FILES, loaded=(CODE + LIB, CODE)), {("files", "1:needed:database/store.py"): (GAP, "not_loaded", UNKNOWN)}),
 ], ids=["a dependency with no list", "one run shown only", "a run that loads nothing", "a file of no commit", "two commits, one path",
-        "a commit listed twice", "a short commit", "a path twice"])
+        "a commit listed twice", "a short commit", "a path twice", "no file of the version", "no file of the dependency",
+        "one run's needs only", "a run that needs nothing", "a need twice", "a need not loaded", "a needed file left out"])
 def test_each_thing_missing_or_amiss_in_the_list_of_files_is_named(path, files, wanted):
     TrialBook(path).close()
     found = listed(path, files=files)
@@ -242,3 +260,84 @@ def test_the_list_is_no_leave_an_entry_asks_again_itself(path):
     TrialBook(path).close()
     found = listed(path)
     assert found.joint.clear is True and found.joint.made_up is False and not hasattr(found, "leave") and Host
+
+
+# ----------------------------------------------------------------------------------------- review 8182162803
+
+
+def test_each_entry_says_what_it_needs_and_the_two_need_not_need_the_same(path):
+    TrialBook(path).close()
+    files = replace(FILES, needed=(PATHS[:1] + PATHS[2:], PATHS[1:]), loaded=(CODE[:1] + LIB, CODE[1:] + LIB))
+    assert listed(path, files=files).complete is True
+
+
+def test_two_sets_of_material_are_two_lists(path):
+    """Review 8182162803 (1): one snapshot's digest changed, and the answer was equal to the other's. Every file and
+    every input is shown with the digest it has."""
+    TrialBook(path).close()
+    one = listed(path)
+    other = tuple((name, C if name == "snapshot-0" else digest) for name, digest in GIVEN[0])
+    two = listed(path, files=replace(FILES, inputs=(other, GIVEN[1])))
+    assert one.complete is two.complete is True and one != two
+    assert [line for line in two.lines if line not in one.lines] == [("inputs", "0:snapshot-0", HELD, C, PROJECT)]
+    assert ("files", "0:training/cash_trial.py", HELD, A, PROJECT) in one.lines and ("files", f"1:version:{SHA}", HELD, "files:2", PROJECT) in one.lines
+
+
+def breaking(*records):
+    yield from records
+    raise OSError("gone")
+
+
+SAME = Earlier("cash", "earlier", SHA, "run-e", 1234, True, source="fixture")
+
+
+@pytest.mark.parametrize("made_up", [False, True])
+def test_records_whose_reading_broke_off_keep_what_was_read_and_leave_no_balance(path, made_up):
+    """P1 (review 8182162803, 2): the records read as far as a run of the second's own name, 1234 ms of the cash
+    share, and then no further. The list read them a second time, got nothing, and showed 43200000 ms left and no
+    name taken. Read once: the name is taken, 1234 ms is the least used, and no balance is made of it."""
+    TrialBook(path).close()
+    records = (SAME,) if made_up else (*ON_RECORD, SAME)
+    found = listed(path, history=breaking(*records), made_up=made_up)
+    gaps, basis = at(found), SIMULATED if made_up else UNKNOWN
+    assert found.complete is False and gaps[("history", "records")] == (GAP, "not_read_to_the_end", UNKNOWN)
+    for number in (0, 1):
+        assert gaps[("history", f"{number}:cash:balance")] == (GAP, "not_known:used_at_least:1234ms", basis)
+    assert any(key[0] == "names" and "on_record" in value[1] for key, value in gaps.items())
+    assert ("history", "record:run-e", HELD, "cash:all:1234ms:fixture", SIMULATED if made_up else PROJECT) in found.lines
+    assert found.joint.clear is False and not [line for line in found.lines if line[3].startswith("left:")]
+
+
+def test_records_whose_reading_broke_off_before_the_first_leave_no_balance_either(path):
+    TrialBook(path).close()
+    found = listed(path, history=breaking())
+    gaps = at(found)
+    assert gaps[("history", "records")] == (GAP, "not_read_to_the_end", UNKNOWN)
+    assert [gaps[("history", f"{n}:cash:balance")][1] for n in (0, 1)] == ["not_known:used_at_least:0ms"] * 2
+
+
+@pytest.mark.parametrize("change, wanted", [
+    ({"second_listed": {"version": "e" * 40}}, ("files", "1:version")),
+    ({"second_listed": {"cpu_seconds": 61}}, ("history", "1:budget")),
+    ({"second_listed": {"depends_on": ("b" * 40,)}}, ("files", "1:depends_on")),
+    ({"second_listed": {"inputs": ("schedule-e",)}}, ("inputs", "1:inputs")),
+    ({"second_listed": {"task": "another"}}, ("names", "1:task")),
+    ({"second": {"version": "e" * 40}}, ("files", "both:version")),
+], ids=["version", "budget", "dependencies", "inputs", "task", "the plans' versions"])
+def test_whatever_the_two_runs_checks_found_is_a_line_of_the_list(path, change, wanted):
+    """P2 (review 8182162803, 3): a version or a budget that is not the list's was a conflict of `together` - and
+    the list said incomplete with no gap to show for it. Every item it checks is a line here."""
+    TrialBook(path).close()
+    found = listed(path, **change)
+    gaps = at(found)
+    assert found.complete is False and found.joint.gaps and wanted in gaps and gaps[wanted][0] == CONFLICT
+    told = {(f"{'both' if where == 'together' else where}:{item}", state, what) for where, item, state, what in found.joint.gaps}
+    assert told <= {(line[1], line[2], line[3]) for line in found.gaps}  # nothing it found is left out
+
+
+def test_a_record_that_does_not_say_where_it_is_from_is_a_gap_and_its_use_is_kept(path):
+    TrialBook(path).close()
+    found = listed(path, history=(*ON_RECORD, Earlier("cash", "earlier", SHA, "old", 1234, True)))
+    assert found.complete is False and found.project is False
+    assert at(found) == {("history", "record:old"): (GAP, "cash:all:1234ms:no_source", UNKNOWN)}
+    assert [line[3] for line in found.lines if line[1].endswith(":cash:balance")] == [f"left:{43_200_000 - 1234}ms"] * 2
