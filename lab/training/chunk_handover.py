@@ -463,45 +463,42 @@ class Handing:
         return names if all(type(name) is str and name for name in names) else None
 
     def _recorded(self, said, wall_left):
-        """Take the supervisor's record of the call that has just come back into what is held: whether the records
-        before it are as they were, the files are the files, and the call left one record and no more (review
-        8165272768) - this run's, task's and version's, and saying of the call what the supervisor answered of it:
-        how it ended, whether its group is gone, what it used."""
-        try:
-            if self._pinned is False or self._on_disk() != self._pinned:
-                return False
-        except Exception:  # noqa: BLE001 - files that cannot be told
-            return False
+        """Take the supervisor's record of the call that has just come back into what is held: True; "unmeasured"
+        where what the call used and whether what it started is gone is not known; False where it is known and the
+        call is no call of this run's all the same.
+
+        First, and whatever else is wrong (review 8168442794), the call's own record: one and no more (review
+        8165272768), with every word a record has (review 8167235565), and saying of the call what the supervisor
+        answered of it - how it ended, that its group is gone, what it used, a time it lasted that is a count
+        (review 8166177579) and within what the call was given (review 8167235565). Then that it is this run's,
+        task's and version's, the records before it as they were, and the files the files."""
         try:
             records = [dict(one) for one in self._inner.records]
             added = records[len(self._seen):]
-            # The call's own record: one, and one that says what the supervisor answered. Where it does not -
-            # none or several, a group not said gone, a time used or lasted that is none or no count (review
-            # 8166177579) - what the call used and whether what it started is gone is not known: "unmeasured".
-            # ... and so where it is no record, or one that lacks any of what a record says (review 8167235565).
             keys = ("task", "version", "run_id", "ended", "group_gone", "cpu_us", "least_cpu_us", "wall_us")
-            if len(added) != 1 or type(added[0]) is not dict or any(name not in added[0] for name in keys):
-                return "unmeasured"  # before anything else (review 8167931720): whatever became of the others
-            if records[:len(self._seen)] != self._seen:
-                return False
+            if len(added) != 1 or any(name not in added[0] for name in keys):
+                return "unmeasured"
             one = added[0]
-            if tuple(one[name] for name in ("task", "version", "run_id")) != self._named:
-                return False
             if type(said) is Supervised and (one["ended"] != said.ended or one["group_gone"] is not said.group_gone
-                                             or type(one["cpu_us"]) is not int or not one["cpu_us"] == one["least_cpu_us"] == said.cpu_us
+                                             or type(one["cpu_us"]) is not int or type(one["least_cpu_us"]) is not int
+                                             or not one["cpu_us"] == one["least_cpu_us"] == said.cpu_us
                                              or type(one["wall_us"]) is not int or one["wall_us"] < 0
-                                             # ... or a time it lasted that is past what this call was given: the
-                                             # supervisor stops a call there, and lets none run on (review 8167235565)
                                              or type(wall_left) is not int or one["wall_us"] > wall_left):
                 return "unmeasured"
-            self._seen = records
-            if type(said) is Supervised:
-                # What the next call can at most be given to last (review 8167931720): the calls of a run come one
-                # after another, and the time one lasted is gone from what the run has.
-                self._spare = wall_left - one["wall_us"]
-            return True
         except Exception:  # noqa: BLE001 - records that cannot be read at all
             return "unmeasured"
+        try:
+            if tuple(one[name] for name in ("task", "version", "run_id")) != self._named or records[:len(self._seen)] != self._seen \
+                    or self._pinned is False or self._on_disk() != self._pinned:
+                return False
+        except Exception:  # noqa: BLE001 - files that cannot be told
+            return False
+        self._seen = records
+        if type(said) is Supervised:
+            # What the next call can at most be given to last (review 8167931720): the calls of a run come one
+            # after another, and the time one lasted is gone from what the run has.
+            self._spare = wall_left - one["wall_us"]
+        return True
 
     def _same(self, run):
         """Whether the supervisor is still the one of this run, task and version."""
@@ -567,7 +564,9 @@ class Handing:
             return real()
 
         said = self._inner.call(WORK, (text, permit), cpu_left, wall_left)
-        recorded = self._recorded(said, wall_left) if self._same(run) else False
+        recorded = self._recorded(said, wall_left)  # its measure first: a supervisor under another name has still run it
+        if recorded is True and not self._same(run):
+            recorded = False
         if recorded is not True:
             differs.append(None)  # what comes back under another name, or to other files, is no receipt of this run's
         if recorded == "unmeasured" and type(said) is Supervised:

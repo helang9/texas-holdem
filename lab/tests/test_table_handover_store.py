@@ -710,6 +710,68 @@ def test_a_second_call_after_which_its_record_is_not_there_is_no_call_to_build_o
     stopped_account(tmp_path, journal, path, found, host, 2)
 
 
+BESIDES = {
+    "arm a's files put aside": lambda supervisor, tmp_path, journal: put_aside(tmp_path, "a", journal, True),
+    "the supervisor under another run's name": lambda supervisor, tmp_path, journal: setattr(supervisor, "run_id", "speed-x"),
+    "the first record another run's": lambda supervisor, tmp_path, journal: supervisor.records[0].update(run_id="speed-x"),
+}
+UNKNOWN = {
+    "no records": lambda records: records.clear(),
+    "group not gone": lambda records: records[-1].update(group_gone=False),
+    "cpu_us none": lambda records: records[-1].update(cpu_us=None),
+    "least_cpu_us no count": lambda records: records[-1].update(least_cpu_us=250000.0),
+    None: lambda records: None,
+}
+
+
+@JOURNALS
+@pytest.mark.parametrize("besides", sorted(BESIDES))
+@pytest.mark.parametrize("unknown", [None, "no records", "group not gone", "cpu_us none", "least_cpu_us no count"])
+def test_a_call_not_measured_stops_the_account_whatever_else_is_wrong_with_it(tmp_path, journal, besides, unknown, monkeypatch):
+    """P1 (review 8168442794): the files, the supervisor's names and the records before were looked at first, and a
+    second call that failed any of them was an ordinary failure - 500 ms, not halted, 7199500 ms on the account -
+    whether or not its own record said what it used and that its group was gone. The control: the same with the
+    call's record whole - a failure, and an account that knows what was used."""
+    real, calls = GroupSupervisor.call, []
+
+    def call(self, *args):
+        said = real(self, *args)
+        calls.append(said)
+        if len(calls) == 2:
+            assert (said.ended, said.group_gone, said.cpu_us) == ("returned", True, 250000)
+            BESIDES[besides](self, tmp_path, journal)
+            UNKNOWN[unknown](self.records)
+        return said
+
+    monkeypatch.setattr(GroupSupervisor, "call", call)
+    found, _, _, path, host = ran(tmp_path, journal)
+    assert len(calls) == 2
+    monkeypatch.undo()
+    if unknown:
+        stopped_account(tmp_path, journal, path, found, host, 2)
+        return
+    assert found.valid is False and found.reason == "a:step_failed" and found.cost_ms == () and given(host) == 2
+    assert found.records[-1].halted is False and account(path)[0] == 500
+
+
+@JOURNALS
+def test_a_time_used_at_least_that_is_no_count_is_no_call_to_build_on(tmp_path, journal, monkeypatch):
+    """... and alone: `least_cpu_us` 250000.0 for 250000 was a valid result."""
+    real, calls = GroupSupervisor.call, []
+
+    def call(self, *args):
+        said = real(self, *args)
+        calls.append(said)
+        if len(calls) == 2:
+            self.records[-1]["least_cpu_us"] = 250000.0
+        return said
+
+    monkeypatch.setattr(GroupSupervisor, "call", call)
+    found, _, _, path, host = ran(tmp_path, journal)
+    monkeypatch.undo()
+    stopped_account(tmp_path, journal, path, found, host, 2)
+
+
 def locks_on(path):
     """The locks this process holds on the file at `path`, as the kernel tells them."""
     inode, found = os.stat(path).st_ino, []
