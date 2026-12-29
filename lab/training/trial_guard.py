@@ -237,12 +237,75 @@ def _open_files():
     return found
 
 
-def _named(path):
+_SHARED, _RESERVED = 0x40000002, 0x40000001  # where the library locks a database file
+_WRITER, _KEPT = 120, 128  # ... and the index of its log: the one writer, and every process that has it open
+
+
+def _locks(kind):
+    """The files this process holds a lock of `kind` on, by the byte it starts at: {(file, first byte)} - or None
+    where the table of locks cannot be read."""
     try:
-        found = os.stat(path)
-    except (OSError, TypeError, ValueError):
+        with open("/proc/locks") as table:
+            lines = [line.split() for line in table]
+        found = set()
+        for line in lines:
+            if line[1:4] == ["POSIX", "ADVISORY", kind] and line[4] == str(os.getpid()):
+                major, minor, inode = line[5].split(":")
+                found.add(((os.makedev(int(major, 16), int(minor, 16)), int(inode)), int(line[6])))
+        return found
+    except (OSError, ValueError, IndexError):
         return None
-    return (found.st_dev, found.st_ino) if stat.S_ISREG(found.st_mode) else None
+
+
+def _file_of(db, new, held_before):
+    """The file a connection is on, by the locks it takes itself - or None: not known, and then no path's.
+
+    `new` is what came onto this process's descriptors as the connection was made, `held_before` the shared locks
+    this process held before that. Neither says which file the connection is on (reviews 8175893470, 8176299883):
+    the library makes a connection on a descriptor it kept where it has one, and a file that is new here may be
+    another opening's. What does:
+
+    - outside the log's mode, the one file a lock to write appears on as this connection begins to - whatever
+      was opened, and by whom;
+    - in the log's mode a connection's lock on its file is one with every other of this process's on that file,
+      and is not seen to be taken - nor, where this process closed any descriptor of the file since, to be held
+      at all (review 8177017745). The index it writes under is seen: where that index was not this process's
+      before and is now, the connection came by no kept descriptor, and its file is the one new file - when that
+      is one, locked now and not before. In every other case - a kept descriptor, the book open here already -
+      it is not known."""
+    try:
+        if db.in_transaction:
+            return None
+        log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        db.execute("SELECT count(*) FROM sqlite_master").fetchall()
+        waits = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        before = _locks("WRITE")
+        db.execute("PRAGMA busy_timeout = 0")  # a book someone is writing in is not waited for: not known
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                after, held = _locks("WRITE"), _locks("READ")
+            finally:
+                db.execute("ROLLBACK")
+        finally:
+            db.execute(f"PRAGMA busy_timeout = {int(waits)}")
+        if before is None or after is None or held is None:
+            return None
+        taken = after - before
+        if not log:
+            files = {file for file, first in taken if first == _RESERVED}
+            return next(iter(files)) if len(files) == 1 else None
+        index = {file for file, first in taken if first == _WRITER}
+        shared = {file for file, first in held if first == _SHARED}
+        if len(index) != 1:
+            return None
+        if held_before is not None and new is not None and len(new) == 1:
+            (file,), mark = new, (next(iter(index)), _KEPT)
+            if mark not in held_before and mark in held and (file, _SHARED) not in held_before and file in shared:
+                return file
+        return None
+    except Exception:  # noqa: BLE001 - a book that cannot be begun in, a table that cannot be read: not known
+        return None
 
 
 class TrialBook:
@@ -250,7 +313,7 @@ class TrialBook:
 
     def __init__(self, path):
         self._path = path
-        before, named = _open_files(), _named(path)
+        before, held_before = _open_files(), _locks("READ")
         self._db = sqlite3.connect(path, isolation_level=None)
         opened = _open_files()
         self._db.execute(
@@ -265,21 +328,13 @@ class TrialBook:
             " run_id TEXT NOT NULL) STRICT")
         # Trials whose closing was committed and has not yet been found in the file by a second connection.
         self._db.execute("CREATE TABLE IF NOT EXISTS unconfirmed (trial_id TEXT PRIMARY KEY) STRICT")
-        # Which file this connection is on (CASH-05D, reviews 8173122495 and 8173363720): a path may come to name
-        # another file while the connection goes on with the one it opened - also between the opening and any look
-        # at the path afterwards. So it is the file the opening itself brought into this process that is held: the
-        # one regular file on a descriptor that was not open on it before. None when that is not exactly one - told
-        # nowhere, or not to be told apart - and then nothing takes this book for the file of any path.
+        # Which file this connection is on (CASH-05D; reviews 8173122495, 8173363720, 8175893470, 8176299883): a
+        # path may come to name another file while the connection goes on with the one it opened - also between
+        # the opening and any look at the path afterwards. None when it is not known, and then nothing takes this
+        # book for the file of any path.
         new = None if before is None or opened is None else \
             {file for name, file in opened.items() if before.get(name) != file}
-        self._file = next(iter(new)) if new is not None and len(new) == 1 else None
-        if new is not None and not new:
-            # Nothing new: the library opens a file this process has open already - by another connection, or one
-            # that was closed while another still held it - on the descriptor it has (found by a second run of a
-            # book in the log's mode, review 8175502618). Then the path's file is the one, when it named the same
-            # file before the opening and after it and that file is open here.
-            after = _named(path)
-            self._file = named if named is not None and named == after and named in opened.values() else None
+        self._file = _file_of(self._db, new, held_before)
 
     def close(self):
         self._db.close()
@@ -672,7 +727,7 @@ def run_first_trial(book, trial_id, budget, roles, allowance, step, *, superviso
 
 
 def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None, meter=process_meter, clock=time.monotonic,
-              chunk=1, cores=bound_cores, once=None, seen=None) -> Outcome:
+              chunk=1, cores=bound_cores, once=None, seen=None, held=None) -> Outcome:
     """Have `supervisor` call `step(request, train_seeds, train_opponents, permit)` until a limit, the end, or a failure.
 
     The step must call `permit()` before every hand and train that hand only
@@ -702,6 +757,16 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
         return Outcome(REFUSED, code)
 
     cpu_limit, hands = budget.cpu_seconds * 1_000_000, 0
+
+    def loose():
+        """Whether what the caller holds this trial to (`held`: a callable that gives None while it stands) no
+        longer does - or cannot be asked."""
+        if held is None:
+            return False
+        try:
+            return held() is not None
+        except Exception:  # noqa: BLE001
+            return True
     call = {"granted": 0, "left": 0, "live": None}  # the call in progress; `live` is the one permit that counts
 
     def closed(state, code, whole=False):
@@ -736,7 +801,9 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
     def issue():
         """A permit for one call. It answers for that call alone: kept, it is worth nothing in the next."""
         def permit():
-            if call["live"] is not permit or call["left"] <= 0 or not watch.read() or limit():
+            # `held` last (review 8176299883): after the reading this permit takes - what the caller holds the
+            # trial to may have changed at it - and before the hand is given leave for.
+            if call["live"] is not permit or call["left"] <= 0 or not watch.read() or limit() or loose():
                 if call["live"] is permit:
                     call["left"] = 0  # once refused, refused for the rest of the call
                 return False
@@ -753,6 +820,8 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
             return closed(FAILED, code)
         if code := limit():
             return closed(STOPPED, code)
+        if loose():
+            return closed(FAILED, "not_held")  # what was used is booked; nothing more is begun
         request = min(chunk, budget.hands - hands)
         call.update(granted=0, left=request)
         args = (request, roles.train_seeds, roles.train_opponents, issue())

@@ -32,6 +32,7 @@ import dataclasses
 import hashlib
 import importlib
 import json
+import os
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -44,7 +45,8 @@ from .cash_flow import FlowError
 from .cash_scenarios import _file_of
 from .chunk_handover import _Fresh, _looked, _path_of, _raw
 from .hand_evidence import BadEvidence
-from .joint_prestart import Stage, bound, together
+from .joint_prestart import Stage, together
+from .joint_prestart import loose as apart_from
 from .ledger_audit import ON_RECORD, audit, names_cross
 from .prestart_check import GAP
 from .t0_entry import (
@@ -212,11 +214,14 @@ def _all_intact(supervisors):
     return all(_intact(one) for one in supervisors)
 
 
+_LOOSE = "supervisor_of_another"  # a mark: the reason given is the arm's and the place's
+
+
 class _Loose(FlowError):
     """An arm's supervisor is not its plan's run's: `arm` says whose."""
 
-    def __init__(self, arm):
-        super().__init__("run_id:system_of_another_run")
+    def __init__(self, arm, where):
+        super().__init__(where)
         self.arm = arm
 
 
@@ -239,7 +244,13 @@ class _Watching:
                 if self.broke or not self._still():
                     self.broke = True
                     return False
-                return real(*said)
+                leave = real(*said)
+                # ... and once more when the guard has answered (review 8176299883): it reads the meter to, and
+                # what was confirmed may have changed at that reading. A leave is given on what stands after it.
+                if leave and not self._still():
+                    self.broke = True
+                    return False
+                return leave
 
             args = (*args[:3], permit)
         return self._inner.call(step, args, cpu_left, wall_left)
@@ -506,11 +517,13 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             # ... and each arm's supervisor is its plan's run's, down to the system that makes its groups (review
             # 8175502618): asked before an arm is entered and before every hand, of both arms - one that became
             # another run's after both were checked starts nothing more.
-            loose = lambda: [n for n in (0, 1) if not bound(supervisors[n], plans[n])]
+            # Whose, and where - its task, its whole version, its run or its system's (review 8175893470).
+            loose = lambda: [(ARMS[n], ":".join(where)) for n in (0, 1)
+                             for where in (apart_from(supervisors[n], plans[n]),) if where is not None]
             still = lambda marks=tuple(was for _, was in settled), loose=loose: _all_intact(supervisors) and not loose() and all(
                 _mark(books[n]) == was for n, was in enumerate(marks))
             if loose():
-                raise _Loose(ARMS[loose()[0]])
+                raise _Loose(*loose()[0])
             if not still():
                 raise FlowError("arm_a_differs" if _all_intact(supervisors) else "files_differ")
             watch = supervisor = _Watching(supervisors[number], still)
@@ -521,7 +534,12 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
                 # its path names, and arm b's frozen limit left of the share beside arm a's.
                 given["with_free"] = ((plans[1].run_id, "speed:t0-b"),)
                 given["with_reserve_ms"] = CASE.budget.cpu_seconds * 1000
+            # ... and both supervisors asked whose they are once more under each arm's registration lock (review
+            # 8175893470): one that became another's after the look above is refused there - nothing registered.
+            given["with_held"] = lambda loose=loose: _LOOSE if loose() else None
             record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given)
+            if record.outcome.status == "refused" and record.outcome.code == _LOOSE:
+                raise _Loose(*(loose() or [(arm, "run_id:system_of_another_run")])[0])
         except FlowError as failed:
             if number:
                 counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], order.back)
@@ -539,7 +557,9 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             # Whole: ended by itself, or stopped at its limit of hands and at nothing else - the budget is the case's hands.
             ended = outcome.status == "completed" or (outcome.status, outcome.code) == ("stopped", "hand_limit")
             if watch is not None and watch.broke:
-                code = "run_id:system_of_another_run" if loose() else "arm_a_differs" if number and _all_intact(supervisors) else "files_differ"
+                code = _LOOSE if loose() else "arm_a_differs" if number and _all_intact(supervisors) else "files_differ"
+            elif (ended or outcome.code == "not_held") and loose():
+                code = _LOOSE  # the guard asked, after a reading of its own, and gave no more leave
             elif not ended or outcome.hands != CASE.hands or flow.state != "settled":
                 code = "not_settled" if ended else outcome.code
             elif record.halted or record.over:
@@ -563,7 +583,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
                     wanted.append(tuple(totals["net"]))
                     settled.append((flow, mark))
             if code is None and loose():
-                code = "run_id:system_of_another_run"  # whatever it did, it was not this arm's run's to the end
+                code = _LOOSE  # whatever it did, it was not this arm's run's to the end
             if code is None and number == 1:
                 # Before there is a result: both arms' files once more, whole - untouched since each was confirmed,
                 # and read again as the arm that was settled, hand for hand.
@@ -600,12 +620,26 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             code = "usage_unknown"
         if code is None and (booked[1] or tail[1] or late):
             code = "over"
-        if code == "run_id:system_of_another_run" and loose():
-            return Timing(False, f"{ARMS[loose()[0]]}:{code}", tuple(records))  # the arm whose supervisor it is
+        if code is _LOOSE:
+            whose = loose() or [(arm, "run_id:system_of_another_run")]
+            return Timing(False, ":".join(whose[0]), tuple(records))  # the arm whose supervisor it is, and where
         if code is not None:
             return Timing(False, f"{arm}:{code}", tuple(records))
         inside.append(outcome.cpu_ms)
         whole.append(outcome.cpu_ms + tail[0] + booked[0])
+    # After the last reading taken of anything (review 8176299883), and before there is a result: both arms'
+    # supervisors asked whose they are. What was used stays used; it is no timing.
+    if loose():
+        return Timing(False, ":".join(loose()[0]), tuple(records))
+    # ... and the book (review 8177017745): the file this connection wrote both arms to is the one the plans' path
+    # names now. A book moved away at the last reading holds what was used; the one at the path holds nothing of it.
+    try:
+        there = os.stat(plans[0].book_path)
+        same = type(book._file) is tuple and book._file == (there.st_dev, there.st_ino)
+    except Exception:  # noqa: BLE001
+        same = False
+    if not same:
+        return Timing(False, "book_mismatch", tuple(records))
     difference = tuple(b - a for a, b in zip(*wanted, strict=True))
     if any(difference):
         return Timing(False, "b:arms_differ", tuple(records), tuple(wanted), difference)
