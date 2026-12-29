@@ -821,6 +821,53 @@ def test_a_record_once_held_that_is_then_of_another_kind_of_value_is_no_result(t
     assert once_more.valid is False and given(again) == 0
 
 
+def first_hand_numbered(text, value):
+    """The receipt of `text` with its first hand's number made `value`."""
+    receipt = unpack(text)
+    table = list(receipt.tables[0])
+    table[1] = ({**table[1][0], "hand_no": value}, *table[1][1:])
+    return pack(replace(receipt, tables=(tuple(table),)))
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [1, 2])
+@pytest.mark.parametrize("value", [True, 2, 1])
+def test_a_receipt_whose_first_hand_is_numbered_true_is_no_receipt_of_the_hand_dealt_here(tmp_path, journal, at, value):
+    """P1 (review 8169517874): the hands a receipt brings were held to the hands dealt again here by being equal, and
+    True equals 1. A first hand numbered True - `bad_hand` to the evidence - as it first comes back, or again with
+    the second: four permits, valid, both arms' nets. Numbered 2 it was refused; numbered 1 it is the hand."""
+    host = Working(cost=S // 4)
+
+    def back(event):
+        if len(host.receipts) != at:
+            return event
+        return (*event[:2], first_hand_numbered(event[2], value))
+
+    host.back = back
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    if value == 1 and value is not True:
+        assert found.valid is True and given(host) == 4 and found.used_ms == 1000
+        return
+    assert found.valid is False and found.reason == "a:step_failed" and found.cost_ms == () and found.nets == ()
+    assert given(host) == at and account(path)[0] == 250 * at
+    again = Working(cost=S // 4)
+    once_more, _, _, _, _ = ran(tmp_path, journal, host=again)
+    assert once_more.valid is False and given(again) == 0 and account(path)[0] == 250 * at
+
+
+@JOURNALS
+@pytest.mark.parametrize("before, valid", [((False, 0), False), ((0, False), False), ((0, 0), True)])
+def test_a_first_receipt_that_starts_from_false_starts_from_nowhere(tmp_path, journal, before, valid):
+    """... and where a receipt starts from: (False, 0) was taken for (0, 0)."""
+    host = Working(cost=S // 4)
+    host.back = lambda event: (*event[:2], pack(replace(unpack(event[2]), before=before))) if len(host.receipts) == 1 else event
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    if valid:
+        assert found.valid is True and given(host) == 4
+        return
+    assert found.valid is False and found.reason == "a:step_failed" and given(host) == 1 and account(path)[0] == 250
+
+
 def locks_on(path):
     """The locks this process holds on the file at `path`, as the kernel tells them."""
     inode, found = os.stat(path).st_ino, []
