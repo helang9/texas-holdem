@@ -9,6 +9,7 @@ import os
 import pathlib
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -61,13 +62,16 @@ def asked(tmp_path, copy, expected=EXPECTED, given=GIVEN, history=ON_RECORD, hos
     book, before, files = TrialBook(path), content(path), snapshot(copy.root) if os.path.isdir(copy.root) else None
     from training import copy_evidence
 
-    def digest(place):
+    real = copy_evidence._bytes
+
+    def spied(place):  # the module's own reading, watched: which places it opens
         if opened is not None:
             opened.append(os.path.relpath(place, os.path.realpath(copy.root)))
-        return copy_evidence._bytes(place)
+        return real(place)
 
     try:
-        found = gathered(stages, book, history, expected, copy, given, host, made_up=made_up, **{"digest": digest, **more})
+        with patch.object(copy_evidence, "_bytes", spied):
+            found = gathered(stages, book, history, expected, copy, given, host, made_up=made_up, **more)
         assert content(path) == before and book._db.in_transaction is False
         assert book._db.execute("SELECT (SELECT count(*) FROM trial), (SELECT count(*) FROM once)").fetchall() == [(0, 0)]
     finally:
@@ -123,20 +127,78 @@ def test_a_dependency_s_file_missing_from_the_copy_is_a_gap(tmp_path, copy):
     assert at(asked(tmp_path, copy, expected=replace(EXPECTED, held=HELD_BY[:1])))[("files", f"0:depends_on:{DEP}")] == (GAP, "commit_not_listed", UNKNOWN)
 
 
-@pytest.mark.parametrize("how", ["raises", "says nothing", "a short digest"])
-def test_a_reading_that_breaks_off_is_a_file_not_read(tmp_path, copy, how):
-    from training import copy_evidence
+def flipped(copy):
+    place = pathlib.Path(copy.root, "training/t0_timing.py")
+    data = bytearray(place.read_bytes())
+    data[200_000] ^= 1
+    place.write_bytes(bytes(data))
 
-    def digest(place):
+
+def remembered(place):
+    """A reading that is none: what each path held before, by its name, without opening anything."""
+    return {os.path.basename(path): sha(data) for path, data in {**CODE, **LIB}.items()}[os.path.basename(place)]
+
+
+def test_a_reading_that_is_not_one_is_refused_for_the_project_s_copy(tmp_path, copy):
+    """Review 8183637132 (1): one byte changed, and a reader that answers from memory. For a copy said to be the
+    project's it is not taken at all; the bytes, read, give the difference; for a copy marked simulated it is
+    taken, and the list is no project evidence."""
+    whole = asked(tmp_path, copy)
+    assert whole.complete is True and whole.project is True
+    flipped(copy)
+    opened = []
+    refused = asked(tmp_path, copy, stand_in=remembered, opened=opened)
+    assert (refused.complete, refused.project) == (False, False) and {line[3] for line in refused.lines} == {"bad_input"} and opened == []
+    read = asked(tmp_path, copy, opened=opened)
+    assert read.complete is False and sorted(opened) == sorted(PATHS)
+    assert at(read) == {("files", f"{n}:training/t0_timing.py"): (CONFLICT, "file_differs", PROJECT) for n in (0, 1)}
+    told = asked(tmp_path, replace(copy, simulated=True), stand_in=remembered)
+    assert told.complete is True and told.project is False and ("files", "copy", HELD, "read:3", SIMULATED) in told.lines
+    assert not [line for line in told.lines if line[0] == "files" and (":loaded:" in line[1] or line[1] == "copy") and line[4] != SIMULATED]
+    assert {line[3] for line in asked(tmp_path, replace(copy, simulated=True), stand_in="digest").lines} == {"bad_input"}
+    assert read_copy(copy, (PATHS,), remembered)[0][0][1][1] != sha(CODE["training/t0_timing.py"])  # read for itself, too
+
+
+@pytest.mark.parametrize("how", ["raises", "says nothing", "a short digest"])
+def test_a_simulated_reading_that_breaks_off_is_a_file_not_read(tmp_path, copy, how):
+    def stand_in(place):
         if place.endswith("t0_timing.py"):
             if how == "raises":
                 raise OSError("gone")
             return None if how == "says nothing" else "ab" * 8
-        return copy_evidence._bytes(place)
+        return remembered(place)
 
-    found = asked(tmp_path, copy, digest=digest)
-    assert found.complete is False and at(found) == {("files", f"{n}:{what}:training/t0_timing.py"): (GAP, why, UNKNOWN)
-                                                     for n in (0, 1) for what, why in (("needed", "not_loaded"), ("read", "read_failed"))}
+    found = asked(tmp_path, replace(copy, simulated=True), stand_in=stand_in)
+    assert found.complete is False and found.project is False
+    assert at(found) == {("files", f"{n}:{what}:training/t0_timing.py"): (GAP, why, SIMULATED)
+                         for n in (0, 1) for what, why in (("needed", "not_loaded"), ("read", "read_failed"))}
+
+
+@pytest.mark.parametrize("link, there", [("missing/../data.py", False), ("data.py/../data.py", False), ("./missing/../data.py", False),
+                                         ("data.py", True), (None, True)],
+                         ids=["through a name that is not there", "through a file", "dot and a name not there", "a plain link", "the file itself"])
+def test_a_declared_path_is_walked_as_it_is_written(tmp_path, copy, link, there):
+    """Review 8183637132 (2): `database/store.py` renamed `data.py`, and a link in its place whose words go through
+    a name that is not there, or through the file as if it were a directory. Tidied, the words come to the file;
+    walked, they come to nothing: not there, not loaded. A plain link, and the file put back, are read."""
+    opened = []
+    if link is not None:
+        os.rename(os.path.join(copy.root, "database/store.py"), os.path.join(copy.root, "database/data.py"))
+        os.symlink(link, os.path.join(copy.root, "database/store.py"))
+        assert os.path.isfile(os.path.join(copy.root, "database/store.py")) is there
+    found = asked(tmp_path, copy, opened=opened)
+    if there:
+        assert found.complete is True and found.project is True and ("files", "copy", HELD, "read:3", PROJECT) in found.lines
+        assert sorted(opened) == sorted(PATHS)
+    else:
+        assert found.complete is False and found.project is False and sorted(opened) == sorted(CODE)
+        assert ("files", "copy", HELD, "read:2", PROJECT) in found.lines
+        assert at(found) == {("files", f"{n}:{what}:database/store.py"): (GAP, why, UNKNOWN)
+                             for n in (0, 1) for what, why in (("needed", "not_loaded"), ("read", "not_there"))}
+    if link is not None:  # and with the file put back, it is as it was
+        os.remove(os.path.join(copy.root, "database/store.py"))
+        os.rename(os.path.join(copy.root, "database/data.py"), os.path.join(copy.root, "database/store.py"))
+        assert asked(tmp_path, copy).complete is True
 
 
 def test_a_file_cut_short_as_it_is_read_is_not_the_file(tmp_path, copy, monkeypatch):

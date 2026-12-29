@@ -27,6 +27,7 @@ complete, such an answer says nothing about the project.
 
 import hashlib
 import os
+import stat
 from dataclasses import dataclass
 
 from .prestart_check import GAP, HELD
@@ -59,16 +60,22 @@ class Copy:
 
 
 def _inside(root, path):
-    """The file's real place when `path` is the copy's own - relative, of plain names, inside it with links followed -
-    else None."""
+    """The place to read when `path` is the copy's own - relative, of plain names, inside it with links followed -
+    else None. It is the path as declared, under the copy's real root: the reading itself goes the declared way,
+    part by part, so a way through a name that is not there, or through a file as if it were a directory, is a
+    file not there - whatever the same letters come to once they are tidied (review 8183637132, 2)."""
     if not _said(path) or "\0" in path or os.path.isabs(path) or path.startswith(("/", "\\")):
         return None
     parts = path.split("/")
     if any(part in ("", ".", "..") or "\\" in part for part in parts):
         return None
-    base = os.path.realpath(root)
-    real = os.path.realpath(os.path.join(base, *parts))
-    return real if os.path.commonpath((base, real)) == base and real != base else None
+    base = os.path.realpath(root, strict=True)
+    said = os.path.join(base, *parts)
+    try:
+        real = os.path.realpath(said, strict=True)  # every part of the way is there, links and what they name alike
+    except OSError:
+        return said  # not there: said so by the reading, which goes by the path as it was declared
+    return said if os.path.commonpath((base, real)) == base and real != base else None
 
 
 def _bytes(place):
@@ -82,10 +89,22 @@ def _bytes(place):
             seen.update(more)
 
 
-def read_copy(copy, needed, digest=_bytes):
+def _strictly(place):
+    """True when the declared path itself comes to a plain file, as the system walks it: each part there, each
+    link's own words too. (`_inside` has already held where it comes to against the copy's root.)"""
+    try:
+        return stat.S_ISREG(os.stat(place).st_mode)
+    except OSError:
+        return False
+
+
+def read_copy(copy, needed, stand_in=None):
     """Per run: (((path, sha256), ...) of what was read, ((path, why), ...) of what was not). Only the paths in
-    `needed` are looked at; each is read once, whichever runs need it."""
+    `needed` are looked at; each is read once, whichever runs need it. The bytes are read from the files, always:
+    `stand_in` - a reading that is not one - is taken for a copy marked simulated and for no other (review
+    8183637132, 1); `gathered` refuses it outright for any other."""
     read, loaded, faults = {}, [], []
+    digest = stand_in if stand_in is not None and type(copy) is Copy and copy.simulated is True else _bytes
     if type(copy) is not Copy or not _said(copy.root) or not os.path.isdir(copy.root):
         return tuple(() for _ in needed), tuple((("", "no_copy"),) for _ in needed)
     for paths in needed:
@@ -96,7 +115,7 @@ def read_copy(copy, needed, digest=_bytes):
                     place = _inside(copy.root, path)
                     if place is None:
                         read[path] = (None, "outside_copy")
-                    elif not os.path.isfile(place):
+                    elif not _strictly(place):
                         read[path] = (None, "not_there")
                     else:
                         found = digest(place)
@@ -134,14 +153,16 @@ def named(what):
         return None
 
 
-def gathered(stages, book, history, expected, copy, given, host, made_up=False, digest=_bytes) -> Listing:
+def gathered(stages, book, history, expected, copy, given, host, made_up=False, stand_in=None) -> Listing:
     """See the module. Never raises for what it is given."""
     try:
         if type(expected) is not Expected or type(copy) is not Copy or type(expected.simulated) is not bool or type(copy.simulated) is not bool \
                 or type(host) is not Seen or type(given) not in (tuple, list) or len(given) != 2:
             raise TypeError
+        if stand_in is not None and (copy.simulated is not True or not callable(stand_in)):
+            raise TypeError  # a reading that is not one, for a copy said to be the project's: refused, not listed
         needed = expected.needed if type(expected.needed) is tuple and len(expected.needed) == 2 else ((), ())
-        loaded, faults = read_copy(copy, needed, digest)
+        loaded, faults = read_copy(copy, needed, stand_in)
         names = tuple(named(one) for one in given)
         simulated = expected.simulated or copy.simulated
         files = Files(expected.held, expected.needed, loaded, tuple(tuple((name, name) for name in one or ()) for one in names), simulated)
