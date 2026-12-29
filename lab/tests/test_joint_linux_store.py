@@ -938,3 +938,175 @@ def test_a_record_that_no_longer_watches_before_arm_b_is_registered_gives_it_not
     assert found.valid is False and found.cost_ms == (), found.reason
     assert permits(host, "speed-a") == [2] and permits(host, "speed-b") == [] and (host.sim.count("mkdir"), host.sim.count("fork")) == (1, 1)
     assert [row[5:7] for row in trials] == [(2, 500)] and written(files) == [(2, 26), (0, 0)]
+
+
+# --------------------------------- review 8202024399: refused between an entry's last asking and what is really done
+
+
+class At:
+    """One moment inside a call of the machine's: `act` is run there once, just before that call comes back."""
+
+    def __init__(self, host, monkeypatch, run, where, act):
+        self.host, self.run, self.act, self.fired, self.answering = host, run, act, False, None
+        sim, self.armed, self.pieces = host.sim, False, []
+        group = ROOT + f"/{run}-1"
+        self.wrap(monkeypatch, sim, "groups", lambda *_: where == "the last look before the group" and self.asking == group)
+        self.wrap(monkeypatch, sim, "pipe", lambda *_, cloexec=False: where == "the ready pipe" and cloexec and group in sim.used)
+        self.wrap(monkeypatch, sim, "write", lambda _fd, data: where == "the order written" and b'"kind":"order"' in data and self.run_of(data))
+        self.wrap(monkeypatch, sim, "bind", lambda *_: where == "the worker bound" and group in sim.used)
+        self.wrap(monkeypatch, sim, "clock_us", lambda: self.armed or (where == "the clock before the second yes" and self.answering == 1))
+        made = host.ops.mkdir
+        self.asking = None
+
+        def mkdir(path):
+            self.asking = path
+            return made(path)
+
+        monkeypatch.setattr(host.ops, "mkdir", mkdir)
+        answer = _wire.SupervisorEnd.answer
+
+        def answered(end, yes):
+            self.answering = end.permits if end._run_id == run and yes is True else None
+            try:
+                return answer(end, yes)
+            finally:
+                self.answering = None
+
+        monkeypatch.setattr(_wire.SupervisorEnd, "answer", answered)
+        if where.startswith("the second yes") or where == "gone on with":
+            real = sim.write
+
+            def write(fd, data):
+                if self.answering == 1 and not self.pieces:
+                    self.pieces.append(len(data))
+                    self.armed = where != "gone on with"
+                    if where.endswith("not taken"):
+                        raise BlockingIOError
+                    real(fd, data[:1])
+                    return 1
+                return real(fd, data)
+
+            monkeypatch.setattr(sim, "write", write)
+
+    def run_of(self, data):
+        return f'"run":"{self.run}"'.encode() in data
+
+    def wrap(self, monkeypatch, sim, name, now):
+        real = getattr(sim, name)
+
+        def call(*given, **more):
+            said = real(*given, **more)
+            if not self.fired and now(*given, **more):
+                self.fired = True
+                self.act()
+            return said
+
+        monkeypatch.setattr(sim, name, call)
+
+
+STARTING = ["the last look before the group", "the ready pipe", "the worker bound", "the order written"]
+ANSWERING = ["the clock before the second yes", "the second yes not taken", "the second yes taken by a byte"]
+
+
+def evidence_amiss(host, path):
+    """A group's exit cannot be read for once; whoever asked says nothing of it, and it can be read again."""
+    real = host.sim.read
+
+    def read(where, size=None):
+        if where == path + "/cgroup.events":
+            raise FileNotFoundError(where)
+        return real(where, size)
+
+    host.sim.read = read
+    with pytest.raises(FileNotFoundError):
+        host.ops.read_file(path + "/cgroup.events")
+    host.sim.read = real
+    assert host.ops.frozen == "exit_evidence_missing"
+
+
+def yeses(host, run):
+    """The permits of a run's workers that got as far as being asked for any."""
+    return [channel.end.permits for channel in host.channels if channel.end._run_id == run]
+
+
+def what_was_done(host, *runs):
+    return (host.sim.count("mkdir"), host.sim.count("fork"), host.sim.count("released"), *(yeses(host, run) for run in runs))
+
+
+@pytest.mark.parametrize("what", ["a load", "evidence"])
+@pytest.mark.parametrize("where", STARTING + ANSWERING)
+def test_nothing_is_begun_or_given_in_arm_b_once_it_is_refused_whatever_was_on_its_way(tmp_path, loaded, monkeypatch, where, what):
+    """Not one group, worker, release or permit more than when it was refused, and no second hand of arm b's - be
+    it on the way there, or a yes counted and not yet written out. What arm a did stands; so does what b used."""
+    host, seen = OnLinux(cost=S // 4, piece=4096), []
+    loaded.quiet = loaded.reloads = True
+
+    def refused():
+        seen.append(what_was_done(host, "speed-a", "speed-b"))
+        loaded.swap() if what == "a load" else evidence_amiss(host, ROOT + "/speed-a-1")
+
+    at = At(host, monkeypatch, "speed-b", where, refused)
+    found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
+    assert at.fired is True and what_was_done(host, "speed-a", "speed-b")[:3] == seen[0][:3], (seen, found.reason)
+    assert (found.valid, found.cost_ms) == (False, ()) and loaded.refused is (what == "a load"), found.reason
+    assert seen[0][:3] == {"the last look before the group": (1, 1, 1), "the ready pipe": (2, 1, 1), "the worker bound": (2, 2, 1),
+                           "the order written": (2, 2, 1)}.get(where, (2, 2, 2))
+    given = {"the clock before the second yes": [1], "the second yes not taken": [2], "the second yes taken by a byte": [2]}.get(where, [])
+    assert yeses(host, "speed-a") == [2] and yeses(host, "speed-b") == given
+    assert trials[0][5:7] == (2, 500) and written(files)[0] == (2, 26) and written(files)[1][0] <= (1 if given else 0)
+    assert host.sim.used.get(ROOT + "/speed-b-1", 0) == (S // 4 if given else 0)
+    if given:  # what was let go is what is booked for it: one hand's time, and a yes the guard had said stays said
+        assert trials[1][5:7] == (2, 250)
+    else:  # a start that broke off is booked as the guard books one: no less than all it was given
+        assert len(trials) == 1 or trials[1][5] == 2
+    assert all(proc.exited for proc in host.sim.workers) and sorted(host.sim.closed) == list(range(10, host.sim.fd))
+
+
+def test_a_second_yes_taken_by_a_byte_is_gone_on_with_once_when_nothing_is_amiss(tmp_path, loaded, monkeypatch):
+    host = OnLinux(cost=S // 4, piece=4096)
+    at = At(host, monkeypatch, "speed-b", "gone on with", lambda: None)
+    found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
+    assert len(at.pieces) == 1 and found.valid is True and what_was_done(host, "speed-a", "speed-b") == (2, 2, 2, [2], [2])
+    assert [row[5:7] for row in trials] == [(2, 500)] * 2 and written(files) == [(2, 26)] * 2
+
+
+@pytest.mark.parametrize("where", STARTING + ANSWERING)
+def test_nothing_is_begun_or_given_in_the_evaluation_once_a_load_is_refused(tmp_path, loaded, monkeypatch, where):
+    host, seen = OnLinux(cost=S // 8, piece=4096), []
+    host.sim.crash = lambda proc: proc.group.endswith("/run-e-1")
+    loaded.quiet = loaded.reloads = True
+
+    def refused():
+        seen.append(what_was_done(host, "run-t", "run-e"))
+        loaded.swap()
+
+    at = At(host, monkeypatch, "run-e", where, refused)
+    made = Stored(tmp_path, "WAL").handed(host)
+    try:
+        found, trials = made.run(chunk=(4, 7), evidence=replace(source(tmp_path, SHA), loaded=loaded))
+        hands = sum(len(one) for one, _ in made.booked()[TRAINED:])
+    finally:
+        made.close()
+    assert at.fired is loaded.refused is True and what_was_done(host, "run-t", "run-e")[:3] == seen[0][:3], (seen, found.reason)
+    given = {"the clock before the second yes": [1], "the second yes not taken": [2], "the second yes taken by a byte": [2]}.get(where, [])
+    assert (found.valid, found.report) == (False, None) and yeses(host, "run-t") == [4] and yeses(host, "run-e") == given
+    assert hands <= (1 if given else 0) and host.sim.used.get(ROOT + "/run-e-1", 0) == (S // 8 if given else 0)
+    assert figures(trials)[0] == TRAINING and all(proc.exited for proc in host.sim.workers)
+
+
+def test_a_source_s_asking_is_handed_down_to_every_host_that_can_hold_to_it(tmp_path, loaded):
+    from types import SimpleNamespace
+
+    from training.copy_evidence import hold_to
+
+    host = OnLinux()
+    ours, none = SimpleNamespace(system=SimpleNamespace(_host=host)), SimpleNamespace(system=SimpleNamespace(_host=object()))
+    src = replace(source(tmp_path, TIMED_AT), loaded=loaded)
+    assert hold_to(src, (ours, ours)) is True and host.ops._voids == [loaded.void]
+    assert hold_to(src, (ours, none)) is hold_to(src, (None,)) is False
+    assert hold_to(source(tmp_path, TIMED_AT), (none,)) is hold_to(None, (none,)) is True  # nothing asked, nothing to hold to
+    assert host.ops.holds() is True
+    assert loaded() is None
+    loaded.reloads = True
+    loaded.swap()
+    assert host.ops.holds() is False

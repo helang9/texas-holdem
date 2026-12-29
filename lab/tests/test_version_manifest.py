@@ -257,14 +257,14 @@ def test_the_rules_take_all_of_the_first_replace_what_is_named_and_add_only_what
         vm.MAIN: {"training/a.py": b"main a", "training/cgroup_system.py": b"main group", "database/x.py": b"main x", "tests/test_a.py": b"t",
                   "training/tests/test_b.py": b"t", "docs/a.md": b"d", "training/data.json": b"{}"},
         vm.SUPERVISOR: {"training/cgroup_system.py": b"sup group", "training/host_adapter.py": b"sup host", "training/a.py": b"sup a"},
-        vm.WIRE: {"training/wire_handover.py": b"wire", "training/a.py": b"wire a"},
+        vm.WIRE: {"training/wire_handover.py": b"wire", "training/host_adapter.py": b"wire host", "training/a.py": b"wire a"},
         vm.BOOKING: {"database/x.py": b"booking x", "database/y.py": b"booking y"},
         vm.RESUME: {"database/y.py": b"resume y", "database/z.py": b"resume z"},
         vm.LEDGER: {"database/cash_ledger.py": b"ledger", "database/z.py": b"ledger z"},
         vm.ASKED: {"training/copy_evidence.py": b"asked", "training/t0_timing.py": b"asked t", "training/cash_trial.py": b"asked c", "training/a.py": b"asked a"},
     }
     said = {path: (commit, digest) for path, commit, digest in vm.rebuilt(trees.__getitem__)}
-    want = {"training/a.py": (vm.MAIN, b"main a"), "training/cgroup_system.py": (vm.SUPERVISOR, b"sup group"), "training/host_adapter.py": (vm.SUPERVISOR, b"sup host"),
+    want = {"training/a.py": (vm.MAIN, b"main a"), "training/cgroup_system.py": (vm.SUPERVISOR, b"sup group"), "training/host_adapter.py": (vm.WIRE, b"wire host"),
             "training/wire_handover.py": (vm.WIRE, b"wire"), "database/x.py": (vm.MAIN, b"main x"), "database/y.py": (vm.BOOKING, b"booking y"),
             "database/z.py": (vm.RESUME, b"resume z"), "database/cash_ledger.py": (vm.LEDGER, b"ledger"),
             "training/copy_evidence.py": (vm.ASKED, b"asked"), "training/t0_timing.py": (vm.ASKED, b"asked t"),
@@ -279,7 +279,7 @@ def test_the_manifest_written_out_is_whole_and_of_full_commits():
     assert paths == sorted(set(paths)) and len(paths) == 66 and all(vm._ours(path) for path in paths)
     assert all(len(commit) == 40 and len(digest) == 64 and set(commit + digest) <= set("0123456789abcdef") for _, commit, digest in vm.MANIFEST)
     by = {path: commit for path, commit, _ in vm.MANIFEST}
-    assert by["training/cgroup_system.py"] == by["training/host_adapter.py"] == vm.SUPERVISOR and by["training/wire_handover.py"] == vm.WIRE
+    assert by["training/cgroup_system.py"] == vm.SUPERVISOR and by["training/host_adapter.py"] == by["training/wire_handover.py"] == vm.WIRE
     assert by["database/cash_ledger.py"] == vm.LEDGER and by["database/hand_store.py"] == vm.BOOKING and by["training/start_evidence.py"] == vm.MAIN
     assert by["training/copy_evidence.py"] == by["training/t0_timing.py"] == by["training/cash_trial.py"] == vm.ASKED
     assert {path: digest for path, _, digest in vm.MANIFEST}["engine/game_engine.py"] == dict(vm.D01[1])["engine/game_engine.py"]
