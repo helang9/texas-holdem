@@ -360,7 +360,7 @@ class _Fixed:
         if len(flows) != len(books) or len(files) != len(books):
             raise FlowError("bad_order")
         self._run = run
-        self._held = [(copy.deepcopy(flow._books[0]), pair[0], pair[1], api, tuple(file))
+        self._held = [(copy.deepcopy(flow._books[0]), pair[0], pair[1], api, tuple(file), tuple(flow._seeds))
                       for flow, pair, file in zip(flows, books, files, strict=True)]
         for at, flow in enumerate(flows):
             if not self._same(at, flow):
@@ -368,7 +368,9 @@ class _Fixed:
             flow._bound = self.bound
 
     def _same(self, at, flow):
-        plan, store, ledger, api, files = self._held[at]
+        plan, store, ledger, api, files, seeds = self._held[at]
+        if tuple(flow._seeds) != seeds:
+            return False
         there = (None, None) if (store, ledger) == (None, None) else (_file_of(store), _file_of(ledger))
         return type(flow._books[0]) is type(plan) and flow._books[0] == plan and flow._books[1] is store and flow._books[2] is ledger \
             and flow._books[3] is api and there == files
@@ -377,7 +379,7 @@ class _Fixed:
         at = next(number for number, one in enumerate(_flows_of(self._run)) if one is flow)
         if not self._same(at, flow):
             raise ValueError("inputs_changed")
-        plan, store, ledger, api, _ = self._held[at]
+        plan, store, ledger, api, _, _ = self._held[at]
         return (copy.deepcopy(plan), store, ledger, api)
 
     def in_turn(self):
