@@ -458,8 +458,16 @@ class ScenarioRun:
             for number, hands, talks, permits, busted, state, result in receipt.tables:
                 flow = self._flows[number]
                 had = self._had.get(number, 0)
+                # The hands a receipt adds are dealt again here, on this run's own tables: whoever holds the run to
+                # what its seats play from is asked before that, and told after it (review 8187398016) - a receipt
+                # taken over moves the seats on as the hands themselves do, and nothing else does.
+                watch = getattr(self, "_watch", None)
+                if watch is not None and watch.before(number + 1, flow) is not None:
+                    return "inputs_changed"
                 if code := flow._adopt(hands, talks, permits, busted, state, result):
                     return code
+                if watch is not None:
+                    watch.after(number + 1, flow)
                 added += [number + 1] * (len(flow.permits) - had)
                 self._had[number] = len(flow.permits)
             # (the tables a resumed run stands after are the caller's: settled, and not this run's to look at)

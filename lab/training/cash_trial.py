@@ -320,14 +320,11 @@ def _unplayed(one):
 class _Seats:
     """The entry's own note of what each table of a run plays from, kept apart from the run. Made before the run is
     registered - every table as `_unplayed` - asked before every hand, and moved on only by the hand the run has
-    just dealt: a stream that has been drawn from, a snapshot that is another, a button moved, between the hands or
+    just dealt, or dealt again from a receipt it takes over (a worker's run, made from an order, is another run): a stream that has been drawn from, a snapshot that is another, a button moved, between the hands or
     between the calls, is not what was noted. A table is looked at whole only when it is its turn or a call begins."""
 
     def __init__(self, run, laid):
         self._run, self._laid, self._kept = run, laid, None
-
-    def __deepcopy__(self, memo):
-        return self  # a copy of the run is still held to this one note
 
     def open(self):
         try:

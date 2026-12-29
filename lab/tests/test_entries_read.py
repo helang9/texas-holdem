@@ -386,3 +386,31 @@ def test_streams_drawn_from_and_buttons_moved_by_the_hands_themselves_are_what_w
     assert found.valid is True and found.report is not None and [row[5] for row in trials] == [4, 180]
     assert made.watch[1].calls == [7] * 25 + [5]
     assert any(len(flow._hands) > 1 for flow in made.evaluation.flows) or len(made.evaluation.flows) == 180
+
+
+@pytest.mark.parametrize("what", [None, *SWAPS[-3:]])
+def test_hands_dealt_by_workers_and_taken_over_from_their_receipts_move_the_note_on_and_nothing_else_does(tmp_path, what):
+    """The evaluation's hands dealt by workers, each on a run of its own made from an order, and taken over here
+    receipt by receipt: this run's tables go on as the receipts' hands are dealt again on them, and the note with
+    them - the trial is whole. A seat of this run's changed between two calls is found before the next begins."""
+    from .test_chunk_handover import handed
+
+    made, one = handed(tmp_path), source(tmp_path)
+    call, done = made.watch[1].call, []
+
+    def called(*args):
+        said = call(*args)
+        if what is not None and not done:
+            done.append(1)
+            really(made.evaluation._flows[4], what)
+        return said
+
+    made.watch[1].call = called
+    history = used()
+    found, trials = made.run(chunk=(4, 7), measures={**made.measures(4), "history": history}, evaluating={**made.measures(7), "history": history},
+                             evidence=one)
+    if what is None:
+        assert found.valid is True and found.report is not None and [row[5] for row in trials] == [4, 180], found.reason
+    else:
+        assert (found.valid, found.report) == (False, None) and [row[5] for row in trials] == [4, 7], (found.reason, trials)
+        assert len(done) == 1 and len([call for call in made.host.calls if call[0] == "start" and "/run-e-" in call[1]]) == 1
