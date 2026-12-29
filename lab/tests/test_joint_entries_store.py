@@ -652,3 +652,61 @@ def test_a_seat_s_stream_drawn_from_at_the_worker_between_an_arm_s_two_calls_get
     assert [row[5:7] for row in trials] == [(2, 500), (1, 250)][1 - arm:], trials
     monkeypatch.undo()
     never_begun(tmp_path, journal, 1, files, arm)
+
+
+# -------------------------------------------------------------- a table put in the place of the one gone on with (8195055113)
+
+
+def later_seed_of_another_kind(flow):
+    flow._seeds = (60, 61.0)
+
+
+@pytest.mark.parametrize("over, journal", [("the queue's host", "WAL"), ("the adapter over the wire", "DELETE")])
+@pytest.mark.parametrize("arm", [0, 1])
+@pytest.mark.parametrize("how", ["copied flat and drawn from", "copied flat"])
+def test_a_flat_copy_put_in_the_place_of_the_worker_s_table_between_an_arm_s_two_calls_gets_no_second_permit(tmp_path, monkeypatch, over, journal, arm, how):
+    """The worker of the arm's second call has taken the first hand over; then its table is a flat copy of that
+    table - and a seat's stream is drawn from once more. Nothing is noted of the copy: it is not gone on with,
+    whether it was drawn from or not. No second permit, the arm not settled, no valid result."""
+    import copy
+
+    from training import chunk_handover
+
+    host = Working(cost=S // 4) if over == "the queue's host" else Hosted(cost=S // 4, piece=4096)
+    own, made = chunk_handover._run_of, []
+
+    def run_of(order, opened):
+        run = own(order, opened)
+        made.append(run)
+        if len(made) == 2 * arm + 2:
+            run._flow = copy.copy(run.flow)
+            if how.endswith("drawn from"):
+                drawn_from(run.flow)
+        return run
+
+    monkeypatch.setattr(chunk_handover, "_run_of", run_of)
+    found, trials, files, _path, _ = timed(tmp_path, journal, 1, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5:7] for row in trials] == [(2, 500), (1, 250)][1 - arm:], trials
+    monkeypatch.undo()
+    never_begun(tmp_path, journal, 1, files, arm)
+
+
+@pytest.mark.parametrize("over, journal", [("the queue's host", "WAL"), ("the adapter over the wire", "DELETE")])
+@pytest.mark.parametrize("arm", [0, 1])
+def test_a_later_seed_of_another_kind_at_the_worker_under_the_first_permit_gets_no_second(tmp_path, monkeypatch, over, journal, arm):
+    """61.0 where the schedule says 61: equal, and not it. One permit and its 250 ms, as for any other schedule."""
+    host = Working(cost=S // 4) if over == "the queue's host" else Hosted(cost=S // 4, piece=4096)
+    runs = workers_runs(monkeypatch)
+
+    def reading(host):
+        watch = host.watch[arm]
+        if not getattr(watch, "wrapped", False):
+            watch.wrapped = True
+            under_permit(watch, 1, lambda: later_seed_of_another_kind(runs[-1].flow))
+
+    found, trials, files, _path, _ = timed(tmp_path, journal, 2, host=host, evidence=source(tmp_path, TIMED_AT), reading=reading)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5:7] for row in trials] == [(2, 500), (1, 250)][1 - arm:], trials
+    monkeypatch.undo()
+    never_begun(tmp_path, journal, 2, files, arm)
