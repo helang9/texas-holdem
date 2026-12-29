@@ -746,8 +746,15 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         files and records that were the same records). Work: done before the evaluation's last reading."""
         from .t0_timing import _reads_again
 
+        def played(run, flow):
+            # A table the tested seat was busted at is the hands it had (review 8179943154), as `cash_flow` settled
+            # it: fewer than planned by the flow's own word and by the evidence - held, before this is asked, to
+            # the chips by `evaluated`, which gives fewer hands only to a seat with nothing left to sit with.
+            # Never by what the store happens to hold. The training's tables are their plan, whole.
+            return len(flow.evidence[0]) if run is evaluation and getattr(flow, "_busted", None) is not None else None
+
         try:
-            return all(_reads_again(pair, flow, case=False)
+            return all(_reads_again(pair, flow, case=False, hands=played(run, flow))
                        for run in (training, evaluation) for pair, flow in zip(run._books or (), run.flows, strict=True))
         except Exception:  # noqa: BLE001
             return False
@@ -755,7 +762,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # What the report is made of is read here, where it is counted to the evaluation: the files are marked, then
     # read whole against the evidence, and must stand as marked after it - and after the last reading, below.
     marks, sound = stand()
-    if not sound or not written():
+    if not sound:
         return replace(kept, reason="report:files_differ", evaluation=judged)
     try:
         found, _ = evaluated(evaluation, theirs)
@@ -765,6 +772,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         training.verified_evidence(ours)
     except BadEvidence as failed:
         return replace(kept, reason=f"training:{failed.code}_at_hand_over", evaluation=judged)
+    if not written():  # after the evidence was held to the chips: a table that ended early ended as the evidence says
+        return replace(kept, reason="report:files_differ", evaluation=judged)
     if found.get("scored") is not True:
         return replace(kept, reason=f"report:{found.get('reason')}", evaluation=judged)
     # Before the report: the version loaded from the update is the one that sat at the candidate's tables.

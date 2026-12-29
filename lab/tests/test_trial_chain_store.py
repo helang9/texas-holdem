@@ -515,3 +515,60 @@ def test_what_reading_the_tables_again_costs_is_the_evaluation_s(tmp_path, monke
         assert taken is True and (now == left or (reason == "report:over_limit" and now is None))
     finally:
         made.close()
+
+
+# ------------------------------------ a seat that ran out is not a hand that is missing (review 8179943154, CASH-06C)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("principal, hands, left", [(39_999, 171, 1_858_250), (40_000, 180, 1_858_160)])
+def test_a_table_its_seat_ran_out_at_is_read_again_as_the_hands_it_had(tmp_path, journal, principal, hands, left):
+    """P1 (review 8179943154): with 39999 to its name the tested seat loses its buy-in in the first hand of nine
+    tables and has 19999 left, less than another: those tables are one hand, settled as one. Read again by the
+    plan of two they were `session_incomplete`, and a trial with nothing wrong was refused. They are read as the
+    hands they had - 4 + 171 permits, a report that is no verdict; with 40000 no seat runs out: 4 + 180."""
+    made = Stored(tmp_path, journal, given={"principal": principal}).handed()
+    try:
+        _, more = to_the_end(made, None, None)
+        found, trials = made.run(chunk=(4, 180), **more)
+        assert (found.valid, found.reason) == (True, None) and [row[5] for row in trials] == [4, hands]
+        assert (found.report["scored"], found.report["verdict"]) == (True, "insufficient_evidence")
+        short = [n for n, (stored, _) in enumerate(made.booked()[TRAINED:]) if len(stored) == 1]
+        assert len(short) == (9 if principal == 39_999 else 0) and given(made.host, "run-e") == hands
+        assert cash_left(made, more["measures"]["history"]) == (True, left)
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("what", ["the one hand of a table its seat ran out at", "a hand of a table said to have run out"])
+def test_running_out_is_not_told_by_what_the_store_holds(tmp_path, journal, what):
+    """... and only so: a table whose seat ran out, its one hand taken out of the store - no report. A table of two
+    hands, one taken out and the flow made to say its seat ran out after the first - no report either: that a seat
+    ran out is what the evidence, held to the chips, says; not what is left in a file."""
+    made = Stored(tmp_path, journal, given={"principal": 39_999}).handed()
+    try:
+        def spoil():
+            lengths = [len(stored) for stored, _ in made.booked()[TRAINED:]]
+            if what.startswith("the one hand"):
+                hand_out(made.files[TRAINED + lengths.index(1)][0])
+            else:
+                table = lengths.index(2)
+                flow = made.evaluation._flows[table]
+                db = sqlite3.connect(made.files[TRAINED + table][0])
+                try:
+                    assert db.execute("DELETE FROM hands WHERE hand_no = 2").rowcount == 1
+                    db.commit()
+                finally:
+                    db.close()
+                flow._busted = made.evaluation._flows[lengths.index(1)]._busted
+                flow._hands = flow._hands[:1]
+
+        _, more = to_the_end(made, 150, spoil)
+        found, trials = made.run(chunk=(4, 180), **more)
+        assert (found.valid, found.report) == (False, None), found.reason
+        assert [(row[0], row[5]) for row in trials] == [("cash:a", 4), ("cash:a-evaluation", 171)]
+        assert given(made.host, "run-t") == 4 and given(made.host, "run-e") == 171  # none again
+        assert cash_left(made, more["measures"]["history"])[0] is True
+    finally:
+        made.close()

@@ -202,13 +202,17 @@ def _intact(supervisor):
         return False
 
 
-def _reads_again(pair, flow, case=True):
+def _reads_again(pair, flow, case=True, hands=None):
     """Whether an arm's files, read now, are the arm that was settled (review 8163540338): the cash-game chain's own
     reading of store and ledger against the plan, its figures the flow's result, and every hand of the flow the
     hand in the store. For books of the chain; others - a made-up settlement, no files - are not read here."""
     plan, _, _, api = flow._books
     if tuple(pair) == (None, None) or type(flow.result) is not Settled or not dataclasses.is_dataclass(plan):
         return True
+    if hands is not None:  # a session that ended early, by its caller's word: read as the hands it had
+        if type(hands) is not int or not 0 < hands <= plan.planned_hands or hands != len(flow.evidence[0]):
+            return False
+        plan = dataclasses.replace(plan, planned_hands=hands)
     try:
         reconcile_left = importlib.import_module("database.cash_rebuy_reconcile").reconcile_left
         # ... on a store and a ledger opened for the reading (review 8166177579): what is committed now
