@@ -108,6 +108,7 @@ class Stored(Made):
             asked["evaluation_plan"], asked["listed"] = self.listed(asked)
         # CASH-06C: records a test hands in are a fixture's, and go in by the entry for fixtures, whose answers say so.
         fixture = any(type(asked.get(key)) is dict and "history" in asked[key] for key in ("measures", "evaluating"))
+        fixture = asked.pop("made_up", fixture)  # `made_up=False`: the project's own entry all the same
         entry = simulated_first_trial if fixture else first_trial
         try:
             found = entry(self.plan, book, "a", **asked)
@@ -252,15 +253,23 @@ def test_a_group_whose_end_is_not_known_or_a_receipt_lost_stops_the_trial_and_no
             again.close()
 
 
-def test_a_use_of_the_cash_share_that_is_not_known_whole_starts_nothing(tmp_path):
+@pytest.mark.parametrize("records, entry, reason", [
+    ("the cash record alone", "the project's", "training:records:records_left_out"),
+    ("the cash record alone", "the fixtures'", "training:balance_unknown"),
+    ("with what is on record", "the project's", "training:balance_unknown"),
+])
+def test_a_use_of_the_cash_share_that_is_not_known_whole_starts_nothing(tmp_path, records, entry, reason):
     """A record of the cash share whose whole use is not known: its balance is not known, and nothing is started -
-    no run, no trial, no permit, no hand. (The one record on file, of 64820 ms at the least, is the speed share's:
-    it is held to here as it is everywhere, and is not this share's to stop.)"""
+    no run, no trial, no permit, no hand. Handed to the project's entry without what is on record it is refused
+    for that first (review 8177947356); with it - or by the entry for fixtures - for the balance. (The one record
+    on file, of 64820 ms at the least, is the speed share's, and is not this share's to stop.)"""
     unknown = (Earlier("cash", "earlier", SHA, "old", 5, False),)
+    handed_in = unknown if records == "the cash record alone" else (*ON_RECORD, *unknown)
     made = Stored(tmp_path).handed()
     try:
-        found, trials = made.run(measures={**made.measures(4), "history": unknown}, evaluating={**made.measures(7), "history": unknown})
-        assert (found.valid, found.reason, found.report, trials) == (False, "training:balance_unknown", None, [])
+        found, trials = made.run(measures={**made.measures(4), "history": handed_in}, evaluating={**made.measures(7), "history": handed_in},
+                                 made_up=entry == "the fixtures'")
+        assert (found.valid, found.reason, found.report, trials) == (False, reason, None, [])
         assert made.host.channels == [] and [len(hands) for hands, _ in made.booked()] == [0] * 94
     finally:
         made.close()
@@ -299,5 +308,90 @@ def test_a_schedule_of_more_hands_than_the_first_trial_may_play_starts_nothing(t
         found, trials = made.run()
         assert (found.valid, found.reason, found.report, trials) == (False, "training:bad_schedule", None, [])
         assert made.host.channels == [] and [len(hands) for hands, _ in made.booked()] == [0] * 94
+    finally:
+        made.close()
+
+
+# ----------------------------------------- the files a report is made of, to the end (review 8177947356, CASH-06C)
+
+
+def to_the_end(made, at, then, run="evaluating"):
+    """Measures of a whole trial (4, 180) on fixture records with 41340000 ms of the cash share used; `then()` is done
+    at the `at`-th reading of `run`'s meter. The readings taken are told."""
+    history = (*ON_RECORD, Earlier("cash", "earlier", SHA, "old", 41_340_000, True))
+    read = []
+
+    def counting(measures):
+        inner = measures["meter"]
+
+        def meter():
+            read.append(1)
+            if len(read) == at:
+                then()
+            return inner()
+
+        return {**measures, "meter": meter, "outer_meter": meter}
+
+    both = {"measures": {**made.measures(4), "history": history}, "evaluating": {**made.measures(180), "history": history}}
+    both[run] = counting(both[run])
+    return read, both
+
+
+def aside(tmp_path, n, journal, whole):
+    """Table n's hands - or its whole folder - moved away, and an empty one of the same journal mode in its place."""
+    from .test_chunk_handover_store import fresh
+
+    folder = tmp_path / f"books-{n}"
+    if whole:
+        folder.rename(tmp_path / f"books-{n}-aside")
+        folder.mkdir()
+        fresh(folder, journal)
+    else:
+        (tmp_path / "spare").mkdir()
+        fresh(tmp_path / "spare", journal)
+        (folder / "hands.db").rename(tmp_path / f"hands-{n}-aside.db")
+        (tmp_path / "spare" / "hands.db").rename(folder / "hands.db")
+
+
+def test_a_whole_trial_on_stores_takes_this_many_readings_of_the_evaluation_s_meter(tmp_path):
+    made = Stored(tmp_path).handed()
+    try:
+        read, more = to_the_end(made, None, None)
+        found, trials = made.run(chunk=(4, 180), **more)
+        assert found.valid is True and found.made_up is True and [row[5] for row in trials] == [4, 180]
+        assert (found.report["scored"], found.report["verdict"]) == (True, "insufficient_evidence")
+        assert len(read) == LAST and given(made.host, "run-t") == 4 and given(made.host, "run-e") == 180
+    finally:
+        made.close()
+
+
+LAST = 191  # the evaluation's readings in a whole trial: its last comes after all 180 permits (`charge_after`)
+
+
+@pytest.mark.parametrize("journal, table, whole", [("DELETE", 0, False), ("WAL", TRAINED, True), ("DELETE", TRAINED, False),
+                                                   ("WAL", 0, True)],
+                         ids=["a training table's hands", "the first evaluation table's folder", "an evaluation table's hands",
+                              "a training table's folder"])
+def test_files_put_in_the_place_of_a_run_s_after_its_hands_are_no_report(tmp_path, journal, table, whole):
+    """P1 (review 8177947356): everything as it should be, 4 + 180 permits given; then, as the evaluation's meter is
+    read for the 191st and last time, one table's hands are moved away and an empty store put in their place.
+    It was valid, with a report: only the supervisors' names and the book were looked at again. Now both runs'
+    files and records are: no result, no report; both trials stay as booked, the first start stays taken, and
+    nothing is played again."""
+    from training.ledger_audit import audit
+
+    made = Stored(tmp_path, journal).handed()
+    try:
+        _, more = to_the_end(made, LAST, lambda: aside(tmp_path, table, journal, whole))
+        found, trials = made.run(chunk=(4, 180), **more)
+        assert (found.valid, found.report) == (False, None) and "files_differ" in found.reason, found.reason
+        assert [(row[0], row[5]) for row in trials] == [("cash:a", 4), ("cash:a-evaluation", 180)]
+        assert given(made.host, "run-t") == 4 and given(made.host, "run-e") == 180  # none again
+        book = TrialBook(made.path)
+        try:
+            seen = audit(book, more["measures"]["history"])
+            assert seen.first_taken is True and seen.used_ms["cash"] >= 41_340_000 + 40 + 1800
+        finally:
+            book.close()
     finally:
         made.close()

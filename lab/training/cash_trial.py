@@ -726,6 +726,23 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
                        evaluation=judged)
     if _booked(book, judged) != had:
         return replace(kept, reason="evaluation:permit_not_finished", evaluation=judged)
+    def stand():
+        """Both runs' files as they are now - every table's hands and ledger, by what moves when anyone writes to
+        them or puts others in their place - and whether both supervisors' records are the ones confirmed (review
+        8177947356). (marks, True) while nothing is amiss; cheap: it reads no hand."""
+        from .t0_timing import _intact, _mark
+
+        try:
+            marks = tuple(_mark(pair) for run in (training, evaluation) for pair in (run._books or ()))
+            return marks, False not in marks and _intact(training_supervisor) and _intact(evaluation_supervisor)
+        except Exception:  # noqa: BLE001
+            return None, False
+
+    # What the report is made of is read here, where it is counted to the evaluation; the files it is read from are
+    # marked before, and must stand so after it - and after the last reading, below.
+    marks, sound = stand()
+    if not sound:
+        return replace(kept, reason="report:files_differ", evaluation=judged)
     try:
         found, _ = evaluated(evaluation, theirs)
     except (BadEvidence, BadSource) as failed:
@@ -744,6 +761,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         sat = set()
     if sat != {frozen.id} or load_update(kept.update_text).after().id != frozen.id:
         return replace(kept, reason="report:not_the_frozen_snapshot", evaluation=judged)
+    if stand() != (marks, True):
+        return replace(kept, reason="report:files_differ", evaluation=judged)
     # The last thing done here: what all of that cost since the evaluation's last reading, before anything is given out.
     lasted = _since(wall_later, opened)
     lasted = None if seen.back else lasted
@@ -760,13 +779,9 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # After the last reading taken of anything, and before there is a result: both supervisors and the book.
     if (why := apart()) is not None:
         return replace(kept, reason=why, evaluation=judged, pending_ms=booked[0])
-    # ... and the evidence (review 8177432439): what the report was made of and what the update was made of, read
-    # again after the last reading - the same, or there is no result. What was used stays used.
-    try:
-        once_more, _ = evaluated(evaluation, theirs)
-        training.verified_evidence(ours)
-    except Exception:  # noqa: BLE001
-        once_more = None
-    if once_more != found:
-        return replace(kept, reason="report:evidence_changed", evaluation=judged, pending_ms=booked[0])
+    # ... and both runs' files and records (reviews 8177432439, 8177947356): as they stood when the report was made
+    # of them - or there is no result, and no report. Only that: reading the evidence again would be work no one
+    # is charged for. What was used stays used.
+    if stand() != (marks, True):
+        return replace(kept, reason="report:files_differ", evaluation=judged, pending_ms=booked[0])
     return replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])
