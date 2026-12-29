@@ -24,15 +24,29 @@ CUTS = pytest.mark.parametrize("cut", ["whole", "a byte at a time", "seven bytes
 class Way:
     """Bytes one way. `cut` says how what was written is handed to the reader."""
 
-    def __init__(self, cut="whole"):
+    def __init__(self, cut="whole", change=None, late=None):
         self.cut, self.held, self.all, self.closed = cut, b"", b"", False
+        self.change = change  # what is written, changed on its way
+        self.late, self.shutting, self.empty = late, False, 0  # bytes that come a while after the writer shut, before the close
 
     def write(self, data):
-        assert type(data) is bytes and not self.closed
+        assert type(data) is bytes and not self.closed and not self.shutting
+        data = data if self.change is None else self.change(data)
         self.held += data
         self.all += data
 
+    def shut(self):
+        if self.late is None:
+            self.closed = True
+        self.shutting = True
+
     def read(self):
+        if not self.held and self.shutting and not self.closed:
+            self.empty += 1  # nothing just now - and that is not the close
+            if self.empty > 60:
+                self.held, self.closed = self.held + self.late, True
+            else:
+                return b""
         if not self.held:
             return None if self.closed else b""
         size = {"a byte at a time": 1, "seven bytes": 7}.get(self.cut, len(self.held))
@@ -58,12 +72,12 @@ def worked(hands, receipt="the receipt", word="w", fails_at=None):
     return work, played
 
 
-def crossed(hands=3, cut="whole", says=lambda number: True, run=("run-t", "run-t"), chunk=1, spoil=None, **more):
+def crossed(hands=3, cut="whole", says=lambda number: True, run=("run-t", "run-t"), chunk=1, spoil=None, change=None, late=None, **more):
     """One call across two made-up ways, in this thread: the supervisor's loop is turned whenever the worker has
     nothing to read. What the supervisor's end heard, what the worker's end answered, the hands it played, the ends."""
-    down, up = Way(cut), Way(cut)  # to the worker, to the supervisor
+    down, up = Way(cut, change, late), Way(cut)  # to the worker, to the supervisor
     work, played = worked(hands, **more)
-    end = SupervisorEnd(up.read, down.write, run[0], chunk, "the order")
+    end = SupervisorEnd(up.read, down.write, down.shut, run[0], chunk, "the order")
     heard, turns = [], [0]
 
     def turn():
@@ -76,7 +90,7 @@ def crossed(hands=3, cut="whole", says=lambda number: True, run=("run-t", "run-t
         if event[0] == "ask":
             end.answer(says(len([one for one in heard if one[0] == "ask"])))
         if event[0] in ("done", "lost") or turns[0] > 20_000:
-            down.closed = True
+            down.closed = True  # whatever happened: the supervisor's side is gone
 
     said = serve(down.read, up.write, run[1], work, idle=turn)
     up.closed = True  # the worker is done, however: its end is closed
@@ -133,7 +147,7 @@ def test_everything_the_worker_wrote_arriving_at_once_is_the_same_call(hands):
     again_up, sink = Way("all at once"), Way()
     again_up.write(up.all)
     again_up.closed = True
-    fresh = SupervisorEnd(again_up.read, sink.write, "run-t", 1, "the order")
+    fresh = SupervisorEnd(again_up.read, sink.write, sink.shut, "run-t", 1, "the order")
     events = []
     while not events or events[-1][0] != "done":
         events.append(fresh.poll(1))
@@ -181,7 +195,7 @@ def test_half_a_message_from_the_worker_and_then_the_end_is_a_call_that_is_lost(
         way, sink = Way(cut), Way()
         way.write(b"".join(lines[:whole]) + (lines[whole][:kept] if kept else b""))
         way.closed = True
-        end = SupervisorEnd(way.read, sink.write, "run-t", 1, "the order")
+        end = SupervisorEnd(way.read, sink.write, sink.shut, "run-t", 1, "the order")
         events = []
         while not events or events[-1][0] not in ("done", "lost"):
             events.append(end.poll(1))
@@ -253,7 +267,7 @@ def test_a_receipt_is_a_call_returned_only_when_nothing_else_ends_it(cut, after,
     if not pause:
         way.write(AFTER[after]())
         way.closed = True
-    end = SupervisorEnd(way.read, sink.write, "run-t", 1, "the order")
+    end = SupervisorEnd(way.read, sink.write, sink.shut, "run-t", 1, "the order")
     events = []
     while not events or events[-1] == ("idle",):
         events.append(end.poll(1))
@@ -273,7 +287,7 @@ def test_a_receipt_is_a_call_returned_only_when_nothing_else_ends_it(cut, after,
 def test_the_one_ending_is_the_receipt_the_worker_s_ended_and_its_close(cut, pause):
     way, sink = Way(cut), Way()
     way.write(encode("run-t", 1, "ask", seq=1, word="w") + encode("run-t", 1, "receipt", text="the receipt"))
-    end = SupervisorEnd(way.read, sink.write, "run-t", 1, "the order")
+    end = SupervisorEnd(way.read, sink.write, sink.shut, "run-t", 1, "the order")
     events, steps = [], [encode("run-t", 1, "ended"), None]
     if not pause:
         way.write(steps.pop(0))
@@ -301,7 +315,7 @@ def test_the_worker_says_ended_only_to_the_count_of_what_it_was_given(told, code
     down.write(encode("run-t", 1, "order", text="the order"))
     script = [encode("run-t", 1, "permit", seq=1, yes=True), encode("run-t", 1, "end", asked=told[0], yes=told[1])]
     work, played = worked(1)
-    assert serve(down.read, up.write, "run-t", work, idle=lambda: down.write(script.pop(0))) == code and played == [1]
+    assert serve(down.read, up.write, "run-t", work, idle=lambda: down.write(script.pop(0)) if script else down.shut()) == code and played == [1]
     assert [decode(line)["kind"] for line in up.all.splitlines()] == ["ask", "receipt"] + ["ended"] * (code is None)
 
 
@@ -340,7 +354,7 @@ def test_an_order_of_another_run_is_not_done(cut):
 def test_a_message_that_is_not_the_next_of_this_call_loses_it(cut, line, code):
     way, sink = Way(cut), Way()
     way.write(line() + encode("run-t", 1, "ask", seq=1, word="w") + encode("run-t", 1, "receipt", text="r"))
-    end = SupervisorEnd(way.read, sink.write, "run-t", 1, "the order")
+    end = SupervisorEnd(way.read, sink.write, sink.shut, "run-t", 1, "the order")
     events = []
     while not events or events[-1] == ("idle",):
         events.append(end.poll(1))
@@ -355,7 +369,7 @@ def test_what_comes_while_a_question_is_open_is_not_read_until_it_is_answered(cu
     way, sink = Way(cut), Way()
     more = encode("run-t", 1, "receipt", text="r") if early.startswith("a receipt") else encode("run-t", 1, "ask", seq=2, word="w")
     way.write(encode("run-t", 1, "ask", seq=1, word="w") + more)
-    end = SupervisorEnd(way.read, sink.write, "run-t", 1, "the order")
+    end = SupervisorEnd(way.read, sink.write, sink.shut, "run-t", 1, "the order")
     events = []
     while not events or events[-1] == ("idle",):
         events.append(end.poll(1))
@@ -369,7 +383,7 @@ def test_no_receipt_is_a_call_that_is_lost():
     way, sink = Way(), Way()
     way.write(encode("run-t", 1, "ask", seq=1, word="w"))
     way.closed = True
-    end = SupervisorEnd(way.read, sink.write, "run-t", 1, "the order")
+    end = SupervisorEnd(way.read, sink.write, sink.shut, "run-t", 1, "the order")
     assert end.poll(1) == ("ask", "w")
     end.answer(True)
     assert end.poll(1) == ("lost",) and end.broken == "closed" and end.permits == 1
@@ -378,7 +392,7 @@ def test_no_receipt_is_a_call_that_is_lost():
 def test_a_message_longer_than_the_limit_is_none(monkeypatch):
     way, sink = Way("a byte at a time"), Way()
     way.write(b"x" * 100)
-    end = SupervisorEnd(way.read, sink.write, "run-t", 1, "the order", limit=64)
+    end = SupervisorEnd(way.read, sink.write, sink.shut, "run-t", 1, "the order", limit=64)
     events = []
     while not events or events[-1] == ("idle",):
         events.append(end.poll(1))
@@ -392,7 +406,7 @@ def test_a_write_that_fails_breaks_the_end():
     def no(data):
         raise OSError("closed")
 
-    end = SupervisorEnd(Way().read, no, "run-t", 1, "the order")
+    end = SupervisorEnd(Way().read, no, lambda: None, "run-t", 1, "the order")
     assert end.broken == "bad_write" and end.poll(1) == ("lost",)
     down = Way()
     down.write(encode("run-t", 1, "order", text="the order"))
@@ -446,7 +460,7 @@ class Wired:
                     return b""
             return read
 
-        self.end = SupervisorEnd(reader(up, 0.002), writer(down), run_id, chunk, text)
+        self.end = SupervisorEnd(reader(up, 0.002), writer(down), lambda: down.put(None), run_id, chunk, text)
 
         def spoiled(write):
             def through(data):
@@ -566,3 +580,89 @@ def test_a_first_chunk_whose_bytes_end_two_ways_or_permit_twice_ends_the_trial_t
     permits = made.host.channels[0].answers.count(True)
     assert permits == made.host.channels[0].end.permits == (1 if how.startswith("the first permit") else chunk)
     assert [(row[0], row[5], row[6]) for row in trials] == [("cash:a", permits, 10 * permits)]
+
+
+# ----------------------------------------------------------- the supervisor's last word, and its close (review 8180905858)
+
+
+def after_the_end(extra):
+    def change(data):
+        return data + extra(data) if b'"kind":"end"' in data else data
+    return change
+
+
+EXTRA = {
+    "the permit again": lambda data: encode("run-t", 1, "permit", seq=1, yes=True),
+    "half a line": lambda data: b"{", "the end again": lambda data: data,
+    "a permit of another chunk": lambda data: encode("run-t", 2, "permit", seq=1, yes=True),
+}
+
+
+@CUTS
+@pytest.mark.parametrize("extra", sorted(EXTRA))
+@pytest.mark.parametrize("pause", [False, True], ids=["in one piece", "after a while of nothing"])
+def test_anything_after_the_supervisor_s_count_is_no_ending(cut, extra, pause):
+    """P1 (review 8180905858): the worker said `ended` to the count as soon as it had read it, whatever had come with
+    it - the first permit again, half a line, the count again, another chunk's permit: sixteen calls returned. It
+    reads on to the close first, and anything between is a call that is lost - in one piece with the count, or
+    after any number of looks that found nothing. One hand permitted, one played, none after."""
+    more = {"late": EXTRA[extra](b"")} if pause and extra != "the end again" else {"change": after_the_end(EXTRA[extra])}
+    heard, said, played, end, (down, up) = crossed(1, cut, **more)
+    assert played == [1] and end.permits == 1 and heard[-1] == ("lost",) and said in ("out_of_turn", "cut_off", "another_chunk")
+    assert [decode(line)["kind"] for line in up.all.splitlines()] == ["ask", "receipt"]  # no `ended`
+    assert down.all.count(b'"kind":"permit"') in (1, 2) and down.empty == (61 if "late" in more else 0)
+
+
+@CUTS
+def test_a_while_of_nothing_after_the_count_is_not_the_close_and_then_the_close_is(cut):
+    """... and with nothing after the count but a while in which nothing comes, and then the close: the worker waits
+    through it, says `ended`, and the call is returned."""
+    heard, said, played, end, (down, up) = crossed(2, cut, late=b"")
+    assert heard[-1] == ("done", "returned", "the receipt") and said is None and played == [1, 2] and down.empty == 61
+    assert [decode(line)["kind"] for line in up.all.splitlines()] == ["ask", "ask", "receipt", "ended"] and end.broken is None
+
+
+@CUTS
+def test_a_permit_that_comes_again_after_the_next_question_went_out_plays_no_hand(cut):
+    """The other timing (review 8180905858): the copy of the first permit comes after the second question has gone
+    out. The supervisor has answered that question by then - two permits given, and booked as given - but the
+    worker reads the copy, a permit for a question that is not open: the second hand is not played, nothing more
+    is asked, and the call is lost."""
+    seen = []
+
+    def late(turn, down, up, end):
+        if up.all.count(b'"kind":"ask"') == 2 and not seen:
+            seen.append(turn)
+            down.held = next(line for line in down.all.splitlines(keepends=True) if b'"permit"' in line) + down.held
+
+    heard, said, played, end, (_, up) = crossed(3, cut, spoil=late)
+    assert seen and played == [1] and said == "out_of_turn" and end.permits == 2 and heard[-1] == ("lost",)
+    assert [decode(line)["kind"] for line in up.all.splitlines()] == ["ask", "ask"]
+
+
+def around_the_end(order):
+    """The first training chunk's last piece down - the supervisor's count E - with the first permit P put before
+    it, after it, or one byte after it."""
+    def change(data, state):
+        if b'"kind":"permit"' in data and "P" not in state:
+            state.append("P")
+            state.append(data)
+        if b'"kind":"end"' in data and 1 not in state:
+            state.append(1)
+            return {"P + E": state[1] + data, "E + P": data + state[1], "E + a byte": data + b"{"}[order]
+        return data
+    return change
+
+
+@pytest.mark.parametrize("piece", [0, 5], ids=["whole", "five bytes"])
+@pytest.mark.parametrize("order", ["P + E", "E + P", "E + a byte"])
+def test_a_first_chunk_with_anything_around_the_supervisor_s_count_ends_the_trial_there(tmp_path, piece, order):
+    """P1 (review 8180905858), through the whole chain, chunks of one hand: with the first permit before the count
+    the trial ended there; with it - or one byte - after the count it went on to 4 + 180 permits and a report. All
+    three end there: one permit, its 10 ms, no chunk after it, no evaluation, no report."""
+    made = handed(tmp_path, host=Spoiling(piece=piece, down=around_the_end(order)))
+    found, trials = made.run(chunk=(1, 30))
+    assert (found.valid, found.report) == (False, None) and 1 in made.host.state
+    assert len(made.host.channels) == 1 and made.host.receipts == []
+    assert made.host.channels[0].answers == [True] and made.host.channels[0].end.permits == 1
+    assert [(row[0], row[5], row[6]) for row in trials] == [("cash:a", 1, 10)]

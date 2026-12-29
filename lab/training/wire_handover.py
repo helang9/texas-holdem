@@ -14,9 +14,11 @@ Nothing here starts a process, opens a pipe, or waits: both ends are given `read
 What arrives is the same whether it arrives whole, a byte at a time, or two messages at once: an end reads no
 further than the one message it is asked for, and what it does never depends on where the bytes were cut.
 
-A call ends in one way only (review 8179943154). After its receipt the worker is told how many questions were
-answered and how many with yes (`end`); it says `ended` if that is what it was told, hand for hand, and closes.
-The supervisor's end calls the call returned when it has read that and then the close, with nothing after: a
+A call ends in one way only (reviews 8179943154, 8180905858). After its receipt the worker is told how many
+questions were answered and how many with yes (`end`), and the supervisor's end closes what it writes on (`shut`),
+going on reading. The worker says `ended` when that count is its own, hand for hand, and it has read that close
+with nothing between the two - a permit after the `end`, half a line, a second `end` are none of them an ending -
+and closes. The supervisor's end calls the call returned when it has read that and then the close, with nothing after: a
 second receipt, a `failed` after the receipt, half a line and then the close are a call that is lost. Nothing
 having come yet is not the close: the end goes on being asked.
 
@@ -51,6 +53,7 @@ KINDS = {
 
 MISSING = (
     "the two byte ends: real pipes or a socket pair, made before the worker is started and closed on every other process",
+    "closing one direction and reading on: the supervisor's `shut` after its count, the worker's close after `ended`",
     "starting the worker inside its control group, with the run and nothing else of the environment handed to it",
     "a `read` that waits no longer than `poll`'s timeout, and a `write` that cannot block the supervisor on a worker that does not read",
     "telling a closed end from a worker that is gone: the group's own `populated` file stays the judge of that",
@@ -209,10 +212,11 @@ class SupervisorEnd(_End):
     """The supervisor's end for one call: what `host.start` hands back, with `poll` and `answer` as the supervisor's
     loop uses them. Making it sends the order. One question is open at a time; `answer` answers that one, once."""
 
-    def __init__(self, read, write, run_id, chunk, text, limit=LIMIT):
+    def __init__(self, read, write, shut, run_id, chunk, text, limit=LIMIT):
         super().__init__(read, write, limit)
-        if type(run_id) is not str or not run_id or type(chunk) is not int or chunk < 1 or type(text) is not str:
+        if type(run_id) is not str or not run_id or type(chunk) is not int or chunk < 1 or type(text) is not str or not callable(shut):
             raise ValueError("bad_end")
+        self._shut = shut  # closes what this end writes on, and nothing else: it goes on reading
         self._run_id, self._chunk, self._asked, self._open, self._done = run_id, chunk, 0, False, None
         self._closing = None  # the receipt, held until the call is known to have ended with it; then how far that is
         self.permits = 0  # how many times this end said yes
@@ -252,6 +256,10 @@ class SupervisorEnd(_End):
         self._closing = [message["text"], False]
         try:
             self._send(self._run_id, self._chunk, "end", asked=self._asked, yes=self.permits)
+            try:
+                self._shut()  # this end's last word: the worker reads the close after it, and nothing else
+            except Exception:  # noqa: BLE001
+                raise WireFault("bad_write") from None
         except WireFault as failed:
             self._break(failed.code)
             return ("lost",)
@@ -353,6 +361,17 @@ def serve(read, write, run_id, work, idle=None, limit=LIMIT):
         told = take(("end",))  # the supervisor's count: the questions this end asked, the permits it was given
         if (told["asked"], told["yes"]) != (asked[0], yes[0]):
             raise WireFault("counts_differ")
+        # ... and its last word (review 8180905858): after it the close, and nothing between - not a permit come
+        # again, not half a line. Nothing having come yet is not the close: this end waits.
+        while True:
+            try:
+                if end._lines.next() is not None:
+                    raise WireFault("out_of_turn")
+            except WireFault as failed:
+                if failed.code != "closed":
+                    raise
+                break
+            wait()
         end._send(run_id, chunk[0], "ended")
     except (WireFault, ValueError) as failed:
         return end._break(getattr(failed, "code", "too_long"))
