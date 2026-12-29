@@ -127,6 +127,11 @@ class HostAdapter:
         hold = getattr(self._on(), "hold", None)
         return callable(hold) and hold(void) is True
 
+    def frozen(self):
+        """Why the operations do nothing more, as they keep it - None while nothing is amiss; asked from memory, no
+        file is read and nobody waited for (review 8203185368). "unsaid" from operations that keep no such word."""
+        return getattr(self._on(), "frozen", "unsaid")
+
     def left(self):
         """How many workers that were never released are not known to be gone: the ending of each failed, and none
         is in a group whose files could say. One is known gone once it has been waited for."""
