@@ -359,7 +359,7 @@ class _Fixed:
         flows = _flows_of(run)
         if len(flows) != len(books) or len(files) != len(books):
             raise FlowError("bad_order")
-        self._run = run
+        self._run, self._flows = run, list(flows)  # the very tables made from the order: no other is gone on with
         self._held = [(copy.deepcopy(flow._books[0]), pair[0], pair[1], api, tuple(file), tuple(flow._seeds))
                       for flow, pair, file in zip(flows, books, files, strict=True)]
         for at, flow in enumerate(flows):
@@ -369,7 +369,7 @@ class _Fixed:
 
     def _same(self, at, flow):
         plan, store, ledger, api, files, seeds = self._held[at]
-        if tuple(flow._seeds) != seeds:
+        if flow is not self._flows[at] or [(type(seed), seed) for seed in flow._seeds] != [(type(seed), seed) for seed in seeds]:
             return False
         there = (None, None) if (store, ledger) == (None, None) else (_file_of(store), _file_of(ledger))
         return type(flow._books[0]) is type(plan) and flow._books[0] == plan and flow._books[1] is store and flow._books[2] is ledger \

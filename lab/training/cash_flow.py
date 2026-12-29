@@ -84,6 +84,11 @@ def _fixed(names, kind):
 _LEFT = weakref.WeakKeyDictionary()  # for each table: what its last hand left it at, and its schedule as it began
 
 
+def _exact(seeds):
+    """A schedule to the letter: every seed with what kind of value it is - 61.0 is not 61, though it equals it."""
+    return tuple((type(seed).__qualname__, seed) for seed in seeds)
+
+
 def plan_refused(plan, table, rules, funding, hands):
     """Whether the settling would refuse this plan for a table of `hands` hands - asked before a permit (review
     8144437254), and by an entry before anything is registered (review 8194249020)."""
@@ -220,6 +225,18 @@ class FullFlow:
             return None
         return tuple(dict.fromkeys(seat.id for number, seat in enumerate(seats) if number != self._hero))
 
+    def __deepcopy__(self, memo):
+        """A copy made whole goes on from where this table stands, when this table stands where its last hand left
+        it; a copy made any other way has nothing noted of it, and deals nothing more."""
+        new = object.__new__(type(self))
+        memo[id(self)] = new
+        for name, value in self.__dict__.items():
+            new.__dict__[name] = copy.deepcopy(value, memo)
+        left = _LEFT.get(self)
+        if left is not None and self._deal is not None and left == (_playing(self._deal, self._at), _exact(self._seeds)):
+            _LEFT[new] = (_playing(new._deal, new._at), left[1])
+        return new
+
     def _fail(self, code):
         self.state, self.result = "failed", None
         raise FlowError(code)
@@ -263,14 +280,16 @@ class FullFlow:
                     "button": button, "total": sum(pair[0] for pair in funding), "buyin": buyin}
         # Where the table stands, and its whole schedule, noted apart from it (review 8194249020): each hand goes
         # on from what the hand before left, and from nothing that was changed between two hands or two calls.
-        _LEFT[self] = (_playing(deal, self._at), tuple(self._seeds))
+        _LEFT[self] = (_playing(deal, self._at), _exact(self._seeds))
         return None
 
     def _next(self, permit):
         """One more hand, as `deal_rebuy_session` deals it: "no_permit", the code of a failure, or None when it is dealt."""
         at, number = self._at, len(self._hands) + 1
+        # A table of which nothing was noted - one put in the place of the table that began - is not gone on with
+        # (review 8195055113): what is missing is not what agrees, and nothing is noted anew from what stands now.
         left = _LEFT.get(self)
-        if left is not None and (left[0] != _playing(self._deal, at) or left[1] != tuple(self._seeds)):
+        if left is None or self._deal is None or left[0] != _playing(self._deal, at) or left[1] != _exact(self._seeds):
             return "inputs_changed"  # before the permit: nobody is charged for a hand that would be another
         table, rules, seed = self._run[0], self._run[3], self._seeds[len(self._hands)]
         empty = [seat for seat, chips in enumerate(at["stacks"]) if chips == 0]
@@ -288,7 +307,7 @@ class FullFlow:
         self._permits.append(number)
         if self._deal is not deal or self._at is not at or self._hands is not hands or len(hands) + 1 != number \
                 or (self._run[0], self._run[3], self._seeds[len(hands)]) != (table, rules, seed) or _playing(deal, at) != noted \
-                or (left is not None and left[1] != tuple(self._seeds)):
+                or left[1] != _exact(self._seeds):
             return "inputs_changed"
         for seat in empty:
             at["rebuys"].append(Rebuy(number, seat, at["buyin"][seat], at["bank"][seat], at["bank"][seat] - at["buyin"][seat]))
@@ -303,8 +322,7 @@ class FullFlow:
         self._hands.append(hand)
         self._talks.append(tuple(self._deal.talk))  # what each seat was shown and answered in this hand (CASH-03A)
         at["button"] = (at["button"] + 1) % len(at["stacks"])
-        if left is not None:
-            _LEFT[self] = (_playing(deal, at), left[1])
+        _LEFT[self] = (_playing(deal, at), left[1])
         return None
 
     def _bears_out(self, result):
@@ -470,6 +488,8 @@ class FullFlow:
         if len(self._hands) == len(self._seeds):
             return "run_empty"
         if self._deal is None:
+            if self._hands or self._permits or _LEFT.get(self) is not None:
+                return "inputs_changed"  # a table that has begun and has no referee is not begun again (review 8195055113)
             return self._start()
         return None
 
@@ -485,7 +505,7 @@ class FullFlow:
         # permit is given and the hand dealt, and what the table holds may have been changed since. It answers with
         # its own fixed plan, store, ledger and interface, and those are written by - or the table writes nothing.
         left = _LEFT.get(self)
-        if left is not None and left[1] != tuple(self._seeds):
+        if left is None or left[1] != _exact(self._seeds):
             return "inputs_changed", None  # the hands were not dealt from the schedule the table began with
         bound = getattr(self, "_bound", None)
         if bound is not None:
