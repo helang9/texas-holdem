@@ -185,6 +185,8 @@ class Sim:
     def rmdir(self, path):
         self._op("rmdir", path)
         self.dirs.remove(path)
+        for one in [one for one in self.files if one.startswith(path + "/")]:
+            del self.files[one]
 
     def groups(self, path):
         return tuple(sorted(one[len(path) + 1:] for one in self.dirs if one.startswith(path + "/")))
@@ -1243,3 +1245,186 @@ def test_a_group_taken_away_by_whoever_was_told_its_line_is_not_taken_away_twice
     assert group.gone() is True
     assert ops.retire(path, lambda where, used: ops.retire(path, lambda *_: True) is True) == "changed_while_retired"
     assert sim.names().count("rmdir") == 1
+
+
+# ------------------------------------------------------------- found on the way to answering review 8200492309
+
+
+def after(sim, path, act):
+    """`act` runs right after the next reading of `path` was given."""
+    real, done = sim.read, []
+
+    def read(where, size=None):
+        said = real(where, size)
+        if where == path and not done:
+            done.append(True)
+            act()
+        return said
+
+    sim.read = read
+
+
+@pytest.mark.parametrize("asks", ["affinity", "mkdir", "read events", "read procs"])
+def test_a_worker_that_goes_between_the_two_readings_is_no_gap(asks):
+    sim = Sim()
+    ops, adapter, _system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    first = "/cgroup.events" if asks == "read events" else "/cgroup.procs"
+    after(sim, path + first, lambda: sim._gone(101))
+    if asks == "affinity":
+        assert ops.affinity() == (3,)
+    elif asks == "mkdir":
+        ops.mkdir(ROOT + "/run-u-1")
+    else:
+        assert adapter.read(path + first) != ""
+    assert ops.frozen is None and group.gone() is True and group.waited_us() == 200_000 and ops.retire(path, lambda *_: True) is True
+
+
+def test_what_a_worker_left_behind_may_go_between_the_two_readings_too():
+    sim = Sim()
+    ops, _adapter, system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    sim._gone(101)
+    sim.files.update({path + "/cgroup.procs": "555\n", path + "/cgroup.events": "populated 1\n"})
+    assert group.gone() is False and group.waited_us() == 200_000 and ops.frozen is None
+    after(sim, path + "/cgroup.events", lambda: sim.files.update({path + "/cgroup.procs": "", path + "/cgroup.events": "populated 0\n"}))
+    system.missing()
+    assert ops.frozen is None and system.missing() == () and ops.retire(path, lambda *_: True) is True
+
+
+@pytest.mark.parametrize("child", ["not waited for", "waited for", "none"])
+def test_said_empty_and_then_somebody_listed_is_a_conflict_whether_a_child_was_waited_for_or_not(child):
+    sim = Sim()
+    path = ROOT + "/run-t-1"
+    if child == "none":
+        sim.fail.add("fork")
+        ops, _adapter, system, broke = spawn_fails(sim)
+        sim.fail.clear()
+        group = broke.group
+    else:
+        ops, _adapter, system, group = started(sim)
+        group.kill()
+        if child == "waited for":
+            assert group.waited_us() == 200_000
+    sim.files[path + "/cgroup.procs"] = "101\n"
+    with pytest.raises(Exception):  # noqa: B017
+        assert group.gone() is None
+    sim.files[path + "/cgroup.procs"] = ""
+    assert ops.frozen == "exit_evidence_conflict" and system.missing() != () and ops.retire(path, lambda *_: True) == "exit_evidence_conflict"
+
+
+def test_nobody_listed_and_still_said_to_be_there_is_waited_for_while_a_child_may_be_going():
+    """On its way out: the list is empty before the group is said to be. A conflict only once every child has ended."""
+    sim = Sim()
+    ops, _adapter, _system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    sim.files[path + "/cgroup.procs"] = ""
+    with pytest.raises(Refused):
+        ops.mkdir(ROOT + "/run-u-1")
+    assert group.gone() is False and ops.frozen is None
+    sim._gone(101)
+    sim.files[path + "/cgroup.events"] = "populated 1\n"
+    with pytest.raises(Exception):  # noqa: B017
+        assert group.gone() is None
+    assert ops.frozen == "exit_evidence_conflict"
+
+
+@pytest.mark.parametrize("events, code", [(None, "exit_evidence_missing"), ("populated 0\npopulated 1\n", "exit_evidence_conflict")])
+def test_the_asking_that_finds_it_amiss_is_the_first_that_is_refused(events, code):
+    sim = Sim()
+    ops, _adapter, _system, _group = started(sim)
+    path = ROOT + "/run-t-1/cgroup.events"
+    if events is None:
+        del sim.files[path]
+    else:
+        sim.files[path] = events
+    with pytest.raises(Refused):
+        ops.affinity()
+    assert ops.frozen == code
+
+
+@pytest.mark.parametrize("ended", [True, False])
+def test_a_child_made_for_a_group_while_its_line_was_written_keeps_it(ended):
+    sim = Sim()
+    ops, _adapter, _system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    sim.files[path + "/cpu.stat"] = "usage_usec 200000\n"
+    group.kill()
+    assert group.waited_us() == 200_000
+
+    def written(where, used):
+        ends = ops.pipes()
+        worker = ops.fork((ends[0], ends[3]))
+        ops.join(path, worker)
+        ops.write_file(path + "/cgroup.kill", "1")
+        sim.unwaited = not ended
+        return True
+
+    said = ops.retire(path, written)
+    assert (said, sim.names().count("rmdir")) == ((True, 1) if ended else ("changed_while_retired", 0))
+    assert ops.frozen == (None if ended else "changed_while_retired")
+
+
+@pytest.mark.parametrize("taken", [True, False])
+def test_a_join_that_broke_off_is_told_by_the_group_s_own_list(taken):
+    sim = Sim()
+    real = sim.write_text
+
+    def write_text(path, text):
+        if path.endswith("/cgroup.procs"):
+            if taken:
+                real(path, text)
+            raise OSError("close")
+        real(path, text)
+
+    sim.write_text = write_text
+    ops, _adapter, _system, broke = spawn_fails(sim)
+    assert ops.frozen == ("overlap_unknown" if taken else None)
+    if taken:
+        with pytest.raises(Refused):
+            broke.group.waited_us()
+    else:
+        assert broke.group.waited_us() == 0
+
+
+def test_a_worker_is_put_in_one_group_and_in_no_other_after_it():
+    sim = Sim()
+    ops = ops_on(sim)
+    ops.mkdir(ROOT + "/run-t-1")
+    ops.mkdir(ROOT + "/run-t-2")
+    ends = ops.pipes()
+    worker = ops.fork((ends[0], ends[3]))
+    ops.join(ROOT + "/run-t-1", worker)
+    with pytest.raises(Refused):
+        ops.join(ROOT + "/run-t-2", worker)
+    assert worker.child.path == ROOT + "/run-t-1" and sim.files[ROOT + "/run-t-2/cgroup.procs"] == ""
+
+
+def test_a_line_that_was_broken_off_is_not_asked_for_again():
+    sim = Sim()
+    ops, _adapter, _system, group = started(sim)
+    group.kill()
+    assert group.waited_us() == 200_000
+
+    def written(where, used):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        ops.retire(ROOT + "/run-t-1", written)
+    assert ops.frozen == "retire_failed" and ops.retire(ROOT + "/run-t-1", lambda *_: True) == "retire_failed" and "rmdir" not in sim.names()
+
+
+def test_the_same_system_goes_on_after_its_group_was_taken_away_and_another_s_of_that_name_is_read_as_it_is():
+    """The directory is gone with its files: the system that made it asks after it still, and is told it is gone."""
+    sim = Sim()
+    ops, adapter, system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    group.kill()
+    assert group.gone() is True and group.waited_us() == 200_000 and ops.retire(path, lambda *_: True) is True
+    assert path + "/cgroup.procs" not in sim.files and system.missing() == () and adapter.unconfirmed() == 0
+    assert system.spawn(WORK, ("the order",)) is not None and sim.names().count("fork") == 2
+    sim.mkdir(path)  # somebody else's
+    sim.files.update({path + "/cgroup.procs": "9\n", path + "/cgroup.events": "populated 1\n"})
+    assert ops.read_file(path + "/cgroup.procs") == "9\n"
+    with pytest.raises(Refused):
+        ops.affinity()

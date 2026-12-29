@@ -44,7 +44,16 @@ import os
 import sys
 
 from .cgroup_system import _NAME
-from .linux_reads import LIMIT, Blocked, Meter, NotEnabled, _members, _usage, placed
+from .linux_reads import (
+    LIMIT,
+    Blocked,
+    Meter,
+    NotEnabled,
+    _members,
+    _usage,
+    field,
+    placed,
+)
 from .worker_gate import WORK
 
 OPS = ("write_file", "mkdir", "pipes", "fork", "join", "confine", "state", "close_fd", "release", "discard", "read_fd", "write_fd", "reap")
@@ -233,10 +242,48 @@ class LinuxOps:
         return sum(1 for child in self._children if child.joined and child.used is None and not self._still(child.path)
                    and self._settled(child) is not None)
 
-    def _ended(self, path):
-        """Whether every child made for a group - and there is one - has been waited for."""
-        mine = [child for child in self._children if child.path == path]
-        return bool(mine) and all(child.used is not None for child in mine)
+    def _beside(self, path, name):
+        try:
+            text = self._reads.read_file(path + "/" + name)
+        except Exception:  # noqa: BLE001
+            raise Blocked("exit_evidence_missing") from None
+        if type(text) is not str or len(text) > LIMIT:
+            raise Blocked("exit_evidence_missing")
+        return text
+
+    def _member(self, path, procs, events):
+        """Whether a group of this object's has a member, from its two files, which are never read at one instant:
+        a member may go between them, and that is no gap. A member goes and none comes back, so where the two
+        disagree they are read again in an order that tells - what is said, who is listed, what is said:
+
+            said empty, then somebody listed        no exit can give that: `exit_evidence_conflict`
+            somebody listed                         there is a member yet
+            nobody listed, then said empty          it is gone
+            nobody listed, and still said not to be empty: on its way out while a child of the group is not waited
+                                                    for, or something it left behind goes; past TRIES, a conflict
+
+        A file missing, or not whole, is `Blocked` as ever."""
+        def told(text):
+            said = field(text, "populated", 1)
+            if said is None or said is False:
+                raise Blocked("exit_evidence_missing" if said is None else "exit_evidence_conflict")
+            return said == 1
+
+        def listed(text):
+            return _members(text, "populated 1\n" if text else "populated 0\n")
+
+        if listed(procs) == told(events):
+            return listed(procs)
+        for _ in range(TRIES):
+            before = told(self._beside(path, "cgroup.events"))
+            there = listed(self._beside(path, "cgroup.procs"))
+            if there and not before:
+                raise Blocked("exit_evidence_conflict")
+            if there or not told(self._beside(path, "cgroup.events")):
+                return there
+            if any(child.path == path and self._waited(child) is None for child in self._children):
+                return True  # not known to be gone: asked again whenever it matters
+        raise Blocked("exit_evidence_conflict")
 
     def _checked(self, fresh=False):
         """The survey of this object's root and what the worker would become: ready, by the same mount, the
@@ -292,6 +339,10 @@ class LinuxOps:
         whoever asks, the supervisor too (review 8197417560)."""
         self._on()
         folder, _, name = path.rpartition("/") if type(path) is str else ("", "", "")
+        if folder in self._retired and name in ("cgroup.procs", "cgroup.events") and self._reads.exists(folder) is False:
+            # Taken away by this object, seen empty, and nothing there since: whoever still asks after it - the system
+            # and the adapter that made it - is told it is gone. A directory of that name there now is read as it is.
+            return "" if name == "cgroup.procs" else "populated 0\n"
         ours = folder in self._made and name in ("cpu.stat", "cgroup.events", "cgroup.procs")
         missing = "usage_missing" if name == "cpu.stat" else "exit_evidence_missing"
         try:
@@ -312,18 +363,11 @@ class LinuxOps:
                     _members("" if "populated 0" in text.split("\n") else "1\n", text)  # said once and whole, whatever it says
                 elif name == "cgroup.procs":
                     _members(text, "populated 1\n" if text else "populated 0\n")  # numbers, a line each, or nothing at all
-                if name != "cpu.stat" and self._ended(folder):
+                if name != "cpu.stat":
                     # The adapter reads the two and makes of them what it will - no start, and says no more (review
-                    # 8200492309). Once its children have been waited for, the two are held together here whichever
-                    # is asked for. Before that they are not: one may go between the two readings, and that is no gap.
-                    other = "cgroup.procs" if name == "cgroup.events" else "cgroup.events"
-                    try:
-                        beside = self._reads.read_file(folder + "/" + other)
-                    except Exception:  # noqa: BLE001
-                        raise Blocked("exit_evidence_missing") from None
-                    if type(beside) is not str or len(beside) > LIMIT:
-                        raise Blocked("exit_evidence_missing")
-                    _members(*((beside, text) if name == "cgroup.events" else (text, beside)))
+                    # 8200492309): they are held together here, whichever is asked for.
+                    beside = self._beside(folder, "cgroup.procs" if name == "cgroup.events" else "cgroup.events")
+                    self._member(folder, *((beside, text) if name == "cgroup.events" else (text, beside)))
             except Blocked as blocked:
                 # Whoever found it, it was found (review 8197950186): the file put right afterwards does not unsay it.
                 self._freeze(blocked.code)
@@ -338,9 +382,11 @@ class LinuxOps:
         calls = self._on()
         self._checked()
         there = calls.groups(self._root)
-        if self._owing() or self.frozen is not None or self._unsettled() or type(there) is not tuple or any(self._root + "/" + one not in self._made for one in there):
+        left = self._owing() or self._unsettled() or type(there) is not tuple or any(self._root + "/" + one not in self._made for one in there)
+        cores = self._reads.affinity()
+        if left or self.frozen is not None:  # frozen last: what was asked just now may have found something amiss
             raise Refused("groups_left")
-        return self._reads.affinity()
+        return cores
 
     def _reading(self, name):
         def read(*args):
@@ -370,7 +416,7 @@ class LinuxOps:
 
     def _meter(self, path):
         if path not in self._meters:
-            self._meters[path] = _Noting(_Through(self._reads), path, self._freeze)
+            self._meters[path] = _Noting(_Through(self._reads), path, self._freeze, self._member)
         return self._meters[path]
 
     def mkdir(self, path):
@@ -418,19 +464,25 @@ class LinuxOps:
             used = meter.usage_us()
             if written(path, used) is not True:
                 raise Blocked("line_not_written")
+            if path not in self._made:
+                return "changed_while_retired"  # taken away already, by whoever was told: not a second time
             if meter.gone() is not True or meter.usage_us() != used:
                 raise Blocked("changed_while_retired")
             self._owing()
-            if self.frozen is not None or path not in self._made:
+            if self.frozen is not None:
                 # Whoever was told the line may have asked something itself, and found something amiss (review
                 # 8200492309): the line stands as it was written, and so does the group.
-                return self.frozen or "changed_while_retired"
+                return self.frozen
+            if any(child.path == path and self._settled(child) is not None for child in self._children):
+                raise Blocked("changed_while_retired")  # one made for it meanwhile: the line does not have what it used
             calls.rmdir(path)
         except Blocked as blocked:
             self._freeze(blocked.code)
             return blocked.code
-        except Exception:  # noqa: BLE001
-            self._freeze("retire_failed")
+        except BaseException as failed:
+            self._freeze("retire_failed")  # however it broke off: whether the line was written is not known
+            if not isinstance(failed, Exception):
+                raise
             return self.frozen
         self._made.remove(path)  # no longer this object's: a directory of the same name is another group
         self._retired.add(path)
@@ -545,10 +597,22 @@ class LinuxOps:
 
     def join(self, path, worker):
         calls = self._on()
-        if path not in self._made or type(worker) is not Worker or worker.released:
+        if path not in self._made or type(worker) is not Worker or worker.released or worker.child.joined:
             raise Refused("not_our_group")
-        calls.write_text(path + "/cgroup.procs", str(worker.pid))
-        worker.child.joined, worker.child.path = True, path
+        child, made_for = worker.child, worker.child.path
+        child.joined, child.path = True, path  # before it is tried: a write that breaks off may have been taken
+        try:
+            calls.write_text(path + "/cgroup.procs", str(worker.pid))
+        except BaseException:
+            try:
+                taken = str(worker.pid) in self._reads.read_file(path + "/cgroup.procs").split("\n")
+            except Exception:  # noqa: BLE001
+                taken = True
+            if taken:
+                self._freeze("overlap_unknown")  # it is there, or may be: what of its time is the group's is not known
+            else:
+                child.joined, child.path = False, made_for
+            raise
         # What it had used by now is not the group's. Read from the process's own clock, in nanoseconds - `stat`
         # counts in ticks and loses what does not fill one (review 8197950186) - and after the join, so that it is
         # never less than what went before it; rounded up, so that what is taken off is never too much.
@@ -647,15 +711,16 @@ class _Noting(Meter):
     it finds amiss is told to `found`, whoever asked and whatever they make of it (review 8200492309): a last
     reading missing, or two that disagree, was found - the files put right afterwards do not unsay it."""
 
-    def __init__(self, reads, path, found):
+    def __init__(self, reads, path, found, member):
         super().__init__(reads, path)
-        self._found = found
+        self._found, self._member = found, member
 
     def usage_us(self):
         return self._telling(super().usage_us)
 
     def gone(self):
-        return self._telling(super().gone)
+        return self._telling(lambda: not self._member(self._path, self._text("cgroup.procs", "exit_evidence_missing"),
+                                                      self._text("cgroup.events", "exit_evidence_missing")))
 
     def _telling(self, asked):
         try:
