@@ -79,8 +79,8 @@ def crossed(hands=3, cut="whole", says=lambda number: True, run=("run-t", "run-t
             down.closed = True
 
     said = serve(down.read, up.write, run[1], work, idle=turn)
-    up.closed = True
-    for _ in range(3):
+    up.closed = True  # the worker is done, however: its end is closed
+    while (not heard or heard[-1][0] not in ("done", "lost")) and turns[0] < 40_000:
         turn()
     return heard, said, played, end, (down, up)
 
@@ -93,10 +93,11 @@ def test_one_order_a_permit_a_hand_and_one_receipt(cut):
     heard, said, played, end, (down, up) = crossed(3, cut)
     assert heard == [("ask", "w")] * 3 + [("done", "returned", "the receipt")] and said is None and played == [1, 2, 3]
     assert (end.permits, end.broken) == (3, None)
-    assert [decode(line)["kind"] for line in down.all.splitlines()] == ["order", "permit", "permit", "permit"]
-    assert [decode(line)["kind"] for line in up.all.splitlines()] == ["ask", "ask", "ask", "receipt"]
+    assert [decode(line)["kind"] for line in down.all.splitlines()] == ["order", "permit", "permit", "permit", "end"]
+    assert [decode(line)["kind"] for line in up.all.splitlines()] == ["ask", "ask", "ask", "receipt", "ended"]
+    assert decode(down.all.splitlines()[-1])["asked"] == decode(down.all.splitlines()[-1])["yes"] == 3
     assert all(decode(line)["run"] == "run-t" and decode(line)["chunk"] == 1 for line in (down.all + up.all).splitlines())
-    assert [decode(line).get("seq") for line in down.all.splitlines()] == [None, 1, 2, 3]
+    assert [decode(line).get("seq") for line in down.all.splitlines()] == [None, 1, 2, 3, None]
 
 
 @CUTS
@@ -124,13 +125,14 @@ def test_however_the_bytes_are_cut_what_crosses_and_what_is_done_are_the_same(ha
 
 
 @pytest.mark.parametrize("hands", [1, 3])
-def test_everything_one_end_wrote_arriving_at_once_is_the_same_call(hands):
-    """Two messages at once - or all of them: each end is given, before it does anything, every byte the other
-    wrote in a call that went well. It reads no further than the message it is waiting for: the same questions in
-    the same order, the same permits, the same hands, the same receipt."""
-    heard, _said, played, end, (down, up) = crossed(hands)
+def test_everything_the_worker_wrote_arriving_at_once_is_the_same_call(hands):
+    """Several messages at once - or all of them, and the close: the supervisor's end is given, before it does
+    anything, every byte a worker wrote in a call that went well. It reads no further than the message it is
+    waiting for: the same questions in the same order, the same permits, the same receipt."""
+    heard, _, _, end, (down, up) = crossed(hands)
     again_up, sink = Way("all at once"), Way()
     again_up.write(up.all)
+    again_up.closed = True
     fresh = SupervisorEnd(again_up.read, sink.write, "run-t", 1, "the order")
     events = []
     while not events or events[-1][0] != "done":
@@ -138,11 +140,18 @@ def test_everything_one_end_wrote_arriving_at_once_is_the_same_call(hands):
         if events[-1][0] == "ask":
             assert fresh.poll(1) == ("idle",)  # nothing is read past a question that is open
             fresh.answer(True)
-    assert events == heard and sink.all == down.all and fresh.permits == end.permits
+    assert [one for one in events if one != ("idle",)] == heard and sink.all == down.all and fresh.permits == end.permits
+
+
+@pytest.mark.parametrize("hands", [1, 3])
+def test_permits_that_are_there_before_they_are_asked_for_permit_nothing(hands):
+    """... and not the other way round: every byte a supervisor wrote, there before the worker has asked anything,
+    is permits no question asked for. No hand is played on them and nothing is asked."""
+    _, _, _, _, (down, _) = crossed(hands)
     again_down, out = Way("all at once"), Way()
     again_down.write(down.all)
     work, replayed = worked(hands)
-    assert serve(again_down.read, out.write, "run-t", work) is None and replayed == played and out.all == up.all
+    assert serve(again_down.read, out.write, "run-t", work) == "unasked" and replayed == [] and out.all == b""
 
 
 # ------------------------------------------------------------------------------------------ what is not as it should be
@@ -178,9 +187,10 @@ def test_half_a_message_from_the_worker_and_then_the_end_is_a_call_that_is_lost(
             events.append(end.poll(1))
             end.answer(True)
         assert events[-1] == ("lost",) and end.broken == ("cut_off" if kept else "closed")
-        assert end.permits == whole == len(sink.all.splitlines()) - 1  # a permit for each whole question, and no more
+        sent = [decode(one)["kind"] for one in sink.all.splitlines()]
+        assert end.permits == min(whole, 2) == sent.count("permit")  # a permit for each whole question, and no more
         end.answer(True)
-        assert end.poll(1) == ("lost",) and len(sink.all.splitlines()) - 1 == whole
+        assert end.poll(1) == ("lost",) and [decode(one)["kind"] for one in sink.all.splitlines()] == sent
 
 
 def permit_twice(turn, down, up, end):
@@ -192,11 +202,107 @@ def permit_twice(turn, down, up, end):
 
 @CUTS
 def test_a_permit_sent_twice_permits_one_hand(cut):
-    """The second copy answers no question: the worker's second question finds a permit for the first, and that is
-    the end of it - the second hand is not played on it, and nothing more is asked."""
-    heard, said, played, _end, (_, up) = crossed(3, cut, spoil=permit_twice)
-    assert played == [1] and said == "out_of_turn"
-    assert [decode(line)["kind"] for line in up.all.splitlines()] == ["ask", "ask"] and heard[-1] == ("lost",)
+    """P1 (review 8179943154): the second copy answers no question. It is there before the worker asks again, and
+    that is the end of it: the second question is not sent - the supervisor's end was asked for, and gave, a second
+    permit on it - and no hand is played. With one hand only: no receipt goes out over it, and the call is lost."""
+    heard, said, played, end, (down, up) = crossed(3, cut, spoil=permit_twice)
+    assert played == [1] and said == "unasked" and end.permits == 1 and heard[-1] == ("lost",)
+    assert [decode(line)["kind"] for line in up.all.splitlines()] == ["ask"]
+    assert [decode(line).get("seq") for line in down.all.splitlines()] == [None, 1, 1]
+    heard, said, played, end, (down, up) = crossed(1, cut, spoil=permit_twice)
+    assert played == [1] and said == "unasked" and end.permits == 1 and heard[-1] == ("lost",)
+    assert [decode(line)["kind"] for line in up.all.splitlines()] == ["ask"]
+
+
+@CUTS
+def test_a_permit_come_twice_after_the_receipt_went_out_is_no_call_returned(cut):
+    """... and when the copy comes later - the last hand played, the receipt on its way: the worker, waiting for the
+    supervisor's count, reads a permit; it does not say `ended`, and the receipt is no call returned."""
+    seen = []
+
+    def late(turn, down, up, end):
+        if b'"receipt"' in up.all and not seen:
+            seen.append(turn)
+            down.write(next(line for line in down.all.splitlines(keepends=True) if b'"permit"' in line))
+
+    heard, said, played, end, (_, up) = crossed(2, cut, spoil=late)
+    assert seen and played == [1, 2] and said == "out_of_turn" and end.permits == 2 and heard[-1] == ("lost",)
+    assert [decode(line)["kind"] for line in up.all.splitlines()] == ["ask", "ask", "receipt"]
+
+
+AFTER = {
+    "failed": lambda: encode("run-t", 1, "failed"), "a second receipt": lambda: encode("run-t", 1, "receipt", text="another"),
+    "the same receipt again": lambda: encode("run-t", 1, "receipt", text="the receipt"),
+    "half a line": lambda: encode("run-t", 1, "failed")[:9], "a question": lambda: encode("run-t", 1, "ask", seq=2, word="w"),
+    "ended, twice": lambda: encode("run-t", 1, "ended") * 2, "ended and failed": lambda: encode("run-t", 1, "ended") + encode("run-t", 1, "failed"),
+    "ended and half a line": lambda: encode("run-t", 1, "ended") + b"{", "ended of another run": lambda: encode("run-x", 1, "ended"),
+    "nothing": lambda: b"",
+}
+
+
+@CUTS
+@pytest.mark.parametrize("after", sorted(AFTER))
+@pytest.mark.parametrize("pause", [False, True], ids=["at once", "after a while of nothing"])
+def test_a_receipt_is_a_call_returned_only_when_nothing_else_ends_it(cut, after, pause):
+    """P1 (review 8179943154): a receipt and then `failed` - or a second receipt, or half a line and the close - was
+    a call returned, on the first of them. Whatever comes after the receipt but the worker's one `ended` and its
+    close is a call that is lost - come in one piece with the receipt, or after any number of polls that found
+    nothing. And nothing having come yet is not the close: the end is idle, not lost, and not done."""
+    way, sink = Way(cut), Way()
+    way.write(encode("run-t", 1, "ask", seq=1, word="w") + encode("run-t", 1, "receipt", text="the receipt"))
+    if not pause:
+        way.write(AFTER[after]())
+        way.closed = True
+    end = SupervisorEnd(way.read, sink.write, "run-t", 1, "the order")
+    events = []
+    while not events or events[-1] == ("idle",):
+        events.append(end.poll(1))
+        if events[-1][0] == "ask":
+            end.answer(True)
+            events.append(("idle",))
+        if pause and len(events) > 400 and not way.closed:
+            assert not way.held and end.broken is None and events[-1] == ("idle",)  # nothing yet: neither done nor lost
+            way.write(AFTER[after]())
+            way.closed = True
+    assert events[-1] == ("lost",) and end.poll(1) == ("lost",) and end.permits == 1
+    assert [decode(line)["kind"] for line in sink.all.splitlines()] == ["order", "permit", "end"]
+
+
+@CUTS
+@pytest.mark.parametrize("pause", [False, True], ids=["at once", "after a while of nothing"])
+def test_the_one_ending_is_the_receipt_the_worker_s_ended_and_its_close(cut, pause):
+    way, sink = Way(cut), Way()
+    way.write(encode("run-t", 1, "ask", seq=1, word="w") + encode("run-t", 1, "receipt", text="the receipt"))
+    end = SupervisorEnd(way.read, sink.write, "run-t", 1, "the order")
+    events, steps = [], [encode("run-t", 1, "ended"), None]
+    if not pause:
+        way.write(steps.pop(0))
+        way.closed = steps.pop(0) is None
+    while not events or events[-1] == ("idle",):
+        events.append(end.poll(1))
+        if events[-1][0] == "ask":
+            end.answer(True)
+            events.append(("idle",))
+        if steps and len(events) % 300 == 0 and not way.held:
+            assert events[-1] == ("idle",) and end.broken is None
+            step = steps.pop(0)
+            if step is None:
+                way.closed = True
+            else:
+                way.write(step)
+    assert events[-1] == ("done", "returned", "the receipt") and end.poll(1) == events[-1] and end.broken is None
+
+
+@pytest.mark.parametrize("told, code", [((1, 0), "counts_differ"), ((2, 2), "counts_differ"), ((2, 1), "counts_differ"), ((1, 1), None)])
+def test_the_worker_says_ended_only_to_the_count_of_what_it_was_given(told, code):
+    """One question asked, one permit given. A supervisor's count that says otherwise - a permit this end never
+    read, a question it never asked - is not answered `ended`: the receipt is then no call returned."""
+    down, up = Way(), Way()
+    down.write(encode("run-t", 1, "order", text="the order"))
+    script = [encode("run-t", 1, "permit", seq=1, yes=True), encode("run-t", 1, "end", asked=told[0], yes=told[1])]
+    work, played = worked(1)
+    assert serve(down.read, up.write, "run-t", work, idle=lambda: down.write(script.pop(0))) == code and played == [1]
+    assert [decode(line)["kind"] for line in up.all.splitlines()] == ["ask", "receipt"] + ["ended"] * (code is None)
 
 
 @CUTS
@@ -315,11 +421,14 @@ def test_every_message_is_one_line_written_one_way():
 # ----------------------------------------------------------- the real task of a worker, across the made-up ways
 
 
+SPOILED = []  # changes to what the next worker made writes, set by a host that spoils it
+
+
 class Wired:
     """The channel of one worker whose every word crosses as bytes: `work`, run from the order it reads, in a thread."""
 
     def __init__(self, host, path, text, run_id, chunk, piece):
-        self.host, self.path, self.answers = host, path, []
+        self.host, self.path, self.answers, changes = host, path, [], list(SPOILED)
         down, up = queue.Queue(), queue.Queue()
 
         def writer(way):
@@ -329,6 +438,7 @@ class Wired:
             return write
 
         def reader(way, wait):
+            # "none just now" is said at once, as a real end must say it: the worker looks before every question
             def read():
                 try:
                     return way.get(timeout=wait)
@@ -336,10 +446,17 @@ class Wired:
                     return b""
             return read
 
-        self.end = SupervisorEnd(reader(up, 30), writer(down), run_id, chunk, text)
+        self.end = SupervisorEnd(reader(up, 0.002), writer(down), run_id, chunk, text)
+
+        def spoiled(write):
+            def through(data):
+                for change in changes:
+                    data = change(data)
+                write(data)
+            return through
 
         def run():
-            failed = serve(reader(down, 30), writer(up), run_id, real_work)
+            failed = serve(reader(down, 0.002), spoiled(writer(up)), run_id, real_work)
             if failed is not None:
                 host.failures.append(failed)
             up.put(None)
@@ -396,3 +513,56 @@ def test_the_trial_whose_every_word_crosses_as_bytes_is_the_trial_through_the_qu
     assert [channel.answers for channel in wired.host.channels] == [channel.answers for channel in plain.host.channels]
     assert sum(channel.end.permits for channel in wired.host.channels) == 184
     assert all(channel.end.broken is None for channel in wired.host.channels)
+
+
+def twice_the_first_permit(data, state):
+    if b'"kind":"permit"' in data and not state:
+        state.append(1)
+        return data + data
+    return data
+
+
+def failed_after_the_first_receipt(data, state):
+    if b'"kind":"receipt"' in data and not state:
+        state.append(1)
+        return data + encode("run-t", 1, "failed")
+    return data
+
+
+class Spoiling(Wiring):
+    """The first training chunk's bytes changed on their way: `down(data, state)` or `up(data, state)`."""
+
+    def __init__(self, down=None, up=None, **more):
+        super().__init__(**more)
+        self.spoil, self.state = (down, up), []
+
+    def start(self, path, step, args):
+        first = not self.channels
+        if first and self.spoil[1] is not None:
+            SPOILED.append(lambda data: self.spoil[1](data, self.state))
+        try:
+            channel = super().start(path, step, args)
+        finally:
+            del SPOILED[:]
+        if first and self.spoil[0] is not None:
+            inner = channel.end._write
+            channel.end._write = lambda data: inner(self.spoil[0](data, self.state))
+        return channel
+
+
+@pytest.mark.parametrize("piece", [0, 5], ids=["whole", "five bytes"])
+@pytest.mark.parametrize("chunk", [1, 2])
+@pytest.mark.parametrize("how", ["the first permit twice", "failed after the first receipt"])
+def test_a_first_chunk_whose_bytes_end_two_ways_or_permit_twice_ends_the_trial_there(tmp_path, piece, chunk, how):
+    """P1 (review 8179943154), through the whole chain: the first training chunk's first permit arriving twice, or
+    its receipt with a `failed` after it in the same piece. The trial went on to 4 + 180 permits and a report. It
+    ends there: no report, no chunk after it, no evaluation; what was permitted and used stays booked - one hand
+    and its 10 ms where the chunk is one hand - and nothing is played again."""
+    spoil = {"down": twice_the_first_permit} if how.startswith("the first permit") else {"up": failed_after_the_first_receipt}
+    made = handed(tmp_path, host=Spoiling(piece=piece, **spoil))
+    found, trials = made.run(chunk=(chunk, 30))
+    assert (found.valid, found.report) == (False, None) and made.host.state == [1]
+    assert len(made.host.channels) == 1 and made.host.receipts == []  # no chunk after the first, and it returned nothing
+    permits = made.host.channels[0].answers.count(True)
+    assert permits == made.host.channels[0].end.permits == (1 if how.startswith("the first permit") else chunk)
+    assert [(row[0], row[5], row[6]) for row in trials] == [("cash:a", permits, 10 * permits)]

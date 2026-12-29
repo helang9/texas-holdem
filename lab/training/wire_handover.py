@@ -14,9 +14,18 @@ Nothing here starts a process, opens a pipe, or waits: both ends are given `read
 What arrives is the same whether it arrives whole, a byte at a time, or two messages at once: an end reads no
 further than the one message it is asked for, and what it does never depends on where the bytes were cut.
 
+A call ends in one way only (review 8179943154). After its receipt the worker is told how many questions were
+answered and how many with yes (`end`); it says `ended` if that is what it was told, hand for hand, and closes.
+The supervisor's end calls the call returned when it has read that and then the close, with nothing after: a
+second receipt, a `failed` after the receipt, half a line and then the close are a call that is lost. Nothing
+having come yet is not the close: the end goes on being asked.
+
+A permit is read only for the question that is open. Bytes that are there before the worker asks - a permit come
+twice - break the worker's end before the next question is sent: nothing asks for the next permit.
+
 Once anything is not as it should be - half a message and then the end, a message that is none, another run's or
-another chunk's, a permit for another hand than the one asked for, a second answer to one question, a receipt
-while a question is open - the end is `broken` for good: the supervisor's end says `("lost",)` and writes no
+another chunk's, a permit for another hand than the one asked for, a second answer to one question, bytes no one
+asked for - the end is `broken` for good: the supervisor's end says `("lost",)` and writes no
 permit again; the worker's end asks nothing again, so no further hand is played, and sends no receipt. Hands
 already committed stay as they are: nothing here plays, writes or reads a hand.
 
@@ -36,6 +45,8 @@ KINDS = {
     "permit": {"seq": int, "yes": bool},
     "receipt": {"text": str},
     "failed": {},
+    "end": {"asked": int, "yes": int},  # the supervisor's count, after the receipt: questions answered, and with yes
+    "ended": {},  # the worker's last word: that is what it was told
 }
 
 MISSING = (
@@ -90,6 +101,8 @@ def _bad(message):
     for name, kinds in fields.items():
         if type(message[name]) not in (kinds if type(kinds) is tuple else (kinds,)):
             return True
+    if "asked" in fields and not 0 <= message["yes"] <= message["asked"]:
+        return True
     return "seq" in fields and message["seq"] < 1
 
 
@@ -139,6 +152,26 @@ class _Lines:
             raise WireFault("too_long")
         return line
 
+    def quiet(self):
+        """Whether nothing is there that was not read: nothing held, and nothing come just now. Raises WireFault
+        "unasked" for bytes that are, "closed" for an end that is closed."""
+        if not self._held and not self.closed:
+            try:
+                more = self._read()
+            except Exception:  # noqa: BLE001
+                raise WireFault("bad_read") from None
+            if more is None:
+                self.closed = True
+            elif type(more) is not bytes:
+                raise WireFault("bad_read")
+            else:
+                self._held += more
+        if self._held:
+            raise WireFault("unasked")
+        if self.closed:
+            raise WireFault("closed")
+        return True
+
 
 class _End:
     def __init__(self, read, write, limit):
@@ -181,6 +214,7 @@ class SupervisorEnd(_End):
         if type(run_id) is not str or not run_id or type(chunk) is not int or chunk < 1 or type(text) is not str:
             raise ValueError("bad_end")
         self._run_id, self._chunk, self._asked, self._open, self._done = run_id, chunk, 0, False, None
+        self._closing = None  # the receipt, held until the call is known to have ended with it; then how far that is
         self.permits = 0  # how many times this end said yes
         try:
             self._send(run_id, chunk, "order", text=text)
@@ -189,13 +223,16 @@ class SupervisorEnd(_End):
 
     def poll(self, timeout_us=None):
         """("idle",) | ("ask", word) | ("ask",) | ("done", "returned", text) | ("done", "raised", None) | ("lost",).
-        After the call is done, the same answer again; after anything amiss, ("lost",) for good."""
+        After the call is done, the same answer again; after anything amiss, ("lost",) for good. A receipt is not
+        a call returned until the worker has said `ended` to this end's count and closed, with nothing after."""
         if self.broken is not None:
             return ("lost",)
         if self._done is not None:
             return self._done
         if self._open:
             return ("idle",)  # the question is the supervisor's to answer: nothing is read past it
+        if self._closing is not None:
+            return self._close()
         try:
             message = self._next(self._run_id, self._chunk, ("ask", "receipt", "failed"))
         except WireFault as failed:
@@ -209,8 +246,33 @@ class SupervisorEnd(_End):
                 return ("lost",)
             self._asked, self._open = message["seq"], True
             return ("ask",) if message["word"] is None else ("ask", message["word"])
-        self._done = ("done", "returned", message["text"]) if message["kind"] == "receipt" else ("done", "raised", None)
-        return self._done
+        if message["kind"] == "failed":
+            self._done = ("done", "raised", None)
+            return self._done
+        self._closing = [message["text"], False]
+        try:
+            self._send(self._run_id, self._chunk, "end", asked=self._asked, yes=self.permits)
+        except WireFault as failed:
+            self._break(failed.code)
+            return ("lost",)
+        return self._close()
+
+    def _close(self):
+        """After the receipt: the worker's `ended`, and then its close with nothing after. ("idle",) until then."""
+        try:
+            if self._closing[1] is False:
+                if self._next(self._run_id, self._chunk, ("ended",)) is None:
+                    return ("idle",)
+                self._closing[1] = True
+            if self._lines.next() is None:
+                return ("idle",)  # nothing has come: not the same as closed
+            raise WireFault("out_of_turn")  # a line after the last word
+        except WireFault as failed:
+            if failed.code == "closed" and self._closing[1] is True:
+                self._done = ("done", "returned", self._closing[0])
+                return self._done
+            self._break(failed.code)
+            return ("lost",)
 
     def answer(self, yes):
         """Answer the open question, once. With none open, or the end broken, nothing is written."""
@@ -229,14 +291,15 @@ def serve(read, write, run_id, work, idle=None, limit=LIMIT):
     """The worker's end, whole: read the one order of `run_id`, do it with `work(text, permit)`, send the receipt.
 
     `permit(word)` sends one question and reads one permit - for this run, this chunk, this very question. `idle()`
-    is called whenever nothing has arrived yet (a real host waits there). Returns None when the receipt was sent;
+    is called whenever nothing has arrived yet (a real host waits there). Returns None when the receipt was sent
+    and the supervisor's count of the call was this end's - the caller then closes its end;
     otherwise the code of what went wrong, having sent `failed` where the end still stood. Once the end is broken
     `permit` answers False without asking, whoever calls it: no further hand is played."""
     if type(run_id) is not str or not run_id or not callable(work):
         raise ValueError("bad_end")
     end = _End(read, write, limit)
     wait = idle if callable(idle) else (lambda: None)
-    chunk, asked = [None], [0]
+    chunk, asked, yes = [None], [0], [0]
 
     def take(kinds):
         while True:
@@ -251,11 +314,13 @@ def serve(read, write, run_id, work, idle=None, limit=LIMIT):
         try:
             if word is not None and type(word) is not str:
                 raise WireFault("bad_message")
+            end._lines.quiet()  # nothing was asked: anything that is there - a permit come twice - asks for no other
             asked[0] += 1
             end._send(run_id, chunk[0], "ask", seq=asked[0], word=word)
             said = take(("permit",))
             if said["seq"] != asked[0]:
                 raise WireFault("out_of_turn")
+            yes[0] += said["yes"]
             return said["yes"]
         except WireFault as failed:
             end._break(failed.code)
@@ -283,7 +348,12 @@ def serve(read, write, run_id, work, idle=None, limit=LIMIT):
     if end.broken is not None:
         return end.broken  # the receipt of a call whose end broke is not sent: the supervisor has it as lost
     try:
+        end._lines.quiet()
         end._send(run_id, chunk[0], "receipt", text=done)
+        told = take(("end",))  # the supervisor's count: the questions this end asked, the permits it was given
+        if (told["asked"], told["yes"]) != (asked[0], yes[0]):
+            raise WireFault("counts_differ")
+        end._send(run_id, chunk[0], "ended")
     except (WireFault, ValueError) as failed:
         return end._break(getattr(failed, "code", "too_long"))
     return None
