@@ -1591,3 +1591,32 @@ def test_a_second_call_not_measured_stops_the_account_whatever_else_is_wrong_wit
         assert seen.stops != () and seen.left_ms["cash"] is None
     finally:
         book.close()
+
+
+# ------------------------------------------------------------------------------------------------- review 8169517874
+
+
+def first_hand_numbered(text, value):
+    """The receipt of `text` with the first hand of its first table numbered `value`."""
+    receipt = unpack(text)
+    table = list(receipt.tables[0])
+    table[1] = ({**table[1][0], "hand_no": value}, *table[1][1:])
+    return pack(replace(receipt, tables=(tuple(table), *receipt.tables[1:])))
+
+
+@JOURNALS
+@pytest.mark.parametrize("change, hands", [(lambda text: first_hand_numbered(text, True), 1), (lambda text: first_hand_numbered(text, 2), 1),
+                                           (lambda text: pack(replace(unpack(text), before=(False, 0))), 1), (lambda text: text, 2)])
+def test_a_first_receipt_that_is_the_hand_dealt_here_but_for_a_kind_of_value_is_not_taken(tmp_path, journal, change, hands):
+    """Review 8169517874, on the two tables: the first receipt's hand numbered True for 1, or the receipt starting
+    from (False, 0), was taken - two permits, settled, with evidence. Numbered 2 it was refused; as it is, it settles."""
+    host = Working()
+    host.back = lambda event: (*event[:2], change(event[2])) if len(host.receipts) == 1 else event
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    if hands == 2:
+        assert (record.outcome.status, record.outcome.hands) == ("stopped", 2) and made.state == "settled" and not isinstance(found, str)
+        return
+    assert (record.outcome.status, record.outcome.code, record.outcome.cpu_ms) == ("failed", "step_failed", 10)
+    assert given(host) == 1 and made.state == "failed" and made.result is None and isinstance(found, str) and hands_in(files) == [1, 0]
+    again, _, _, host, _ = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and given(host) == 1
