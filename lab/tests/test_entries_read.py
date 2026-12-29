@@ -7,7 +7,7 @@ timings that go are the fixtures' (`simulated_first_trial`, `simulated_timing`),
 import hashlib
 import os
 import pathlib
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
 
 import pytest
 
@@ -179,11 +179,25 @@ def test_the_evaluation_s_files_are_read_whole_again_whatever_their_marks_say(tm
 SWAPS = ["the caller's expectation", "what the run lays its tables from", "two tables in another order", "the first table's deals turned round",
          "another snapshot at a seat", "another stream", "another seat tested",
          "a draw taken from the tested seat's stream", "the tested seat deciding by another snapshot", "the button where it was not"]
+ACCOUNTS = "two seats settled to each other's accounts"
+REALLY = [*SWAPS[-3:], ACCOUNTS]
+
+
+def other_accounts(flow):
+    """The table settles seats 0 and 1 to each other's accounts (review 8189376659): the plan it really writes by,
+    changed where the table holds it; the seats, the stores and all that was noted of its making as they were."""
+    plan = flow._books[0]
+    seats = list(plan.seats)
+    seats[0], seats[1] = (seats[0][0], seats[1][1]), (seats[1][0], seats[0][1])
+    changed = replace(plan, seats=tuple(seats)) if is_dataclass(plan) else type(plan)(**{**vars(plan), "seats": tuple(seats)})
+    flow._books = (changed, *flow._books[1:])
 
 
 def really(flow, what):
     """What the table really plays from, changed, and all that was noted of its making left as it was (review
     8187398016): the agent that sits at the tested seat, and the table's own state."""
+    if what == ACCOUNTS:
+        return other_accounts(flow)
     agent = flow._deal.agents[flow._hero]
     if what.startswith("a draw"):
         agent._stream.random()
@@ -389,7 +403,7 @@ def test_streams_drawn_from_and_buttons_moved_by_the_hands_themselves_are_what_w
     assert any(len(flow._hands) > 1 for flow in made.evaluation.flows) or len(made.evaluation.flows) == 180
 
 
-@pytest.mark.parametrize("what", [None, *SWAPS[-3:]])
+@pytest.mark.parametrize("what", [None, *REALLY])
 def test_hands_dealt_by_workers_and_taken_over_from_their_receipts_move_the_note_on_and_nothing_else_does(tmp_path, what):
     """The evaluation's hands dealt by workers, each on a run of its own made from an order, and taken over here
     receipt by receipt: this run's tables go on as the receipts' hands are dealt again on them, and the note with
@@ -490,7 +504,7 @@ def test_a_receipt_lost_out_of_order_or_not_what_is_dealt_again_ends_the_trial_w
 # ------------------------------------------------------------------------------- the training's seats (8188489259)
 
 
-@pytest.mark.parametrize("what", SWAPS[-3:])
+@pytest.mark.parametrize("what", REALLY)
 def test_a_training_table_changed_before_the_entry_begins_nothing(tmp_path, what):
     """Review 8188489259: the tables are made, and one seat of the training's first really plays from something
     else - a draw taken, another snapshot, the button elsewhere - with all that was noted of its making as it was.
@@ -507,7 +521,7 @@ def test_a_training_table_changed_before_the_entry_begins_nothing(tmp_path, what
 
 
 @pytest.mark.parametrize("path", ["called here", "through workers"])
-@pytest.mark.parametrize("what", [None, *SWAPS[-3:]])
+@pytest.mark.parametrize("what", [None, *REALLY])
 def test_a_training_table_changed_after_the_first_hand_gets_no_second_call(tmp_path, what, path):
     """... and changed when the training's first call has come back - a table not yet dealt on: the one hand and
     what it used stay; no second call, no update, the evaluation not registered. Nothing changed, it is whole -
@@ -536,3 +550,13 @@ def test_a_training_table_changed_after_the_first_hand_gets_no_second_call(tmp_p
     else:
         assert (found.valid, found.report, found.update_text) == (False, None, None) and found.reason.startswith("training:"), found.reason
         assert [row[5] for row in trials] == [1] and (started("run-t"), started("run-e")) == (1, 0), (trials, started("run-t"))
+
+
+def test_the_evaluation_settling_to_other_accounts_after_the_training_is_not_begun(tmp_path):
+    """Review 8189376659: the training done, the evaluation's first table would settle two seats to each other's
+    accounts. The training's use stays; the evaluation is not registered, not called, and there is no report."""
+    made, one = Made(tmp_path), source(tmp_path)
+    after_training(made, lambda: other_accounts(made.evaluation._flows[0]))
+    found, trials = went(made, one)
+    assert (found.valid, found.report, found.reason) == (False, None, "evaluation:inputs_changed"), found.reason
+    assert [row[5] for row in trials] == [4] and made.watch[1].calls == []

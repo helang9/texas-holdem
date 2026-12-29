@@ -270,7 +270,8 @@ def _plays_one(flow, one):
         == (tuple(seat.id for seat in one["lineup"]), tuple(one["seeds"]), tuple(one["streams"]), one["hero"]) \
         and type(flow._hero) is int \
         and (flow._run[0], flow._run[2], tuple(tuple(pair) for pair in flow._run[1]), flow._run[3]) \
-        == (one["table"], one["button"], tuple(tuple(pair) for pair in one["funding"]), one["rules"])
+        == (one["table"], one["button"], tuple(tuple(pair) for pair in one["funding"]), one["rules"]) \
+        and type(flow._books[0]) is type(one["plan"]) and flow._books[0] == one["plan"]  # the accounts it settles to, seat by seat
 
 
 def _plays(run, laid, first=0):
@@ -326,23 +327,33 @@ class _Seats:
     from a table as it happens to stand: a stream that has been drawn from, a snapshot that is another, a button moved, between the hands or
     between the calls, is not what was noted. A table is looked at whole only when it is its turn or a call begins."""
 
-    def __init__(self, run, laid):
-        self._run, self._laid, self._kept, self._swept = run, laid, None, None
+    def __init__(self, run, laid, books):
+        # `books`: for each table, in order, its hand store and its ledger, each with the file it writes as the entry
+        # found it when it held the runs' files apart (review 8189376659) - not read off the tables again
+        self._run, self._laid, self._kept, self._swept, self._books = run, laid, None, None, books
 
     def open(self):
         try:
             flows = self._run.flows
             kept = [_seated(flow) for flow in flows]
-            if len(flows) != len(self._laid) or kept != [_unplayed(one) for one in self._laid]:
+            if len(flows) != len(self._laid) or kept != [_unplayed(one) for one in self._laid] or len(self._books) != len(flows) \
+                    or not all(self._written(at) for at in range(len(flows))):
                 return False
         except Exception:  # noqa: BLE001
             return False
         self._kept = kept
         return True
 
+    def _written(self, at):
+        """The table writes where the entry found its run's books to be: this very store and this very ledger, in
+        this table's place, each still on its file - and through the run's own interface."""
+        flow, (store, ledger) = self._run.flows[at], self._books[at]
+        return flow._books[1] is store[0] and flow._books[2] is ledger[0] and flow._books[3] is self._run._api \
+            and all(one is None or _file_of(one) == file for one, file in (store, ledger))
+
     def _one(self, at):
         flow = self._run.flows[at]
-        return _plays_one(flow, self._laid[at]) and _seated(flow) == self._kept[at]
+        return _plays_one(flow, self._laid[at]) and self._written(at) and _seated(flow) == self._kept[at]
 
     def still(self):
         """Every table not yet finished is as it was laid and as it was noted, each in its place."""
@@ -643,8 +654,12 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # The hand stores and ledgers of the two partitions are apart (review 8148416051): by the file each really
     # writes, whatever connection or name holds it. The two evaluations, of which one runs, may share theirs.
     try:
-        files = [{_file_of(one) for pair in run._books for one in pair if one is not None}
-                 for run in (training, evaluation["trial"], evaluation["parent"])]
+        # each run's books in order, each with its file, as they are now: what the tables are held to from here on
+        placed = [[tuple((one, None if one is None else _file_of(one)) for one in pair) for pair in run._books]
+                  for run in (training, evaluation["trial"], evaluation["parent"])]
+        if any(len(pair) != 2 for run in placed for pair in run):
+            raise ValueError("books")
+        files = [{file for pair in run for _, file in pair if file is not None} for run in placed]
         shared = "freeze:books_shared" if files[0] & (files[1] | files[2]) else None
     except Exception:  # noqa: BLE001
         shared = "freeze:books_unknown"  # which file one of them writes cannot be told now: not known to be apart
@@ -748,8 +763,9 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         for one in scenarios:
             mine = scenario_sources(ours["root"], one)
             laid.append({"table": one.table, "funding": one.funding, "button": one.button, "rules": one.rules, "lineup": one.lineup,
-                         "streams": tuple(stream.seed for stream in mine["streams"]), "seeds": (mine["deal"].seed,), "hero": one.hero})
-        sitting = _Seats(training, laid)
+                         "streams": tuple(stream.seed for stream in mine["streams"]), "seeds": (mine["deal"].seed,), "hero": one.hero,
+                         "plan": one.plan})
+        sitting = _Seats(training, laid, placed[0])
         seated = sitting.open() and _plays(training, laid)
         if seated:
             training._watch = sitting
@@ -844,7 +860,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         # ... and the run that is handed in plays, table for table, what it was listed with: the order of its tables,
         # each one's snapshots, deals, streams and tested seat - as its flows hold them now (review 8186328298)
         # ... and each table's seats as they really are (review 8187398016): noted here, apart from the run
-        seats = _Seats(evaluation[end], lays[end])
+        seats = _Seats(evaluation[end], lays[end], placed[1 if end == "trial" else 2])
         laid_still = _as_laid(evaluation[end], lays[end]) and seats.open()
         if laid_still:
             evaluation[end]._watch = seats
