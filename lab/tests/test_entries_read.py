@@ -254,21 +254,22 @@ def test_the_evaluation_s_flows_changed_under_a_permit_get_no_further_permit(tmp
         if not done:
             done.append(1)
             flows = made.evaluation._flows
-            last = flows[-1]
+            at = 4 if where == "a table not yet begun" else made.evaluation.done  # (review 8187961024: each of them at either place)
+            one = flows[at]
             if what == "two tables in another order":
-                flows[-1], flows[-2] = flows[-2], flows[-1]
+                flows[at], flows[at + 1] = flows[at + 1], flows[at]
             elif what == "the first table's deals turned round":
-                last._seeds = tuple(reversed(last._seeds))
+                one._seeds = tuple(reversed(one._seeds))
             elif what == "another snapshot at a seat":
-                seats = list(last._lineup)
-                seats[(last._hero + 1) % len(seats)] = seats[last._hero]
-                last._lineup = tuple(seats)
+                seats = list(one._lineup)
+                seats[(one._hero + 1) % len(seats)] = seats[one._hero]
+                one._lineup = tuple(seats)
             elif what == "another stream":
-                last._streams = tuple(reversed(last._streams))
+                one._streams = tuple(reversed(one._streams))
             elif what == "another seat tested":
-                last._hero = (last._hero + 1) % len(last._lineup)
+                one._hero = (one._hero + 1) % len(one._lineup)
             else:
-                really(flows[4] if where == "a table not yet begun" else flows[made.evaluation.done], what)
+                really(one, what)
         return said
 
     made.watch[1].call = called
@@ -414,3 +415,73 @@ def test_hands_dealt_by_workers_and_taken_over_from_their_receipts_move_the_note
     else:
         assert (found.valid, found.report) == (False, None) and [row[5] for row in trials] == [4, 7], (found.reason, trials)
         assert len(done) == 1 and len([call for call in made.host.calls if call[0] == "start" and "/run-e-" in call[1]]) == 1
+
+
+def test_all_the_tables_are_gone_through_once_a_call_and_only_the_one_whose_turn_it_is_at_each_permit(tmp_path, monkeypatch):
+    """Review 8187961024 (P2): in a call of seven hands the last table - nowhere near its turn - is looked at once,
+    when the call begins, not at each of the seven permits; in the whole trial once a call, and once when the
+    evaluation is registered."""
+    from training import cash_trial
+
+    made, one = Made(tmp_path), source(tmp_path)
+    seen, own = [], cash_trial._seated
+    monkeypatch.setattr(cash_trial, "_seated", lambda flow: seen.append(flow) or own(flow))
+    history = used()
+    found, trials = made.run(chunk=(4, 7), measures={**made.measures(4), "history": history}, evaluating={**made.measures(7), "history": history},
+                             evidence=one)
+    assert found.valid is True and [row[5] for row in trials] == [4, 180] and made.watch[1].calls == [7] * 25 + [5]
+    flows = made.evaluation._flows
+    hands = [len(flow._hands) for flow in flows]
+    looked = [sum(flow is one for flow in seen) for one in flows]
+    # the last table: once when the evaluation is registered, once for each call that begins before its turn - 26
+    # in all - and at its own hands (before each, after it, at its permit, and before and after its receipt is
+    # taken over); not at each of the 180 permits
+    assert 26 <= looked[-1] <= 1 + 26 + 5 * hands[-1], (looked[-1], hands[-1])
+    # the first: when it is registered, when the first call begins, and at its own hands - whatever comes after it
+    assert looked[0] <= 2 + 5 * hands[0], (looked[0], hands[0])
+    assert sum(looked) < 180 * len(flows) // 4, sum(looked)
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 180])
+def test_the_evaluation_cut_into_calls_of_one_hand_of_seven_or_whole_is_the_same_trial_through_workers(tmp_path, chunk):
+    """The controls of review 8187961024: nothing changed, the hands dealt by workers and taken over receipt by
+    receipt - a hand a call, seven, all at once: 4 + 180 hands and a report."""
+    from .test_chunk_handover import handed
+
+    made, one = handed(tmp_path), source(tmp_path)
+    history = used()
+    found, trials = made.run(chunk=(4, chunk), measures={**made.measures(4), "history": history},
+                             evaluating={**made.measures(chunk), "history": history}, evidence=one)
+    assert found.valid is True and found.report is not None and [row[5] for row in trials] == [4, 180], found.reason
+    assert len([call for call in made.host.calls if call[0] == "start" and "/run-e-" in call[1]]) == -(-180 // chunk)
+
+
+@pytest.mark.parametrize("what", ["lost", "the receipt before, again", "forged"])
+def test_a_receipt_lost_out_of_order_or_not_what_is_dealt_again_ends_the_trial_with_the_files_read_too(tmp_path, what):
+    """... and with the seats noted, a receipt that does not come, comes a second time or does not hold what this
+    run deals again is what it was: no further call, no report, what was used stays, nothing started again."""
+    from .test_chunk_handover import FORGED, handed, pack, unpack
+
+    made, one = handed(tmp_path), source(tmp_path)
+    host, heard = made.host, []
+
+    def back(event):
+        if len(host.receipts) != 3 or heard:  # the training's, the evaluation's first, and this one
+            return event
+        heard.append(event)
+        if what == "lost":
+            return ("lost",)
+        if what == "the receipt before, again":
+            return ("done", "returned", host.receipts[1])
+        return ("done", "returned", pack(next(iter(FORGED.values()))(unpack(event[2]))))
+
+    host.back = back
+    history = used()
+    found, trials = made.run(chunk=(4, 7), measures={**made.measures(4), "history": history}, evaluating={**made.measures(7), "history": history},
+                             evidence=one)
+    started = len([call for call in host.calls if call[0] == "start" and "/run-e-" in call[1]])
+    assert (found.valid, found.report) == (False, None) and len(heard) == 1 and found.reason.startswith("evaluation:"), found.reason
+    assert started == 2 and len(trials) == 2 and trials[0][5] == 4, (started, trials)
+    again, _ = made.run(chunk=(4, 7), measures={**made.measures(4), "history": history}, evaluating={**made.measures(7), "history": history},
+                        evidence=one)
+    assert again.valid is False and len([call for call in host.calls if call[0] == "start" and "/run-e-" in call[1]]) == started

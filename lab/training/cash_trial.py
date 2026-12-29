@@ -262,22 +262,23 @@ def _shape(value):
     raise TypeError("not plain")
 
 
-def _plays(run, laid):
-    """True when what the run would play from, table by table as it stands now, is what was laid: the order of its
-    tables, and of each its name, button, accounts and rules, its line-up - the snapshots, seat by seat - its
-    deals, its streams and the seat tested.
-    Read off the flows the hands are really taken from (review 8186328298), not off what was noted of them."""
+def _plays_one(flow, one):
+    """True when what this table would play from, as it stands now, is what was laid for it: its name, button,
+    accounts and rules, its line-up - the snapshots, seat by seat - its deals, its streams and the seat tested.
+    Read off the flow the hands are really taken from (review 8186328298), not off what was noted of it."""
+    return (tuple(seat.id for seat in flow._lineup), tuple(flow.seeds), tuple(flow._streams), flow._hero) \
+        == (tuple(seat.id for seat in one["lineup"]), tuple(one["seeds"]), tuple(one["streams"]), one["hero"]) \
+        and type(flow._hero) is int \
+        and (flow._run[0], flow._run[2], tuple(tuple(pair) for pair in flow._run[1]), flow._run[3]) \
+        == (one["table"], one["button"], tuple(tuple(pair) for pair in one["funding"]), one["rules"])
+
+
+def _plays(run, laid, first=0):
+    """... and that of every table of the run from `first` on, each in its own place: two tables alike in all the
+    rest are still two tables, in one order."""
     try:
         flows = run.flows
-        return len(flows) == len(laid) and all(
-            (tuple(seat.id for seat in flow._lineup), tuple(flow.seeds), tuple(flow._streams), flow._hero)
-            == (tuple(seat.id for seat in one["lineup"]), tuple(one["seeds"]), tuple(one["streams"]), one["hero"])
-            and type(flow._hero) is int
-            # which table it is, its button, its accounts seat by seat and its rules: two tables alike in all the
-            # rest are still two tables, in one order
-            and (flow._run[0], flow._run[2], tuple(tuple(pair) for pair in flow._run[1]), flow._run[3])
-            == (one["table"], one["button"], tuple(tuple(pair) for pair in one["funding"]), one["rules"])
-            for flow, one in zip(flows, laid, strict=True))
+        return len(flows) == len(laid) and all(_plays_one(flows[at], laid[at]) for at in range(first, len(flows)))
     except Exception:  # noqa: BLE001
         return False
 
@@ -320,11 +321,13 @@ def _unplayed(one):
 class _Seats:
     """The entry's own note of what each table of a run plays from, kept apart from the run. Made before the run is
     registered - every table as `_unplayed` - asked before every hand, and moved on only by the hand the run has
-    just dealt, or dealt again from a receipt it takes over (a worker's run, made from an order, is another run): a stream that has been drawn from, a snapshot that is another, a button moved, between the hands or
+    just dealt, or dealt again from a receipt it takes over (a worker's run, made from an order, is another run)
+    - each asked first whether the table is still as noted, so the note goes on from itself and is never made anew
+    from a table as it happens to stand: a stream that has been drawn from, a snapshot that is another, a button moved, between the hands or
     between the calls, is not what was noted. A table is looked at whole only when it is its turn or a call begins."""
 
     def __init__(self, run, laid):
-        self._run, self._laid, self._kept = run, laid, None
+        self._run, self._laid, self._kept, self._swept = run, laid, None, None
 
     def open(self):
         try:
@@ -337,18 +340,40 @@ class _Seats:
         self._kept = kept
         return True
 
+    def _one(self, at):
+        flow = self._run.flows[at]
+        return _plays_one(flow, self._laid[at]) and _seated(flow) == self._kept[at]
+
     def still(self):
-        """Every table not yet finished is as it was noted: asked once a call, under the registration's lock."""
+        """Every table not yet finished is as it was laid and as it was noted, each in its place."""
         try:
             flows = self._run.flows
-            return self._kept is not None and len(flows) == len(self._kept) and all(
-                _seated(flows[at]) == self._kept[at] for at in range(self._run.done, len(flows)))
+            return self._kept is not None and len(flows) == len(self._kept) == len(self._laid) \
+                and all(self._one(at) for at in range(self._run.done, len(flows)))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def held(self):
+        """Asked before every permit (review 8187961024). All the tables still to come are gone through once for
+        each step of the run's confirmed progress - when it is registered, and when a call begins from a receipt
+        taken over; at the permits between, only the table whose turn it is."""
+        try:
+            run = self._run
+            if run._confirmed != self._swept:
+                if not self.still():
+                    return False
+                self._swept = run._confirmed
+                return True
+            return self._kept is not None and (run.done >= len(self._kept) or self._one(run.done))
         except Exception:  # noqa: BLE001
             return False
 
     def before(self, number, flow):
-        return None if self._kept is not None and self._run.flows[number - 1] is flow and _seated(flow) == self._kept[number - 1] \
-            else "inputs_changed"
+        try:
+            same = self._kept is not None and self._run.flows[number - 1] is flow and self._one(number - 1)
+        except Exception:  # noqa: BLE001
+            same = False
+        return None if same else "inputs_changed"
 
     def after(self, number, flow):
         self._kept[number - 1] = _seated(flow)
@@ -817,11 +842,11 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     opened = wall_later()  # the evaluation's wall clock: its run, its records, the report
     if opened is None:
         return replace(kept, reason="freeze:usage_unknown")
-    evaluation, theirs, theirs_laid = evaluation[end], both[end], lays[end]
+    evaluation, theirs = evaluation[end], both[end]
     try:
         # under the registration's lock and before every permit: the same question of the flows, once more
         judged = evaluation.run(evaluation_plan, book, later, budget, supervisor=evaluation_supervisor,
-                                with_held=lambda: None if apart() is None and _plays(evaluation, theirs_laid) and seats.still() else "not_held",
+                                with_held=lambda: None if apart() is None and seats.held() else "not_held",
                                 **evaluating)
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")
