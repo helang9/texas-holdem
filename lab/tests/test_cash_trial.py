@@ -16,11 +16,13 @@ import pytest
 from agents.seat_policy import PRESSURE, snapshot
 from training import cash_flow
 from training.cash_scenarios import Receipt, Scenario, ScenarioRun, scenario_sources
-from training.cash_trial import first_trial
+from training.cash_trial import ENDS, evaluation_inputs, first_trial, training_inputs
 from training.evaluation_report import LINEUPS
 from training.evaluation_run import EvaluationRun, tables
 from training.evaluation_run import evaluated as real_evaluated
+from training.first_trial_drill import FIRST_BUDGET
 from training.hand_evidence import BadEvidence
+from training.prestart_check import Listed
 from training.t0_entry import Plan, charge_after, run_in_progress
 from training.trial_guard import Budget, Roles, Supervised, TrialBook
 
@@ -72,6 +74,14 @@ class Watch:
         self.task, self.version, self.run_id = TASK, SHA, run_id
         self.clock, self.cost, self.calls = clock, cost, []
         self.group_us, self.inside = 0, 0.0  # what the supervisor reads of its group, and what the children's count shows of it
+        self.records, self.lacking = [], ()  # CASH-06C: no call recorded yet; what its system lacks
+
+    @property
+    def system(self):
+        return SimpleNamespace(run_id=self.run_id)  # the run its groups are made under
+
+    def missing(self):
+        return self.lacking
 
     def ready(self):
         return True
@@ -118,6 +128,7 @@ class Made:
         self.evaluation = self.evaluations["trial"]
         self.watch = (watch or Watch)(self.clock, "run-t"), (watch or Watch)(self.clock, "run-e")
         self.change = change
+        self.listed()  # CASH-06C: the plans name what their runs are given, from the start
 
     def renamed(self, training="run-t2", evaluation="run-e2"):
         """The same trial under other run ids: plans, runs and supervisors alike."""
@@ -127,6 +138,38 @@ class Made:
         for one in self.evaluations.values():
             one._run_id = evaluation
         return self
+
+    def listed(self, asked=None, name="a", **change):
+        """CASH-06C: the plans given what their runs are, and the two lines of a list that says the same; `change`
+        is of the evaluation's line. Plans that already name inputs are left as they are."""
+        asked = asked or {}
+        scenarios, parent = asked.get("expected", {}).get("scenarios", self.scenarios), asked.get("parent", PRESSURE)
+        wanted = asked.get("evaluation_expected") or self.wanted()
+        budget = asked.get("evaluation_budget", Budget(60, 180))
+        try:
+            lays = {end: tables(wanted[end]["manifest"], wanted[end]["snapshots"], wanted[end]["rules"], wanted[end]["plans"]) for end in ENDS}
+            names = (training_inputs(asked.get("expected", {}).get("root", ROOT), scenarios, parent, asked.get("parameter", "open_bps"),
+                                     asked.get("value", 5000)), evaluation_inputs({end: wanted[end]["manifest"] for end in ENDS}, lays))
+            played = sum(len(one["seeds"]) for one in lays["trial"])
+        except Exception:  # noqa: BLE001 - a trial made wrong on purpose: its plans name nothing
+            names, played = ((), ()), 0
+        plans = [self.plan, asked.get("evaluation_plan", self.evaluation_plan)]
+        filled = getattr(self, "_filled", ((), ()))  # what was put in here before: put in again, as the trial is now
+        for number in (0, 1):
+            if type(plans[number]) is Plan and plans[number].inputs in ((), filled[number]):
+                plans[number] = replace(plans[number], inputs=names[number])
+        self._filled = names
+        self.plan = plans[0]
+        if "evaluation_plan" not in asked:
+            self.evaluation_plan = plans[1]
+        try:
+            lines = (Listed("cash", plans[0].task, plans[0].version, plans[0].run_id, f"cash:{name}", plans[0].depends_on, plans[0].inputs,
+                            FIRST_BUDGET.cpu_seconds, len(scenarios), True),
+                     replace(Listed("cash", plans[1].task, plans[1].version, plans[1].run_id, f"cash:{name}-evaluation", plans[1].depends_on,
+                                    plans[1].inputs, budget.cpu_seconds, played), **change))
+        except Exception:  # noqa: BLE001
+            lines = None
+        return plans[1], lines
 
     def wanted(self):
         return {end: {"manifest": self.locked[end][0], "snapshots": self.locked[end][1], "rules": RULES, "plans": self.plans}
@@ -145,6 +188,10 @@ class Made:
             "evaluation": self.evaluations, "evaluation_expected": self.wanted(),
             "evaluation_budget": Budget(60, 180), "training_supervisor": self.watch[0], "evaluation_supervisor": self.watch[1],
             "measures": self.measures(chunk[0]), "evaluating": self.measures(chunk[1]), **self.change, **change}
+        if "listed" not in asked:
+            asked["evaluation_plan"], asked["listed"] = self.listed(asked)
+        if any(type(asked.get(key)) is dict and "history" in asked[key] for key in ("measures", "evaluating")):
+            asked.setdefault("made_up", True)  # records handed in by a test are a fixture's
         try:
             with patch.object(cash_flow, "settle_run", settle), patch.object(cash_flow, "check_session", check):
                 found = first_trial(self.plan, book, "a", **asked)
@@ -417,14 +464,15 @@ def test_a_training_that_fails_on_its_way_keeps_its_permits_and_nothing_follows(
         return settle(*args) if len(asked) < 3 else SimpleNamespace(ok=False, code="target_closed")
 
     book = TrialBook(made.path)
+    later, lines = made.listed()
     try:
         with patch.object(cash_flow, "settle_run", failing), patch.object(cash_flow, "check_session", check):
             found = first_trial(made.plan, book, "a", training=made.training, expected={
                 "root": ROOT, "groups": made.manifest["groups"], "scenarios": made.scenarios, "evaluation_hands": 2},
-                parent=PRESSURE, parameter="open_bps", value=5000, evaluation_plan=made.evaluation_plan, evaluation=made.evaluations,
+                parent=PRESSURE, parameter="open_bps", value=5000, evaluation_plan=later, evaluation=made.evaluations,
                 evaluation_expected=made.wanted(),
                 evaluation_budget=Budget(60, 180), training_supervisor=made.watch[0], evaluation_supervisor=made.watch[1],
-                measures=made.measures(1), evaluating=made.measures(7))
+                measures=made.measures(1), evaluating=made.measures(7), listed=lines)
         trials = book.trials()
     finally:
         book.close()
@@ -1140,13 +1188,14 @@ def test_a_table_settled_a_cent_out_ends_the_run_at_that_call_on_either_path(tmp
         return found
 
     book = TrialBook(made.path)
+    later, lines = made.listed()
     try:
         with patch.object(cash_flow, "settle_run", out), patch.object(cash_flow, "check_session", check):
             found = first_trial(made.plan, book, "a", training=made.training, expected={
                 "root": ROOT, "groups": made.manifest["groups"], "scenarios": made.scenarios, "evaluation_hands": 2},
-                parent=PRESSURE, parameter="open_bps", value=5000, evaluation_plan=made.evaluation_plan, evaluation=made.evaluations,
+                parent=PRESSURE, parameter="open_bps", value=5000, evaluation_plan=later, evaluation=made.evaluations,
                 evaluation_expected=made.wanted(), evaluation_budget=Budget(60, 180), training_supervisor=made.watch[0],
-                evaluation_supervisor=made.watch[1], measures=made.measures(1), evaluating=made.measures(7))
+                evaluation_supervisor=made.watch[1], measures=made.measures(1), evaluating=made.measures(7), listed=lines)
         trials = book.trials()
     finally:
         book.close()

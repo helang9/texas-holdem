@@ -87,6 +87,7 @@ trial's mark, the run ids and whatever is left unsettled are all in it.
 
 import contextlib
 import copy
+import hashlib
 import math
 from dataclasses import dataclass, replace
 
@@ -106,8 +107,10 @@ from .first_trial_drill import (
     wall_clock,
 )
 from .hand_evidence import BadEvidence
-from .ledger_audit import ON_RECORD, names_cross, names_error
+from .joint_prestart import Stage, together
+from .ledger_audit import ON_RECORD, audit, names_cross, names_error
 from .paired_update import paired_update
+from .prestart_check import GAP
 from .t0_entry import Plan, Record, _finite, _left, charge_after, precheck, taken
 from .trial_guard import (
     STOPPED,
@@ -230,19 +233,51 @@ def _since(clock, start):
     return None if now is None or start is None or now < start else now - start
 
 
+def _mark(value):
+    return hashlib.sha256(repr(value).encode()).hexdigest()[:16]
+
+
+def training_inputs(root, scenarios, parent, parameter, value):
+    """The names of what the training is really given (CASH-06C): by what each is, so the same name is never
+    another input. The streams and the deals are derived from the root and the labels."""
+    scenarios = tuple(scenarios)
+    return ("phase:training",
+            f"schedule:{_mark(tuple((one.label, one.arm, one.table, one.button, one.hero, tuple(tuple(pair) for pair in one.funding)) for one in scenarios))}",
+            f"lineup:{_mark(tuple(tuple(seat.id for seat in one.lineup) for one in scenarios))}",
+            f"snapshot:{_mark((parent.id, parameter, value, parent.changed(parameter, value).id))}",
+            f"streams:{_mark((root, tuple(one.label for one in scenarios)))}")
+
+
+def evaluation_inputs(manifests, lays):
+    """The names of what the evaluation is really given, whichever of the two locked plans is run: `manifests` and
+    `lays` are {"trial": ..., "parent": ...} - each plan's manifest and its tables as `tables()` lays them."""
+    laid = tuple(lays[end] for end in ENDS)
+    return ("phase:evaluation",
+            f"schedule:{_mark(tuple(tuple((one['key'], one['table'], tuple(one['seeds']), one['hero'], tuple(tuple(pair) for pair in one['funding'])) for one in end) for end in laid))}",
+            f"lineup:{_mark(tuple(tuple(tuple(seat.id for seat in one['lineup']) for one in end) for end in laid))}",
+            f"snapshot:{_mark(tuple((manifests[end]['root'], tuple(sorted((key, str(value)) for key, value in manifests[end]['snapshots'].items()))) for end in ENDS))}",
+            f"streams:{_mark(tuple(tuple(tuple(one['streams']) for one in end) for end in laid))}")
+
+
 def first_trial(plan, book, name, *, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                 evaluation_expected, evaluation_budget, training_supervisor=None, evaluation_supervisor=None,
-                measures=None, evaluating=None) -> Trial:
+                measures=None, evaluating=None, listed=None, made_up=False) -> Trial:
     """The first small trial, whole. `expected` is the training's plan as its caller fixed it - {"root", "groups",
     "scenarios"} and "evaluation_hands". `evaluation` is {"trial": an EvaluationRun, "parent": another} and
     `evaluation_expected` {"trial": ..., "parent": ...}, each the plan of its run - {"manifest", "snapshots",
     "rules", "plans"}: one design, locked twice, for the two snapshots the update may leave. The entry plans, run
-    ids and trial names are put to them here."""
+    ids and trial names are put to them here.
+
+    CASH-06C: `listed` is the two runs' lines of the list the trial was fixed in (`prestart_check.Listed`), training
+    then evaluation. Each plan's `inputs` must be the names of what its run is really given (`training_inputs`,
+    `evaluation_inputs`), and both runs are held to their lines together (`joint_prestart.together`) - the frozen
+    limits of both within what is left of the cash share - before the first start is taken. `made_up=True` says the
+    records are a fixture's and not the project's."""
     waiting = {}  # once a run is registered: the runs whose account may be waiting, with the meter each is read by
     try:
         found = _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                        evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
-                       waiting)
+                       waiting, listed, made_up)
     except BaseException:
         _close(book, waiting, None)
         raise
@@ -282,7 +317,8 @@ def _close(book, waiting, found):
 
 
 def _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
-           evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating, waiting) -> Trial:
+           evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating, waiting,
+           listed=None, made_up=False) -> Trial:
     measures, code = _measures(measures, "training")
     if code:
         return Trial(False, code)
@@ -480,6 +516,30 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     measures["outer_start"], measures["outer_seen"] = start, (_first(measures["outer_meter"]), _first(outer_wall))
     if seen.back:  # a reader has gone back since the entry: nothing is registered, no permit asked for
         return Trial(False, "training:usage_unknown")
+    # CASH-06C (plan 8174207159): each plan names what its run is really given - schedule, line-ups, snapshots,
+    # streams - and both runs are held to their lines of the list together, with both frozen limits within what is
+    # left of the share, before the first start is taken. It reads only and is no leave: the training's entry
+    # registers under the book's lock on what it reads there then.
+    try:
+        named = (training_inputs(ours["root"], scenarios, parent, parameter, value),
+                 evaluation_inputs({end: both[end]["manifest"] for end in ENDS}, lays))
+    except Exception:  # noqa: BLE001 - what cannot be named is not what any plan names
+        named = (None, None)
+    for phase, wanted_plan, names in (("training", plan, named[0]), ("evaluation", evaluation_plan, named[1])):
+        if names is None or wanted_plan.inputs != names:
+            return Trial(False, f"{phase}:inputs_differ")
+    try:
+        first_line, later_line = listed
+        stages = (Stage(first_line, plan, name, budgets[0], training_supervisor),
+                  Stage(later_line, evaluation_plan, later, budgets[1], evaluation_supervisor))
+    except Exception:  # noqa: BLE001 - no list of two lines
+        return Trial(False, "training:not_listed")
+    joint = together(stages, book, history, made_up=made_up)
+    if not joint.clear:
+        stage, item, _, what = joint.gaps[0] if joint.gaps else ("together", "stages", GAP, "not_clear")
+        if stage in (0, 1) and item == "share":  # as the run's own entry would have said it, registering
+            return Trial(False, f"{('training', 'evaluation')[stage]}:{what}")
+        return Trial(False, f"{('training', 'evaluation')[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
     try:
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
                                with_free=((evaluation_plan.run_id, f"cash:{later}"),), **measures)
@@ -537,6 +597,18 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     budget, slack = Budget(max(left // 1000, 0), played), left % 1000 if left > 0 else 0
     if frozen_cost[1] or left < 1000 or precheck(evaluation_plan, book, later, budget, evaluation_supervisor):
         return replace(kept, reason="freeze:over_limit")  # past the first limit, or nothing left to evaluate in: none is started
+    # CASH-06C: before the second run is begun, what is left of the share and what the supervisor lacks, once more -
+    # as the book and the system stand now, with the training booked. What the training used stays used.
+    try:
+        lacking = evaluation_supervisor.missing()
+        now = audit(book, history)
+        short = "isolation_unknown" if lacking != () else "halted" if now.stops else \
+            "balance_unknown" if type(now.left_ms["cash"]) is not int else \
+            "share_exhausted" if now.left_ms["cash"] < budget.cpu_seconds * 1000 else None
+    except Exception:  # noqa: BLE001 - a supervisor that cannot say, a book that cannot be read
+        short = "isolation_unknown"
+    if short:
+        return replace(kept, reason=f"evaluation:{short}")
     waiting["over"], waiting["also"] = False, -slack
     waiting["walls"].pop("training")  # booked and judged; what follows is the evaluation's
     opened = wall_later()  # the evaluation's wall clock: its run, its records, the report

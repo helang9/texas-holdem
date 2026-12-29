@@ -104,6 +104,8 @@ class Stored(Made):
             "evaluation": self.evaluations, "evaluation_expected": self.wanted(),
             "evaluation_budget": Budget(60, 180), "training_supervisor": self.watch[0], "evaluation_supervisor": self.watch[1],
             "measures": self.measures(chunk[0]), "evaluating": self.measures(chunk[1]), **self.change, **change}
+        if "listed" not in asked:
+            asked["evaluation_plan"], asked["listed"] = self.listed(asked)
         try:
             return first_trial(self.plan, book, "a", **asked), book.trials()
         finally:
