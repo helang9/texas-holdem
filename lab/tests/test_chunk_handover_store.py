@@ -1652,3 +1652,29 @@ def test_a_first_receipt_with_an_action_that_is_a_list_is_not_taken(tmp_path, jo
     assert given(host) == 1 and made.state == "failed" and isinstance(found, str) and hands_in(files) == [1, 0]
     again, _, _, host, _ = ran(tmp_path, journal, host=host)
     assert again.outcome.status == "refused" and given(host) == 1
+
+
+# ------------------------------------------------------------------------------------------------- review 8170583897
+
+
+@JOURNALS
+@pytest.mark.parametrize("what, hands", [("a dictionary", 1), ("the talks a dictionary", 1), ("a list", 2)])
+def test_a_first_receipt_whose_first_hand_s_talk_is_no_row_is_not_taken(tmp_path, journal, what, hands):
+    """Review 8170583897, on the two tables (refused here before, and still): a talk that is a dictionary of its
+    lines is no talk; one that is a list of them is the talk."""
+    def changed(text):
+        receipt = unpack(text)
+        table = list(receipt.tables[0])
+        talks = table[2]
+        table[2] = dict.fromkeys(talks) if what == "the talks a dictionary" else \
+            ((dict.fromkeys(talks[0]) if what == "a dictionary" else list(talks[0])), *talks[1:])
+        return pack(replace(receipt, tables=(tuple(table), *receipt.tables[1:])))
+
+    host = Working()
+    host.back = lambda event: (*event[:2], changed(event[2])) if len(host.receipts) == 1 else event
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    if hands == 2:
+        assert (record.outcome.status, record.outcome.hands) == ("stopped", 2) and made.state == "settled" and not isinstance(found, str)
+        return
+    assert (record.outcome.status, record.outcome.code, record.outcome.cpu_ms) == ("failed", "step_failed", 10)
+    assert given(host) == 1 and made.state == "failed" and isinstance(found, str) and hands_in(files) == [1, 0]
