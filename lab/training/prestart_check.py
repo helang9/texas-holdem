@@ -79,7 +79,7 @@ from urllib.parse import quote
 from .group_supervisor import REQUIRED
 from .ledger_audit import ON_RECORD, _bad, audit, entry_error
 from .t0_entry import _SHA, SHARES, Plan, _runs, _tails
-from .trial_guard import Budget, TrialBook, _open_files
+from .trial_guard import Budget, TrialBook
 
 ITEMS = ("task", "run_id", "version", "depends_on", "inputs", "budget", "isolation", "records", "share", "book", "reclaimed",
          "entry")
@@ -148,6 +148,20 @@ def _line_error(line, labels):
     return None if line["group_gone"] is True else (CONFLICT, "group_not_known_gone")
 
 
+def _kept_open(file, index):
+    """Whether a connection of this process keeps the book open in the log's mode: it holds, for as long as it
+    does, a shared lock on the file's shared bytes and one on byte 128 of the index. Read from the table of locks;
+    False where that cannot be read - not shown is not known."""
+    def lock(of, first, last):
+        return f"{os.getpid()} {os.major(of.st_dev):02x}:{os.minor(of.st_dev):02x}:{of.st_ino} {first} {last}"
+    try:
+        with open("/proc/locks") as table:
+            locks = {" ".join(line.split()[4:]) for line in table if line.split()[1:4] == ["POSIX", "ADVISORY", "READ"]}
+    except (OSError, ValueError):
+        return False
+    return lock(index, 128, 128) in locks and lock(file, 0x40000002, 0x40000002 + 509) in locks
+
+
 def _opened(plan, book):
     """The plan's book as it stands committed in its file: (a book on a read-only connection of its own, inside one
     read transaction - or None; why what the caller holds cannot be taken for it - or None)."""
@@ -157,6 +171,9 @@ def _opened(plan, book):
     doubt = None
     try:
         there = os.stat(path)
+    except OSError:
+        return None, "book_unverifiable"  # which file the path names is not known (review 8173914163)
+    try:
         if os.path.realpath(getattr(book, "_path", "")) != os.path.realpath(path) or type(book._file) is not tuple \
                 or book._file != (there.st_dev, there.st_ino):
             doubt = "book_mismatch"  # another path, or the path's file is not the one the caller opened
@@ -175,13 +192,17 @@ def _opened(plan, book):
     # for its write lock - plays the journal back, and so changes the file. It is not opened, by anything.
     if journal is not None and journal.st_size > 0:
         return None, "book_being_written"
+    # A file with more names than one (review 8173914163): its journal, log and index lie beside whichever name it
+    # was opened by, and beside this one there may be nothing - of a book that is used. No balance is told of it.
+    if was.st_nlink != 1:
+        return None, "book_has_other_names"
     # A log ahead of the file. It can be read without anything being written back or cleared only while someone
     # else keeps the book open: the last to close a book in this mode writes its log into it and takes the log
     # away, and the first to open one makes a log and an index for it. That someone is known here only when it is
-    # this process - it has the index open. Otherwise: an index or a log with anything in it is a book that this
-    # check cannot read without changing it, and it is left alone.
-    held = _open_files()
-    live = index is not None and held is not None and (index.st_dev, index.st_ino) in held.values()
+    # this process, and by the locks a connection in this mode keeps for as long as it has the book open - a file
+    # that is merely open is not a connection (review 8173914163). Otherwise: an index or a log with anything in
+    # it is a book that this check cannot read without changing it, and it is left alone.
+    live = index is not None and _kept_open(was, index)
     if not live and (index is not None or (log is not None and log.st_size > 0)):
         return None, "book_being_written"
     view = object.__new__(TrialBook)  # no table is made: nothing is written by looking

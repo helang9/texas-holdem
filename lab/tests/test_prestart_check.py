@@ -707,6 +707,90 @@ def test_a_log_and_its_index_that_nobody_keeps_open_are_not_written_back_or_clea
     assert asked_of(copy, book=None).clear is False and beside(copy) == was  # and with no caller's book at all
 
 
+@pytest.mark.parametrize("order", ["the other name first", "opened first"])
+def test_a_book_whose_file_has_another_name_is_told_no_balance(tmp_path, path, order):
+    """P1 (review 8173914163): the file has two names. Opened by one, put in the log's mode and used by the other:
+    its log lies beside the other name, beside this one there is nothing, and the file alone, read as it stands,
+    is an empty book - clear, first start free, 43200000. A file of more names than one: a gap."""
+    other = str(tmp_path / "other.db")
+    if order == "the other name first":
+        TrialBook(path).close()
+        os.link(path, other)
+        mine = TrialBook(other)
+    else:
+        mine = TrialBook(other)
+        os.link(other, path)
+    theirs = TrialBook(path)
+    try:
+        theirs._db.execute("PRAGMA journal_mode = wal")
+        first_run_by_another(path, "wal")
+        assert theirs._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)]
+        by_theirs = checked_on(theirs, path, **FIRST)  # by either name: a file of two names
+        assert by_theirs.clear is False and states(by_theirs)["book"] == (GAP, "book_has_other_names")
+        assert not os.path.exists(other + "-wal") and os.stat(other).st_ino == os.stat(path).st_ino
+        # not opened to be compared: opening and closing the file here would drop the locks this process holds on it
+        as_it_is = lambda name: (os.stat(name).st_size, os.stat(name).st_mtime_ns, sorted(os.listdir(os.path.dirname(name))))
+        found = checked_on(mine, other, read=as_it_is, **FIRST)
+        assert found.clear is False and states(found)["book"] == states(found)["share"] == (GAP, "book_has_other_names")
+        assert "left_ms" not in dict(found.evidence) and not os.path.exists(other + "-wal")
+    finally:
+        mine.close()
+        theirs.close()
+    os.unlink(other)
+    one = TrialBook(path)  # one name again: read, and found used
+    try:
+        taken(checked_on(one, path, **FIRST))
+    finally:
+        one.close()
+
+
+@pytest.mark.parametrize("index", ["as it was", "of no bytes", "and no log"])
+def test_a_file_that_is_merely_open_is_not_a_connection_keeping_the_book_open(tmp_path, path, index):
+    """P1 (review 8173914163): the index of the copy held open by `open()`, nothing more. It was taken for a
+    connection keeping the book open; the book was opened and its index rewritten - one of no bytes grown to
+    32768 - and, with no log, a log made. Kept open is shown by a connection's locks."""
+    copy = str(tmp_path / "copied.db")
+    logged(path, copy, "-wal", "-shm")
+    if index == "of no bytes":
+        open(copy + "-shm", "wb").close()
+    if index == "and no log":
+        os.unlink(copy + "-wal")
+    was = beside(copy)
+    with open(copy + "-shm", "rb"):
+        found = asked_of(copy)  # compares, before the caller closes, each file's being there and its bytes
+        assert beside(copy) == was and (was[2] is None) is (index == "and no log")
+    assert found.clear is False and states(found)["book"] == (GAP, "book_being_written")
+
+
+def test_a_file_whose_being_there_cannot_be_told_once_is_not_verified_and_then_is(path, monkeypatch):
+    """P2 (review 8173914163): the first look at which file the path names failed, once - and the check went on to
+    compare with what it never had: UnboundLocalError. Not verifiable; asked again, an empty book."""
+    from training import prestart_check
+
+    book = TrialBook(path)
+    real = os.stat
+    wanted, plan = FIRST["listed"], Plan("cash", TASK, SHA, "run-2", path, (DEP,), ("seeds-1",), first=True, enabled=True)
+    host = Host()
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-2", enabled=True), TASK, SHA, "run-2")
+
+    class Once:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def stat(self, *args, **more):
+            monkeypatch.setattr(prestart_check, "os", os)  # once, and it is as it was
+            raise OSError("not now")
+
+    try:
+        monkeypatch.setattr(prestart_check, "os", Once())
+        found = prestart(wanted, plan, book, "b", TEN, watcher, ON_RECORD)
+        assert prestart_check.os is os and os.stat is real
+        assert found.clear is False and states(found)["book"] == (GAP, "book_unverifiable")
+        assert prestart(wanted, plan, book, "b", TEN, watcher, ON_RECORD).clear is True
+    finally:
+        book.close()
+
+
 def test_a_book_in_the_log_s_mode_closed_whole_is_read_with_no_log_or_index_made_for_it(tmp_path, path):
     """Review 8173742649: closed as it should be, only the file is left - and the check, reading it, made it a log
     and an index. Read as a file that does not change: an empty book, and nothing beside it."""
