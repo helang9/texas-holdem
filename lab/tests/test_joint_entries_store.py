@@ -16,12 +16,11 @@ import pytest
 pytest.importorskip("database.hand_store", reason="database/hand_store.py of #20 is not in this branch")
 pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py of #4 is not in this branch")
 pytest.importorskip("database.cash_feed", reason="database/cash_feed.py of #20 is not in this branch")
-pytest.importorskip("training.host_adapter", reason="training/host_adapter.py of #76 is not in this branch")
+# (taken here, not imported below: where the module is not there, an import of it is sorted as another's - review 8188489259)
+HostAdapter = pytest.importorskip("training.host_adapter", reason="training/host_adapter.py of #76 is not in this branch").HostAdapter
 pytest.importorskip("training.wire_handover", reason="training/wire_handover.py of #72 is not in this branch")
 
 from fractions import Fraction
-
-from training.host_adapter import HostAdapter
 
 from training.copy_evidence import Copy, Expected, Source
 from training.ledger_audit import ON_RECORD, Earlier
@@ -173,10 +172,11 @@ def reference(tmp_path_factory):
 @JOURNALS
 @pytest.mark.parametrize("what", sorted(ENDS))
 def test_the_first_evaluation_chunk_stored_and_its_receipt_lost_is_not_played_again_on_a_restart(tmp_path, journal, what, reference):
-    """Plan 8183214286 (4): seven hands of the evaluation settled and written by a worker started through the adapter
+    """Plan 8183214286 (4): seven permits of the evaluation given to a worker started through the adapter - three
+    tables settled and their six hands written; the seventh hand is of a table not yet settled, and is not written
     - and its receipt never arrives: its end closed with nothing said, or the receipt said and then nothing, neither
-    a word nor a close. The seven permits stay given and the hands written, as the queue's host left them; what was
-    used is booked once; the group is gone; no chunk follows and there is no report. Started again - under the same
+    a word nor a close. The seven permits stay given and the six hands written, as the queue's host left them; what
+    was used is booked once; the group is gone; no chunk follows and there is no report. Started again - under the same
     names, under others, files read again each time - nothing is made: no group, no worker, no hand."""
     reason, row = ENDS[what]
     first = lambda worker: worker.group.endswith("/run-e-1")
