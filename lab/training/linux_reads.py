@@ -17,14 +17,21 @@ only all `yes` is ready; what could not be read is `unknown`, which is not `yes`
     cgroup_v2        `root` lies under a mount of the unified hierarchy
     dedicated_group  `root` is there, is a control group, and bears the project's name - none is made
     apart            this process is not a member of `root` or of anything under it
-    delegated        `root`, its `cgroup.procs` and its `cgroup.subtree_control` are this user's and writable
+    delegated        `root`, its `cgroup.procs` and its `cgroup.subtree_control` are this user's and writable, and
+                     so is `cgroup.procs` of the nearest group above both `root` and this process's own group
     cpu_handed_down  the cpu controller is there, and is handed down to the children of `root`
     group_usage      `cpu.stat` gives one `usage_usec`, and read again it has not gone back
     no_member        `cgroup.procs` lists none and `cgroup.events` says none: one of the two alone is a conflict
+    not_frozen       `cgroup.events` says the group is not frozen
     group_kill       `cgroup.kill` is there
     one_core         this process may run on exactly one core
     no_network       no interface but the loopback is there
     no_credentials   no name in the environment looks like a key, a token, a password or a proxy
+
+A count is taken from a file only when the line that gives it is there once and is that name and a whole number
+and nothing else: a second line of the name, good or bad, and there is no count. A reading longer than LIMIT is
+not taken for the file. Where this process's own group lies is worked out through the root of the mount, and where
+two mounts lie at the one place it is not worked out at all.
 
 Only the names of the environment are asked for, never a value, and no name is given out: the survey says how the
 check came out and nothing more.
@@ -37,12 +44,13 @@ into agreement here.
 import re
 from dataclasses import dataclass
 
-from .cgroup_system import _SECRET, _USAGE
+from .cgroup_system import _SECRET
 
 DEDICATED = "poker-ai-lab"
 HERE = ("read_file", "exists", "affinity", "environ", "network", "clock_us")
-CONDITIONS = ("cgroup_v2", "dedicated_group", "apart", "delegated", "cpu_handed_down", "group_usage", "no_member", "group_kill",
-              "one_core", "no_network", "no_credentials")
+CONDITIONS = ("cgroup_v2", "dedicated_group", "apart", "delegated", "cpu_handed_down", "group_usage", "no_member", "not_frozen",
+              "group_kill", "one_core", "no_network", "no_credentials")
+LIMIT = 1 << 20  # a reading longer than this is not taken for whole
 _PATH = re.compile(r"(/[A-Za-z0-9][A-Za-z0-9_.@:-]{0,254})+")
 
 
@@ -82,7 +90,10 @@ class SystemReads:
 
     def read(self, path):
         with open(path, encoding="ascii") as file:
-            return file.read(1 << 20)
+            text = file.read(LIMIT + 1)
+        if len(text) > LIMIT:
+            raise OverflowError(path)  # the beginning of a file is not the file (review 8197417560)
+        return text
 
     def exists(self, path):
         import os
@@ -125,23 +136,67 @@ class SystemReads:
         return time.monotonic_ns() // 1000
 
 
+def field(text, name, most):
+    """The one whole number a file of `name value` lines gives for `name`: None when no line begins with the name,
+    False when more than one does or the one that does is not `name` and a number from 0 to `most` and nothing
+    else. Lines of other names are not looked at (review 8197417560: one good line beside a bad one is not good)."""
+    if type(text) is not str:
+        return False
+    mine = [line for line in text.split("\n") if line == name or line.startswith((name + " ", name + "\t"))]
+    if not mine:
+        return None
+    if len(mine) != 1:
+        return False
+    number = mine[0][len(name) + 1:]
+    if mine[0][len(name):len(name) + 1] != " " or not number.isascii() or not number.isdigit() or (len(number) > 1 and number[0] == "0") or len(number) > 19:
+        return False
+    return int(number) if int(number) <= most else False
+
+
 def _usage(text):
-    found = _USAGE.findall(text) if type(text) is str else []
-    return int(found[0]) if len(found) == 1 else None
+    found = field(text, "usage_usec", 2**63 - 1)
+    return None if found is None or found is False else found
 
 
 def _members(procs, events):
-    """Whether the group has a member, from its two files: False, True, or `Blocked` when they disagree."""
+    """Whether the group has a member, from its two files: False, True, or `Blocked` when they disagree, or when
+    what `cgroup.events` says of it is not said once and whole."""
     if type(procs) is not str or type(events) is not str:
         raise Blocked("exit_evidence_missing")
-    lines = events.split("\n")
-    said = ("populated 0" in lines, "populated 1" in lines)
-    if said[0] == said[1]:
-        raise Blocked("exit_evidence_conflict" if all(said) else "exit_evidence_missing")
-    listed = procs.strip() != ""
-    if listed != said[1]:
+    said = field(events, "populated", 1)
+    if said is None:
+        raise Blocked("exit_evidence_missing")
+    if said is False:
         raise Blocked("exit_evidence_conflict")
-    return listed
+    lines = procs.split("\n")
+    if lines[-1:] == [""]:
+        lines = lines[:-1]
+    if any(not line.isascii() or not line.isdigit() for line in lines):
+        raise Blocked("exit_evidence_conflict")  # a list of members that is no list of numbers
+    if bool(lines) != (said == 1):
+        raise Blocked("exit_evidence_conflict")
+    return bool(lines)
+
+
+def placed(mount_root, mount_point, own):
+    """Where a group named as /proc/<pid>/cgroup names it lies in the files, through a mount of the hierarchy whose
+    root is `mount_root`; None when the mount does not show that group at all."""
+    root = mount_root.rstrip("/")
+    if own != root and not own.startswith(root + "/"):
+        return None
+    return (mount_point.rstrip("/") + own[len(root):]).rstrip("/") or "/"
+
+
+def _common(one, other):
+    """The nearest place above both, or None."""
+    if not one.startswith("/") or not other.startswith("/"):
+        return None
+    shared = []
+    for left, right in zip(one.split("/"), other.split("/"), strict=False):
+        if left != right:
+            break
+        shared.append(left)
+    return "/".join(shared) or "/"
 
 
 class LinuxReads:
@@ -184,8 +239,8 @@ class LinuxReads:
             return None
         except Exception:  # noqa: BLE001
             raise _Unknown(code) from None
-        if type(text) is not str:
-            raise _Unknown(code)
+        if type(text) is not str or len(text) > LIMIT:
+            raise _Unknown(code)  # not a text, or longer than a reading is taken whole
         return text
 
     def _there(self, path, code):
@@ -201,16 +256,26 @@ class LinuxReads:
         table = self._read("/proc/self/mountinfo", "mounts_unreadable")
         if table is None:
             raise _Unknown("mounts_unreadable")
-        best = None
+        if len(table) >= LIMIT or not table.endswith("\n"):
+            raise _Unknown("mounts_unreadable")  # cut short, perhaps: a mount further down may lie over the group
+        over = []
         for line in table.split("\n"):
             left, dash, right = line.partition(" - ")
             fields = left.split(" ")
-            if not dash or len(fields) < 5:
+            if not line:
                 continue
+            if not dash or len(fields) < 6:
+                raise _Unknown("mounts_unreadable")
             point = fields[4]
-            if (root == point or root.startswith(point.rstrip("/") + "/")) and (best is None or len(point) > len(best[0])):
-                best = (point, right.split(" ")[0])  # the mount that lies deepest over `root` is the one it is in
-        self._mount = best[0] if best is not None and best[1] == "cgroup2" else None
+            if root == point or root.startswith(point.rstrip("/") + "/"):
+                over.append((point, fields[3], right.split(" ")[0]))
+        if not over:
+            return "not_cgroup_v2"
+        deepest = max(len(point) for point, _, _ in over)
+        last = [one for one in over if len(one[0]) == deepest]
+        if len(last) != 1:
+            raise _Unknown("mounts_ambiguous")  # two mounts at the one place: which is seen there is not told by the table
+        self._mount = (last[0][0], last[0][1]) if last[0][2] == "cgroup2" else None
         return None if self._mount is not None else "not_cgroup_v2"
 
     def _dedicated(self, root):
@@ -218,15 +283,22 @@ class LinuxReads:
             return "no_dedicated_group"
         return None if self._there(root + "/cgroup.controllers", "group_unreadable") else "no_dedicated_group"
 
-    def _apart(self, root):
+    def _own(self):
+        """Where this process's own group lies in the files, by the mount `root` is in - or unknown."""
         mount = getattr(self, "_mount", None)
         own = self._read("/proc/self/cgroup", "own_group_unreadable")
         if mount is None or own is None:
             raise _Unknown("own_group_unreadable")
         mine = [line[3:] for line in own.split("\n") if line.startswith("0::")]
-        if len(mine) != 1 or not mine[0].startswith("/"):
+        if len(mine) != 1 or not mine[0].startswith("/") or "/../" in mine[0] + "/":
             raise _Unknown("own_group_unreadable")
-        where = mount.rstrip("/") + mine[0].rstrip("/")
+        where = placed(mount[1], mount[0], mine[0])
+        if where is None:
+            raise _Unknown("own_group_unreadable")  # its group is not under what this mount shows: where it is cannot be said
+        return where
+
+    def _apart(self, root):
+        where = self._own()
         return "supervisor_inside" if where == root or where.startswith(root + "/") else None
 
     def _delegated(self, root):
@@ -240,6 +312,19 @@ class LinuxReads:
                     raise _Unknown("owner_unreadable")
                 if owner != uid or writable is not True:
                     return "not_delegated"
+            # A worker is made in this process's group and moved into one under `root`: for that this user must be
+            # able to write `cgroup.procs` of the nearest group above both (review 8197417560).
+            before = self._own()
+            above = _common(before, root)
+            if above is None or not (above == self._mount[0] or above.startswith(self._mount[0].rstrip("/") + "/")):
+                raise _Unknown("source_unreadable")
+            writable = self._reads.writable(above + "/cgroup.procs")
+            if type(writable) is not bool:
+                raise _Unknown("source_unreadable")
+            if self._own() != before:
+                raise _Unknown("source_changed")  # this process was moved while it was asked
+            if writable is not True:
+                return "not_delegated"
         except _Unknown:
             raise
         except FileNotFoundError:
@@ -247,6 +332,14 @@ class LinuxReads:
         except Exception:  # noqa: BLE001
             raise _Unknown("owner_unreadable") from None
         return None
+
+    def _not_frozen(self, root):
+        """`cgroup.events` says `frozen 0`, once and whole. A frozen group has no member running, and none could."""
+        events = self._read(root + "/cgroup.events", "frozen_unreadable")
+        said = None if events is None else field(events, "frozen", 1)
+        if said is None or said is False:
+            raise _Unknown("frozen_unreadable")
+        return "frozen" if said == 1 else None
 
     def _cpu(self, root):
         have, down = self._read(root + "/cgroup.controllers", "controllers_unreadable"), self._read(root + "/cgroup.subtree_control", "controllers_unreadable")
@@ -307,7 +400,7 @@ class LinuxReads:
             return Survey(tuple((name, "no", "bad_root") for name in CONDITIONS))
         self._mount = None
         checks = (self._cgroup_v2, self._dedicated, self._apart, self._delegated, self._cpu, self._usage_twice, self._no_member,
-                  self._kill, self._one_core, self._no_network, self._no_credentials)
+                  self._not_frozen, self._kill, self._one_core, self._no_network, self._no_credentials)
         items = []
         for name, check in zip(CONDITIONS, checks, strict=True):
             try:
