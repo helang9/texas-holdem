@@ -233,6 +233,11 @@ class LinuxOps:
         return sum(1 for child in self._children if child.joined and child.used is None and not self._still(child.path)
                    and self._settled(child) is not None)
 
+    def _ended(self, path):
+        """Whether every child made for a group - and there is one - has been waited for."""
+        mine = [child for child in self._children if child.path == path]
+        return bool(mine) and all(child.used is not None for child in mine)
+
     def _checked(self, fresh=False):
         """The survey of this object's root and what the worker would become: ready, by the same mount, the
         interpreter this process's own and there, the gate the file beside this module with the bytes fixed here
@@ -307,6 +312,18 @@ class LinuxOps:
                     _members("" if "populated 0" in text.split("\n") else "1\n", text)  # said once and whole, whatever it says
                 elif name == "cgroup.procs":
                     _members(text, "populated 1\n" if text else "populated 0\n")  # numbers, a line each, or nothing at all
+                if name != "cpu.stat" and self._ended(folder):
+                    # The adapter reads the two and makes of them what it will - no start, and says no more (review
+                    # 8200492309). Once its children have been waited for, the two are held together here whichever
+                    # is asked for. Before that they are not: one may go between the two readings, and that is no gap.
+                    other = "cgroup.procs" if name == "cgroup.events" else "cgroup.events"
+                    try:
+                        beside = self._reads.read_file(folder + "/" + other)
+                    except Exception:  # noqa: BLE001
+                        raise Blocked("exit_evidence_missing") from None
+                    if type(beside) is not str or len(beside) > LIMIT:
+                        raise Blocked("exit_evidence_missing")
+                    _members(*((beside, text) if name == "cgroup.events" else (text, beside)))
             except Blocked as blocked:
                 # Whoever found it, it was found (review 8197950186): the file put right afterwards does not unsay it.
                 self._freeze(blocked.code)
@@ -353,7 +370,7 @@ class LinuxOps:
 
     def _meter(self, path):
         if path not in self._meters:
-            self._meters[path] = _Noting(_Through(self._reads), path)
+            self._meters[path] = _Noting(_Through(self._reads), path, self._freeze)
         return self._meters[path]
 
     def mkdir(self, path):
@@ -371,6 +388,8 @@ class LinuxOps:
             raise Refused("groups_left")
         if any(self._settled(child) is not None for child in self._children):
             raise Refused("child_not_settled")  # one before is not known to have ended, or what it used is not
+        if self.frozen is not None:
+            raise Refused("frozen")  # by what was asked just now: last, before what cannot be undone
         calls.mkdir(path)
         self._made.append(path)
 
@@ -401,6 +420,11 @@ class LinuxOps:
                 raise Blocked("line_not_written")
             if meter.gone() is not True or meter.usage_us() != used:
                 raise Blocked("changed_while_retired")
+            self._owing()
+            if self.frozen is not None or path not in self._made:
+                # Whoever was told the line may have asked something itself, and found something amiss (review
+                # 8200492309): the line stands as it was written, and so does the group.
+                return self.frozen or "changed_while_retired"
             calls.rmdir(path)
         except Blocked as blocked:
             self._freeze(blocked.code)
@@ -480,6 +504,8 @@ class LinuxOps:
         try:
             self._checked(fresh=True)
         except Refused:
+            return None
+        if self.frozen is not None:
             return None
         gate_read = gate_write = ready_read = ready_write = pid = child = None
         try:
@@ -617,7 +643,26 @@ class LinuxOps:
 
 
 class _Noting(Meter):
-    """A meter that also takes a reading somebody else made of the same file: one history for all who read it."""
+    """A meter that also takes a reading somebody else made of the same file: one history for all who read it. What
+    it finds amiss is told to `found`, whoever asked and whatever they make of it (review 8200492309): a last
+    reading missing, or two that disagree, was found - the files put right afterwards do not unsay it."""
+
+    def __init__(self, reads, path, found):
+        super().__init__(reads, path)
+        self._found = found
+
+    def usage_us(self):
+        return self._telling(super().usage_us)
+
+    def gone(self):
+        return self._telling(super().gone)
+
+    def _telling(self, asked):
+        try:
+            return asked()
+        except Blocked as blocked:
+            self._found(blocked.code)
+            raise
 
     def noted(self, text):
         if self._last == "broken":

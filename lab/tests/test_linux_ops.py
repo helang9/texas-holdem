@@ -1168,3 +1168,78 @@ def test_a_list_of_members_that_is_blank_and_not_empty_is_no_exit_for_the_superv
     assert blocked.type is not AssertionError and ops.frozen == "exit_evidence_conflict"
     sim.files[path + "/cgroup.procs"] = ""
     assert ops.retire(path, lambda where, used: True) == "exit_evidence_conflict" and "rmdir" not in sim.names()
+
+
+# ------------------------------------------------------------- review 8200492309
+
+AMISS = [("procs gone", {"cgroup.procs": None}, "exit_evidence_missing"), ("events gone", {"cgroup.events": None}, "exit_evidence_missing"),
+         ("one there, said empty", {"cgroup.procs": "101\n", "cgroup.events": "populated 0\n"}, "exit_evidence_conflict"),
+         ("none there, said not", {"cgroup.procs": "", "cgroup.events": "populated 1\n"}, "exit_evidence_conflict"),
+         ("both there", {"cgroup.procs": "101\n", "cgroup.events": "populated 1\n"}, None)]
+
+
+@pytest.mark.parametrize("what, files, code", AMISS, ids=[one[0] for one in AMISS])
+def test_what_is_amiss_as_another_run_is_begun_is_found_for_good(what, files, code):
+    """The group was seen empty and its child waited for; then its files are amiss as a run of another name asks
+    for its group, and right again. Two that agree somebody is there are no gap: it may go yet, and then all is well."""
+    sim = Sim()
+    ops, adapter, _system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    sim.files[path + "/cpu.stat"] = "usage_usec 200000\n"
+    group.kill()
+    assert group.gone() is True and group.waited_us() == 200_000
+    for name, text in files.items():
+        if text is None:
+            del sim.files[path + "/" + name]
+        else:
+            sim.files[path + "/" + name] = text
+    with pytest.raises(Exception):  # noqa: B017
+        CgroupSystem(adapter, ROOT, "run-u", enabled=True).spawn(WORK, ("the order",))
+    assert ops.frozen == code
+    sim.files.update({path + "/cgroup.procs": "", path + "/cgroup.events": "populated 0\n"})
+    asked = []
+    if code is None:
+        assert CgroupSystem(adapter, ROOT, "run-v", enabled=True).spawn(WORK, ("the order",)) is not None
+        assert sim.names().count("mkdir") == sim.names().count("fork") == 2
+        assert ops.retire(path, lambda where, used: asked.append(used) or used == 200_000) is True and asked == [200_000]
+        return
+    with pytest.raises(Exception):  # noqa: B017
+        CgroupSystem(adapter, ROOT, "run-v", enabled=True).spawn(WORK, ("the order",))
+    assert sim.names().count("mkdir") == sim.names().count("fork") == 1
+    assert ops.retire(path, lambda where, used: asked.append(used) or True) == code and asked == [] and "rmdir" not in sim.names()
+
+
+@pytest.mark.parametrize("name, code", [("cgroup.events", "exit_evidence_missing"), ("cgroup.procs", "exit_evidence_missing"), ("cpu.stat", "usage_missing"), (None, None)])
+def test_a_group_is_not_taken_away_when_its_line_was_written_and_something_found_amiss_meanwhile(name, code):
+    sim = Sim()
+    ops, adapter, _system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    sim.files[path + "/cpu.stat"] = "usage_usec 200000\n"
+    group.kill()
+    assert group.gone() is True and ops.affinity() is not None
+    lines = []
+
+    def written(where, used):
+        lines.append((where, used))
+        if name is not None:
+            kept = sim.files.pop(path + "/" + name)
+            with pytest.raises(FileNotFoundError):
+                adapter.read(path + "/" + name)
+            sim.files[path + "/" + name] = kept
+        return used == 200_000
+
+    said = ops.retire(path, written)
+    assert lines == [(path, 200_000)] and ops.frozen == code
+    assert said == (True if code is None else code) and sim.names().count("rmdir") == (1 if code is None else 0)
+    if code is not None:
+        assert path in ops._made and ops.retire(path, written) == code and len(lines) == 1
+
+
+def test_a_group_taken_away_by_whoever_was_told_its_line_is_not_taken_away_twice():
+    sim = Sim()
+    ops, _adapter, _system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    group.kill()
+    assert group.gone() is True
+    assert ops.retire(path, lambda where, used: ops.retire(path, lambda *_: True) is True) == "changed_while_retired"
+    assert sim.names().count("rmdir") == 1
