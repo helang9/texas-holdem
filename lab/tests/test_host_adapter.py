@@ -849,3 +849,51 @@ def test_a_group_seen_empty_is_not_asked_again_however_many_calls_follow(tmp_pat
         # every group but the last was asked once, by the start after it; the last is asked now
         assert len(count) == calls - 1 and set(count.values()) == {1} and adapter.unconfirmed() == 0, count
     assert asked["few"][ROOT + "/run-t-1/cgroup.events"] == asked["many"][ROOT + "/run-t-1/cgroup.events"] == 1
+
+
+# ----------------------------------------------------------------------------------------- review 8186328298
+
+
+@trial
+def test_no_group_seen_gone_is_read_again_by_anyone_however_the_run_is_cut_into_calls(tmp_path):
+    """Every reading of any group's `cgroup.events`, whoever asks - the adapter, the system that made the group, the
+    supervisor ending its call: the first evaluation group is read as often in a trial of 27 calls as in one of 7,
+    and so is every group; the readings in all grow with the calls and no faster."""
+    read = {}
+    for name, chunk, calls in (("few", (4, 30), 7), ("many", (4, 7), 27)):
+        sim = Sim()
+        made, adapter = chain(tmp_path, sim, name)
+        count, real = {}, sim.read_file
+
+        def reading(path, count=count, real=real):
+            if path.endswith("/cgroup.events"):
+                count[path] = count.get(path, 0) + 1
+            return real(path)
+
+        sim.read_file = reading
+        found, trials = made.run(chunk=chunk)
+        assert found.valid is True and [row[5] for row in trials] == [4, 180] and len(adapter.channels) == calls
+        read[name] = count
+    first = ROOT + "/run-e-1/cgroup.events"
+    assert read["few"][first] == read["many"][first] <= 4, (read["few"][first], read["many"][first])
+    for name, calls in (("few", 7), ("many", 27)):  # at most four readings a group, first to last: 4 x the calls at the most
+        assert len(read[name]) == calls and max(read[name].values()) <= 4 and sum(read[name].values()) <= 4 * calls, read[name]
+
+
+def test_a_group_not_gone_unreadable_or_of_two_minds_is_asked_every_time():
+    """The protection is not weakened: a system's own group that is not known gone keeps it unready, and is asked
+    again each time; seen gone at last, it is not asked any more."""
+    from .test_cgroup_system import Host
+
+    host = Host()
+    system = CgroupSystem(host, root=ROOT, run_id="run-1", enabled=True)
+    group = system.spawn("training.chunk_handover:work", ("text",))
+    path = ROOT + "/run-1-1"
+    assert host.members[path] and "process_groups" in system.missing() and "process_groups" in system.missing()
+    asked = []
+    real = group.gone
+    group.gone = lambda: asked.append(1) or real()
+    assert "process_groups" in system.missing() and "process_groups" in system.missing() and len(asked) == 2
+    host.members[path] = 0
+    assert system.missing() == () and len(asked) == 3
+    assert system.missing() == () and len(asked) == 3  # seen gone: not asked again

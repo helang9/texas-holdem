@@ -102,7 +102,7 @@ class CgroupSystem:
         checks = (
             # and no group this run made earlier is still there with a member in it
             ("process_groups", lambda: "cpu" in host.read(root + "/cgroup.subtree_control").split()
-             and host.read(root + "/cgroup.procs").strip() == "" and all(group.gone() is True for group in self._groups)),
+             and host.read(root + "/cgroup.procs").strip() == "" and self._none_left()),
             ("group_cpu", lambda: len(_USAGE.findall(host.read(root + "/cpu.stat"))) == 1),
             ("confirmed_kill", lambda: host.exists(root + "/cgroup.kill") is True and host.exists(root + "/cgroup.events") is True),
             ("one_core", lambda: type(cores := host.affinity()) is tuple and len(cores) == 1
@@ -119,6 +119,22 @@ class CgroupSystem:
             if not able:
                 lacking.append(name)
         return tuple(lacking)
+
+    def _none_left(self):
+        """True when no group this run made is still there with a member in it. A group seen gone is not asked
+        again (review 8186328298): its name is never made a second time - `spawn` counts on and refuses a group
+        that exists - so only the groups not yet seen gone are gone through, however many calls went before. One
+        that is not gone, says two things or cannot be asked stays, and is asked again every time."""
+        still = []
+        for group in self._groups:
+            try:
+                gone = group.gone() is True
+            except Exception:  # noqa: BLE001 - not known to be gone is not gone
+                gone = False
+            if not gone:
+                still.append(group)
+        self._groups = still
+        return not still
 
     def clock_us(self):
         return self._host.clock_us()
