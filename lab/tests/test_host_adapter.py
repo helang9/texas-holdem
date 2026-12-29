@@ -751,3 +751,101 @@ def test_an_ending_cut_short_leaves_the_worker_to_be_waited_for(tmp_path):
     new = unready(sim, made, adapter, tmp_path)
     sim.workers[0].exited = True
     assert adapter.left() == 0 and new.ready() is True
+
+
+# ----------------------------------------------------------------------------------------- review 8185413857
+
+
+def nothing_new(sim, adapter, made, code="group_left"):
+    """No supervisor on the adapter is ready - the training's, the evaluation's, a new run's - and a new call makes
+    no group, no way, no worker, at the adapter or through the layer above."""
+    new = GroupSupervisor(CgroupSystem(adapter, root=ROOT, run_id="run-u", enabled=True), "t", "v", "run-u")
+    assert [made.watch[0].ready(), made.watch[1].ready(), new.ready()] == [False, False, False]
+    seen = len(sim.log)
+    with pytest.raises(StartFailed) as failed:
+        adapter.start(ROOT + "/run-u-1", WORK, ("text",))
+    assert failed.value.code == code
+    with pytest.raises(Exception) as refused:  # the supervisor itself: not ready, nothing called
+        new.call(WORK, ("text", lambda: True), S, S)
+    assert type(refused.value).__name__ in ("Unsupervisable", "NotStarted"), refused.value
+    assert not [name for name, *_ in sim.log[seen:] if name in ("mkdir", "pipes", "fork", "release")]
+    return new
+
+
+@trial
+@pytest.mark.parametrize("what", ["a member still there", "events and members disagree", "events unreadable", "members unreadable",
+                                  "the first release failed and the group will not empty"])
+def test_a_group_of_the_adapter_s_not_seen_empty_keeps_every_supervisor_on_it_from_starting(tmp_path, what):
+    """Review 8185413857: the training's group keeps its member through the kill. The trial is unknown, charged
+    whole, stopped under any name - and on the same adapter neither the evaluation's supervisor nor a new run's
+    starts anything, while the group has a member, says two things, or cannot be read. Seen empty, they may."""
+    sim = Sim(cost=S // 8)
+    sim.lingers = sim.stubborn = True
+    if what.startswith("the first release failed"):
+        sim.at["release"] = once(boom)
+    made, adapter = chain(tmp_path, sim)
+    found, trials = made.run(chunk=(4, 30))
+    group = ROOT + "/run-t-1"
+    assert (found.valid, found.report) == (False, None) and figures(trials)[0][1] == "unknown" and figures(trials)[0][4] == 1_799_000
+    assert sim.members[group] == [100] and adapter.unconfirmed() == 1
+    real = sim.read_file
+    if what == "events and members disagree":
+        sim.read_file = lambda path: "populated 0\n" if path == group + "/cgroup.events" else real(path)
+    elif what.endswith("unreadable"):
+        name = "/cgroup.events" if what.startswith("events") else "/cgroup.procs"
+        sim.members[group] = []  # gone, in truth - and not known to be
+
+        def unread(path):
+            if path == group + name:
+                raise OSError("no")
+            return real(path)
+
+        sim.read_file = unread
+    new = nothing_new(sim, adapter, made)
+    refused_again(tmp_path, "wire", figures(trials))
+    sim.read_file, sim.members[group] = real, []  # read, and empty
+    assert adapter.unconfirmed() == 0 and [made.watch[1].ready(), new.ready()] == [True, True]
+
+
+def test_a_group_the_adapter_did_not_start_in_is_not_its_to_ask():
+    sim = Sim()
+    adapter = HostAdapter(sim, enabled=True)
+    sim.mkdir(ROOT + "/another-1")
+    sim.members[ROOT + "/another-1"] = [7]  # somebody else's, with a member
+    assert adapter.unconfirmed() == 0 and adapter.affinity() == (0,)
+    assert not [one for one in sim.log if one[0] == "procs"]  # not even read
+
+
+@trial
+def test_a_group_seen_empty_is_not_asked_again_however_many_calls_follow(tmp_path):
+    """The control: calls one after another, each group gone before the next is made. The adapter asks each group
+    until it has seen it empty, and never after - the first group is asked no more often in a trial of 27 calls
+    than in one of 7."""
+    asked = {}
+    for name, chunk, calls in (("few", (4, 30), 7), ("many", (4, 7), 27)):
+        sim = Sim()
+        made, adapter = chain(tmp_path, sim, name)
+        seen, real = [], adapter._ops.read_file
+        adapter._ops.read_file = lambda path, seen=seen, real=real: seen.append(path) or real(path)
+        own = HostAdapter.unconfirmed
+
+        def unconfirmed(self, seen=seen, own=own):
+            seen.append("asking")
+            try:
+                return own(self)
+            finally:
+                seen.append("asked")
+
+        adapter.unconfirmed = unconfirmed.__get__(adapter)
+        found, trials = made.run(chunk=chunk)
+        assert found.valid is True and [row[5] for row in trials] == [4, 180] and len(adapter.channels) == calls
+        inside, count = False, {}
+        for one in seen:
+            if one in ("asking", "asked"):
+                inside = one == "asking"
+            elif inside and one.endswith("/cgroup.events"):
+                count[one] = count.get(one, 0) + 1
+        asked[name] = count
+        # every group but the last was asked once, by the start after it; the last is asked now
+        assert len(count) == calls - 1 and set(count.values()) == {1} and adapter.unconfirmed() == 0, count
+    assert asked["few"][ROOT + "/run-t-1/cgroup.events"] == asked["many"][ROOT + "/run-t-1/cgroup.events"] == 1

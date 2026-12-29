@@ -21,7 +21,9 @@ process's ends are closed, and the failure goes up to `CgroupSystem.spawn`, whic
 supervisor, which asks whether it is gone and writes the call's line. A worker that was forked and never released
 may not be in the group at all - the join is one of the things that can fail - so the group's kill cannot be relied
 on for it: `discard(worker)` ends that one worker, which has run nothing, and it is asked for on every such
-failure. A discard that fails is `worker_left`, and the adapter keeps the worker: until it has been waited for
+failure. A group a worker was put in is kept by the adapter until it is seen empty (`unconfirmed()`): while one
+has a member, cannot be read, or says two things, `affinity()` fails and `start` makes nothing - for every system
+on this adapter, not only the one whose group it is. A discard that fails is `worker_left`, and the adapter keeps the worker: until it has been waited for
 (`left()`), `affinity()` fails - so a `CgroupSystem` on this adapter lacks its one core and no supervisor on it is
 ready - and `start` makes nothing. Nothing here tells the supervisor that a group is gone.
 
@@ -82,6 +84,7 @@ class HostAdapter:
         self._workers = {}  # path -> [worker, its time once waited for or None]
         self._ends = {}  # path -> the ends of its two ways this process still holds: each is closed once, and no more
         self._left = []  # workers never released whose ending failed: in no group, and not known to be gone
+        self._open = []  # groups a worker of this adapter's was put in that have not yet been seen empty
         self.channels = []
 
     def _on(self):
@@ -138,8 +141,29 @@ class HostAdapter:
     def mkdir(self, path):
         return self._on().mkdir(path)
 
+    def unconfirmed(self):
+        """How many groups this adapter started a worker in are not known to be empty (review 8185413857). Each is
+        asked as `CgroupSystem` asks its own - no member by its events, none listed - and one that cannot be read,
+        or whose two files disagree, is not empty. Once seen empty a group is not asked again: only those still
+        open are looked at, however many went before. Groups this adapter did not start in are not its to ask."""
+        still = []
+        for path in self._open:
+            try:
+                events = self._ops.read_file(path + "/cgroup.events").split("\n")
+                empty = "populated 0" in events and "populated 1" not in events and self._ops.read_file(path + "/cgroup.procs").strip() == ""
+            except Exception:  # noqa: BLE001
+                empty = False
+            if not empty:
+                still.append(path)
+        self._open = still
+        return len(still)
+
     def affinity(self):
         ops = self._on()
+        if self.unconfirmed():
+            # A group of this adapter's still has a member, or cannot say: whichever system asks - the one that made
+            # the group or any other on this adapter - the machine is not its trial's alone, and nothing is ready.
+            raise StartFailed("group_left")
         if self.left():
             # Review 8184309218 (2): a worker of this adapter's is outside every group and not known to be gone. No
             # empty group says anything of it; the machine is not this trial's one core alone, and nothing is ready.
@@ -177,8 +201,10 @@ class HostAdapter:
         run_id, _, number = name.rpartition("-")
         if not run_id or not number.isdigit() or int(number) < 1 or path in self._workers:
             raise StartFailed("bad_group")
+        if self.unconfirmed():
+            raise StartFailed("group_left")  # before anything is made: no way, no worker
         if self.left():
-            raise StartFailed("worker_left")  # before anything is made: no way, no worker
+            raise StartFailed("worker_left")
         ends, worker, released = None, None, False
         try:
             ends = ops.pipes()
@@ -191,6 +217,7 @@ class HostAdapter:
             if worker is None:
                 raise StartFailed("not_forked")
             self._workers[path] = [worker, None]  # from here on the group's to kill, and this process's to wait for
+            self._open.append(path)  # ... and, until the group is seen empty, a reason for this adapter to start nothing else
             ops.join(path, worker)
             pid = getattr(worker, "pid", None)
             if type(pid) is not int or ops.read_file(path + "/cgroup.procs").split() != [str(pid)]:
