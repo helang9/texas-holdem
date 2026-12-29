@@ -177,7 +177,21 @@ def test_the_evaluation_s_files_are_read_whole_again_whatever_their_marks_say(tm
 
 
 SWAPS = ["the caller's expectation", "what the run lays its tables from", "two tables in another order", "the first table's deals turned round",
-         "another snapshot at a seat", "another stream", "another seat tested"]
+         "another snapshot at a seat", "another stream", "another seat tested",
+         "a draw taken from the tested seat's stream", "the tested seat deciding by another snapshot", "the button where it was not"]
+
+
+def really(flow, what):
+    """What the table really plays from, changed, and all that was noted of its making left as it was (review
+    8187398016): the agent that sits at the tested seat, and the table's own state."""
+    agent = flow._deal.agents[flow._hero]
+    if what.startswith("a draw"):
+        agent._stream.random()
+    elif what.startswith("the tested seat deciding"):
+        name = next(iter(dict(agent.snapshot.params)))
+        agent.snapshot = agent.snapshot.changed(name, agent.snapshot.get(name) + 1)
+    else:
+        flow._at["button"] = (flow._at["button"] + 1) % len(flow._lineup)
 
 
 @pytest.mark.parametrize("what", SWAPS)
@@ -211,8 +225,12 @@ def test_the_evaluation_given_something_else_after_the_training_is_not_another_e
             flows[0]._lineup = tuple(seats)
         elif what == "another stream":
             flows[0]._streams = tuple(reversed(flows[0]._streams))
-        else:
+        elif what == "another seat tested":
             flows[0]._hero = (flows[0]._hero + 1) % len(flows[0]._lineup)
+        else:
+            built = flows[0].built
+            really(flows[0], what)
+            assert flows[0].built == built and flows[0]._streams == built["streams"]  # nothing of its making says so
 
     after_training(made, swap)
     found, trials = went(made, one, evaluation_expected=wanted)
@@ -224,8 +242,9 @@ def test_the_evaluation_given_something_else_after_the_training_is_not_another_e
         assert len(trials) == 1 and trials[0][5:7] == rows_[0][5:7] and made.watch[1].calls == []  # the training's use, as it was
 
 
+@pytest.mark.parametrize("where", ["a table not yet begun", "the table whose turn it is"])
 @pytest.mark.parametrize("what", SWAPS[2:])
-def test_the_evaluation_s_flows_changed_under_a_permit_get_no_further_permit(tmp_path, what):
+def test_the_evaluation_s_flows_changed_under_a_permit_get_no_further_permit(tmp_path, what, where):
     """The same, done as a call of the evaluation comes back: asked again before the next permit, it gets none."""
     made, one = Made(tmp_path), source(tmp_path)
     call, done = made.watch[1].call, []
@@ -246,8 +265,10 @@ def test_the_evaluation_s_flows_changed_under_a_permit_get_no_further_permit(tmp
                 last._lineup = tuple(seats)
             elif what == "another stream":
                 last._streams = tuple(reversed(last._streams))
-            else:
+            elif what == "another seat tested":
                 last._hero = (last._hero + 1) % len(last._lineup)
+            else:
+                really(flows[4] if where == "a table not yet begun" else flows[made.evaluation.done], what)
         return said
 
     made.watch[1].call = called
@@ -353,3 +374,15 @@ def test_a_file_replaced_at_any_reading_of_the_trial_s_meter_leaves_no_valid_tri
         assert (found.valid, found.report) == (False, None), (at, found.reason)
         seen.add((len(trials), found.reason.split(":")[0]))
     assert (0, "both") in seen and any(count == 2 for count, _ in seen), seen
+
+
+def test_streams_drawn_from_and_buttons_moved_by_the_hands_themselves_are_what_was_noted(tmp_path):
+    """The control: 26 calls of the evaluation, each going on where the last one's hands left every stream, memory
+    and button. Nothing but the run's own hands moved them, and the trial is whole."""
+    made, one = Made(tmp_path), source(tmp_path)
+    history = used()
+    found, trials = made.run(chunk=(4, 7), measures={**made.measures(4), "history": history}, evaluating={**made.measures(7), "history": history},
+                             evidence=one)
+    assert found.valid is True and found.report is not None and [row[5] for row in trials] == [4, 180]
+    assert made.watch[1].calls == [7] * 25 + [5]
+    assert any(len(flow._hands) > 1 for flow in made.evaluation.flows) or len(made.evaluation.flows) == 180

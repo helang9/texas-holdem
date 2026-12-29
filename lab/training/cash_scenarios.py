@@ -350,6 +350,16 @@ class ScenarioRun:
                     self._permits.append(number)  # noted as it is given: it stays given if what follows fails
                 return asked[-1]
 
+            # Whoever holds this run to what its seats really play from is asked before the hand, and so before its
+            # permit, and told when the hand is over (review 8187398016). Nobody set: nothing asked.
+            watch = getattr(self, "_watch", None)
+            if watch is not None:
+                try:
+                    why = watch.before(number, flow)
+                except Exception:  # noqa: BLE001 - what cannot be asked is not known to hold
+                    why = "inputs_changed"
+                if why is not None:
+                    self._fail(why if type(why) is str and why else "inputs_changed")
             code = None
             try:
                 dealt = flow._step(1, flow.seeds, flow.opponents, once)
@@ -368,6 +378,11 @@ class ScenarioRun:
             whole = flow.state == "settled" if flow.busted is not None else len(flow.permits) == len(flow.seeds)
             if asked != [True] or dealt != 1 or flow.state != ("settled" if whole else "open") or (whole and flow.result is None):
                 self._fail("scenario_not_settled")
+            if watch is not None:
+                try:
+                    watch.after(number, flow)
+                except Exception:  # noqa: BLE001
+                    self._fail("inputs_changed")
             self._done += whole
             granted += 1
         if self._done == len(self._flows):

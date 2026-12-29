@@ -92,6 +92,7 @@ import hashlib
 import math
 import os
 from dataclasses import dataclass, replace
+from random import Random
 from types import SimpleNamespace
 
 from agents.seat_policy import Snapshot
@@ -291,6 +292,69 @@ def _as_laid(run, laid):
             for flow, one in zip(run.flows, laid, strict=True))
     except Exception:  # noqa: BLE001
         return False
+
+
+def _seated(flow):
+    """What a table really plays its next hand from (review 8187398016): not what it was made with, but the seats'
+    agents as they are - the snapshot each decides by, the state its stream is in, what it remembers - and the
+    table as it stands: the hands had, the stacks, the bank, the button."""
+    at, agents = flow._at, list(flow._deal.agents)
+    if any(type(agent._stream) is not Random for agent in agents):
+        raise ValueError("stream")
+    return (len(flow._hands),
+            tuple((agent.snapshot.id, agent._stream.getstate(), agent.seat, agent._seen,
+                   tuple(sorted((seat, tuple(pair)) for seat, pair in agent._acts.items())), agent.raise_opportunities, agent.raises)
+                  for agent in agents),
+            (tuple(at["stacks"]), tuple(at["bank"]), at["rake"], tuple(at["rebuys"]), at["button"], at["total"], tuple(at["buyin"])))
+
+
+def _unplayed(one):
+    """... and what that is for a table of which no hand was dealt, worked out from what was laid and from nothing
+    the table says of itself: each seat's own snapshot, its stream as its number starts it, nothing remembered."""
+    funding = tuple(tuple(pair) for pair in one["funding"])
+    buyin = tuple(pair[1] for pair in funding)
+    return (0, tuple((seat.id, Random(stream).getstate(), None, (), (), 0, 0) for seat, stream in zip(one["lineup"], one["streams"], strict=True)),
+            (buyin, tuple(pair[0] - pair[1] for pair in funding), 0, (), one["button"], sum(pair[0] for pair in funding), buyin))
+
+
+class _Seats:
+    """The entry's own note of what each table of a run plays from, kept apart from the run. Made before the run is
+    registered - every table as `_unplayed` - asked before every hand, and moved on only by the hand the run has
+    just dealt: a stream that has been drawn from, a snapshot that is another, a button moved, between the hands or
+    between the calls, is not what was noted. A table is looked at whole only when it is its turn or a call begins."""
+
+    def __init__(self, run, laid):
+        self._run, self._laid, self._kept = run, laid, None
+
+    def __deepcopy__(self, memo):
+        return self  # a copy of the run is still held to this one note
+
+    def open(self):
+        try:
+            flows = self._run.flows
+            kept = [_seated(flow) for flow in flows]
+            if len(flows) != len(self._laid) or kept != [_unplayed(one) for one in self._laid]:
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        self._kept = kept
+        return True
+
+    def still(self):
+        """Every table not yet finished is as it was noted: asked once a call, under the registration's lock."""
+        try:
+            flows = self._run.flows
+            return self._kept is not None and len(flows) == len(self._kept) and all(
+                _seated(flows[at]) == self._kept[at] for at in range(self._run.done, len(flows)))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def before(self, number, flow):
+        return None if self._kept is not None and self._run.flows[number - 1] is flow and _seated(flow) == self._kept[number - 1] \
+            else "inputs_changed"
+
+    def after(self, number, flow):
+        self._kept[number - 1] = _seated(flow)
 
 
 def training_inputs(root, scenarios, parent, parameter, value):
@@ -740,7 +804,11 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     try:
         # ... and the run that is handed in plays, table for table, what it was listed with: the order of its tables,
         # each one's snapshots, deals, streams and tested seat - as its flows hold them now (review 8186328298)
-        laid_still = _as_laid(evaluation[end], lays[end])
+        # ... and each table's seats as they really are (review 8187398016): noted here, apart from the run
+        seats = _Seats(evaluation[end], lays[end])
+        laid_still = _as_laid(evaluation[end], lays[end]) and seats.open()
+        if laid_still:
+            evaluation[end]._watch = seats
     except Exception:  # noqa: BLE001
         laid_still = False
     if renamed != evaluation_plan.inputs or not laid_still:
@@ -756,7 +824,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     try:
         # under the registration's lock and before every permit: the same question of the flows, once more
         judged = evaluation.run(evaluation_plan, book, later, budget, supervisor=evaluation_supervisor,
-                                with_held=lambda: None if apart() is None and _plays(evaluation, theirs_laid) else "not_held",
+                                with_held=lambda: None if apart() is None and _plays(evaluation, theirs_laid) and seats.still() else "not_held",
                                 **evaluating)
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")
