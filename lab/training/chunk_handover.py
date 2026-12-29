@@ -34,6 +34,7 @@ text, and reads the receipt. What it cannot read as a receipt is handed on as no
 run, the permits given stay booked, and no other call is made. Nothing is done again on its own account.
 """
 
+import copy
 import dataclasses
 import hashlib
 import importlib
@@ -346,6 +347,48 @@ def _flows_of(run):
     return [run._flow] if type(run) is TableRun else run._flows
 
 
+class _Fixed:
+    """Where each table of a worker's run settles, fixed when the run is made from the order (review 8191179345):
+    the plan the order gives it - its accounts, seat by seat - the store and the ledger opened for its place, the
+    files the order says they are, and the interface. Held apart from the tables. A table is asked about before
+    each permit that is its turn, and again at the writing itself, where it writes by what is held here and not by
+    what it then holds; a table that holds anything else writes nothing."""
+
+    def __init__(self, run, books, files, api):
+        flows = _flows_of(run)
+        if len(flows) != len(books) or len(files) != len(books):
+            raise FlowError("bad_order")
+        self._run = run
+        self._held = [(copy.deepcopy(flow._books[0]), pair[0], pair[1], api, tuple(file))
+                      for flow, pair, file in zip(flows, books, files, strict=True)]
+        for at, flow in enumerate(flows):
+            if not self._same(at, flow):
+                raise FlowError("books_differ")
+            flow._bound = self.bound
+
+    def _same(self, at, flow):
+        plan, store, ledger, api, files = self._held[at]
+        there = (None, None) if (store, ledger) == (None, None) else (_file_of(store), _file_of(ledger))
+        return type(flow._books[0]) is type(plan) and flow._books[0] == plan and flow._books[1] is store and flow._books[2] is ledger \
+            and flow._books[3] is api and there == files
+
+    def bound(self, flow):
+        at = next(number for number, one in enumerate(_flows_of(self._run)) if one is flow)
+        if not self._same(at, flow):
+            raise ValueError("inputs_changed")
+        plan, store, ledger, api, _ = self._held[at]
+        return (copy.deepcopy(plan), store, ledger, api)
+
+    def in_turn(self):
+        """The table whose turn it is settles where it was fixed to: asked before each permit, of that one table."""
+        try:
+            flows = _flows_of(self._run)
+            at = 0 if type(self._run) is TableRun else self._run.done
+            return at >= len(flows) or self._same(at, flows[at])
+        except Exception:  # noqa: BLE001
+            return False
+
+
 def _run_of(order, opened):
     """A run of the worker's own, made from the order and standing where its receipts leave it."""
     if type(order) is not Order or order.kind not in _MADE or type(order.made) is not dict \
@@ -369,6 +412,7 @@ def _run_of(order, opened):
                             run_id=order.run_id, trial_id=order.trial_id, live=live)
     if code := run.prepared():
         raise FlowError(code)
+    run._fixed = _Fixed(run, books, order.files, api)  # before any receipt is taken over: the tables gone on with are held too
     if type(order.resume) is not tuple or len(order.resume) != 2:
         raise FlowError("bad_order")
     if order.resume != (0, ()) and run._resume(*order.resume) is not None:
@@ -401,7 +445,14 @@ def work(text, permit) -> str:
     try:
         run = _run_of(order, opened)
         word = shown(text, _files_of(run._books))  # what this worker read and what it has open, said with every question
-        done = pack(run._chunk(order.request, order.train_seeds, order.train_opponents, lambda: permit(word)))
+        fixed = run._fixed
+
+        def asked():
+            if not fixed.in_turn():
+                raise FlowError("inputs_changed")  # no permit is asked for a table that would write elsewhere
+            return permit(word)
+
+        done = pack(run._chunk(order.request, order.train_seeds, order.train_opponents, asked))
     except BadWire:
         raise FlowError("bad_receipt") from None
     finally:
