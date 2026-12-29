@@ -275,3 +275,67 @@ def test_a_reading_again_that_fails_is_no_valid_timing_and_is_not_done_twice(tmp
     found, _, _, path = ran(tmp_path, journal, 2, history=spent(120_000))
     assert at <= len(calls) <= 4 and found.valid is False and found.used_ms is None  # and none after the last reading
     assert left_of(path) is None or 0 < 120_000 - left_of(path) <= 500  # what was used, once
+
+
+# ---------------------------------------- nothing is opened or read after the last reading (review 8178472751)
+
+
+def raw_at_a_cost(monkeypatch, clock, at, seconds):
+    """The real reading of a file whole, counted wherever it is called from; the `at`-th costs `seconds` first."""
+    from training import chunk_handover, t0_timing
+
+    real, calls = chunk_handover._raw, []
+
+    def raw(path):
+        calls.append(1)
+        said = real(path)
+        if len(calls) == at:
+            clock.own += seconds
+        return said
+
+    monkeypatch.setattr(chunk_handover, "_raw", raw)
+    monkeypatch.setattr(t0_timing, "_raw", raw)
+    return calls
+
+
+@JOURNALS
+def test_every_whole_reading_of_an_arm_s_file_is_counted_to_an_arm(tmp_path, journal, monkeypatch):
+    """P1 (review 8178472751): after the last reading each arm's files were marked once more by reading every page
+    of the four of them, on connections opened for it: an eighth of a second at the 27th of 30 such readings was
+    in no one's count. Whatever reading of a file it is that costs it, it is booked - and after the last reading
+    no file is opened: which files they are and when each was last written is all that is looked at."""
+    from .test_t0_timing import spent
+
+    (tmp_path / "plain").mkdir()
+    clock = SimpleNamespace(own=1.0)
+    calls = raw_at_a_cost(monkeypatch, clock, None, 0)
+    found, _, _, path = ran(tmp_path / "plain", journal, 2, history=spent(120_000), clock=clock)
+    assert found.valid is True and found.used_ms == 500 and left_of(path) == 119_500
+    every = len(calls)
+    assert every >= 20
+    for at in range(1, every + 1):
+        (tmp_path / str(at)).mkdir()
+        clock = SimpleNamespace(own=1.0)
+        del calls[:]
+        monkeypatch.undo()
+        calls = raw_at_a_cost(monkeypatch, clock, at, 0.125)
+        found, _, _, path = ran(tmp_path / str(at), journal, 2, history=spent(120_000), clock=clock)
+        assert (len(calls), found.valid, found.used_ms, left_of(path)) == (every, True, 625, 119_375), at
+
+
+@JOURNALS
+def test_a_whole_reading_that_takes_arm_b_past_its_limit_is_no_valid_timing(tmp_path, journal, monkeypatch):
+    """... and sixty seconds at the last of them: arm b at 60250 ms - no valid timing, 60500 booked."""
+    from .test_t0_timing import spent
+
+    (tmp_path / "plain").mkdir()
+    clock = SimpleNamespace(own=1.0)
+    calls = raw_at_a_cost(monkeypatch, clock, None, 0)
+    ran(tmp_path / "plain", journal, 2, history=spent(120_000), clock=clock)
+    every = len(calls)
+    monkeypatch.undo()
+    clock = SimpleNamespace(own=1.0)
+    calls = raw_at_a_cost(monkeypatch, clock, every, 60.0)
+    found, trials, _, path = ran(tmp_path, journal, 2, history=spent(120_000), clock=clock)
+    assert len(calls) == every and found.valid is False and found.used_ms is None and len(trials) == 2
+    assert left_of(path) in (None, 59_500)  # all of it booked - or the book stopped on it

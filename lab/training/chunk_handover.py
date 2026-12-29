@@ -226,6 +226,26 @@ def _stat(path):
     return tuple(found)
 
 
+def _light(path):
+    """Which file a database file is and when it was last written to or put there, without its being opened or
+    read (review 8178472751): the file, its write-ahead log and its rollback journal - which, how long, when
+    written and (but for the log) when changed. Anyone's commit moves it, in either journal mode, and so does
+    another file put at the path, or the same one put back."""
+    found = []
+    for name in (path, path + "-wal", path + "-journal"):
+        try:
+            one = os.stat(name)
+        except FileNotFoundError:
+            if name == path:
+                raise
+            found.append(None)
+            continue
+        # The log's own "changed" moves when a reader opens the file, to no change of it: not taken. A commit to
+        # the log makes it longer or writes into it.
+        found.append((one.st_dev, one.st_ino, one.st_size, one.st_mtime_ns, None if name.endswith("-wal") else one.st_ctime_ns))
+    return tuple(found)
+
+
 def _raw(path):
     """What a database file is and holds now (review 8166177579): what `_stat` says of it, and its every page as it
     is committed, read on a connection opened for the reading and closed after - not on one held from before,

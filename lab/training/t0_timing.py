@@ -43,7 +43,7 @@ from engine.game_engine import Rules
 
 from .cash_flow import FlowError
 from .cash_scenarios import _file_of
-from .chunk_handover import _Fresh, _looked, _path_of, _raw
+from .chunk_handover import _Fresh, _light, _looked, _path_of, _raw
 from .hand_evidence import BadEvidence
 from .joint_prestart import Stage, together
 from .joint_prestart import loose as apart_from
@@ -180,6 +180,18 @@ def _mark(pair):
         return False
 
 
+def _light_mark(pair):
+    """`_mark` without reading a page (review 8178472751): which files an arm's are and when each was last written
+    to, and what its own connections have changed. For after the last reading, when what is done is counted to
+    no one: it opens nothing. None for books with no files, False for files that cannot be told."""
+    if tuple(pair) == (None, None) or not all(hasattr(held, "_db") for held in pair):
+        return None
+    try:
+        return tuple((_light(_path_of(held)), held._db.total_changes) for held in pair)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _intact(supervisor):
     """Whether a supervisor that keeps what it confirmed - the files its paths were, its records of every call -
     says it still stands; one that keeps nothing is not asked."""
@@ -190,7 +202,7 @@ def _intact(supervisor):
         return False
 
 
-def _reads_again(pair, flow):
+def _reads_again(pair, flow, case=True):
     """Whether an arm's files, read now, are the arm that was settled (review 8163540338): the cash-game chain's own
     reading of store and ledger against the plan, its figures the flow's result, and every hand of the flow the
     hand in the store. For books of the chain; others - a made-up settlement, no files - are not read here."""
@@ -205,7 +217,8 @@ def _reads_again(pair, flow):
             return (read.ok is True and tuple(read.scores) == tuple(flow.result.scores) and read.rake_cents == flow.result.rake_cents
                     and check_session(store, plan.session_id, list(flow.evidence[0])).status == MATCHED
                     and (_looked(_path_of(pair[0]), "SELECT count(*) FROM hands"), _looked(_path_of(pair[1]), _UNITS))
-                    == (CASE.hands, CASE.entries) == (flow.result.stored, flow.result.booked))
+                    == (flow.result.stored, flow.result.booked)
+                    and (not case or (CASE.hands, CASE.entries) == (flow.result.stored, flow.result.booked)))
     except Exception:  # noqa: BLE001
         return False
 
@@ -474,6 +487,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
         stage, item, _, what = both.gaps[0] if both.gaps else ("together", "stages", GAP, "not_clear")
         return Timing(False, f"{ARMS[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
     records, wanted, whole, inside, used = [], [], [], [], None
+    lights = []  # what each arm's files were, by `_light_mark`, when last read whole
     settled, watch = [], None  # (the flow, its files' marks) of each arm once it is confirmed; arm b's supervisor
     roles = Roles(CASE.seeds, CASE.apart, (CALLER.id,), ("t0-timing-apart",))
     for number, arm in enumerate(ARMS):
@@ -592,6 +606,10 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
                 # ... and what was read while the round went on is what stands when it is over (review 8165272768):
                 # an arm read first and changed while the other was read is seen here.
                 other = other or stand()
+                # ... with what tells, without a page read, that no one has touched them since (review 8178472751):
+                # taken here, where taking it is counted, after all that was read; all that is looked at later.
+                lights = [_light_mark(books[n]) for n in range(len(settled))]
+                other = other or [n for n, one in enumerate(lights) if one is False] or stand()
                 code = None if not other else "not_written_whole" if other == [1] else "arm_a_differs"
             if code is None and number == 1:
                 # The last look at the book, which the timing cannot do without, is the last arm's cost like its
@@ -643,10 +661,12 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
     # ... and both arms' own files (review 8177432439): the look at them above came before arm b was closed, and
     # readings were taken since. Each arm's hands and ledger are still the files that were confirmed, and untouched,
     # and its supervisor's records the ones confirmed - or there is no timing. What was used stays used.
-    # No more than that (review 8177947356): reading both arms again, hand for hand, is work, and was done above,
-    # where it is counted to arm b; what is done after the last reading is counted to no one.
+    # No more than that (reviews 8177947356, 8178472751): reading both arms again, hand for hand, and every page
+    # of their files, is work, and was done above, where it is counted to arm b; what is done after the last
+    # reading is counted to no one - which files they are, when each was last written, and the records held.
     try:
-        changed = len(settled) != 2 or [n for n, (_, was) in enumerate(settled) if _mark(books[n]) != was or not _intact(supervisors[n])]
+        changed = len(settled) != 2 or len(lights) != 2 or [n for n, was in enumerate(lights) if _light_mark(books[n]) != was
+                                                           or not _intact(supervisors[n])]
     except Exception:  # noqa: BLE001
         changed = True
     if changed:
