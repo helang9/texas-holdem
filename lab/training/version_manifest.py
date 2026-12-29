@@ -56,6 +56,7 @@ import ast
 import hashlib
 import os
 import sys
+import threading
 from dataclasses import dataclass
 from importlib.abc import MetaPathFinder
 from importlib.machinery import PathFinder, SourceFileLoader
@@ -390,13 +391,18 @@ def _imports(source, name, package, packages):
                 full = node.module or ""
             note(full)
             for one in node.names:  # each may be a module of its own
-                if one.name != "*" and full.partition(".")[0] in packages:
+                if full.partition(".")[0] not in packages:
+                    continue
+                if one.name == "*":
+                    loose += 1  # whatever `__all__` says there: modules of their own among them, it may be
+                else:
                     maybe.add(full + "." + one.name)
         elif isinstance(node, ast.Call) and _importer(node.func, names):
             called_by.add(id(node.func))
             first = node.args[0] if node.args else None
             if isinstance(first, ast.Constant) and type(first.value) is str and not first.value.startswith("."):
                 note(first.value)
+                loose += len(node.args) > 1 or bool(node.keywords)  # `fromlist`, `level`, a package: more, or another, is meant
             else:
                 loose += 1
     # An importer that is named and not called there - given another name, handed on, asked for by `getattr` - may
@@ -464,6 +470,7 @@ class Record:
         self.history, self.objects, self.before = [], {}, ()  # every load, in order; the module each ran in; what was there first
         self.loaders, self.ended = {}, None  # the loader each name was loaded by; why this record is over, once it is
         self.sealed = None  # {path: sha256} once sealed: see `seal`
+        self.asking = threading.Lock()  # one judgment of a record at a time: see `standing`
 
 
 NOTHING = MappingProxyType({})  # sealed to nothing: no load at all
@@ -483,7 +490,8 @@ def seal(record, manifest):
     whatever point between two askings it is tried. Stopping the watch does not lift it, and no other watch of the
     packages is begun over it. It holds for imports and reloads - what Python loads modules by. It is no guard
     against code of this process that writes over a module's names, or puts an object or a finder of its own into
-    `sys.modules` or `sys.meta_path`: those are only seen, at the next asking.
+    `sys.modules` or `sys.meta_path`: those are seen at the next asking or, written over in
+    place, not at all.
 
     A record is sealed to one manifest, the first that what is loaded was judged clear by, and to no other after
     it (review 8200492309): False, and nothing is changed, when another is handed in."""
@@ -520,7 +528,7 @@ class _Loader(SourceFileLoader):
         record = self._record
         mine = _path_of(name, record.sealed)
         place = None if mine is None else _inside(record.root, mine)
-        if name in record.loaded or place is None or os.path.realpath(path) != os.path.realpath(place) \
+        if name in record.loaded or place is None or os.path.realpath(path) != os.path.join(record.root, *mine.split("/")) \
                 or hashlib.sha256(data).hexdigest() != record.sealed[mine]:
             record.odd[name] = "refused_sealed"
             raise Sealed(f"{name}: sealed", name=name)
@@ -780,19 +788,25 @@ def standing(record, manifest, versions, wanted, entries, **more):
 
     def asked():
         last["marks"] = None
-        if record.sealed and not seal(record, manifest):
-            return "manifest_differs"  # sealed to another: neither judged by this one nor opened to it
-        first = record.sealed is None
-        if first:
-            record.sealed = NOTHING  # while it is judged nothing is loaded at all: not by a manifest that may not stand
+        if not record.asking.acquire(blocking=False):
+            return "being_judged"  # by another asking, or inside this one: what it seals is not this one's to lift
         try:
+            if record.sealed and not seal(record, manifest):
+                return "manifest_differs"  # sealed to another: neither judged by this one nor opened to it
+            if record.sealed is None:
+                record.sealed = NOTHING  # while it is judged nothing is loaded at all: not by a manifest that may not stand
+            before = marks()
             found = judged(record, manifest, sys.modules, versions(), wanted, entries, **more)
+            if found.clear:
+                if marks() != before:
+                    return "loaded_changed"  # loaded, or refused, while it was judged: not what was judged
+                seal(record, manifest)  # from nothing to this, and never open between
+                last["marks"] = before
+                return None
         finally:
-            if first:
+            if record.sealed is NOTHING:
                 record.sealed = None
-        if found.clear and seal(record, manifest):
-            last["marks"] = marks()
-            return None
+            record.asking.release()
         section, _, why = found.amiss[0]
         return why if why.startswith(section) else f"{section}_{why}"
 

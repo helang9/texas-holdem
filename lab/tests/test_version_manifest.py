@@ -10,6 +10,7 @@ import os
 import py_compile
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -872,3 +873,70 @@ def test_nothing_is_loaded_while_the_first_judgment_is_made(made):
 
     asked = vm.standing(made.record, made.manifest, versions, made.wanted, made.entries, handover=made.handover, simulated=True)
     assert asked() is not None and asked.void() == "refused_sealed" and made.pk + ".lazy" not in sys.modules
+
+
+# ------------------------------------------------------------- found on the way to answering review 8200492309
+
+
+def standing_of(made, versions, manifest=None):
+    return vm.standing(made.record, manifest or made.manifest, versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+
+
+@pytest.mark.parametrize("how", ["inside", "beside"])
+def test_an_asking_during_another_answers_nothing_and_neither_lifts_the_other_s_seal(made, how):
+    made.watch()
+    made.load(late=False)
+    second, said = standing_of(made, lambda: made.versions), []
+
+    def versions():
+        if how == "inside":
+            said.append(second())
+        else:
+            other = threading.Thread(target=lambda: said.append(second()))
+            other.start()
+            other.join()
+        return {}
+
+    first = standing_of(made, versions)
+    assert first() == "versions_unknown" and said == ["being_judged"] and made.record.sealed is None
+    assert second() is None and first() == "versions_unknown" and said == ["being_judged"] * 2
+    assert dict(made.record.sealed) == {path: digest for path, _, digest in made.manifest} and second.light() is not None
+    assert second() is None and second.light() is None
+    with pytest.raises(vm.Sealed):
+        importlib.reload(sys.modules[made.pk + ".core"])
+
+
+def test_the_record_is_never_open_between_the_judgment_and_the_seal(made, monkeypatch):
+    made.watch()
+    made.load(late=False)
+    made.write("more.py", "VALUE = 9\n")
+    importlib.invalidate_caches()
+    real, seen = vm.judged, []
+
+    def judged(*given, **more):
+        found = real(*given, **more)
+        with pytest.raises(vm.Sealed):
+            importlib.import_module(made.pk + ".more")
+        seen.append(found.clear)
+        return found
+
+    monkeypatch.setattr(vm, "judged", judged)
+    asked = standing_of(made, lambda: made.versions)
+    assert asked() == "loaded_changed" and seen == [True] and asked.light() == "loaded_not_judged" and asked.void() == "refused_sealed"
+
+
+def test_a_listed_name_that_is_a_link_to_another_file_is_refused_as_it_is_judged(made):
+    asked = sealed(made)
+    lazy = made.root / made.pk / "lazy.py"
+    (made.root / "data.txt").write_text(lazy.read_text())
+    lazy.unlink()
+    lazy.symlink_to(made.root / "data.txt")
+    with pytest.raises(vm.Sealed):
+        sys.modules[made.pk + ".entry"].late()
+    assert asked.void() == "refused_sealed"
+
+
+@pytest.mark.parametrize("line, loose", [("from training import *", 1), ("from json import *", 0), ("__import__('training', fromlist=['copy_evidence'])", 1),
+                                         ("__import__('training', None, None, ['copy_evidence'])", 1), ("__import__('training.copy_evidence')", 0)])
+def test_an_import_of_more_than_it_names_is_said(line, loose):
+    assert vm.imports_of(line, "training.x", False)[2] == loose
