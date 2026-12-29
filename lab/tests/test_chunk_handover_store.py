@@ -1320,3 +1320,155 @@ def test_ninety_tables_whose_first_has_its_files_changed_while_they_are_told_sta
     assert counts["dealt"] == 0 and isinstance(found, str)
     old = str(tmp_path / "books-0-aside")
     assert hands_in([(old + "/hands.db", None)]) == [0] and units_in(old + "/ledger.db") == 0
+
+
+# ------------------------------------------------------------------------------------- reviews 8167481333, 8167931720
+
+
+def account_stopped(tmp_path, journal, record, made, found, host, hands, done=None):
+    """A call whose record does not bear out what the supervisor answered of it: no settled run, no evidence; the
+    trial closed as the guard closes any call whose group is not known gone - halted, the book stopped, no balance
+    to be had - and nothing more given when it is asked again."""
+    from training.ledger_audit import audit
+
+    assert (record.outcome.code, record.halted, record.outcome.hands) == ("group_not_stopped", True, hands - 1 if done is None else done)
+    assert record.outcome.cpu_ms >= 10 * hands and given(host) == hands and made.state == "failed" and isinstance(found, str)
+    book = TrialBook(str(tmp_path / "t0.db"))
+    try:
+        seen = audit(book, ())
+        assert seen.stops != () and seen.left_ms["cash"] is None
+    finally:
+        book.close()
+    _, _, _, host, _ = ran(tmp_path, journal, host=host)
+    assert given(host) == hands
+
+
+def with_the_record_of(monkeypatch, at, change):
+    """`change(records, what each call so far was given to last)` once call `at` of the supervisor has come back."""
+    real, calls = GroupSupervisor.call, []
+
+    def call(self, step, args, cpu_left, wall_left):
+        said = real(self, step, args, cpu_left, wall_left)
+        calls.append(wall_left)
+        if len(calls) == at:
+            assert (said.ended, said.group_gone, said.cpu_us) == ("returned", True, 10000)
+            change(self.records, calls)
+        return said
+
+    monkeypatch.setattr(GroupSupervisor, "call", call)
+    return calls
+
+
+def lasted(much):
+    return lambda records, given_: records[-1].update(wall_us=much(given_))
+
+
+UNMEASURED = {
+    "no record": lambda records, _: records.pop(),
+    "no group_gone": lambda records, _: records[-1].pop("group_gone"),
+    "no cpu_us": lambda records, _: records[-1].pop("cpu_us"),
+    "no wall_us": lambda records, _: records[-1].pop("wall_us"),
+    "wall_us none": lambda records, _: records[-1].update(wall_us=None),
+    "group not gone": lambda records, _: records[-1].update(group_gone=False),
+    "a microsecond past what it was given": lasted(lambda given_: given_[-1] + 1),
+}
+
+
+@JOURNALS
+@pytest.mark.parametrize("what", sorted(UNMEASURED))
+@pytest.mark.parametrize("at", [1, 2])
+def test_a_call_whose_record_is_not_there_or_not_whole_or_past_its_time_stops_the_account(tmp_path, journal, what, at, monkeypatch):
+    """P1 (reviews 8167235565, 8167481333), on the two tables: the first call's record gone, or without a word of
+    it, was `step_failed`, not halted, 43199990 ms still on the cash account; one recorded as 59000001 us of
+    59000000 went on to settle with its evidence."""
+    calls = with_the_record_of(monkeypatch, at, UNMEASURED[what])
+    record, made, found, host, _ = ran(tmp_path, journal)
+    assert len(calls) == at and calls[0] == 59_000_000
+    monkeypatch.undo()
+    account_stopped(tmp_path, journal, record, made, found, host, at)
+
+
+@JOURNALS
+@pytest.mark.parametrize("left", ["none", "the first alone", "the last alone"])
+def test_a_second_call_that_comes_back_to_no_record_of_its_own_stops_the_account(tmp_path, journal, left, monkeypatch):
+    """... and the second call's, with the first's or without (review 8167931720)."""
+    change = {"none": lambda records, _: records.clear(), "the first alone": lambda records, _: records.pop(1),
+              "the last alone": lambda records, _: records.pop(0)}[left]
+    calls = with_the_record_of(monkeypatch, 2, change)
+    record, made, found, host, _ = ran(tmp_path, journal)
+    assert len(calls) == 2
+    monkeypatch.undo()
+    account_stopped(tmp_path, journal, record, made, found, host, 2)
+
+
+@JOURNALS
+@pytest.mark.parametrize("much", [59_000_000, 58_990_001])
+def test_a_first_call_recorded_as_lasting_more_than_the_second_is_then_given_gets_no_second(tmp_path, journal, much, monkeypatch):
+    """Review 8167931720: the first call recorded as lasting all it was given, or a microsecond more than leaves the
+    58990000 us the guard gives the second. The second is not started."""
+    calls = with_the_record_of(monkeypatch, 1, lasted(lambda _: much))
+    record, made, found, host, _ = ran(tmp_path, journal)
+    assert calls == [59_000_000]
+    monkeypatch.undo()
+    account_stopped(tmp_path, journal, record, made, found, host, 1, done=1)  # the first hand stands; the second call is not made
+
+
+@JOURNALS
+@pytest.mark.parametrize("at, much", [(2, lambda given_: given_[-1]), (1, lambda given_: 10_000)])
+def test_calls_recorded_as_lasting_just_what_they_could_are_calls(tmp_path, journal, at, much, monkeypatch):
+    """The controls: the last call to the microsecond of what it was given; the first 10000 us, and the second
+    given 58990000."""
+    calls = with_the_record_of(monkeypatch, at, lasted(much))
+    record, made, found, _, files = ran(tmp_path, journal)
+    assert calls == [59_000_000, 58_990_000] and (record.outcome.status, record.outcome.hands, record.halted) == ("stopped", 2, False)
+    assert made.state == "settled" and not isinstance(found, str) and hands_in(files) == [1, 1]
+
+
+def locks_on(path):
+    """The locks this process holds on the file at `path`, as the kernel tells them."""
+    inode, found = os.stat(path).st_ino, []
+    for name in os.listdir("/proc/self/fdinfo"):
+        try:
+            with open("/proc/self/fdinfo/" + name) as held:
+                lines = held.read().splitlines()
+        except OSError:
+            continue
+        found += [line.split()[4] for line in lines if line.startswith("lock:") and line.split()[6].rsplit(":", 1)[-1] == str(inode)]
+    return sorted(found)
+
+
+@pytest.mark.parametrize("begin", ["BEGIN IMMEDIATE", "BEGIN", None])
+def test_reading_where_the_books_stand_lets_go_of_no_lock_the_parent_holds_on_them(tmp_path, begin, monkeypatch):
+    """P1 (review 8167481333): a table's files were read by opening them, and closing a file lets go of every lock
+    the process holds on it. Rollback journal; before the second call the parent begins on the first table's ledger
+    and reads one row - and then where the books stand is read, and the settled table as before a permit, both as
+    the call would read them. (A worker cannot open a table so held: the parent is done with it before the call.)"""
+    files, seen = files_of(tmp_path, "DELETE"), {}
+    real = Handing.call
+
+    def call(self, step, *args):
+        run = step.__self__
+        if not seen and run._confirmed[0] == 1:
+            db = run._books[0][1]._db
+            if begin:
+                db.execute(begin)
+            cursor = db.execute("SELECT rowid FROM events ORDER BY rowid")
+            assert cursor.fetchone() is not None
+            seen["held"] = locks_on(files[0][1])
+            stood = self._counts(run)
+            seen["after counts"] = locks_on(files[0][1])
+            assert self._marks(run, 1) == [stood[0][2:]]
+            seen["after marks"] = locks_on(files[0][1])
+            assert db.in_transaction is bool(begin) and cursor.fetchone() is not None
+            cursor.close()
+            db.rollback()
+            seen["done"] = locks_on(files[0][1])
+        return real(self, step, *args)
+
+    monkeypatch.setattr(Handing, "call", call)
+    record, made, found, _, files = ran(tmp_path, "DELETE")
+    if not seen["held"]:
+        pytest.skip("this system does not tell a process its locks")
+    assert seen["held"] == (["READ", "WRITE"] if begin == "BEGIN IMMEDIATE" else ["READ"])
+    assert seen["after counts"] == seen["after marks"] == seen["held"] and seen["done"] == []
+    assert (record.outcome.status, record.outcome.hands) == ("stopped", 2) and made.state == "settled" and not isinstance(found, str)
