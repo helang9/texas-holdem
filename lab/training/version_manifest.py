@@ -59,6 +59,7 @@ import sys
 from dataclasses import dataclass
 from importlib.abc import MetaPathFinder
 from importlib.machinery import PathFinder, SourceFileLoader
+from types import MappingProxyType
 
 PACKAGES = ("agents", "analytics", "database", "engine", "solvers", "training")
 ENTRIES = (("training.t0_timing",), ("training.cash_trial",))
@@ -465,6 +466,9 @@ class Record:
         self.sealed = None  # {path: sha256} once sealed: see `seal`
 
 
+NOTHING = MappingProxyType({})  # sealed to nothing: no load at all
+
+
 class Sealed(ImportError):
     """A load that a sealed record does not let happen: nothing of it was run."""
 
@@ -479,8 +483,23 @@ def seal(record, manifest):
     whatever point between two askings it is tried. Stopping the watch does not lift it, and no other watch of the
     packages is begun over it. It holds for imports and reloads - what Python loads modules by. It is no guard
     against code of this process that writes over a module's names, or puts an object or a finder of its own into
-    `sys.modules` or `sys.meta_path`: those are only seen, at the next asking."""
-    record.sealed = {path: digest for path, _, digest in manifest}
+    `sys.modules` or `sys.meta_path`: those are only seen, at the next asking.
+
+    A record is sealed to one manifest, the first that what is loaded was judged clear by, and to no other after
+    it (review 8200492309): False, and nothing is changed, when another is handed in."""
+    held = {path: digest for path, _, digest in manifest}
+    if record.sealed:
+        return record.sealed == held
+    record.sealed = MappingProxyType(held)
+    return True
+
+
+def void(record):
+    """Why nothing more may be let go on this record, or None - from what it holds in memory: no file, no call to
+    anything handed in. A refused load is one from the moment it was refused, whoever caught it."""
+    if record.odd:
+        return next(iter(record.odd.values()))
+    return _over(record)
 
 
 class _Loader(SourceFileLoader):
@@ -745,7 +764,9 @@ def standing(record, manifest, versions, wanted, entries, **more):
     """For `copy_evidence.Source.loaded`: asked with nothing, it judges anew - what the process holds now, the
     disk now, `versions()` now - and gives None when that is clear, else the first thing amiss as one word.
 
-    The record is sealed as it is first asked, and stays so (`seal`).
+    The record is sealed to the manifest the first time it is clear by it, and stays so (`seal`): a manifest that
+    does not stand opens nothing, and another manifest than the first is `manifest_differs`. `void()` is what a
+    release or a result is held to last of all: a word from the moment a load was refused or the watch ended.
 
     Its `light()` is for between whole judgments: None while nothing has been loaded since the last one that was
     clear and every module noted then is still the object under its name - no file is read - else a word."""
@@ -759,9 +780,17 @@ def standing(record, manifest, versions, wanted, entries, **more):
 
     def asked():
         last["marks"] = None
-        seal(record, manifest)  # before it is judged: nothing is loaded otherwise between the judgment and the seal
-        found = judged(record, manifest, sys.modules, versions(), wanted, entries, **more)
-        if found.clear:
+        if record.sealed and not seal(record, manifest):
+            return "manifest_differs"  # sealed to another: neither judged by this one nor opened to it
+        first = record.sealed is None
+        if first:
+            record.sealed = NOTHING  # while it is judged nothing is loaded at all: not by a manifest that may not stand
+        try:
+            found = judged(record, manifest, sys.modules, versions(), wanted, entries, **more)
+        finally:
+            if first:
+                record.sealed = None
+        if found.clear and seal(record, manifest):
             last["marks"] = marks()
             return None
         section, _, why = found.amiss[0]
@@ -774,7 +803,7 @@ def standing(record, manifest, versions, wanted, entries, **more):
             return f"record_{why}"
         return None if marks() == last["marks"] else "loaded_changed"
 
-    asked.light = light
+    asked.light, asked.void = light, lambda: void(record)
     return asked
 
 

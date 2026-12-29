@@ -103,7 +103,7 @@ from .cash_flow import FlowError
 from .cash_scenarios import ScenarioRun, _file_of, scenario_sources
 from .cash_sources import BadSource
 from .copy_evidence import entry as evidence_for
-from .copy_evidence import light, reread
+from .copy_evidence import light, reread, stands
 from .evaluation_run import EvaluationRun, evaluated, tables
 from .first_trial_drill import (
     _MEASURES,
@@ -837,7 +837,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
                                with_free=((evaluation_plan.run_id, f"cash:{later}"),),
                                with_reserve_ms=budgets[1].cpu_seconds * 1000,
-                               with_held=lambda: None if apart() is None and sitting.held() else "not_held", **measures)
+                               with_held=lambda: None if apart() is None and sitting.held() and stands(evidence) else "not_held", **measures)
     except FlowError as failed:
         return Trial(False, f"training:{failed.code}")
     waiting["training"] = (plan.run_id, meter, training)
@@ -937,7 +937,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     try:
         # under the registration's lock and before every permit: the same question of the flows, once more
         judged = evaluation.run(evaluation_plan, book, later, budget, supervisor=evaluation_supervisor,
-                                with_held=lambda: None if apart() is None and seats.held() else "not_held",
+                                with_held=lambda: None if apart() is None and seats.held() and stands(evidence) else "not_held",
                                 **evaluating)
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")
@@ -1048,4 +1048,6 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # again would be work no one is charged for. What was used stays used.
     if stand() != (marks, True):
         return replace(kept, reason="report:files_differ", evaluation=judged, pending_ms=booked[0])
+    if not stands(evidence):  # CASH-09D, last of all: a load refused since, whoever caught it (review 8200492309)
+        return replace(kept, reason="training:copy_changed", evaluation=judged, pending_ms=booked[0])
     return replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])

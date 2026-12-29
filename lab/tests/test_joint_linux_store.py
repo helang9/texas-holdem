@@ -26,7 +26,6 @@ LinuxOps, GATE_PATH, GATE_SHA256, PYTHON_PATH = _ops.LinuxOps, _ops.GATE_PATH, _
 LinuxReads, DEDICATED, decode, serve, WORK = _reads.LinuxReads, _reads.DEDICATED, _wire.decode, _wire.serve, _gate.WORK
 
 import importlib
-import os
 import sys
 from dataclasses import replace
 
@@ -400,6 +399,7 @@ class Loaded:
         self.asked, self.swapped, self.when = [], False, lambda: False
         self.lights, self.after, self.at_swap, self.seen = 0, None, lambda: None, None
         self.refused, self.quiet = False, False  # whether the seal stopped the swap; whether whoever tried it says nothing
+        self.void, self.reloads = self._standing.void, False  # what a release is held to last; swap by a plain reload
         self._standing = vm.standing(self.made.record, self.made.manifest, lambda: self.made.versions, self.made.wanted, self.made.entries,
                                      handover=self.made.handover, simulated=True)
         self._other = tmp_path / "elsewhere"
@@ -424,6 +424,13 @@ class Loaded:
     def swap(self):
         self.seen = self.at_swap()
         pk = self.made.pk
+        if self.reloads:  # the module that is there, asked for again: nothing else is touched
+            self.swapped = True
+            try:
+                importlib.reload(sys.modules[pk + ".core"])
+            except vm.Sealed:
+                self.refused = True
+            return
         (self._other / pk).mkdir(parents=True)
         (self._other / pk / "core.py").write_text(self.made.texts[pk + "/core.py"])
         del sys.modules[pk + ".core"]
@@ -612,13 +619,15 @@ def test_the_marks_asked_in_a_timing_that_stands(tmp_path, loaded):
     assert loaded.lights <= 40, loaded.lights  # every point of it is tried below
 
 
-@pytest.mark.parametrize("journal, chunk", [("WAL", 2), ("DELETE", 1)])
+@pytest.mark.parametrize("journal, chunk, caught", [("WAL", 2, False), ("WAL", 2, True), ("DELETE", 1, True)])
 @pytest.mark.parametrize("after", range(1, 41))
-def test_a_timing_gives_no_permit_after_a_module_was_loaded_from_elsewhere_whenever_that_was(tmp_path, loaded, journal, chunk, after):
+def test_a_timing_gives_no_permit_after_a_module_was_loaded_from_elsewhere_whenever_that_was(tmp_path, loaded, journal, chunk, caught, after):
     """The swap is tried as the `after`-th light asking is answered, once its answer has been worked out - at every
     point between two askings, the last before the result among them. What was judged is sealed: the swap is not
     done, and the asking it was tried in says so. From there on not one group, worker or permit more; what was
-    used before is booked and stays; and no valid result."""
+    used before is booked and stays; and no valid result. `caught`: whoever tried it swallows the refusal and the
+    asking still says all is well - the refusal is known all the same (review 8200492309)."""
+    loaded.quiet = caught
     host, found, trials, files = timing_swapped_after(tmp_path, loaded, journal, chunk, after)
     if not loaded.swapped:
         assert found.valid is True and loaded.lights < after
@@ -646,17 +655,57 @@ def test_the_result_is_held_to_what_is_loaded_as_the_last_permit_is(tmp_path, lo
         assert sum(loaded.seen[2]) == sum(loaded.seen[3]) == 2 and [row[5:7] for row in trials] == [(2, 500)] * 2 and written(files) == [(2, 26)] * 2
 
 
-@pytest.mark.parametrize("after", [4, 11, 16, 20, 25])
-def test_a_swap_that_is_refused_and_not_said_has_loaded_nothing_all_the_same(tmp_path, loaded, after):
-    """Whoever tried it swallows the refusal, and the asking had said all was well: what that one answer was for
-    may still come. But nothing was loaded from elsewhere - every module that ran is the copy's, as judged."""
-    loaded.quiet = True
-    _host, found, _trials, _files = timing_swapped_after(tmp_path, loaded, "WAL", 2, after)
-    record = loaded.made.record
-    assert loaded.swapped is True and loaded.refused is True and record.odd == {loaded.made.pk + ".core": "refused_sealed"}
-    assert all(place.startswith(record.root + os.sep) for _, place, _ in record.history) and len(record.history) == len(record.loaded)
-    assert sys.modules[loaded.made.pk + ".hand"].SEEN == 1 and loaded.made.pk + ".core" not in sys.modules
-    assert loaded() == "loaded_refused_sealed" and (found.valid is False or after == 25)
+@pytest.mark.parametrize("caught", [True, False])
+@pytest.mark.parametrize("after", [23, 24, 25])
+def test_a_plain_reload_that_was_refused_ends_it_whoever_caught_it(tmp_path, loaded, after, caught):
+    """Review 8200492309: the module that is there, by `importlib.reload`, and `Sealed` caught or passed on. It is
+    still the module that was judged - and the record is void from there on: at the last permit, and at the result."""
+    loaded.quiet, loaded.reloads = caught, True
+    core = sys.modules[loaded.made.pk + ".core"]
+    host, found, trials, files = timing_swapped_after(tmp_path, loaded, "WAL", 2, after)
+    assert loaded.refused is True and core is sys.modules[loaded.made.pk + ".core"] and core.VALUE == 1
+    assert loaded.made.record.odd == {loaded.made.pk + ".core": "refused_sealed"} and loaded.void() == "refused_sealed"
+    assert all_that_was_done(host, "speed-a", "speed-b") == loaded.seen and (found.valid, found.cost_ms) == (False, ())
+    assert trials[0][5:7] == (2, 500) and written(files)[0] == (2, 26)
+    if after == 25:
+        assert trials[1][5:7] == (2, 500) and written(files)[1] == (2, 26)
+
+
+@pytest.mark.parametrize("where", ["the last look at the files", "the seats"])
+def test_a_load_refused_in_what_is_asked_after_the_light_asking_is_known_too(tmp_path, loaded, monkeypatch, where):
+    """Not in the asking of what is loaded but in one that comes after it, as the last permit is asked for."""
+    from training import t0_timing
+
+    host = OnLinux(cost=S // 4, piece=4096)
+    loaded.quiet = loaded.reloads = True
+    loaded.at_swap = lambda: all_that_was_done(host, "speed-a", "speed-b")
+    owner, name = (t0_timing, "_mark") if where == "the last look at the files" else (t0_timing._SentAs, "settles")
+    real = getattr(owner, name)
+
+    def asked(*given):
+        said = real(*given)
+        if not loaded.swapped and sum(permits(host, "speed-b")) == 1 and loaded.lights:
+            loaded.swap()
+        return said
+
+    monkeypatch.setattr(owner, name, asked)
+    found, trials, _files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
+    assert loaded.refused is True and all_that_was_done(host, "speed-a", "speed-b") == loaded.seen
+    assert (found.valid, found.cost_ms) == (False, ()) and trials[0][5:7] == (2, 500)
+
+
+def test_an_asking_with_a_light_form_that_cannot_say_a_load_was_refused_begins_nothing(tmp_path, loaded):
+    host = OnLinux(cost=S // 4, piece=4096)
+
+    class Mute:
+        def __call__(self):
+            return loaded()
+
+        def light(self):
+            return loaded.light()
+
+    found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=Mute()))
+    assert found.valid is False and trials == [] and host.sim.log == [] and written(files) == [(0, 0), (0, 0)]
 
 
 def cash_swapped_after(tmp_path, loaded, after, crash=False):
@@ -679,8 +728,10 @@ def test_the_marks_asked_in_a_trial_that_stands(tmp_path, loaded):
     assert permits(host, "run-t") == [4] and sum(permits(host, "run-e")) == 180 and loaded.lights >= 100, loaded.lights
 
 
+@pytest.mark.parametrize("caught", [False, True])
 @pytest.mark.parametrize("after", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 40, 60, 100])
-def test_a_trial_gives_no_permit_after_a_module_was_loaded_from_elsewhere_whenever_that_was(tmp_path, loaded, after):
+def test_a_trial_gives_no_permit_after_a_module_was_loaded_from_elsewhere_whenever_that_was(tmp_path, loaded, after, caught):
+    loaded.quiet = caught
     host, found, trials, hands = cash_swapped_after(tmp_path, loaded, after)
     if not loaded.swapped:
         assert found.valid is True and loaded.lights < after
@@ -692,14 +743,42 @@ def test_a_trial_gives_no_permit_after_a_module_was_loaded_from_elsewhere_whenev
     assert hands <= e
 
 
+@pytest.mark.parametrize("caught", [False, True])
 @pytest.mark.parametrize("after", [12, 14, 16, 18, 20, 24, 28])
-def test_with_the_first_receipt_lost_too_what_was_used_before_the_swap_stays_and_nothing_is_added(tmp_path, loaded, after):
+def test_with_the_first_receipt_lost_too_what_was_used_before_the_swap_stays_and_nothing_is_added(tmp_path, loaded, after, caught):
+    loaded.quiet = caught
     host, found, trials, hands = cash_swapped_after(tmp_path, loaded, after, crash=True)
     assert (found.valid, found.report) == (False, None)
     if loaded.swapped:
         assert loaded.refused is True and all_that_was_done(host, "run-t", "run-e") == loaded.seen, (after, found.reason)
         t, e = loaded.seen[2:]
         assert hands <= sum(e) and [row[5] for row in trials][:1] == ([4] if sum(t) else [])
+
+
+@pytest.mark.parametrize("caught", [True, False])
+def test_a_reload_refused_at_the_trial_s_last_asking_leaves_no_report(tmp_path, loaded, monkeypatch, caught):
+    """The evaluation is played, booked and gone through; only the result is still to be given."""
+    from training import cash_trial
+
+    real, at = cash_trial.light, []
+
+    def light(evidence):
+        said = real(evidence)
+        at.append(loaded.lights)
+        return said
+
+    monkeypatch.setattr(cash_trial, "light", light)
+    host, found, _trials, _hands = cash_swapped_after(tmp_path / "stands", loaded, None)
+    assert found.valid is True and sum(permits(host, "run-e")) == 180
+    last = at[-1]
+    other = Loaded(tmp_path / "again")
+    try:
+        other.quiet, other.reloads = caught, True
+        host, found, trials, hands = cash_swapped_after(tmp_path / "swapped", other, last)
+        assert other.refused is True and (found.valid, found.report) == (False, None), found.reason
+        assert all_that_was_done(host, "run-t", "run-e") == other.seen and hands == 180 and [row[5] for row in trials] == [4, 180]
+    finally:
+        other.made.close()
 
 
 # The two points of review 8197950186: after the second part's last whole check and before it is registered.

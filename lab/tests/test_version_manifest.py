@@ -811,3 +811,62 @@ def test_a_sealed_record_runs_nothing_else(made, tmp_path, how):
         importlib.import_module(pk + ".nowhere")  # what is not there is not there, as ever
     with pytest.raises(RuntimeError):
         vm.watch(str(made.root), (pk,))
+
+
+# ------------------------------------------------------------- sealed once, to one manifest (review 8200492309)
+
+
+@pytest.mark.parametrize("versions", ["the right ones", "none"])
+def test_a_second_manifest_neither_judges_nor_opens_a_sealed_record(made, versions):
+    asked = sealed(made)
+    made.write("lazy.py", "VALUE = 9\n")
+    other = tuple((path, commit, hashlib.sha256(b"VALUE = 9\n").hexdigest() if path.endswith("/lazy.py") else digest)
+                  for path, commit, digest in made.manifest)
+    given = made.versions if versions == "the right ones" else {}
+    second = vm.standing(made.record, other, lambda: given, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert second() == "manifest_differs" and second.light() == "loaded_not_judged" and vm.seal(made.record, other) is False
+    assert asked.light() is None and asked.void() is None
+    with pytest.raises(vm.Sealed):
+        sys.modules[made.pk + ".entry"].late()
+    assert made.pk + ".lazy" not in sys.modules and asked.void() == second.void() == "refused_sealed"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_same_manifest_asked_by_again_changes_nothing(made, fails):
+    asked = sealed(made)
+    held = made.record.sealed
+    second = vm.standing(made.record, made.manifest, lambda: {} if fails else made.versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert (second() is None) is (not fails) and made.record.sealed is held and asked.light() is None and asked() is None
+    assert sys.modules[made.pk + ".entry"].late().VALUE == 2 and asked.void() is None
+    with pytest.raises(TypeError):
+        made.record.sealed[made.pk + "/lazy.py"] = "0" * 64
+
+
+def test_a_first_manifest_that_does_not_stand_seals_to_nothing_and_the_right_one_after_it_does(made):
+    """While it is judged nothing is loaded; not clear, it opens nothing and holds nothing."""
+    made.watch()
+    made.load(late=False)
+    entry, tried = sys.modules[made.pk + ".entry"], []
+
+    def versions():
+        tried.append(dict(made.record.sealed))
+        return {}
+
+    wrong = vm.standing(made.record, made.manifest, versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert wrong() == "versions_unknown" and tried == [{}] and made.record.sealed is None
+    right = vm.standing(made.record, made.manifest, lambda: made.versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert right() is None and dict(made.record.sealed) == {path: digest for path, _, digest in made.manifest}
+    assert entry.late().VALUE == 2 and right() is None and right.void() is None
+
+
+def test_nothing_is_loaded_while_the_first_judgment_is_made(made):
+    made.watch()
+    entry = made.load(late=False)
+
+    def versions():
+        with pytest.raises(vm.Sealed):
+            entry.late()
+        return made.versions
+
+    asked = vm.standing(made.record, made.manifest, versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert asked() is not None and asked.void() == "refused_sealed" and made.pk + ".lazy" not in sys.modules

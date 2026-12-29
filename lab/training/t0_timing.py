@@ -46,7 +46,7 @@ from .cash_flow import FlowError, opened_as_told, opens_as, plan_refused
 from .cash_scenarios import _file_of
 from .chunk_handover import _Fresh, _light, _looked, _path_of, _raw
 from .copy_evidence import entry as evidence_for
-from .copy_evidence import light, reread
+from .copy_evidence import light, reread, stands
 from .hand_evidence import BadEvidence
 from .joint_prestart import Stage, together
 from .joint_prestart import loose as apart_from
@@ -641,7 +641,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             loose = lambda: [(ARMS[n], ":".join(where)) for n in (0, 1)
                              for where in (apart_from(supervisors[n], plans[n]),) if where is not None]
             still = lambda marks=tuple(was for _, was in settled), loose=loose, sent=sent: _all_intact(supervisors) and not loose() \
-                and not moved() and all(_mark(books[n]) == was for n, was in enumerate(marks)) and sent.settles()
+                and not moved() and all(_mark(books[n]) == was for n, was in enumerate(marks)) and sent.settles() and stands(evidence)
             if loose():
                 raise _Loose(*loose()[0])
             if moved() or (number and held is not None and reread(evidence, number, held)):
@@ -659,7 +659,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             # ... and both supervisors asked whose they are once more under each arm's registration lock (review
             # 8175893470): one that became another's after the look above is refused there - nothing registered.
             given["with_held"] = lambda loose=loose, sent=sent: \
-                _LOOSE if loose() else "copy_changed" if moved() else None if sent.still() else "inputs_changed"
+                _LOOSE if loose() else "copy_changed" if moved() else "inputs_changed" if not sent.still() else None if stands(evidence) else "copy_changed"
             record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given)
             if record.outcome.status == "refused" and record.outcome.code == _LOOSE:
                 raise _Loose(*(loose() or [(arm, "run_id:system_of_another_run")])[0])
@@ -789,5 +789,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
     if moved():  # CASH-08B: the copy's files, last of all - a timing of files that were replaced on the way is no timing
         return Timing(False, "both:copy_changed", tuple(records), tuple(wanted), difference)
     done = tuple(record.outcome.hands for record in records)
+    if not stands(evidence):  # CASH-09D: a load refused since, whoever caught it (review 8200492309)
+        return Timing(False, "both:copy_changed", tuple(records), tuple(wanted), difference)
     return Timing(True, None, tuple(records), tuple(wanted), difference, done, tuple(whole), tuple(inside),
                   tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole))

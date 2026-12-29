@@ -229,6 +229,24 @@ def _loaded_light(source):
     return said if said is None or (type(said) is str and said and said.isascii() and said.replace("_", "").isalnum()) else "not_judged"
 
 
+def stands(source):
+    """Whether what was loaded is still not known to be amiss: asked last, after everything else that is asked before
+    a hand is let go or a result is given (review 8200492309). A light asking can only answer for the moment it
+    looked; what was refused while it answered, or while something else was asked after it, is known here - whoever
+    caught the refusal. It is read from memory, by the asking's own `void()`, and calls nothing that was handed in
+    beside it. An asking with a light form and no `void` cannot say, and does not stand."""
+    loaded = getattr(source, "loaded", None)
+    if loaded is None:
+        return True
+    void = getattr(loaded, "void", None)
+    if void is None:
+        return getattr(loaded, "light", None) is None  # (asked whole each time: there is no earlier answer to go by)
+    try:
+        return void() is None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def light(source):
     """What the needed files are without reading them: for each declared path, the file it comes to and its size and
     times - and, where the source says how to ask what was loaded, that it stands. None when any cannot be asked,
@@ -249,7 +267,7 @@ def light(source):
             # whole check - the bytes the same - is another mark there, and nothing more is registered or let go.
             # Only `None` - it stands - is a mark: a word is no answer to hold a later one to (review 8198938959).
             # The same word twice is twice amiss, not twice the same.
-            if _loaded_light(source) is not None:
+            if _loaded_light(source) is not None or not stands(source):
                 return None
             found.append(("loaded", None))
         return tuple(found)
