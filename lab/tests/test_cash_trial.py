@@ -16,7 +16,13 @@ import pytest
 from agents.seat_policy import PRESSURE, snapshot
 from training import cash_flow
 from training.cash_scenarios import Receipt, Scenario, ScenarioRun, scenario_sources
-from training.cash_trial import ENDS, evaluation_inputs, first_trial, training_inputs
+from training.cash_trial import (
+    ENDS,
+    evaluation_inputs,
+    first_trial,
+    simulated_first_trial,
+    training_inputs,
+)
 from training.evaluation_report import LINEUPS
 from training.evaluation_run import EvaluationRun, tables
 from training.evaluation_run import evaluated as real_evaluated
@@ -190,11 +196,14 @@ class Made:
             "measures": self.measures(chunk[0]), "evaluating": self.measures(chunk[1]), **self.change, **change}
         if "listed" not in asked:
             asked["evaluation_plan"], asked["listed"] = self.listed(asked)
-        if any(type(asked.get(key)) is dict and "history" in asked[key] for key in ("measures", "evaluating")):
-            asked.setdefault("made_up", True)  # records handed in by a test are a fixture's
+        # CASH-06C: records handed in by a test are a fixture's, and go in by the entry for fixtures - whose answers
+        # say so. `made_up=False` asks the project's own entry all the same.
+        fixture = any(type(asked.get(key)) is dict and "history" in asked[key] for key in ("measures", "evaluating"))
+        entry = simulated_first_trial if asked.pop("made_up", fixture) else first_trial
         try:
             with patch.object(cash_flow, "settle_run", settle), patch.object(cash_flow, "check_session", check):
-                found = first_trial(self.plan, book, "a", **asked)
+                found = entry(self.plan, book, "a", **asked)
+            assert found.made_up is (entry is simulated_first_trial)
             return found, book.trials()
         finally:
             book.close()

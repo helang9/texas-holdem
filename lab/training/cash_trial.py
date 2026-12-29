@@ -133,6 +133,7 @@ class Trial:
     evaluation: Record | None = None
     report: dict | None = None
     pending_ms: int | None = None  # spent after the evaluation's last reading, as booked to its run before this is given out
+    made_up: bool = False  # an answer of `simulated_first_trial`, on a fixture's records: not the project's
 
 
 def _measures(given, phase):
@@ -261,7 +262,7 @@ def evaluation_inputs(manifests, lays):
 
 def first_trial(plan, book, name, *, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                 evaluation_expected, evaluation_budget, training_supervisor=None, evaluation_supervisor=None,
-                measures=None, evaluating=None, listed=None, made_up=False) -> Trial:
+                measures=None, evaluating=None, listed=None) -> Trial:
     """The first small trial, whole. `expected` is the training's plan as its caller fixed it - {"root", "groups",
     "scenarios"} and "evaluation_hands". `evaluation` is {"trial": an EvaluationRun, "parent": another} and
     `evaluation_expected` {"trial": ..., "parent": ...}, each the plan of its run - {"manifest", "snapshots",
@@ -271,8 +272,29 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
     CASH-06C: `listed` is the two runs' lines of the list the trial was fixed in (`prestart_check.Listed`), training
     then evaluation. Each plan's `inputs` must be the names of what its run is really given (`training_inputs`,
     `evaluation_inputs`), and both runs are held to their lines together (`joint_prestart.together`) - the frozen
-    limits of both within what is left of the cash share - before the first start is taken. `made_up=True` says the
-    records are a fixture's and not the project's."""
+    limits of both within what is left of the cash share - before the first start is taken.
+
+    This is the project's entry: bound to the project's own records whatever records it is handed, with no switch
+    that stands a fixture's in for them (review 8174635870). Fixtures go in by `simulated_first_trial`."""
+    return _first_trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
+                        evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
+                        listed, False)
+
+
+def simulated_first_trial(plan, book, name, *, training, expected, parent, parameter, value, evaluation_plan, evaluation,
+                          evaluation_expected, evaluation_budget, training_supervisor=None, evaluation_supervisor=None,
+                          measures=None, evaluating=None, listed=None) -> Trial:
+    """The same on a fixture's records, for tests: every answer it gives says so (`made_up`), valid or not. Not the
+    project's entry, and its answers are not the project's."""
+    found = _first_trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
+                         evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
+                         listed, True)
+    return replace(found, made_up=True)
+
+
+def _first_trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
+                 evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
+                 listed, made_up) -> Trial:
     waiting = {}  # once a run is registered: the runs whose account may be waiting, with the meter each is read by
     try:
         found = _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
@@ -542,14 +564,15 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return Trial(False, f"{('training', 'evaluation')[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
     try:
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
-                               with_free=((evaluation_plan.run_id, f"cash:{later}"),), **measures)
+                               with_free=((evaluation_plan.run_id, f"cash:{later}"),),
+                               with_reserve_ms=budgets[1].cpu_seconds * 1000, **measures)
     except FlowError as failed:
         return Trial(False, f"training:{failed.code}")
     waiting["training"] = (plan.run_id, meter, training)
     waiting["walls"] = {"training": (wall, began, budgets[0].cpu_seconds)}
     wall()  # where the wall clock stood when the training came back: it may not show less afterwards
     if trained.outcome.code in ("later_run_started_before", "later_trial_exists", "later_run_on_record", "later_trial_on_record",
-                                "later_names_cross"):
+                                "later_names_cross", "later_share_short"):
         return Trial(False, "evaluation:" + trained.outcome.code[len("later_"):])
     if not _whole(trained):
         return Trial(False, f"training:{trained.outcome.code}", trained)
