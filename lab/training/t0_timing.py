@@ -244,6 +244,37 @@ class _Loose(FlowError):
         self.arm = arm
 
 
+class _SentAs:
+    """What an arm's table is sent as when its calls are handed on: the words of what it is made with, taken when it
+    is made and found to be the case's - its table, accounts, money, rules, button, line-up, tested seat and the
+    streams of every seat - with the roles and the feed the entry was given. Held apart from the run."""
+
+    def __init__(self, table, roles, feed_plan):
+        handover = importlib.import_module("training.chunk_handover")
+        self._pack, self._made_of, self._run = handover.pack, handover.made_of, table
+        kind, made = handover.unpack(handover.pack(handover.made_of(table)))
+        flow = table.flow
+        if kind != "table" or (made["table"], made["button"], made["hero"], tuple(made["streams"]), made["hero_may_bust"]) \
+                != (CASE.table, CASE.button, CASE.hero, tuple(CASE.streams), False) \
+                or tuple(tuple(pair) for pair in made["funding"]) != tuple(tuple(pair) for pair in flow._run[1]) \
+                or made["rules"] != flow._run[3] or made["roles"] != roles or made["plan"] != feed_plan \
+                or tuple(seat.id for seat in made["lineup"]) != tuple(seat.id for seat in _LINEUP):
+            raise FlowError("inputs_changed")
+        self._word = handover.pack((kind, made))
+
+    def sends(self, kind, made):
+        try:
+            return self._pack((kind, made)) == self._word
+        except Exception:  # noqa: BLE001
+            return False
+
+    def still(self):
+        try:
+            return self._pack(self._made_of(self._run)) == self._word
+        except Exception:  # noqa: BLE001
+            return False
+
+
 class _Watching:
     """An arm's supervisor: the same in everything, but that no hand is given leave for once what was confirmed no
     longer stands (reviews 8163540338, 8165272768) - either arm's files another's, a record of an earlier call
@@ -541,6 +572,10 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
                              feed_plans[number], [books[number]], api, run_id=plan.run_id, trial_id=f"speed:t0-{arm}",
                              live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
             flow = table.flow
+            # What the arm would be sent as, fixed here from the case, the roles and the arm's own feed as the entry
+            # was given them (review 8192913512): every order of the arm's - the first too - is held to it before
+            # anything is started on it, and it is asked again under the arm's registration lock.
+            sent = table._watch = _SentAs(table, roles, feed_plans[number])
             # What was confirmed is looked after while an arm runs, before it is entered and before every hand of it
             # is given leave for: the four files the paths were when the supervisors were made (review 8165272768),
             # every record of the calls before, and - while arm b runs - arm a's settled files, untouched.
@@ -568,7 +603,8 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
                 given["with_reserve_ms"] = CASE.budget.cpu_seconds * 1000
             # ... and both supervisors asked whose they are once more under each arm's registration lock (review
             # 8175893470): one that became another's after the look above is refused there - nothing registered.
-            given["with_held"] = lambda loose=loose: _LOOSE if loose() else "copy_changed" if moved() else None
+            given["with_held"] = lambda loose=loose, sent=sent: \
+                _LOOSE if loose() else "copy_changed" if moved() else None if sent.still() else "inputs_changed"
             record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given)
             if record.outcome.status == "refused" and record.outcome.code == _LOOSE:
                 raise _Loose(*(loose() or [(arm, "run_id:system_of_another_run")])[0])
