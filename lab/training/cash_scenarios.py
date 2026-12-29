@@ -428,6 +428,11 @@ class ScenarioRun:
             if self._flows is None and self._plan():
                 return "receipt_differs"
             confirmed = self._permits[:self._confirmed[1]]
+            # What a receipt is made of, before any of it is gone over (review 8170814704): its permits and its
+            # tables tuples, and a table the seven things a table is. A dictionary gone over is its keys.
+            if type(receipt.permits) is not tuple or type(receipt.tables) is not tuple \
+                    or any(type(table) is not tuple or len(table) != 7 for table in receipt.tables):
+                return "receipt_differs"
             numbers = [table[0] for table in receipt.tables]
             if any(type(number) is not int for number in numbers):
                 return "receipt_differs"
