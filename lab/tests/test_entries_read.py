@@ -13,10 +13,11 @@ import pytest
 
 from training import cash_trial, copy_evidence
 from training.copy_evidence import Copy, Expected, Source
+from training.group_supervisor import Supervised
 from training.ledger_audit import Earlier
 from training.start_evidence import Listing, Seen
 
-from .test_cash_trial import SHA, Made
+from .test_cash_trial import SHA, Made, Watch
 
 pytestmark = pytest.mark.usefixtures("stand_in_books")  # `Made`'s stand-in plans and settling, as in test_cash_trial.py
 
@@ -59,25 +60,49 @@ def went(made, evidence, history=None, **more):
 # ------------------------------------------------------------------------------------------- the project's entry
 
 
-@pytest.mark.parametrize("what", ["nothing", "a list that was complete", "a simulated copy", "a simulated host", "a simulated expectation",
-                                  "all said to be the project's, on a fixture's records"])
-def test_the_project_s_entry_begins_nothing_without_the_project_s_own_evidence(tmp_path, what):
-    """Missing material, a pass from before, simulated material: no run is registered, no permit asked for."""
-    made, one = Made(tmp_path), source(tmp_path)
+class Untouched(Watch):
+    """A supervisor that only notes that it was called (review 8186328298): no step is run."""
+
+    def call(self, step, args, cpu_left, wall_left):
+        self.calls.append("called")
+        return Supervised("raised", None, True, 0)
+
+
+WHAT = ["nothing", "a list that was complete", "a simulated copy", "a simulated host", "a simulated expectation",
+        "all said to be the project's", "all said to be the project's, one file needed"]
+
+
+@pytest.mark.parametrize("history", ["the project's own records", "a fixture's records"])
+@pytest.mark.parametrize("what", WHAT)
+def test_the_project_s_entry_begins_nothing_whatever_it_is_handed(tmp_path, what, history):
+    """Missing material, a pass from before, simulated material - and material that says of itself that it is the
+    project's: an expectation, a temporary copy and five marks set True are all a caller's to make (review
+    8186328298). No source of the project's is verified apart from its caller, so nothing is registered, no
+    supervisor called, no permit asked for - on the project's own records as on a fixture's."""
+    made = Made(tmp_path)
+    made.watch = tuple(Untouched(made.clock, run_id) for run_id in ("run-t", "run-e"))
+    one = source(tmp_path)
     real = Source(one.expected, replace(one.copy, simulated=False), replace(SEEN, simulated=False))
-    evidence, more, reason = {
-        "nothing": (None, {}, "both:no_evidence"),
-        "a list that was complete": (Listing(True, True, (), (), None), {}, "both:no_evidence"),
-        "a simulated copy": (replace(real, copy=one.copy), {}, "both:evidence:not_the_project_s"),
-        "a simulated host": (replace(real, host=SEEN), {}, "both:evidence:not_the_project_s"),
-        "a simulated expectation": (replace(real, expected=replace(one.expected, simulated=True)), {}, "both:evidence:not_the_project_s"),
-        "all said to be the project's, on a fixture's records": (real, {"measures": {**made.measures(4), "history": used()},
-                                                                         "evaluating": {**made.measures(180), "history": used()}}, None),
+    evidence, reason = {
+        "nothing": (None, "both:no_evidence"),
+        "a list that was complete": (Listing(True, True, (), (), None), "both:no_evidence"),
+        "a simulated copy": (replace(real, copy=one.copy), "both:evidence:not_verified"),
+        "a simulated host": (replace(real, host=SEEN), "both:evidence:not_verified"),
+        "a simulated expectation": (replace(real, expected=replace(one.expected, simulated=True)), "both:evidence:not_verified"),
+        "all said to be the project's": (real, "both:evidence:not_verified"),
+        "all said to be the project's, one file needed": (
+            replace(real, expected=replace(one.expected, needed=(("database/store.py",),) * 2)), "both:evidence:not_verified"),
     }[what]
+    records = used()
+    more = {} if history.startswith("the project's") else {"measures": {**made.measures(4), "history": records},
+                                                           "evaluating": {**made.measures(180), "history": records}}
     found, trials = made.run(chunk=(4, 180), made_up=False, evidence=evidence, **more)
     assert (found.valid, found.report, found.made_up) == (False, None, False) and trials == [] and made.watch[0].calls == made.watch[1].calls == []
-    assert reason is None or found.reason == reason, found.reason
-    assert found.reason != "both:no_evidence" or evidence is None or type(evidence) is Listing
+    assert found.reason == (reason if history.startswith("the project's") else found.reason) and found.reason.startswith(("both:", "training:")), found.reason
+
+
+def test_nothing_is_named_as_a_verified_source_of_the_project_s():
+    assert copy_evidence.VERIFIED == ()
 
 
 # ------------------------------------------------------------------------------------------- the fixtures' entry
@@ -151,30 +176,86 @@ def test_the_evaluation_s_files_are_read_whole_again_whatever_their_marks_say(tm
     assert len(trials) == 1 and trials[0][5] == 4 and trials[0][6] > 0 and made.watch[1].calls == []
 
 
-@pytest.mark.parametrize("what", ["the caller's expectation", "the tables of the run itself"])
+SWAPS = ["the caller's expectation", "what the run lays its tables from", "two tables in another order", "the first table's deals turned round",
+         "another snapshot at a seat", "another stream", "another seat tested"]
+
+
+@pytest.mark.parametrize("what", SWAPS)
 def test_the_evaluation_given_something_else_after_the_training_is_not_another_evaluation(tmp_path, what):
     """What the evaluation is held to was fixed, as the entry's own copy, before the training: a caller's
     expectation changed afterwards changes nothing - the trial goes as it was listed. The run it is handed, made to
-    hold other tables, is not begun: the training's use stays, no permit, no report."""
+    play something else - its tables in another order, a table's deals, a snapshot, a stream, the seat tested, all
+    as the flows hold them that the hands are really taken from (review 8186328298) - is not begun: the
+    training's use stays as it was, the evaluation is not registered, no permit, no report."""
+    (tmp_path / "plain").mkdir()
+    plain, rows_ = went(Made(tmp_path / "plain"), source(tmp_path / "plain"))
     made, one = Made(tmp_path), source(tmp_path)
     wanted = made.wanted()
 
     def swap():
+        flows = made.evaluation._flows
         if what == "the caller's expectation":
             for end in wanted:
                 wanted[end]["manifest"]["root"] = "another-root"
-        else:
+        elif what == "what the run lays its tables from":
             for run in made.evaluations.values():
-                run._given[0]["root"] = "another-root"  # what the run would lay its tables from
+                run._given[0]["root"] = "another-root"
                 run._tables = run._flows = None
+        elif what == "two tables in another order":
+            flows[0], flows[1] = flows[1], flows[0]
+        elif what == "the first table's deals turned round":
+            flows[0]._seeds = tuple(reversed(flows[0]._seeds))
+        elif what == "another snapshot at a seat":
+            seats = list(flows[0]._lineup)
+            seats[(flows[0]._hero + 1) % len(seats)] = seats[flows[0]._hero]
+            flows[0]._lineup = tuple(seats)
+        elif what == "another stream":
+            flows[0]._streams = tuple(reversed(flows[0]._streams))
+        else:
+            flows[0]._hero = (flows[0]._hero + 1) % len(flows[0]._lineup)
 
     after_training(made, swap)
     found, trials = went(made, one, evaluation_expected=wanted)
     if what == "the caller's expectation":
         assert found.valid is True and [row[5] for row in trials] == [4, 180]
     else:
-        assert (found.valid, found.report) == (False, None) and len(trials) == 1 and trials[0][5] == 4 and made.watch[1].calls == []
-        assert found.reason == "evaluation:inputs_changed" and trials[0][6] > 0
+        assert plain.valid is True
+        assert (found.valid, found.report, found.reason) == (False, None, "evaluation:inputs_changed"), found.reason
+        assert len(trials) == 1 and trials[0][5:7] == rows_[0][5:7] and made.watch[1].calls == []  # the training's use, as it was
+
+
+@pytest.mark.parametrize("what", SWAPS[2:])
+def test_the_evaluation_s_flows_changed_under_a_permit_get_no_further_permit(tmp_path, what):
+    """The same, done as a call of the evaluation comes back: asked again before the next permit, it gets none."""
+    made, one = Made(tmp_path), source(tmp_path)
+    call, done = made.watch[1].call, []
+
+    def called(*args):
+        said = call(*args)
+        if not done:
+            done.append(1)
+            flows = made.evaluation._flows
+            last = flows[-1]
+            if what == "two tables in another order":
+                flows[-1], flows[-2] = flows[-2], flows[-1]
+            elif what == "the first table's deals turned round":
+                last._seeds = tuple(reversed(last._seeds))
+            elif what == "another snapshot at a seat":
+                seats = list(last._lineup)
+                seats[(last._hero + 1) % len(seats)] = seats[last._hero]
+                last._lineup = tuple(seats)
+            elif what == "another stream":
+                last._streams = tuple(reversed(last._streams))
+            else:
+                last._hero = (last._hero + 1) % len(last._lineup)
+        return said
+
+    made.watch[1].call = called
+    history = used()
+    found, trials = made.run(chunk=(4, 7), measures={**made.measures(4), "history": history}, evaluating={**made.measures(7), "history": history},
+                             evidence=one)
+    assert (found.valid, found.report) == (False, None) and [row[5] for row in trials] == [4, 7], (found.reason, [row[5] for row in trials])
+    assert made.watch[1].calls == [7]  # the one call that was under way; none after it
 
 
 def test_the_files_are_not_read_whole_at_every_hand(tmp_path, monkeypatch):

@@ -189,6 +189,9 @@ def gathered(stages, book, history, expected, copy, given, host, made_up=False, 
 # ------------------------------------------------------------------------------------- CASH-08B: for the two entries
 
 
+VERIFIED = ()  # sources of the project's own, verified apart from any caller: none exists
+
+
 @dataclass(frozen=True)
 class Source:
     """What an entry is handed to check its files by: the expectation, the frozen copy, what was seen of the host."""
@@ -222,12 +225,18 @@ def entry(stages, book, history, source, given, made_up, joint=together):
     With no source there is the joint check alone, and that is enough for a fixture's entry only: the project's
     gets `no_evidence`. With one, the list is gathered here and now - the same joint check, on the same reading of
     the records, inside it - and must be complete; for the project's entry it must be the project's too, in every
-    line. Nothing gathered elsewhere or earlier is taken: there is nothing to hand in but the source. The marks
+    line, and of a source verified apart from the caller - of which there is none: the project's entry begins nothing. Nothing gathered elsewhere or earlier is taken: there is nothing to hand in but the source. The marks
     are taken before the reading and after it, and must be the same."""
     if source is None:
         return joint(stages, book, history, made_up=made_up), None if made_up is True else "no_evidence", None
     if type(source) is not Source:
         return None, "no_evidence", None
+    # Review 8186328298: an expectation, a copy and a host seen are all a caller's to make - five marks set True and
+    # nothing marked simulated is no proof of where any of it is from. There is no source of the project's that is
+    # verified apart from its caller, so the project's entry stops here, whatever it is handed, before anything is
+    # read or registered. (`VERIFIED` is where such a source would be named; it is empty.)
+    if made_up is not True and not any(source is one for one in VERIFIED):
+        return joint(stages, book, history, made_up=made_up), "evidence:not_verified", None
     before = light(source)
     found = gathered(stages, book, history, source.expected, source.copy, given, source.host, made_up=made_up)
     after = light(source)

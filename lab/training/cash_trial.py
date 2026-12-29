@@ -261,6 +261,38 @@ def _shape(value):
     raise TypeError("not plain")
 
 
+def _plays(run, laid):
+    """True when what the run would play from, table by table as it stands now, is what was laid: the order of its
+    tables, and of each its name, button, accounts and rules, its line-up - the snapshots, seat by seat - its
+    deals, its streams and the seat tested.
+    Read off the flows the hands are really taken from (review 8186328298), not off what was noted of them."""
+    try:
+        flows = run.flows
+        return len(flows) == len(laid) and all(
+            (tuple(seat.id for seat in flow._lineup), tuple(flow.seeds), tuple(flow._streams), flow._hero)
+            == (tuple(seat.id for seat in one["lineup"]), tuple(one["seeds"]), tuple(one["streams"]), one["hero"])
+            and type(flow._hero) is int
+            # which table it is, its button, its accounts seat by seat and its rules: two tables alike in all the
+            # rest are still two tables, in one order
+            and (flow._run[0], flow._run[2], tuple(tuple(pair) for pair in flow._run[1]), flow._run[3])
+            == (one["table"], one["button"], tuple(tuple(pair) for pair in one["funding"]), one["rules"])
+            for flow, one in zip(flows, laid, strict=True))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _as_laid(run, laid):
+    """... and what each flow noted of its table when it was made, and the run's own tables, are the same too."""
+    try:
+        return _plays(run, laid) and run.tables == laid and all(
+            (flow.built["lineup"], flow.built["seeds"], flow.built["streams"], flow.built["hero"], flow.built["funding"])
+            == (tuple(seat.id for seat in one["lineup"]), tuple(one["seeds"]), tuple(one["streams"]), one["hero"],
+                tuple(tuple(pair) for pair in one["funding"]))
+            for flow, one in zip(run.flows, laid, strict=True))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def training_inputs(root, scenarios, parent, parameter, value):
     """The names of what the training is really given (CASH-06C): by what each is, so the same name is never
     another input. The streams and the deals are derived from the root and the labels. The whole rules of every
@@ -560,12 +592,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return Trial(False, "training:bad_pairing")
     for end in ENDS:
         try:
-            run = evaluation[end]
-            same = run.tables == lays[end] and len(run.flows) == len(lays[end]) and all(
-                (flow.built["lineup"], flow.built["seeds"], flow.built["streams"], flow.built["hero"], flow.built["funding"])
-                == (tuple(seat.id for seat in one["lineup"]), tuple(one["seeds"]), tuple(one["streams"]), one["hero"],
-                    tuple(tuple(pair) for pair in one["funding"]))
-                for flow, one in zip(run.flows, lays[end], strict=True))
+            same = _as_laid(evaluation[end], lays[end])
         except Exception:  # noqa: BLE001
             same = False
         if not same:
@@ -711,7 +738,9 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     except Exception:  # noqa: BLE001
         renamed = None
     try:
-        laid_still = evaluation[end].tables == lays[end]  # ... and the run that is handed in lays the tables it was listed with
+        # ... and the run that is handed in plays, table for table, what it was listed with: the order of its tables,
+        # each one's snapshots, deals, streams and tested seat - as its flows hold them now (review 8186328298)
+        laid_still = _as_laid(evaluation[end], lays[end])
     except Exception:  # noqa: BLE001
         laid_still = False
     if renamed != evaluation_plan.inputs or not laid_still:
@@ -723,10 +752,12 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     opened = wall_later()  # the evaluation's wall clock: its run, its records, the report
     if opened is None:
         return replace(kept, reason="freeze:usage_unknown")
-    evaluation, theirs = evaluation[end], both[end]
+    evaluation, theirs, theirs_laid = evaluation[end], both[end], lays[end]
     try:
+        # under the registration's lock and before every permit: the same question of the flows, once more
         judged = evaluation.run(evaluation_plan, book, later, budget, supervisor=evaluation_supervisor,
-                                with_held=lambda: None if apart() is None else "not_held", **evaluating)
+                                with_held=lambda: None if apart() is None and _plays(evaluation, theirs_laid) else "not_held",
+                                **evaluating)
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")
     waiting["evaluation"] = (evaluation_plan.run_id, meter_later, evaluation)
