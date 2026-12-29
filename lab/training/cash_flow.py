@@ -306,6 +306,10 @@ class FullFlow:
             alike = self._alike
             # The rows a receipt brings its hands, talks and permits in are made the rows held here, as they always
             # were - and nothing inside them is.
+            # ... which they must first be (review 8170583897): a dictionary made a list is its keys, and what it
+            # held is gone before it is looked at.
+            if any(type(row) not in (list, tuple) for row in (hands, talks, permits, *(talks if type(talks) in (list, tuple) else ()))):
+                return "receipt_differs"
             hands, talks, permits = list(hands), [tuple(talk) for talk in talks], list(permits)
             if alike((self.state, list(self._permits), busted, hands, talks, result),
                      (state, permits, self._busted, self._hands, self._talks, self.result)):

@@ -934,6 +934,46 @@ def test_a_receipt_whose_hands_come_in_a_list_is_the_receipt(tmp_path, journal):
     assert found.valid is True and given(host) == 4 and found.used_ms == 1000
 
 
+ROWS = {
+    "the first hand's talk a dictionary": lambda table: table.__setitem__(2, (dict.fromkeys(table[2][0]), *table[2][1:])),
+    "the talks a dictionary": lambda table: table.__setitem__(2, dict.fromkeys(table[2])),
+    "the hands a dictionary": lambda table: table.__setitem__(1, dict(enumerate(table[1], 1))),
+    "the permits a dictionary": lambda table: table.__setitem__(3, dict.fromkeys(table[3])),
+    "the first hand's talk a list": lambda table: table.__setitem__(2, (list(table[2][0]), *table[2][1:])),
+    "the permits a list": lambda table: table.__setitem__(3, list(table[3])),
+}
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [1, 2])
+@pytest.mark.parametrize("what", sorted(ROWS))
+def test_a_receipt_whose_rows_are_no_rows_is_refused_before_it_is_read_as_rows(tmp_path, journal, at, what):
+    """P2 (review 8170583897), a regression of the head before: the hands, the talks, each hand's talk and the
+    table's permits were made lists before they were looked at, and a dictionary made a list is its keys. A first
+    hand's talk that is a dictionary - `bad_talk` to the evidence - as it first comes back, or again with the second
+    hand: four permits, valid. A list for a tuple is the row it always was."""
+    host = Working(cost=S // 4)
+
+    def back(event):
+        if len(host.receipts) != at:
+            return event
+        receipt = unpack(event[2])
+        table = list(receipt.tables[0])
+        ROWS[what](table)
+        return (*event[:2], pack(replace(receipt, tables=(tuple(table),))))
+
+    host.back = back
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    if what.endswith("a list"):
+        assert found.valid is True and given(host) == 4 and found.used_ms == 1000
+        return
+    assert found.valid is False and found.reason == "a:step_failed" and found.cost_ms == () and found.nets == ()
+    assert given(host) == at and account(path)[0] == 250 * at
+    again = Working(cost=S // 4)
+    once_more, _, _, _, _ = ran(tmp_path, journal, host=again)
+    assert once_more.valid is False and given(again) == 0 and account(path)[0] == 250 * at
+
+
 def locks_on(path):
     """The locks this process holds on the file at `path`, as the kernel tells them."""
     inode, found = os.stat(path).st_ino, []
