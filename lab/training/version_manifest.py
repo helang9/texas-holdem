@@ -36,9 +36,13 @@ What is NOT fixed here, each one a gap the judgment of the project's own copy sh
 
   * `D01` (`c785d58...`) is not a commit of this repository. Its `engine/game_engine.py` is held by its SHA-256,
     which is also that file's in #78; the other files of D01 cannot be held from here.
-  * No version of SQLite is fixed anywhere in the repository: `VERSIONS` says so (`None`).
-  * This module is not in the manifest - a file cannot hold its own digest. It is judged `not_listed` unless its
-    digest is handed in, fixed elsewhere (`apart`).
+  * `VERSIONS` are those this joint copy was read on (8197417560), each exact: they fix this reproduction and are
+    not the repository's requirement. Nothing here reads them off the machine: the caller hands in what it read.
+  * This module is not in the manifest - a file cannot hold its own digest. Its digest is fixed elsewhere and
+    handed in (`apart`), for the paths of `OUTSIDE` and no other; and it and its package are loaded before there
+    is a watch (`FIRST`): of those two there is no note, only the file as it is on the disk when judged.
+  * A judgment is `checked` (the files, imports and versions, read) and `proven` (what was loaded, load by load);
+    clear is both. A table with nothing loaded is checked at most.
   * A manifest or a record marked simulated makes the judgment simulated: clear or not, it says nothing of the
     project. `copy_evidence.VERIFIED` stays empty; nothing here adds to it.
 """
@@ -81,7 +85,11 @@ D01 = ("c785d58b6fa000222ef39bc075ec307693b4eb88", (("engine/game_engine.py", "a
 
 # Dependencies outside the copy: the version each must be, or None where none is fixed anywhere. A version given
 # with fewer parts holds for every version that begins with them.
-VERSIONS = (("python", "3.12"), ("pokerkit", "0.7.8"), ("sqlite", None))
+# What this joint copy was read on (Codex, 8197417560) - each exact. It fixes this reproduction, not the repository's
+# own requirements. A text ending in ".*" would be a rule by prefix; none of these is one.
+VERSIONS = (("python", "3.12.14"), ("pokerkit", "0.7.8"), ("sqlite", "3.53.1"))
+OUTSIDE = ("training/version_manifest.py",)  # the only paths a digest fixed elsewhere may be handed in for (`apart`)
+FIRST = ("training", "training.version_manifest")  # what must be loaded before there can be a watch at all
 
 # (path, commit, sha256) - written out by RULES from the commits; `rebuilt` makes it again.
 MANIFEST = (
@@ -315,7 +323,15 @@ def _path_of(name, listed):
 def imports_of(source, name, package, packages=PACKAGES):
     """(the project's modules a source may import, the other top names it imports, how many imports are by a name
     that is worked out). Read, not run: every `import` wherever it stands, and `import_module`/`__import__`."""
-    mine, other, loose = set(), set(), 0
+    sure, maybe, other, loose = _imports(source, name, package, packages)
+    return sure | maybe, other, loose
+
+
+def _imports(source, name, package, packages):
+    """As `imports_of`, with the project's modules in two: `sure` - named as a module, by `import a.b`, by the
+    `a.b` of `from a.b import c`, or by a literal handed to `import_module` - and `maybe`, the `a.b.c` of
+    `from a.b import c`, which is a module or a name in one."""
+    mine, maybe, other, loose = set(), set(), set(), 0
     base = name if package else name.rpartition(".")[0]
 
     def note(full):
@@ -346,7 +362,7 @@ def imports_of(source, name, package, packages=PACKAGES):
             note(full)
             for one in node.names:  # each may be a module of its own
                 if one.name != "*" and full.partition(".")[0] in packages:
-                    mine.add(full + "." + one.name)
+                    maybe.add(full + "." + one.name)
         elif isinstance(node, ast.Call):
             called = node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id if isinstance(node.func, ast.Name) else None
             if called in ("import_module", "__import__"):
@@ -355,13 +371,14 @@ def imports_of(source, name, package, packages=PACKAGES):
                     note(first.value)
                 else:
                     loose += 1
-    return mine, other, loose
+    return mine, maybe - mine, other, loose
 
 
 def needs(entries, sources, packages=PACKAGES):
     """(paths, other top names, [(path, why)]) for what `entries` come to through their imports. `sources` is
-    {path: bytes}; a name that could be a module and is no path of it is a name of something in a module."""
-    paths, other, amiss, todo = set(), set(), [], [name for name in entries]
+    {path: bytes}. A name that is a module or a name in one (`from a import b`) and is no path is taken for a
+    name; one that can only be a module and is no path is `no_such_module` (review 8197417560)."""
+    paths, other, amiss, todo, sure = set(), set(), [], [name for name in entries], set()
     for name in entries:
         if _path_of(name, sources) is None:
             amiss.append((name.replace(".", "/") + ".py", "not_listed"))
@@ -373,10 +390,14 @@ def needs(entries, sources, packages=PACKAGES):
         seen.add(name)
         path = _path_of(name, sources)
         if path is None:
+            if name in sure:
+                amiss.append((name.replace(".", "/") + ".py", "no_such_module"))
             continue
         paths.add(path)
         try:
-            mine, more, loose = imports_of(sources[path], name, path.endswith("/__init__.py"), packages)
+            mine, maybe, more, loose = _imports(sources[path], name, path.endswith("/__init__.py"), packages)
+            sure |= mine
+            mine = mine | maybe
         except Exception:  # noqa: BLE001 - a source that cannot be read as one
             amiss.append((path, "not_read"))
             continue
@@ -403,7 +424,8 @@ def expected(manifest=None, needed=None, simulated=False):
 class Record:
     def __init__(self, root, packages):
         self.root, self.packages = os.path.realpath(root, strict=True), tuple(packages)
-        self.loaded, self.odd, self._finder = {}, {}, None
+        self.loaded, self.odd, self._finder = {}, {}, None  # `loaded`: the last load of each name
+        self.history, self.objects, self.before = [], {}, ()  # every load, in order; the module each ran in; what was there first
 
 
 class _Loader(SourceFileLoader):
@@ -415,7 +437,12 @@ class _Loader(SourceFileLoader):
         path = self.get_filename(fullname)
         data = self.get_data(path)  # read once: these bytes are noted, and these are compiled - no cached bytecode
         self._record.loaded[fullname] = (os.path.realpath(path), hashlib.sha256(data).hexdigest())
+        self._record.history.append((fullname, *self._record.loaded[fullname]))  # a later load does not take an earlier one away
         return compile(data, path, "exec", dont_inherit=True)
+
+    def exec_module(self, module):
+        self._record.objects[module.__name__] = module
+        super().exec_module(module)
 
 
 class _Finder(MetaPathFinder):
@@ -438,6 +465,7 @@ class _Finder(MetaPathFinder):
 def watch(root, packages=PACKAGES):
     """From now on every module of `packages` this process loads is noted as it is read. The record."""
     record = Record(root, packages)
+    record.before = tuple(sorted(name for name in list(sys.modules) if type(name) is str and name.partition(".")[0] in record.packages))
     record._finder = _Finder(record)
     sys.meta_path.insert(0, record._finder)
     return record
@@ -453,14 +481,21 @@ def unwatch(record):
 
 @dataclass(frozen=True)
 class Judgment:
-    clear: bool
-    project: bool  # clear, and neither the manifest nor the record was marked simulated, and the manifest is MANIFEST
+    clear: bool  # checked and proven both
+    project: bool  # clear, nothing marked simulated, and everything judged by is this module's own constant
     amiss: tuple  # (section, item, why), sorted
-    loaded: tuple  # (module, path in the copy or None, sha256) as noted
+    loaded: tuple  # (module, path in the copy or None, sha256) for every load noted, in order
+    checked: bool = False  # the files, the imports and the versions are the manifest's: read, nothing run
+    proven: bool = False  # what this process loaded is noted, load by load, and is the manifest's - entries and all
 
 
 def _version_fits(have, want):
-    return type(have) is str and type(want) is str and (have == want or have.startswith(want + "."))
+    """Exactly the text fixed - or, where what is fixed ends in ".*", that and whatever follows a further dot."""
+    if type(have) is not str or type(want) is not str:
+        return False
+    if want.endswith(".*"):
+        return have == want[:-2] or have.startswith(want[:-1])
+    return have == want
 
 
 def _disk(root, path):
@@ -476,35 +511,83 @@ def _disk(root, path):
         return None, "not_read"
 
 
-def judged(record, manifest, modules, versions, wanted, entries, handover=HANDOVER, apart=(), simulated=False):
+_STATIC = ("disk", "needed", "imports", "versions", "apart", "judgment")
+
+
+def judged(record, manifest, modules, versions, wanted, entries, handover=HANDOVER, apart=(), simulated=False, outside=OUTSIDE, first=FIRST):
     """See the module. `modules` is what the process holds ({name: module}, `sys.modules`), `versions` what was read
-    of the dependencies outside the copy ({name: text}), `wanted` what each must be. Never raises for these."""
+    of the dependencies outside the copy ({name: text}), `wanted` what each must be. Never raises for these.
+
+    What was loaded is judged load by load (review 8197417560): a load that was not the manifest's stays amiss
+    though the name was loaded again, dropped from the table, or stands for another object now; a name loaded twice
+    is amiss whatever the bytes. What was there before the watch is proven by nothing - but for `first`, which
+    cannot be otherwise and is held to the file now on the disk. Each entry and each module of the handover must
+    have been loaded under the watch: a table with nothing in it proves nothing."""
     try:
         listed = {path: digest for path, _commit, digest in manifest}
-        listed.update(dict(apart))
         amiss, loaded = set(), []
-        for name in sorted(name for name in modules if type(name) is str and name.partition(".")[0] in record.packages):
+        if type(apart) is not tuple or type(outside) is not tuple:
+            raise TypeError
+        for pair in apart:
+            path, digest = pair if type(pair) is tuple and len(pair) == 2 else (repr(pair), None)
+            if path not in outside:
+                amiss.add(("apart", str(path), "not_allowed"))  # only what is named as fixed elsewhere, not whatever is handed in
+            elif path in listed or sum(1 for other in apart if type(other) is tuple and other[:1] == (path,)) != 1:
+                amiss.add(("apart", path, "listed_twice"))
+            elif type(digest) is not str or len(digest) != 64 or set(digest) - set("0123456789abcdef"):
+                amiss.add(("apart", path, "no_digest"))
+            else:
+                listed[path] = digest
+        if not entries or any(not one for one in entries):
+            amiss.add(("judgment", "entries", "none"))
+        held = {name for name in list(modules) if type(name) is str and name.partition(".")[0] in record.packages}
+        noted = {}
+        for name, place, digest in record.history:
+            noted.setdefault(name, []).append((place, digest))
+        for name in sorted(held | set(noted) | set(record.before) | set(record.odd)):
+            if name in record.before:
+                if name in noted:
+                    amiss.add(("loaded", name, "loaded_twice"))
+                if name not in first:
+                    amiss.add(("loaded", name, "before_watch"))  # though it is in the table no more
+                    continue
+                place = getattr(modules.get(name), "__file__", None)
+                place = os.path.realpath(place) if type(place) is str else None
+                inside = place is not None and os.path.commonpath((record.root, place)) == record.root and place != record.root
+                path = os.path.relpath(place, record.root).replace(os.sep, "/") if inside else None
+                data, why = _disk(record.root, path) if path is not None else (None, "not_there")
+                if path not in listed or why is not None or hashlib.sha256(data).hexdigest() != listed[path]:
+                    amiss.add(("loaded", name, "before_watch"))
+                continue
             if name in record.odd:
                 amiss.add(("loaded", name, record.odd[name]))
                 continue
-            noted = record.loaded.get(name)
-            if noted is None:
+            if name not in noted:
                 amiss.add(("loaded", name, "not_recorded"))
                 continue
-            place, digest = noted
-            inside = os.path.commonpath((record.root, place)) == record.root and place != record.root
-            path = os.path.relpath(place, record.root).replace(os.sep, "/") if inside else None
-            loaded.append((name, path, digest))
-            if path is None:
-                amiss.add(("loaded", name, "outside_copy"))
-            elif path not in listed:
-                amiss.add(("loaded", name, "not_listed"))
-            elif listed[path] != digest:
-                amiss.add(("loaded", name, "bytes_differ"))
-            if path is not None:
-                data, why = _disk(record.root, path)
-                if why is not None or hashlib.sha256(data).hexdigest() != digest:
-                    amiss.add(("disk", path, "changed_since_load"))
+            if len(noted[name]) != 1:
+                amiss.add(("loaded", name, "loaded_twice"))
+            if name not in held:
+                amiss.add(("loaded", name, "dropped"))
+            elif modules[name] is not record.objects.get(name):
+                amiss.add(("loaded", name, "object_replaced"))
+            for place, digest in noted[name]:
+                inside = os.path.commonpath((record.root, place)) == record.root and place != record.root
+                path = os.path.relpath(place, record.root).replace(os.sep, "/") if inside else None
+                loaded.append((name, path, digest))
+                if path is None:
+                    amiss.add(("loaded", name, "outside_copy"))
+                elif path not in listed:
+                    amiss.add(("loaded", name, "not_listed"))
+                elif listed[path] != digest:
+                    amiss.add(("loaded", name, "bytes_differ"))
+                if path is not None:
+                    data, why = _disk(record.root, path)
+                    if why is not None or hashlib.sha256(data).hexdigest() != digest:
+                        amiss.add(("disk", path, "changed_since_load"))
+        for name in sorted({name for one in entries for name in one} | set(handover)):
+            if name not in noted or name not in held:
+                amiss.add(("loaded", name, "not_loaded"))
         sources, other = {}, set()
         for path, digest in listed.items():
             data, why = _disk(record.root, path)
@@ -515,6 +598,10 @@ def judged(record, manifest, modules, versions, wanted, entries, handover=HANDOV
             other |= set(more)
             amiss.update(("imports", path, why) for path, why in wrong if why == "not_literal")
             amiss.update(("needed", path, why) for path, why in wrong if why == "not_read")
+            # Named as a module and nowhere in the manifest: needed, and not listed. (One that is listed and is
+            # not on the disk as listed is said below, as not there or as other bytes.)
+            amiss.update(("needed", path, "not_listed") for path, why in wrong
+                         if why == "no_such_module" and path not in listed and path[:-3] + "/__init__.py" not in listed)
         for path in sorted({path for one in entries for path in _reach((*one, *handover), listed, sources, record.packages)}):
             if path not in listed:
                 amiss.add(("needed", path, "not_listed"))
@@ -530,8 +617,12 @@ def judged(record, manifest, modules, versions, wanted, entries, handover=HANDOV
                 amiss.add(("versions", name, "unknown"))
             elif not _version_fits(have, want):
                 amiss.add(("versions", name, "differs"))
-        clear = not amiss
-        return Judgment(clear, clear and simulated is False and manifest is MANIFEST, tuple(sorted(amiss)), tuple(loaded))
+        checked = not any(part in _STATIC for part, _, _ in amiss)
+        proven = not any(part == "loaded" for part, _, _ in amiss)
+        clear = checked and proven and not amiss
+        ours = (manifest is MANIFEST and tuple(entries) == ENTRIES and tuple(handover) == HANDOVER and tuple(wanted) == VERSIONS
+                and record.packages == PACKAGES and modules is sys.modules and outside is OUTSIDE and first is FIRST)
+        return Judgment(clear, clear and simulated is False and ours, tuple(sorted(amiss)), tuple(loaded), checked, proven)
     except Exception:  # noqa: BLE001 - not judged is not clear
         return Judgment(False, False, (("judgment", "", "bad_input"),), ())
 

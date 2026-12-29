@@ -44,7 +44,7 @@ class Made:
             (self.root / path).write_text(text)
         self.manifest = tuple((path, COMMIT, hashlib.sha256(text.encode()).hexdigest()) for path, text in sorted(self.texts.items()))
         self.entries, self.handover = ((self.pk + ".entry",),), (self.pk + ".hand",)
-        self.wanted, self.versions = ((self.dep, "1.0"),), {self.dep: "1.0.3"}
+        self.wanted, self.versions = ((self.dep, "1.0.*"),), {self.dep: "1.0.3"}
         self.paths, self.record = [str(self.root), str(self.outside)], None
 
     def write(self, name, text):
@@ -185,8 +185,9 @@ def test_modules_loaded_before_the_watch_have_no_note(made):
     made.load()
     made.record = vm.watch(str(made.root), (made.pk,))
     found = made.judged()
-    assert found.clear is False and found.loaded == ()
-    assert set(found.amiss) == {("loaded", name, "not_recorded") for name in (made.pk, *(f"{made.pk}.{one}" for one in ("core", "entry", "hand", "lazy")))}
+    assert found.clear is False and found.proven is False and found.loaded == ()
+    names = (made.pk, *(f"{made.pk}.{one}" for one in ("core", "entry", "hand", "lazy")))
+    assert set(found.amiss) == {("loaded", name, "before_watch") for name in names} | {("loaded", f"{made.pk}.{one}", "not_loaded") for one in ("entry", "hand")}
 
 
 def test_stale_cached_bytecode_does_not_stand_in_for_the_bytes_read(made):
@@ -218,7 +219,7 @@ def test_an_entry_the_manifest_does_not_have_and_input_that_is_none_are_not_clea
     made.watch()
     made.load()
     made.entries = ((made.pk + ".nowhere",),)
-    assert amiss(made.judged()) == [("needed", "nowhere.py", "not_listed")]
+    assert amiss(made.judged()) == [("loaded", "nowhere", "not_loaded"), ("needed", "nowhere.py", "not_listed")]
     assert vm.judged(None, made.manifest, sys.modules, {}, (), made.entries).amiss == (("judgment", "", "bad_input"),)
 
 
@@ -316,13 +317,12 @@ def test_the_manifest_made_again_from_the_commits_is_the_one_written_out():
     assert {name for name, _ in vm.VERSIONS} >= {"pokerkit"}
 
 
-def test_the_project_s_own_judgment_cannot_be_clear_while_a_version_is_fixed_nowhere(made):
-    assert dict(vm.VERSIONS)["sqlite"] is None
+def test_a_clear_judgment_of_anything_but_this_module_s_own_constants_says_nothing_of_the_project(made):
+    assert dict(vm.VERSIONS) == {"python": "3.12.14", "pokerkit": "0.7.8", "sqlite": "3.53.1"}
     made.watch()
     made.load()
-    found = made.judged(wanted=(*made.wanted, *vm.VERSIONS), versions={**made.versions, "python": "3.12.3", "pokerkit": "0.7.8", "sqlite": "3.45.1"}, simulated=False)
-    assert found.amiss == (("versions", "sqlite", "not_fixed"),) and found.project is False
-    assert made.judged(simulated=False).clear is True and made.judged(simulated=False).project is False  # not the project's manifest
+    found = made.judged(simulated=False)
+    assert (found.clear, found.checked, found.proven, found.project) == (True, True, True, False)
 
 
 def test_the_manifest_as_an_expectation_and_a_source_nobody_verified(tmp_path):
@@ -332,3 +332,232 @@ def test_the_manifest_as_an_expectation_and_a_source_nobody_verified(tmp_path):
     assert sorted((path, digest) for _, files in want.held for path, digest in files) == sorted((path, digest) for path, _, digest in vm.MANIFEST)
     source = vm.source_of(str(tmp_path), Seen(*[None] * len(Seen.__dataclass_fields__)), simulated=True)
     assert type(source) is Source and source.copy.simulated is True and source.expected.simulated is True and VERIFIED == ()
+
+
+# ------------------------------------------------------------------------------------- review 8197417560
+
+
+def old_core_then_the_disk_put_right(made):
+    made.write("core.py", "VALUE = 7\n")
+    made.watch()
+    made.load()
+    made.write("core.py", made.texts[made.pk + "/core.py"])
+    return sys.modules[made.pk + ".core"], sys.modules[made.pk + ".hand"]
+
+
+def test_a_reload_after_the_disk_was_put_right_does_not_take_the_old_load_away(made):
+    """The old core ran and `hand` took its 7. Loaded again from the mended disk the core says 1 - and `hand` still
+    holds 7. The first load stays in the record, and stays amiss; and a name loaded twice is amiss by that alone."""
+    core, hand = old_core_then_the_disk_put_right(made)
+    importlib.reload(core)
+    assert (core.VALUE, hand.SEEN) == (1, 7)
+    found = made.judged()
+    assert (found.clear, found.proven) == (False, False)
+    assert {("loaded", "core", "bytes_differ"), ("loaded", "core", "loaded_twice")} <= set(amiss(found))
+    assert [digest for name, _, digest in found.loaded if name == made.pk + ".core"] == [
+        hashlib.sha256(b"VALUE = 7\n").hexdigest(), hashlib.sha256(b"VALUE = 1\n").hexdigest()]
+
+
+def test_an_old_module_dropped_from_the_table_is_still_what_was_loaded(made):
+    _core, hand = old_core_then_the_disk_put_right(made)
+    del sys.modules[made.pk + ".core"]
+    assert hand.SEEN == 7
+    found = made.judged()
+    assert found.clear is False and {("loaded", "core", "bytes_differ"), ("loaded", "core", "dropped")} <= set(amiss(found))
+    importlib.import_module(made.pk + ".core")  # ... and loaded anew from the mended disk: still not clear
+    assert sys.modules[made.pk + ".core"].VALUE == 1
+    found = made.judged()
+    assert found.clear is False and {("loaded", "core", "bytes_differ"), ("loaded", "core", "loaded_twice")} <= set(amiss(found))
+
+
+def test_a_module_reloaded_though_its_bytes_are_the_manifest_s_both_times_is_not_clear(made):
+    made.watch()
+    made.load()
+    importlib.reload(sys.modules[made.pk + ".core"])
+    assert amiss(made.judged()) == [("loaded", "core", "loaded_twice")]
+
+
+def test_another_object_under_a_loaded_name_is_seen(made):
+    import types
+
+    made.watch()
+    made.load()
+    real = sys.modules[made.pk + ".core"]
+    for other in (types.ModuleType(made.pk + ".core"), object(), None):
+        sys.modules[made.pk + ".core"] = other
+        assert amiss(made.judged()) == [("loaded", "core", "object_replaced")]
+    sys.modules[made.pk + ".core"] = real
+    assert made.judged().clear is True
+
+
+def test_importing_again_what_is_loaded_is_one_load_and_clear(made):
+    made.watch()
+    made.load()
+    for _ in range(3):
+        made.load()
+        importlib.import_module(made.pk + ".core")
+    found = made.judged()
+    assert found.clear is True and len(found.loaded) == 5 and len(made.record.history) == 5
+
+
+def test_a_table_with_nothing_loaded_is_checked_and_proves_nothing(made):
+    """The files, imports and versions are the manifest's - and nothing was loaded. Checked; not proven; not clear."""
+    made.watch()
+    found = vm.judged(made.record, made.manifest, {}, made.versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert (found.clear, found.checked, found.proven, found.project, found.loaded) == (False, True, False, False, ())
+    assert amiss(found) == [("loaded", "entry", "not_loaded"), ("loaded", "hand", "not_loaded")]
+    made.load()  # loaded, and an empty table handed in all the same: every load is in the record, none in the table
+    found = vm.judged(made.record, made.manifest, {}, made.versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert found.clear is False and ("loaded", "entry", "not_loaded") in amiss(found) and ("loaded", "core", "dropped") in amiss(found)
+
+
+def test_no_entry_or_an_entry_not_loaded_is_not_clear(made):
+    made.watch()
+    made.load()
+    assert made.judged().clear is True
+    for entries in ((), ((),), [], ((made.pk + ".entry",), ())):
+        made.entries = entries
+        found = made.judged()
+        assert found.clear is False and ("judgment", "entries", "none") in found.amiss, entries
+    made.entries = ((made.pk + ".entry",),)
+    del sys.modules[made.pk + ".entry"]
+    assert {("loaded", "entry", "not_loaded"), ("loaded", "entry", "dropped")} <= set(amiss(made.judged()))
+
+
+def test_no_version_fixed_and_none_read_is_not_clear(made):
+    made.watch()
+    made.load()
+    assert amiss(made.judged(wanted=())) == [("versions", made.dep, "not_fixed")]
+    assert amiss(made.judged(versions={})) == [("versions", made.dep, "unknown")]
+
+
+def test_what_was_loaded_before_the_watch_is_not_proven_by_dropping_it(made):
+    sys.path[:0] = made.paths
+    made.load()
+    made.record = vm.watch(str(made.root), (made.pk,))
+    names = (made.pk, *(f"{made.pk}.{one}" for one in ("core", "entry", "hand", "lazy")))
+    assert made.record.before == tuple(sorted(names))
+    for name in names:
+        del sys.modules[name]  # dropped, and loaded anew under the watch: what was there first was there first
+    made.load()
+    found = made.judged()
+    assert found.clear is False and found.proven is False and {("loaded", name, "before_watch") for name in names} <= set(found.amiss)
+
+
+def test_only_the_watcher_and_its_package_may_be_there_first_and_are_held_to_the_disk(made):
+    """`first` names what cannot but be loaded before a watch. It is held to the file on the disk as listed: with
+    its file changed, or from outside the copy, or dropped from the table, it is not proven."""
+    sys.path[:0] = made.paths
+    core = importlib.import_module(made.pk + ".core")
+    made.record = vm.watch(str(made.root), (made.pk,))
+    first = (made.pk, made.pk + ".core")
+    made.load()
+    assert made.judged(first=first).clear is True and made.judged().proven is False
+    made.write("core.py", "VALUE = 7\n")
+    assert ("loaded", "core", "before_watch") in amiss(made.judged(first=first))
+    made.write("core.py", made.texts[made.pk + "/core.py"])
+    kept, core.__file__ = core.__file__, str(made.outside / "core.py")
+    assert ("loaded", "core", "before_watch") in amiss(made.judged(first=first))
+    core.__file__ = kept
+    del sys.modules[made.pk + ".core"]
+    assert ("loaded", "core", "before_watch") in amiss(made.judged(first=first))
+
+
+def test_a_digest_fixed_elsewhere_is_taken_only_for_a_path_named_as_outside_and_not_listed(made):
+    """`apart` cannot stand in for the manifest: core loaded as 7 and its path handed in with the digest of 7 is
+    refused, and the load is still other bytes than the manifest's."""
+    seven = hashlib.sha256(b"VALUE = 7\n").hexdigest()
+    made.write("core.py", "VALUE = 7\n")
+    made.watch()
+    made.load()
+    path = made.pk + "/core.py"
+    found = made.judged(apart=((path, seven),))
+    assert found.clear is False and ("apart", "core.py", "not_allowed") in amiss(found) and ("loaded", "core", "bytes_differ") in amiss(found)
+    found = made.judged(apart=((path, seven),), outside=(path,))
+    assert found.clear is False and ("apart", "core.py", "listed_twice") in amiss(found) and ("loaded", "core", "bytes_differ") in amiss(found)
+    for apart in ([(path, seven)], {path: seven}, None):
+        assert made.judged(apart=apart).amiss == (("judgment", "", "bad_input"),)
+
+
+@pytest.fixture
+def with_extra(tmp_path):
+    """A copy with one file more than its manifest lists - the one whose digest is fixed elsewhere."""
+    one = Made(tmp_path, {**FILES, "extra.py": "VALUE = 3\n", "hand.py": "from . import extra\nfrom .core import VALUE\n\nSEEN = VALUE\n"})
+    one.extra = one.pk + "/extra.py"
+    one.digest = hashlib.sha256(b"VALUE = 3\n").hexdigest()
+    one.manifest = tuple(row for row in one.manifest if row[0] != one.extra)
+    yield one
+    one.close()
+
+
+def test_the_one_path_fixed_elsewhere_is_taken_once_with_a_whole_digest(with_extra):
+    made = with_extra
+    made.watch()
+    made.load()
+    assert ("loaded", "extra", "not_listed") in amiss(made.judged())
+    good = ((made.extra, made.digest),)
+    assert made.judged(apart=good, outside=(made.extra,)).clear is True
+    for apart, why in ((good * 2, "listed_twice"), (((made.extra, made.digest), (made.extra, "0" * 64)), "listed_twice"),
+                       (((made.extra, made.digest[:-1]),), "no_digest"), (((made.extra, made.digest.upper()),), "no_digest"),
+                       (((made.extra, None),), "no_digest"), (((made.extra,),), "not_allowed"), (((made.extra, "0" * 64),), None)):
+        found = made.judged(apart=apart, outside=(made.extra,))
+        assert found.clear is False and (why is None or ("apart", "extra.py" if why != "not_allowed" else found.amiss[0][1], why) in
+                                         [(part, item.rpartition("/")[2] if why != "not_allowed" else item, said) for part, item, said in found.amiss]), apart
+    assert made.judged(apart=good).clear is False  # named as outside by nobody
+
+
+@pytest.mark.parametrize("want, have, fits", [
+    ("0.7.8", "0.7.8", True), ("0.7.8", "0.7.8.post1", False), ("0.7.8", "0.7.80", False), ("0.7.8", "0.7", False), ("0.7.8", "0.7.8 ", False),
+    ("3.12.14", "3.12.14", True), ("3.12.14", "3.12.3", False), ("3.53.1", "3.53.1", True), ("3.53.1", "3.53.10", False),
+    ("0.7.*", "0.7.8", True), ("0.7.*", "0.7", True), ("0.7.*", "0.7.8.post1", True), ("0.7.*", "0.70", False), ("0.7.*", "0.8.0", False),
+    ("0.7.*", "0.7x", False), ("0.7.8", None, False),
+])
+def test_a_version_fixed_exactly_is_that_text_and_a_rule_by_prefix_is_written_as_one(made, want, have, fits):
+    made.watch()
+    made.load()
+    found = made.judged(wanted=((made.dep, want),), versions={made.dep: have})
+    assert found.clear is fits and (fits or amiss(found) == [("versions", made.dep, "differs" if have is not None else "unknown")])
+
+
+def test_a_module_named_for_a_late_import_and_in_neither_the_manifest_nor_the_copy_is_needed(made):
+    """`import_module('<pk>.lazy')` in a function nobody has called: taken from the manifest and from the copy
+    both, it is still needed - and not listed. (Review 8197417560: it was taken for a name in a module.)"""
+    made.watch()
+    entry = made.load(late=False)
+    lazy = made.pk + "/lazy.py"
+    whole = made.manifest
+    made.manifest = tuple(row for row in whole if row[0] != lazy)
+    os.remove(made.root / lazy)
+    assert amiss(made.judged()) == [("needed", "lazy.py", "not_listed")]
+    with pytest.raises(ModuleNotFoundError):
+        entry.late()
+    made.manifest = whole  # only the disk lacks it
+    assert amiss(made.judged()) == [("needed", "lazy.py", "not_there")]
+
+
+@pytest.mark.parametrize("line", ["import {pk}.gone\n", "from {pk}.gone import thing\n", "from {pk} import gone, core\nimport {pk}.gone\n",
+                                  "def f():\n    import {pk}.gone.deeper\n", "def f():\n    __import__('{pk}.gone')\n"])
+def test_a_module_named_as_one_and_listed_nowhere_is_needed(tmp_path, line):
+    made = Made(tmp_path, {**FILES, "hand.py": "from .core import VALUE\n\nSEEN = VALUE\n" + line})
+    try:
+        paths, _other, wrong = vm.needs((made.pk + ".hand",), {path: text.encode() for path, text in made.texts.items()}, (made.pk,))
+        assert (made.pk + "/gone.py", "no_such_module") in wrong and made.pk + "/hand.py" in paths
+        made.watch()
+        importlib.import_module(made.pk + ".entry")
+        assert ("needed", "gone.py", "not_listed") in amiss(vm.judged(made.record, made.manifest, sys.modules, made.versions, made.wanted, made.entries,
+                                                                      handover=made.handover, simulated=True))
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("line", ["from {pk} import NAME\n", "from {pk}.core import VALUE as other\n", "from . import NAME\n", "from .core import VALUE as more\n"])
+def test_a_name_taken_from_a_module_is_not_taken_for_a_module(tmp_path, line):
+    made = Made(tmp_path, {**FILES, "__init__.py": "NAME = 1\n", "hand.py": "from .core import VALUE\n\nSEEN = VALUE\n" + line})
+    try:
+        _paths, _other, wrong = vm.needs((made.pk + ".hand",), {path: text.encode() for path, text in made.texts.items()}, (made.pk,))
+        assert wrong == ()
+        made.watch()
+        made.load()
+        assert made.judged().clear is True
+    finally:
+        made.close()
