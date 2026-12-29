@@ -293,7 +293,7 @@ ABOVE = "/sys/fs/cgroup/user.slice/cgroup.procs"
 
 def moved(made):
     """This process is in another group the last time it is asked."""
-    made.files["/proc/self/cgroup"] = ["0::/user.slice/session-1.scope\n"] * 2 + ["0::/user.slice/session-2.scope\n"]
+    made.files["/proc/self/cgroup"] = ["0::/user.slice/session-1.scope\n", "0::/user.slice/session-2.scope\n"]
 
 
 def writable_breaks(made):
@@ -453,3 +453,71 @@ def test_a_table_longer_than_a_reading_is_not_taken_for_whole(tmp_path):
 def test_a_group_is_placed_through_the_mount_s_root():
     assert placed("/", "/sys/fs/cgroup", "/a/b") == "/sys/fs/cgroup/a/b" and placed("/a", "/sys/fs/cgroup", "/a/b") == "/sys/fs/cgroup/b"
     assert placed("/a", "/sys/fs/cgroup", "/a") == "/sys/fs/cgroup" and placed("/a", "/m", "/ab") is None and placed("/a/b", "/m", "/a") is None
+
+
+# ------------------------------------------------------------- review 8197950186
+
+EVENTS = ROOT + "/cgroup.events"
+
+
+@pytest.mark.parametrize("events, member, frozen, ready", [
+    ("populated 0\nfrozen 0\n", ("yes", None), ("yes", None), True),
+    ("frozen 0\npopulated 0\n", ("yes", None), ("yes", None), True),
+    (["populated 0\nfrozen 0\n"] * 4, ("yes", None), ("yes", None), True),
+    (["populated 0\nfrozen 1\n", "populated 1\nfrozen 0\n"], ("unknown", "changed_while_read"), ("unknown", "changed_while_read"), False),
+    (["populated 0\n", "frozen 0\n"], ("unknown", "changed_while_read"), ("unknown", "changed_while_read"), False),
+    (["populated 0\nfrozen 0\n", "populated 1\nfrozen 0\n"], ("unknown", "changed_while_read"), ("unknown", "changed_while_read"), False),
+    (["populated 0\nfrozen 0\n", "frozen 0\npopulated 0\n"], ("unknown", "changed_while_read"), ("unknown", "changed_while_read"), False),
+    ("populated 0\nfrozen 1\n", ("yes", None), ("no", "frozen"), False),
+    ("populated 1\nfrozen 0\n", ("no", "exit_evidence_conflict"), ("yes", None), False),
+])
+def test_a_group_s_state_is_one_whole_reading_and_not_two_put_together(events, member, frozen, ready):
+    made = Made()
+    made.files[EVENTS] = events
+    survey = LinuxReads(made, enabled=True).survey(ROOT)
+    said = {name: (state, code) for name, state, code in survey.items}
+    assert (said["no_member"], said["not_frozen"], survey.ready) == (member, frozen, ready)
+
+
+def test_a_member_that_appears_while_it_is_asked_is_seen():
+    made = Made()
+    made.files[ROOT + "/cgroup.procs"] = ["", "41\n"]
+    survey = LinuxReads(made, enabled=True).survey(ROOT)
+    assert {name: (state, code) for name, state, code in survey.items}["no_member"] == ("unknown", "changed_while_read") and survey.ready is False
+
+
+OUT, OTHER, IN = "0::/user.slice/session-1.scope\n", "0::/user.slice/session-2.scope\n", "0::/user.slice/" + DEDICATED + "/new-group\n"
+
+
+@pytest.mark.parametrize("own, apart, delegated, ready", [
+    (OUT, ("yes", None), ("yes", None), True),
+    ([OUT, OUT, OUT, OUT], ("yes", None), ("yes", None), True),
+    ([OUT, IN], ("unknown", "source_changed"), ("unknown", "source_changed"), False),
+    ([OUT, OTHER], ("unknown", "source_changed"), ("unknown", "source_changed"), False),
+    ([OUT, OUT.rstrip("\n")], ("unknown", "source_changed"), ("unknown", "source_changed"), False),
+    (IN, ("no", "supervisor_inside"), ("yes", None), False),
+    ([IN, OUT], ("unknown", "source_changed"), ("unknown", "source_changed"), False),
+])
+def test_where_this_process_is_and_what_it_may_write_are_judged_from_one_reading_that_must_still_hold(own, apart, delegated, ready):
+    """Moved right after the first reading - into the project's group or to another outside it - or only by the
+    last: it is not where it was found, and nothing said of its place or its rights stands."""
+    made = Made()
+    made.files["/proc/self/cgroup"] = own
+    survey = LinuxReads(made, enabled=True).survey(ROOT)
+    said = {name: (state, code) for name, state, code in survey.items}
+    assert (said["apart"], said["delegated"], survey.ready) == (apart, delegated, ready)
+    assert [asked for asked in made.asked if asked == ("read", "/proc/self/cgroup")] == [("read", "/proc/self/cgroup")] * 2
+
+
+def test_a_last_reading_that_breaks_is_a_change():
+    made = Made()
+    own = made.read
+
+    def read(path):
+        if path == EVENTS and ("read", EVENTS) in made.asked:
+            raise PermissionError(path)
+        return own(path)
+
+    made.read = read
+    survey = LinuxReads(made, enabled=True).survey(ROOT)
+    assert {name: state for name, state, _ in survey.items}["not_frozen"] == "unknown" and survey.ready is False

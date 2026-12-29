@@ -31,7 +31,9 @@ only all `yes` is ready; what could not be read is `unknown`, which is not `yes`
 A count is taken from a file only when the line that gives it is there once and is that name and a whole number
 and nothing else: a second line of the name, good or bad, and there is no count. A reading longer than LIMIT is
 not taken for the file. Where this process's own group lies is worked out through the root of the mount, and where
-two mounts lie at the one place it is not worked out at all.
+two mounts lie at the one place it is not worked out at all. A group's events, its members and this process's own
+group are each read once and judged from that one reading, then read once more at the end: where they differ,
+what was judged from them is unknown.
 
 Only the names of the environment are asked for, never a value, and no name is given out: the survey says how the
 check came out and nothing more.
@@ -291,10 +293,16 @@ class LinuxReads:
             return "no_dedicated_group"
         return None if self._there(root + "/cgroup.controllers", "group_unreadable") else "no_dedicated_group"
 
+    def _first(self, path, code):
+        """A reading taken once in a survey: asked again, it is the text that was read then."""
+        if path not in self._seen:
+            self._seen[path] = self._read(path, code)
+        return self._seen[path]
+
     def _own(self):
         """Where this process's own group lies in the files, by the mount `root` is in - or unknown."""
         mount = getattr(self, "_mount", None)
-        own = self._read("/proc/self/cgroup", "own_group_unreadable")
+        own = self._first("/proc/self/cgroup", "own_group_unreadable")  # one reading for where it is and what it may write
         if mount is None or own is None:
             raise _Unknown("own_group_unreadable")
         mine = [line[3:] for line in own.split("\n") if line.startswith("0::")]
@@ -329,8 +337,6 @@ class LinuxReads:
             writable = self._reads.writable(above + "/cgroup.procs")
             if type(writable) is not bool:
                 raise _Unknown("source_unreadable")
-            if self._own() != before:
-                raise _Unknown("source_changed")  # this process was moved while it was asked
             if writable is not True:
                 return "not_delegated"
         except _Unknown:
@@ -343,7 +349,7 @@ class LinuxReads:
 
     def _not_frozen(self, root):
         """`cgroup.events` says `frozen 0`, once and whole. A frozen group has no member running, and none could."""
-        events = self._read(root + "/cgroup.events", "frozen_unreadable")
+        events = self._first(root + "/cgroup.events", "frozen_unreadable")  # the one reading `no_member` judged
         said = None if events is None else field(events, "frozen", 1)
         if said is None or said is False:
             raise _Unknown("frozen_unreadable")
@@ -364,7 +370,7 @@ class LinuxReads:
         return "usage_went_back" if two < one else None
 
     def _no_member(self, root):
-        procs, events = self._read(root + "/cgroup.procs", "members_unreadable"), self._read(root + "/cgroup.events", "members_unreadable")
+        procs, events = self._first(root + "/cgroup.procs", "members_unreadable"), self._first(root + "/cgroup.events", "members_unreadable")
         try:
             return "members_present" if _members(procs, events) else None
         except Blocked as blocked:
@@ -406,7 +412,7 @@ class LinuxReads:
         self._on()
         if type(root) is not str or not _PATH.fullmatch(root):
             return Survey(tuple((name, "no", "bad_root") for name in CONDITIONS))
-        self._mount = None
+        self._mount, self._seen = None, {}
         checks = (self._cgroup_v2, self._dedicated, self._apart, self._delegated, self._cpu, self._usage_twice, self._no_member,
                   self._not_frozen, self._kill, self._one_core, self._no_network, self._no_credentials)
         items = []
@@ -418,6 +424,18 @@ class LinuxReads:
                 items.append((name, "unknown", unknown.code))
             except Exception:  # noqa: BLE001 - whatever a reading did: not known
                 items.append((name, "unknown", "unreadable"))
+        # What several conditions were judged by was read once, and is read once more now (review 8197950186): a
+        # group's state put together from two readings is no state, and a process that moved while it was asked
+        # is not where it was found. Whatever was said of it, it is not known.
+        moved = {"/proc/self/cgroup": ("apart", "delegated", "source_changed"), root + "/cgroup.events": ("no_member", "not_frozen", "changed_while_read"),
+                 root + "/cgroup.procs": ("no_member", "changed_while_read")}
+        for path, (*names, code) in moved.items():
+            try:
+                same = path not in self._seen or self._read(path, code) == self._seen[path]  # missing both times is the same
+            except Exception:  # noqa: BLE001
+                same = False
+            if not same:
+                items = [(name, "unknown", code) if name in names else (name, said, why) for name, said, why in items]
         return Survey(tuple(items))
 
     # ------------------------------------------------------------- the meter
