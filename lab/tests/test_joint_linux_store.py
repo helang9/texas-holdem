@@ -1110,3 +1110,170 @@ def test_a_source_s_asking_is_handed_down_to_every_host_that_can_hold_to_it(tmp_
     loaded.reloads = True
     loaded.swap()
     assert host.ops.holds() is False
+
+
+# ------------------------------------------ review 8203185368: the end of a call, and what the groups were made with
+
+
+class Two:
+    """A host for each part, each on a machine of its own; to the fixtures' meters and clock they are one."""
+
+    def __init__(self, first, second, **more):
+        self.of = {first: OnLinux(**more), second: OnLinux(**more)}
+
+    used = property(lambda self: {path: used for one in self.of.values() for path, used in one.used.items()})
+    members = property(lambda self: {path: there for one in self.of.values() for path, there in one.members.items()})
+    now = property(lambda self: sum(one.now for one in self.of.values()))
+
+    @staticmethod
+    def handed_out(monkeypatch, where):
+        real = where.CgroupSystem
+        monkeypatch.setattr(where, "CgroupSystem", lambda host, root, run_id, enabled: real(host.of[run_id] if type(host) is Two else host,
+                                                                                            root=root, run_id=run_id, enabled=enabled))
+
+
+def for_run(host, run):
+    return host.of[run] if type(host) is Two else host
+
+
+def after_the_last_wait(host, run, used, act):
+    """`act` as the wait for the worker that used all of it has its answer, before whoever waited is given it."""
+    sim = for_run(host, run).sim
+    real, told = sim.wait, []
+
+    def wait(pid):
+        said = real(pid)
+        if said == used and not told and next(one for one in sim.workers if one.pid == pid).group.startswith(ROOT + f"/{run}-"):
+            told.append(pid)
+            act()
+        return said
+
+    sim.wait = wait
+    return told
+
+
+ENDS_AT = ["the last wait", "the meter outside", "the last light asking"]
+
+
+@pytest.mark.parametrize("where", ENDS_AT)
+@pytest.mark.parametrize("made_with, arm", [("one host", "a"), ("one host", "b"), ("a host each", "a"), ("a host each", "b")])
+def test_a_timing_whose_groups_were_made_by_what_is_frozen_since_is_no_timing(tmp_path, loaded, monkeypatch, made_with, arm, where):
+    """All four hands are played and booked, and the evidence of one exit could not be read for once. The accounts,
+    the permits and what was used stay as they were; there is no cost, and the reason says whose groups."""
+    Two.handed_out(monkeypatch, table_handover)
+    host = OnLinux(cost=S // 4, piece=4096) if made_with == "one host" else Two("speed-a", "speed-b", cost=S // 4, piece=4096)
+    fired = []
+
+    def act():
+        if not fired:
+            fired.append(where)
+            evidence_amiss(for_run(host, f"speed-{arm}"), ROOT + f"/speed-{arm}-1")
+
+    more = {}
+    if where == "the last wait":
+        after_the_last_wait(host, "speed-b", S // 2, act)
+    elif where == "the meter outside":
+        path = ROOT + "/speed-b-1"
+        more["reading"] = lambda _host: act() if host.used.get(path) == S // 2 and host.members[path] == [] else None
+    else:
+        loaded.after, loaded.swap = 25, lambda: (setattr(loaded, "swapped", True), act())
+    found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded), **more)
+    whose = "a" if made_with == "one host" else arm
+    assert fired == [where] and (found.valid, found.cost_ms, found.reason) == (False, (), f"{whose}:host_frozen:exit_evidence_missing")
+    assert [row[5:7] for row in trials] == [(2, 500)] * 2 and written(files) == [(2, 26)] * 2
+    assert permits(for_run(host, "speed-a"), "speed-a") == permits(for_run(host, "speed-b"), "speed-b") == [2]
+    assert sorted(host.used.values()) == [S // 2] * 2
+
+
+def test_a_timing_on_a_host_each_with_nothing_amiss_stands(tmp_path, loaded, monkeypatch):
+    Two.handed_out(monkeypatch, table_handover)
+    host = Two("speed-a", "speed-b", cost=S // 4, piece=4096)
+    found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
+    assert (found.valid, found.reason, found.cost_ms) == (True, None, (500, 500)) and written(files) == [(2, 26)] * 2
+    assert all(len(one.ops._voids) == 1 for one in host.of.values()) and [row[5:7] for row in trials] == [(2, 500)] * 2
+
+
+@pytest.mark.parametrize("made_with, part", [("one host", "run-t"), ("one host", "run-e"), ("a host each", "run-t"), ("a host each", "run-e"),
+                                             ("a host each", None), ("one host", None)])
+def test_a_trial_whose_groups_were_made_by_what_is_frozen_since_has_no_report(tmp_path, monkeypatch, made_with, part):
+    Two.handed_out(monkeypatch, trial_chain)
+    host = OnLinux(piece=4096) if made_with == "one host" else Two("run-t", "run-e", piece=4096)
+    history = used()
+    made = Stored(tmp_path, "DELETE", given={"principal": 40_000}).handed(host)
+    fired = after_the_last_wait(host, "run-e", 180 * (S // 100), lambda: part and evidence_amiss(for_run(host, part), ROOT + f"/{part}-1"))
+    try:
+        more = {"measures": {**made.measures(4), "history": history}, "evaluating": {**made.measures(180), "history": history}}
+        found, trials = made.run(chunk=(4, 180), evidence=source(tmp_path, SHA), **more)
+        assert len(fired) == 1 and [row[5:7] for row in trials] == [(4, 40), (180, 1800)] and cash_left(made, history) == (True, 1_858_160)
+        assert permits(for_run(host, "run-t"), "run-t") == [4] and permits(for_run(host, "run-e"), "run-e") == [180]
+        if part is None:
+            assert (found.valid, found.reason, found.report["scored"]) == (True, None, True)
+        else:
+            whose = "evaluation" if (made_with, part) == ("a host each", "run-e") else "training"
+            assert (found.valid, found.report, found.reason) == (False, None, f"{whose}:host_frozen:exit_evidence_missing")
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("where, hands", [("after its first hand", 1), ("at its last reading", 2)])
+def test_the_worker_of_an_arm_that_failed_is_waited_for_before_the_timing_comes_back(tmp_path, monkeypatch, where, hands):
+    """Arm b's `cpu.stat` cannot be read once. It is booked all it was given and the book stopped, as before; and its
+    worker was waited for, once, before the timing answered."""
+    from training.group_supervisor import GroupSupervisor
+
+    host = OnLinux(cost=S // 4, piece=4096)
+    path, sim, told, ending, waits = ROOT + "/speed-b-1", host.sim, [], [], []
+    real, wait, end = sim.read, sim.wait, GroupSupervisor._end
+
+    def read(asked, size=None):
+        if asked == path + "/cpu.stat" and not told and sim.used[path] >= hands * S // 4 and (hands == 1 or ending):
+            told.append(sim.used[path])
+            raise FileNotFoundError(asked)
+        return real(asked, size)
+
+    def waited(pid):
+        said = wait(pid)
+        if said is not None:
+            waits.append((pid, said))
+        return said
+
+    def ended(self, group, *given, **more):
+        if group._path == path:
+            ending.append(True)
+        return end(self, group, *given, **more)
+
+    sim.read, sim.wait = read, waited
+    monkeypatch.setattr(GroupSupervisor, "_end", ended)
+    found, trials, _files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert told == [hands * S // 4] and (found.valid, found.reason) == (False, "b:supervisor_failed") and host.ops.frozen == "usage_missing"
+    assert trials[0][5:7] == (2, 500) and trials[1][6] == 59_000
+    assert waits == [(100, S // 2), (101, sim.used[path])] and host.ops._children[1].used == sim.used[path] >= hands * S // 4
+    assert all(proc.exited for proc in sim.workers) and sorted(sim.closed) == list(range(10, sim.fd)) and path in sim.used
+    assert host.waited(path) == sim.used[path] and len(waits) == 2
+
+
+@pytest.mark.parametrize("says, made_up, expected", [
+    ((None, None), True, None), ((None, None), False, None), (("x", None), True, (0, "x")), ((None, "x"), True, (1, "x")),
+    (("x", "y"), False, (0, "x")), (("unsaid", None), True, None), (("unsaid", None), False, (0, "unsaid")),
+    ((None, OSError()), True, (1, "unknown")), ((7, None), True, (0, "unknown"))])
+def test_every_maker_is_asked_and_one_that_cannot_say_is_let_by_on_a_fixture_alone(says, made_up, expected):
+    from types import SimpleNamespace
+
+    from training.copy_evidence import frozen_among, makers
+
+    def maker(said):
+        def frozen():
+            if isinstance(said, Exception):
+                raise said
+            return said
+
+        return SimpleNamespace(system=SimpleNamespace(_host=SimpleNamespace(frozen=frozen)))
+
+    both = tuple(maker(said) for said in says)
+    assert frozen_among(makers(both), both, made_up) == expected
+    # ... and the one it was made with, though another stands in its place by now
+    if expected is not None:
+        well = tuple(maker(None) for _ in says)
+        assert frozen_among(makers(both), well, made_up) == frozen_among(makers(well), both, made_up) == expected
+    none = (SimpleNamespace(system=None),)
+    assert frozen_among(makers(none), none, True) is None and frozen_among(makers(none), none, False) == (0, "unsaid")
