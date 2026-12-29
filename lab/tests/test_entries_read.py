@@ -744,3 +744,35 @@ def test_a_training_that_would_be_sent_with_other_accounts_gets_no_further_call(
                              evaluating={**made.measures(2), "history": history}, evidence=one)
     assert (found.valid, found.report, found.update_text) == (False, None, None) and found.reason.startswith("training:"), found.reason
     assert [row[5] for row in trials] == [1]
+
+
+# ------------------------------------------------------------------ after the permit (review 8193721090)
+
+
+def drawn_from(flow):
+    """The stream the first seat really decides by, drawn from once more: nothing else of the table is other."""
+    flow._deal.agents[0]._stream.random()
+
+
+@pytest.mark.parametrize("path", ["called here", "through workers"])
+@pytest.mark.parametrize("stage, hands", [(0, [1]), (1, [4, 1])])
+def test_a_seat_s_stream_drawn_from_when_the_permit_is_given_deals_no_hand(tmp_path, monkeypatch, path, stage, hands):
+    """The permit asked, the table as noted; given, and a seat's stream is then not where it was. The hand is not
+    dealt from it: the permit stays used, no other follows, the table is not settled - called here, or at the
+    worker's own table."""
+    if path == "called here":
+        made = Made(tmp_path)
+        flow = lambda: (made.training, made.evaluation)[stage].flows[0]
+    else:
+        from .test_chunk_handover import handed
+
+        made = handed(tmp_path)
+        runs = workers_runs(monkeypatch)
+        flow = lambda: runs[-1].flows[0]
+    given = under_permit(made.watch[stage], 1, lambda: drawn_from(flow()))
+    history = used()
+    found, trials = made.run(chunk=(4, 2), measures={**made.measures(4), "history": history},
+                             evaluating={**made.measures(2), "history": history}, evidence=source(tmp_path))
+    assert (found.valid, found.report) == (False, None) and found.reason.startswith(("training:", "evaluation:")[stage]), found.reason
+    assert len(given) == 1 and [row[5] for row in trials] == hands and (found.update_text is None) == (stage == 0)
+    assert flow().state != "settled" and flow().result is None
