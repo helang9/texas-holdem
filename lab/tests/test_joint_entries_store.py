@@ -31,7 +31,7 @@ from training.t0_timing import CASE
 from .test_cash_trial import SHA
 from .test_cgroup_system import S
 from .test_chunk_handover import Working
-from .test_entries_read import other_accounts, under_permit
+from .test_entries_read import other_accounts, under_permit, workers_runs
 from .test_host_adapter import START, Sim, every_end_closed_once, starts
 from .test_referee_rebuy_ledger import NET
 from .test_t0_timing import SHA as TIMED_AT
@@ -359,5 +359,64 @@ def test_an_evaluation_table_set_to_write_elsewhere_before_the_entry_uses_nothin
                                  evaluating={**made.measures(2), "history": history}, evidence=source(tmp_path, SHA))
         assert (found.valid, found.report, found.update_text, found.reason) == (False, None, None, "evaluation:inputs_changed"), found.reason
         assert trials == [] and every_row(made) == untouched
+    finally:
+        made.close()
+
+
+# -------------------------------------------------------------- the worker's own tables, on real files (8191179345)
+
+HOSTS = ["the queue's host", "the adapter over the wire"]
+
+
+def handed_to(made, host):
+    return made.handed() if host == HOSTS[0] else made.handed(Hosted(piece=4096))
+
+
+@pytest.mark.parametrize("host, journal", [(HOSTS[0], "WAL"), (HOSTS[1], "DELETE")])
+@pytest.mark.parametrize("what", [WRITES[0], WRITES[1]])
+def test_a_worker_s_training_table_changed_under_its_permit_writes_nothing_anywhere(tmp_path, monkeypatch, host, journal, what):
+    """Review 8191179345: the table that writes is the worker's, made from the order. The training's first permit
+    given, it would settle to other accounts, or into the next table's files. One permit and its 10 ms stay; not a
+    row is written to any file; no second permit though four were asked for; no update, no evaluation."""
+    made = handed_to(Stored(tmp_path, journal), host)
+    try:
+        untouched = every_row(made)
+        runs = workers_runs(monkeypatch)
+
+        def change():
+            flows = runs[-1].flows
+            if what == WRITES[0]:
+                other_accounts(flows[0])
+            else:
+                flows[0]._books = (flows[0]._books[0], *flows[1]._books[1:3], flows[0]._books[3])
+
+        given = under_permit(made.watch[0], 1, change)
+        history = used()
+        found, trials = made.run(chunk=(4, 2), measures={**made.measures(4), "history": history},
+                                 evaluating={**made.measures(2), "history": history}, evidence=source(tmp_path, SHA))
+        assert (found.valid, found.report, found.update_text) == (False, None, None) and found.reason.startswith("training:"), found.reason
+        assert len(given) == 1 and [row[5:7] for row in trials] == [(1, 10)], trials
+        assert every_row(made) == untouched and len(runs) == 1
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("host, journal", [(HOSTS[0], "WAL"), (HOSTS[1], "DELETE")])
+@pytest.mark.parametrize("chunk, nth", [(2, 1), (2, 2), (1, 2)])
+def test_a_worker_s_evaluation_table_changed_under_a_permit_writes_neither_of_its_hands(tmp_path, monkeypatch, host, journal, chunk, nth):
+    """... and the evaluation's first table, of two hands, at its first permit or its second - in one call, or in
+    the second of two, where the worker's table is one gone on with from a receipt. The training's four tables and
+    their 40 ms stay; the one or two permits given stay; neither hand of the table is written; no report."""
+    made = handed_to(Stored(tmp_path, journal), host)
+    try:
+        untouched = every_row(made)
+        runs = workers_runs(monkeypatch)
+        given = under_permit(made.watch[1], nth, lambda: other_accounts(runs[-1].flows[0]))
+        history = used()
+        found, trials = made.run(chunk=(4, chunk), measures={**made.measures(4), "history": history},
+                                 evaluating={**made.measures(chunk), "history": history}, evidence=source(tmp_path, SHA))
+        assert (found.valid, found.report) == (False, None) and found.reason.startswith("evaluation:"), found.reason
+        assert len(given) == nth and [row[5:7] for row in trials] == [(4, 40), (nth, 10 * nth)], trials
+        assert [n for n, (was, now) in enumerate(zip(untouched, every_row(made), strict=True)) if was != now] == list(range(TRAINED))
     finally:
         made.close()
