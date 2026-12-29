@@ -1,0 +1,274 @@
+"""CASH-08B: the two entries read their files from the frozen copy and name what they are really given.
+
+Issue #1, plan 8183214286 (2). Temporary copies and books, made-up supervisors and clocks; the only trials and
+timings that go are the fixtures' (`simulated_first_trial`, `simulated_timing`), and every answer of theirs says so.
+"""
+
+import hashlib
+import os
+import pathlib
+from dataclasses import replace
+
+import pytest
+
+from training import cash_trial, copy_evidence
+from training.copy_evidence import Copy, Expected, Source
+from training.ledger_audit import Earlier
+from training.start_evidence import Listing, Seen
+
+from .test_cash_trial import SHA, Made
+
+pytestmark = pytest.mark.usefixtures("stand_in_books")  # `Made`'s stand-in plans and settling, as in test_cash_trial.py
+
+FILES = {"training/cash_trial.py": b"the trial\n" * 30_000, "training/evaluation_run.py": b"the evaluation\n", "database/store.py": b"the store\n"}
+sha = lambda data: hashlib.sha256(data).hexdigest()
+FIRST, LATER = ("training/cash_trial.py", "database/store.py"), ("training/evaluation_run.py", "database/store.py")
+SEEN = Seen(True, True, True, True, True, simulated=True)
+
+
+def source(tmp_path, simulated=True, host=SEEN, name="copy", needed=(FIRST, LATER), version=SHA):
+    root = tmp_path / name
+    for path, data in FILES.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_bytes(data)
+    return Source(Expected(((version, tuple((path, sha(data)) for path, data in FILES.items())),), needed), Copy(str(root), simulated), host)
+
+
+def flip(one, path="database/store.py"):
+    place = pathlib.Path(one.copy.root, path)
+    data = bytearray(place.read_bytes())
+    data[3] ^= 1
+    place.write_bytes(bytes(data))
+
+
+def rows(trials):
+    return [(row[0], row[1], row[2], row[5]) for row in trials]
+
+
+def used(ms=41_340_000):
+    """A fixture's record of cash used, with where it would be looked up: the list takes none that says nothing of that."""
+    return (Earlier("cash", "earlier", SHA, "old", ms, True, source="a fixture"),)
+
+
+def went(made, evidence, history=None, **more):
+    history = used() if history is None else history
+    return made.run(chunk=(4, 180), measures={**made.measures(4), "history": history}, evaluating={**made.measures(180), "history": history},
+                    evidence=evidence, **more)
+
+
+# ------------------------------------------------------------------------------------------- the project's entry
+
+
+@pytest.mark.parametrize("what", ["nothing", "a list that was complete", "a simulated copy", "a simulated host", "a simulated expectation",
+                                  "all said to be the project's, on a fixture's records"])
+def test_the_project_s_entry_begins_nothing_without_the_project_s_own_evidence(tmp_path, what):
+    """Missing material, a pass from before, simulated material: no run is registered, no permit asked for."""
+    made, one = Made(tmp_path), source(tmp_path)
+    real = Source(one.expected, replace(one.copy, simulated=False), replace(SEEN, simulated=False))
+    evidence, more, reason = {
+        "nothing": (None, {}, "both:no_evidence"),
+        "a list that was complete": (Listing(True, True, (), (), None), {}, "both:no_evidence"),
+        "a simulated copy": (replace(real, copy=one.copy), {}, "both:evidence:not_the_project_s"),
+        "a simulated host": (replace(real, host=SEEN), {}, "both:evidence:not_the_project_s"),
+        "a simulated expectation": (replace(real, expected=replace(one.expected, simulated=True)), {}, "both:evidence:not_the_project_s"),
+        "all said to be the project's, on a fixture's records": (real, {"measures": {**made.measures(4), "history": used()},
+                                                                         "evaluating": {**made.measures(180), "history": used()}}, None),
+    }[what]
+    found, trials = made.run(chunk=(4, 180), made_up=False, evidence=evidence, **more)
+    assert (found.valid, found.report, found.made_up) == (False, None, False) and trials == [] and made.watch[0].calls == made.watch[1].calls == []
+    assert reason is None or found.reason == reason, found.reason
+    assert found.reason != "both:no_evidence" or evidence is None or type(evidence) is Listing
+
+
+# ------------------------------------------------------------------------------------------- the fixtures' entry
+
+
+def test_with_41340000_ms_used_the_trial_with_its_files_read_goes_and_with_one_more_nothing_is_registered(tmp_path):
+    (tmp_path / "fits").mkdir()
+    made, one = Made(tmp_path / "fits"), source(tmp_path)
+    found, trials = went(made, one)
+    assert found.valid is True and found.made_up is True and found.report["scored"] is True
+    assert rows(trials) == [("cash:a", "stopped", "", 4), ("cash:a-evaluation", "stopped", "", 180)] or [row[5] for row in trials] == [4, 180]
+    (tmp_path / "short").mkdir()
+    made = Made(tmp_path / "short")
+    found, trials = went(made, one, history=used(41_340_001))
+    assert (found.valid, found.report) == (False, None) and trials == [] and made.watch[0].calls == []
+    assert found.reason.endswith(("share_exhausted", "share_short", "share_short_for_both")), found.reason
+
+
+@pytest.mark.parametrize("what, reason", [
+    ("a byte", "both:files:0:database/store.py:file_differs"), ("a file gone", "both:files:0:needed:database/store.py:not_loaded"),
+    ("no copy", None), ("another parameter value", None), ("a file needed that no commit holds", None), ("the host not seen whole", None)])
+def test_what_is_amiss_before_the_first_run_registers_nothing(tmp_path, what, reason):
+    made, one, more = Made(tmp_path), source(tmp_path), {}
+    if what == "a byte":
+        flip(one)
+    elif what == "a file gone":
+        os.remove(os.path.join(one.copy.root, "database/store.py"))
+    elif what == "no copy":
+        one = replace(one, copy=Copy(str(tmp_path / "nowhere"), True))
+    elif what == "another parameter value":
+        more = {"value": 5001}
+    elif what == "a file needed that no commit holds":
+        one = replace(one, expected=replace(one.expected, needed=((*FIRST, "training/other.py"), LATER)))
+    else:
+        one = replace(one, host=replace(SEEN, group_exit=None))
+    found, trials = went(made, one, **more)
+    assert (found.valid, found.report) == (False, None) and trials == [] and made.watch[0].calls == made.watch[1].calls == [], found.reason
+    assert reason is None or found.reason == reason, found.reason
+
+
+def after_training(made, then):
+    """`then()` once the training's one call has come back - before the entry has looked at anything again."""
+    call = made.watch[0].call
+
+    def called(*args):
+        said = call(*args)
+        then()
+        return said
+
+    made.watch[0].call = called
+
+
+@pytest.mark.parametrize("what", ["a file of the evaluation's", "a file of the training's only", "the same bytes written again"])
+def test_a_file_replaced_after_the_training_keeps_what_was_used_and_starts_no_evaluation(tmp_path, what):
+    made, one = Made(tmp_path), source(tmp_path)
+    path = "training/cash_trial.py" if what == "a file of the training's only" else "training/evaluation_run.py"
+    after_training(made, (lambda: pathlib.Path(one.copy.root, path).write_bytes(FILES[path])) if what.startswith("the same") else (lambda: flip(one, path)))
+    found, trials = went(made, one)
+    assert (found.valid, found.report, found.reason) == (False, None, "training:copy_changed")
+    assert len(trials) == 1 and trials[0][5] == 4 and trials[0][6] > 0 and made.watch[1].calls == []  # booked and kept; no permit after
+
+
+def test_the_evaluation_s_files_are_read_whole_again_whatever_their_marks_say(tmp_path, monkeypatch):
+    """The marks made blind: the bytes, read again before the evaluation, are what stops it."""
+    made, one = Made(tmp_path), source(tmp_path)
+    monkeypatch.setattr(copy_evidence, "light", lambda source: "the same")
+    monkeypatch.setattr(cash_trial, "light", lambda source: "the same")
+    after_training(made, lambda: flip(one, "training/evaluation_run.py"))
+    found, trials = went(made, one)
+    assert (found.valid, found.report, found.reason) == (False, None, "evaluation:copy_differs")
+    assert len(trials) == 1 and trials[0][5] == 4 and trials[0][6] > 0 and made.watch[1].calls == []
+
+
+@pytest.mark.parametrize("what", ["the caller's expectation", "the tables of the run itself"])
+def test_the_evaluation_given_something_else_after_the_training_is_not_another_evaluation(tmp_path, what):
+    """What the evaluation is held to was fixed, as the entry's own copy, before the training: a caller's
+    expectation changed afterwards changes nothing - the trial goes as it was listed. The run it is handed, made to
+    hold other tables, is not begun: the training's use stays, no permit, no report."""
+    made, one = Made(tmp_path), source(tmp_path)
+    wanted = made.wanted()
+
+    def swap():
+        if what == "the caller's expectation":
+            for end in wanted:
+                wanted[end]["manifest"]["root"] = "another-root"
+        else:
+            for run in made.evaluations.values():
+                run._given[0]["root"] = "another-root"  # what the run would lay its tables from
+                run._tables = run._flows = None
+
+    after_training(made, swap)
+    found, trials = went(made, one, evaluation_expected=wanted)
+    if what == "the caller's expectation":
+        assert found.valid is True and [row[5] for row in trials] == [4, 180]
+    else:
+        assert (found.valid, found.report) == (False, None) and len(trials) == 1 and trials[0][5] == 4 and made.watch[1].calls == []
+        assert found.reason == "evaluation:inputs_changed" and trials[0][6] > 0
+
+
+def test_the_files_are_not_read_whole_at_every_hand(tmp_path, monkeypatch):
+    """Whole readings: once before the training, once before the evaluation - of each file, not one per hand."""
+    made, one, read = Made(tmp_path), source(tmp_path), []
+    real = copy_evidence._bytes
+    monkeypatch.setattr(copy_evidence, "_bytes", lambda place: read.append(os.path.basename(place)) or real(place))
+    found, trials = went(made, one)
+    assert found.valid is True and [row[5] for row in trials] == [4, 180]
+    assert sorted(read) == sorted(["cash_trial.py", "evaluation_run.py", "store.py"] * 2), read
+
+
+# ------------------------------------------------------------------------------------------------ the T0 timing
+
+
+def timed(tmp_path, evidence, at=None, then=None, **more):
+    """The fixture's two arms (test_t0_timing.py), with `evidence`; `then(clock)` at the meter's `at`-th reading."""
+    from .test_t0_timing import ran
+
+    def before(clock, book):
+        if at is not None:
+            clock.shown[at] = lambda clock: then() or (clock.own, clock.kids)
+
+    return ran(str(tmp_path / "t0.db"), before=before, evidence=evidence, **more)
+
+
+def t0_source(tmp_path):
+    from .test_t0_timing import SHA as timed_at
+
+    return source(tmp_path, needed=(("training/cash_trial.py", "database/store.py"),) * 2, version=timed_at)
+
+
+def test_the_two_arms_with_their_files_read_are_the_two_arms(tmp_path):
+    (tmp_path / "plain").mkdir()
+    wanted, rows_, *_ = timed(tmp_path / "plain", None)
+    found, trials, *_ = timed(tmp_path, t0_source(tmp_path))
+    assert wanted.valid is True and found.valid is True and found.made_up is True
+    assert (found.nets, found.hands, found.difference) == (wanted.nets, wanted.hands, wanted.difference)
+    assert [row[5] for row in trials] == [row[5] for row in rows_] == [2, 2]
+
+
+@pytest.mark.parametrize("what", ["a byte", "a file gone", "the host not seen whole", "a list from before"])
+def test_a_timing_whose_files_are_not_what_was_expected_registers_neither_arm(tmp_path, what):
+    one = t0_source(tmp_path)
+    if what == "a byte":
+        flip(one)
+    elif what == "a file gone":
+        os.remove(os.path.join(one.copy.root, "database/store.py"))
+    elif what == "the host not seen whole":
+        one = replace(one, host=replace(SEEN, no_network=False))
+    else:
+        one = Listing(True, True, (), (), None)
+    found, trials, watch, _ = timed(tmp_path, one)
+    assert found.valid is False and trials == [] and watch[0].calls == watch[1].calls == [] and found.reason.startswith("both:"), found.reason
+
+
+def test_the_project_s_timing_is_begun_by_no_evidence_at_all(tmp_path):
+    """On the project's own records the speed share has no balance: nothing a caller hands in begins it."""
+    one = t0_source(tmp_path)
+    for evidence in (None, one, Source(one.expected, replace(one.copy, simulated=False), replace(SEEN, simulated=False))):
+        found, trials, watch, _ = timed(tmp_path, evidence, made_up=False)
+        assert (found.valid, found.made_up) == (False, False) and trials == [] and watch[0].calls == watch[1].calls == [], found.reason
+
+
+def test_a_file_replaced_between_the_arms_keeps_arm_a_s_use_and_starts_no_arm_b(tmp_path):
+    (tmp_path / "count").mkdir()
+    _, _, _, clock = timed(tmp_path / "count", t0_source(tmp_path / "count"))
+    seen = []
+    for at in range(1, clock.counted + 1):  # at every reading of the meter in turn: wherever the file is replaced
+        (tmp_path / str(at)).mkdir()
+        one = t0_source(tmp_path / str(at))
+        found, trials, watch, _ = timed(tmp_path / str(at), one, at=at, then=lambda one=one: flip(one))
+        assert found.valid is False and not found.cost_ms, (at, found.reason)
+        seen.append((len(trials), [row[5] for row in trials], len(watch[1].calls)))
+        if trials and trials[0][5] == 2 and watch[1].calls == []:
+            assert trials[0][6] > 0  # arm a played and booked; arm b given no hand
+    assert (0, [], 0) in seen and any(hands[:1] == [2] and calls == 0 for _, hands, calls in seen), seen
+
+
+def test_a_file_replaced_at_any_reading_of_the_trial_s_meter_leaves_no_valid_trial(tmp_path):
+    """Wherever on the way a file of the copy is replaced - before the training, in it, between the runs, in the
+    evaluation, on the way out: no report; and what was booked by then stays booked."""
+    from .test_cash_trial import counted
+
+    (tmp_path / "count").mkdir()
+    read, more = counted(Made(tmp_path / "count"), (4, 180), used())
+    whole, _ = Made(tmp_path / "count", name="again.db").run(chunk=(4, 180), evidence=source(tmp_path / "count"), **more)
+    assert whole.valid is True and len(read) > 8
+    seen = set()
+    for at in sorted({*range(1, len(read) + 1, 9), *range(len(read) - 3, len(read) + 1)}):  # every ninth, and the last four
+        (tmp_path / str(at)).mkdir()
+        made, one = Made(tmp_path / str(at)), source(tmp_path / str(at))
+        _, more = counted(made, (4, 180), used(), at=at, then=lambda one=one: flip(one))
+        found, trials = made.run(chunk=(4, 180), evidence=one, **more)
+        assert (found.valid, found.report) == (False, None), (at, found.reason)
+        seen.add((len(trials), found.reason.split(":")[0]))
+    assert (0, "both") in seen and any(count == 2 for count, _ in seen), seen

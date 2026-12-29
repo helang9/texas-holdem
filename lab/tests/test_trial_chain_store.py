@@ -106,9 +106,9 @@ class Stored(Made):
             "measures": self.measures(chunk[0]), "evaluating": self.measures(chunk[1]), **self.change, **change}
         if "listed" not in asked:
             asked["evaluation_plan"], asked["listed"] = self.listed(asked)
-        # CASH-06C: records a test hands in are a fixture's, and go in by the entry for fixtures, whose answers say so.
-        fixture = any(type(asked.get(key)) is dict and "history" in asked[key] for key in ("measures", "evaluating"))
-        fixture = asked.pop("made_up", fixture)  # `made_up=False`: the project's own entry all the same
+        # CASH-08B: the project's own entry begins nothing without the project's files read and its host seen, and no
+        # fixture has those: every trial here goes in by the entry for fixtures, whose answers say so.
+        fixture = asked.pop("made_up", True)  # `made_up=False`: the project's own entry all the same
         entry = simulated_first_trial if fixture else first_trial
         try:
             found = entry(self.plan, book, "a", **asked)

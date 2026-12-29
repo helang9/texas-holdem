@@ -100,6 +100,8 @@ from .candidate_update import Refused, load_update
 from .cash_flow import FlowError
 from .cash_scenarios import ScenarioRun, _file_of
 from .cash_sources import BadSource
+from .copy_evidence import entry as evidence_for
+from .copy_evidence import light, reread
 from .evaluation_run import EvaluationRun, evaluated, tables
 from .first_trial_drill import (
     _MEASURES,
@@ -289,7 +291,7 @@ def evaluation_inputs(manifests, lays):
 
 def first_trial(plan, book, name, *, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                 evaluation_expected, evaluation_budget, training_supervisor=None, evaluation_supervisor=None,
-                measures=None, evaluating=None, listed=None) -> Trial:
+                measures=None, evaluating=None, listed=None, evidence=None) -> Trial:
     """The first small trial, whole. `expected` is the training's plan as its caller fixed it - {"root", "groups",
     "scenarios"} and "evaluation_hands". `evaluation` is {"trial": an EvaluationRun, "parent": another} and
     `evaluation_expected` {"trial": ..., "parent": ...}, each the plan of its run - {"manifest", "snapshots",
@@ -305,28 +307,28 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
     that stands a fixture's in for them (review 8174635870). Fixtures go in by `simulated_first_trial`."""
     return _first_trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                         evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
-                        listed, False)
+                        listed, False, evidence)
 
 
 def simulated_first_trial(plan, book, name, *, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                           evaluation_expected, evaluation_budget, training_supervisor=None, evaluation_supervisor=None,
-                          measures=None, evaluating=None, listed=None) -> Trial:
+                          measures=None, evaluating=None, listed=None, evidence=None) -> Trial:
     """The same on a fixture's records, for tests: every answer it gives says so (`made_up`), valid or not. Not the
     project's entry, and its answers are not the project's."""
     found = _first_trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                          evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
-                         listed, True)
+                         listed, True, evidence)
     return replace(found, made_up=True)
 
 
 def _first_trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                  evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
-                 listed, made_up) -> Trial:
+                 listed, made_up, evidence=None) -> Trial:
     waiting = {}  # once a run is registered: the runs whose account may be waiting, with the meter each is read by
     try:
         found = _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                        evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
-                       waiting, listed, made_up)
+                       waiting, listed, made_up, evidence)
     except BaseException:
         _close(book, waiting, None)
         raise
@@ -367,7 +369,7 @@ def _close(book, waiting, found):
 
 def _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
            evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating, waiting,
-           listed=None, made_up=False) -> Trial:
+           listed=None, made_up=False, evidence=None) -> Trial:
     # The two lines of the list, fixed before anything outside is read or asked (review 8175893470): copies of its
     # own, of exactly two - what a caller does to its list afterwards is not what the runs are held to.
     try:
@@ -604,9 +606,22 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
             same_file = type(book._file) is tuple and book._file == (there.st_dev, there.st_ino)
         except Exception:  # noqa: BLE001
             same_file = False
-        return None if same_file else "training:book_mismatch"
+        if not same_file:
+            return "training:book_mismatch"
+        return "training:copy_changed" if held is not None and light(evidence) != held else None
 
-    joint = together(stages, book, history, made_up=made_up)
+    # CASH-08B (plan 8183214286): with `evidence` (`copy_evidence.Source`) both runs' files are read from the frozen
+    # copy here and held to what is expected of them, and each run's inputs named from what it is really given,
+    # in the same list and on the same reading of the records as the joint check. The project's entry does not
+    # begin without it, nor on a list that is not the project's in every line. Afterwards the files are asked for
+    # by their marks wherever `apart` is asked - under each registration's lock, at every permit - and the
+    # evaluation's are read whole once more before it is begun.
+    held = None
+    joint, lacking, held = evidence_for(stages, book, history, evidence, (
+        ("training", ours["root"], scenarios, parent, parameter, value),
+        ("evaluation", {end: both[end]["manifest"] for end in ENDS}, lays)), made_up, together)
+    if joint is None or (joint.clear and lacking):
+        return Trial(False, f"both:{lacking or 'no_evidence'}")
     if not joint.clear:
         stage, item, _, what = joint.gaps[0] if joint.gaps else ("together", "stages", GAP, "not_clear")
         if stage in (0, 1) and item == "share":  # as the run's own entry would have said it, registering
@@ -689,6 +704,20 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return replace(kept, reason=f"evaluation:{short}")
     if (why := apart()) is not None:
         return replace(kept, reason=why)
+    # CASH-08B: what the evaluation is given, named once more, and its files read whole once more. What the training
+    # used stays used; no permit is asked for.
+    try:
+        renamed = evaluation_inputs({end: both[end]["manifest"] for end in ENDS}, lays)
+    except Exception:  # noqa: BLE001
+        renamed = None
+    try:
+        laid_still = evaluation[end].tables == lays[end]  # ... and the run that is handed in lays the tables it was listed with
+    except Exception:  # noqa: BLE001
+        laid_still = False
+    if renamed != evaluation_plan.inputs or not laid_still:
+        return replace(kept, reason="evaluation:inputs_changed")
+    if held is not None and (why := reread(evidence, 1, held)) is not None:
+        return replace(kept, reason=f"evaluation:{why}")
     waiting["over"], waiting["also"] = False, -slack
     waiting["walls"].pop("training")  # booked and judged; what follows is the evaluation's
     opened = wall_later()  # the evaluation's wall clock: its run, its records, the report

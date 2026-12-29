@@ -198,8 +198,9 @@ class Made:
             asked["evaluation_plan"], asked["listed"] = self.listed(asked)
         # CASH-06C: records handed in by a test are a fixture's, and go in by the entry for fixtures - whose answers
         # say so. `made_up=False` asks the project's own entry all the same.
-        fixture = any(type(asked.get(key)) is dict and "history" in asked[key] for key in ("measures", "evaluating"))
-        entry = simulated_first_trial if asked.pop("made_up", fixture) else first_trial
+        # CASH-08B: the project's own entry begins nothing without the project's files read and its host seen, and
+        # no fixture has those: every trial here goes in by the entry for fixtures unless `made_up=False` asks.
+        entry = simulated_first_trial if asked.pop("made_up", True) else first_trial
         try:
             with patch.object(cash_flow, "settle_run", settle), patch.object(cash_flow, "check_session", check):
                 found = entry(self.plan, book, "a", **asked)
@@ -476,7 +477,7 @@ def test_a_training_that_fails_on_its_way_keeps_its_permits_and_nothing_follows(
     later, lines = made.listed()
     try:
         with patch.object(cash_flow, "settle_run", failing), patch.object(cash_flow, "check_session", check):
-            found = first_trial(made.plan, book, "a", training=made.training, expected={
+            found = simulated_first_trial(made.plan, book, "a", training=made.training, expected={
                 "root": ROOT, "groups": made.manifest["groups"], "scenarios": made.scenarios, "evaluation_hands": 2},
                 parent=PRESSURE, parameter="open_bps", value=5000, evaluation_plan=later, evaluation=made.evaluations,
                 evaluation_expected=made.wanted(),
@@ -1200,7 +1201,7 @@ def test_a_table_settled_a_cent_out_ends_the_run_at_that_call_on_either_path(tmp
     later, lines = made.listed()
     try:
         with patch.object(cash_flow, "settle_run", out), patch.object(cash_flow, "check_session", check):
-            found = first_trial(made.plan, book, "a", training=made.training, expected={
+            found = simulated_first_trial(made.plan, book, "a", training=made.training, expected={
                 "root": ROOT, "groups": made.manifest["groups"], "scenarios": made.scenarios, "evaluation_hands": 2},
                 parent=PRESSURE, parameter="open_bps", value=5000, evaluation_plan=later, evaluation=made.evaluations,
                 evaluation_expected=made.wanted(), evaluation_budget=Budget(60, 180), training_supervisor=made.watch[0],
