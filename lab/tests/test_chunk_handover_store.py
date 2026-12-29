@@ -1678,3 +1678,63 @@ def test_a_first_receipt_whose_first_hand_s_talk_is_no_row_is_not_taken(tmp_path
         return
     assert (record.outcome.status, record.outcome.code, record.outcome.cpu_ms) == ("failed", "step_failed", 10)
     assert given(host) == 1 and made.state == "failed" and isinstance(found, str) and hands_in(files) == [1, 0]
+
+
+# ------------------------------------------------------------------------------------------------- review 8170814704
+
+
+def in_the_table(number, change):
+    def changed(receipt):
+        table = list(receipt.tables[number])
+        change(table)
+        return replace(receipt, tables=(*receipt.tables[:number], tuple(table), *receipt.tables[number + 1:]))
+    return changed
+
+
+SHAPES = {
+    # what: (the receipt it is done to, the change, whether the receipt is still a receipt)
+    "the first receipt's permits a dictionary": (1, lambda receipt: replace(receipt, permits=dict.fromkeys(receipt.permits)), False),
+    "the first receipt's permits a dictionary of another table": (1, lambda receipt: replace(receipt, permits={2: None}), False),
+    "the second receipt's permits a dictionary": (2, lambda receipt: replace(receipt, permits=dict.fromkeys(receipt.permits)), False),
+    "the first receipt's permits a list": (1, lambda receipt: replace(receipt, permits=list(receipt.permits)), False),
+    "the first receipt's tables a dictionary": (1, lambda receipt: replace(receipt, tables=dict.fromkeys(receipt.tables)), False),
+    "the second receipt's tables a list": (2, lambda receipt: replace(receipt, tables=list(receipt.tables)), False),
+    "the second receipt's table a list": (2, lambda receipt: replace(receipt, tables=(list(receipt.tables[0]),)), False),
+    "the first table's permits a dictionary": (1, in_the_table(0, lambda table: table.__setitem__(3, dict.fromkeys(table[3]))), False),
+    "the last table's permits a dictionary": (2, in_the_table(0, lambda table: table.__setitem__(3, dict.fromkeys(table[3]))), False),
+    "the last table's talk a dictionary": (2, in_the_table(0, lambda table: table.__setitem__(2, (dict.fromkeys(table[2][0]),))), False),
+    "the first table's permits a list": (1, in_the_table(0, lambda table: table.__setitem__(3, list(table[3]))), True),
+    "the last table's hands and talks lists": (2, in_the_table(0, lambda table: (table.__setitem__(1, list(table[1])),
+                                                                              table.__setitem__(2, list(table[2])))), True),
+    "as they are": (1, lambda receipt: receipt, True),
+}
+
+
+@JOURNALS
+@pytest.mark.parametrize("what", sorted(SHAPES))
+def test_a_receipt_not_made_as_a_receipt_is_made_is_not_gone_over_on_the_two_tables(tmp_path, journal, what):
+    """P2 (review 8170814704): the run of many tables went over a receipt's permits and tables before holding them
+    to be the tuples a receipt has - and a dictionary gone over is its keys: `{1: None}` for `(1,)` settled, with
+    evidence. In the receipt or in a table of it, the first table's or the last's. A list for a tuple inside a
+    table - its hands, its talks, its permits - is the row it always was."""
+    at, change, whole = SHAPES[what]
+    host = Working()
+
+    def back(event):
+        if len(host.receipts) != at:
+            return event
+        try:
+            return (*event[:2], pack(change(unpack(event[2]))))
+        except Exception:  # noqa: BLE001 - what cannot be written at all comes back as no text
+            return (*event[:2], None)
+
+    host.back = back
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    if whole:
+        assert (record.outcome.status, record.outcome.hands) == ("stopped", 2) and made.state == "settled" and not isinstance(found, str)
+        return
+    assert (record.outcome.status, record.outcome.code, record.outcome.cpu_ms) == ("failed", "step_failed", 10 * at)
+    assert given(host) == at and made.state == "failed" and made.result is None and isinstance(found, str)
+    assert hands_in(files) == [1, at - 1]
+    again, _, _, host, _ = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and given(host) == at
