@@ -212,9 +212,11 @@ def test_the_trial_through_the_chain_is_the_trial_called_here(tmp_path, plain, j
     assert len(host.orders) == len(host.channels) == len(groups(host, "run-t")) + len(groups(host, "run-e"))
     assert sum(channel.answers.count(True) for channel in host.channels) == 184
     assert all(set(channel.answers) <= {True, False} for channel in host.channels)
-    # each order carries every receipt before it, and no more
+    # CASH-05B: an order carries the receipts that reach a table not yet settled, and where they start from - no
+    # more. The four training tables are a hand each: every order starts after the tables settled before it.
     training = [unpack(text) for text in host.orders if unpack(text).kind == "training"]
-    assert [len(order.receipts) for order in training] == list(range(len(training)))
+    assert [len(order.receipts) for order in training] == [0] * len(training)
+    assert [order.resume for order in training] == [(n, tuple(range(1, n + 1))) for n in range(0, 4, 4 // len(training))]
     assert [row[6] for row in trials] == [found.training.outcome.cpu_ms, found.evaluation.outcome.cpu_ms]
     assert found.training.outcome.cpu_ms >= 4 * 10 and found.evaluation.outcome.cpu_ms >= 180 * 10
 
@@ -372,7 +374,10 @@ def test_a_worker_that_fails_is_a_call_that_failed(tmp_path):
     host = made.host
     host.sent = lambda text: text if len(host.orders) == 1 else pack(replace(unpack(text), run_id="run-x"))
     found, trials = made.run(chunk=(1, 7))
-    assert host.failures == ["order_differs"]  # the second worker: the receipt it is to start from is another run's
+    # The second worker. (CASH-05B: it is no longer sent the receipt of the table that was settled, which it found to
+    # be another run's - `order_differs`. It stands after that table and finds, before any permit, that the run it
+    # was made for is none in progress.)
+    assert host.failures == ["run_not_live"]
     stopped_there(made, found, trials, tmp_path, 1)
 
 

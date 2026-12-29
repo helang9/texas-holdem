@@ -19,7 +19,7 @@ last receipt taken has a receipt missing, and asks for no permit.
 import copy
 
 from .cash_flow import FlowError, FullFlow
-from .cash_scenarios import Receipt, _Relay
+from .cash_scenarios import Receipt, _file_of, _Relay
 
 MADE = ("table", "funding", "button", "rules", "roles", "lineup", "streams", "hero", "plan", "hero_may_bust")
 
@@ -36,6 +36,7 @@ class TableRun:
         self._made = dict(zip(MADE, (table, self._flow._run[1], button, self._flow._run[3], roles, self._flow._lineup,
                                      self._flow._streams, hero, self._flow._books[0], hero_may_bust is True), strict=True))
         self._books, self._api = books, api
+        self._files = self._told()
         self._run_id, self._trial_id = run_id, trial_id
         self._confirmed, self._begun = (0, 0), False  # (tables done, permits taken) of the last receipt taken over
         self.state, self.result = "open", None
@@ -51,6 +52,14 @@ class TableRun:
     def _stands(self):
         flow = self._flow
         return (1 if flow.state == "settled" else 0, len(flow.permits))
+
+    def _told(self):
+        """What file the table's store and ledger was when this run was made (review 8165616073); None if it could
+        not be told."""
+        try:
+            return tuple(tuple(None if one is None else _file_of(one) for one in pair) for pair in self._books)
+        except Exception:  # noqa: BLE001
+            return None
 
     def prepared(self):
         """Before the run is entered: the table made and its opening checked whole, no permit asked and nothing
@@ -79,6 +88,14 @@ class TableRun:
         self.state, self.result = flow.state, (None if flow.result is None else (flow.result,))
         table = (0, *flow.evidence, flow.permits, flow.busted, flow.state, copy.deepcopy(flow.result))
         return Receipt(self._run_id, self._trial_id, before, (1,) * (len(flow.permits) - before[1]), flow.state, (table,))
+
+    @property
+    def _permits(self):
+        return [1] * len(self._flow.permits)
+
+    def _resume(self, done, permits):
+        """One table is taken over from its first hand: there is nothing settled before it to stand after."""
+        return None if (done, permits) == (0, ()) and self._confirmed == (0, 0) else "order_differs"
 
     def _take(self, receipt):
         """Take a call's receipt over: the code of why it cannot be, or None."""

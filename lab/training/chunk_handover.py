@@ -46,6 +46,7 @@ from fractions import Fraction
 
 from agents.seat_policy import Snapshot
 from database.referee_rebuy_ledger import Settled
+from database.referee_session import MATCHED, check_session
 from engine.game_engine import Rules
 
 from .cash_flow import FlowError
@@ -79,6 +80,9 @@ class Order:
     request: int
     train_seeds: tuple
     train_opponents: tuple
+    # CASH-05B: (tables settled, the table of each permit given for them) the receipts start from. The tables before
+    # that are the caller's, confirmed by it; the worker does not deal them again.
+    resume: tuple = (0, ())
 
 
 _RECORDS = {one.__name__: one for one in (Rules, Snapshot, Scenario, Roles, Receipt, Order, Settled)}
@@ -318,6 +322,10 @@ def _files_of(books):
     return tuple((None, None) if tuple(pair) == (None, None) else (_file_of(pair[0]), _file_of(pair[1])) for pair in books)
 
 
+def _flows_of(run):
+    return [run._flow] if type(run) is TableRun else run._flows
+
+
 def _run_of(order, opened):
     """A run of the worker's own, made from the order and standing where its receipts leave it."""
     if type(order) is not Order or order.kind not in _MADE or type(order.made) is not dict \
@@ -341,6 +349,10 @@ def _run_of(order, opened):
                             run_id=order.run_id, trial_id=order.trial_id, live=live)
     if code := run.prepared():
         raise FlowError(code)
+    if type(order.resume) is not tuple or len(order.resume) != 2:
+        raise FlowError("bad_order")
+    if order.resume != (0, ()) and run._resume(*order.resume) is not None:
+        raise FlowError("order_differs")
     for text in order.receipts:  # in order; each hand dealt again here and found the same, nothing written again
         try:
             receipt = unpack(text)
@@ -415,7 +427,8 @@ class Handing:
 
     def __init__(self, inner, book_path, books):
         self._inner, self._run, self._book_path, self._books = inner, None, book_path, tuple(books)
-        self._receipts = []
+        self._last = None  # the receipt of the last call, as it was held to the books
+        self._stood = None  # where every table's books stood then: `_counts`, kept from call to call
         # What the supervisor that starts and measures is the supervisor of, as it was when the run was handed this
         # one (review 8163540338): the entry holds that to its plan before anything is begun, and it is held to
         # here at every call, with every permit, and when a call comes back - a supervisor that is another task's,
@@ -524,8 +537,9 @@ class Handing:
         self._pinned = files
         try:
             kind, made = made_of(run)
+            resume, receipts = self._needed(run)
             text = pack(Order(kind, made, run._run_id, run._trial_id, self._book_path, self._books, files,
-                              tuple(self._receipts), args[0], tuple(args[1]), tuple(args[2])))
+                              receipts, args[0], tuple(args[1]), tuple(args[2]), resume))
         except Exception:  # noqa: BLE001 - nothing was started on an order that cannot be written
             raise Unsupervisable("bad_order") from None
         # Every permit is asked with the worker's word for what it read and what it has open, and given only when
@@ -534,16 +548,28 @@ class Handing:
         # that failed, whatever it answers.
         word, differs, real = shown(text, files), [], args[3]
 
-        def permit(said=None):
-            if differs or type(said) is not str or said != word or not self._same(run) or not self.intact():
-                differs.append(said)
-                return False
-            return real()
-
         try:
             before = self._counts(run)
         except Exception:  # noqa: BLE001 - a book that cannot be read is not handed on
             return Supervised("raised", None, True, 0)
+        # What was confirmed is kept from call to call (review 8164055107): books that do not stand where the last
+        # receipt held to them left them - a row more or less, or written to at all by anyone - start nothing.
+        if self._stood is not None and before != self._stood:
+            return Supervised("raised", None, True, 0)
+        settled = run._confirmed[0]  # the tables settled before this call: no call of this run writes to them again
+
+        def untouched():
+            try:
+                return self._marks(run, settled) == [None if one is None else one[2:] for one in before[:settled]]
+            except Exception:  # noqa: BLE001
+                return False
+
+        def permit(said=None):
+            if differs or type(said) is not str or said != word or not self._same(run) or not self.intact() or not untouched():
+                differs.append(said)
+                return False
+            return real()
+
         said = self._inner.call(WORK, (text, permit), cpu_left, wall_left)
         recorded = self._recorded(said, wall_left)  # its measure first: a supervisor under another name has still run it
         if recorded is True and not self._same(run):
@@ -560,14 +586,75 @@ class Handing:
             return said  # the guard's to judge, as it was said
         try:
             receipt = unpack(said.value)
-            if type(receipt) is not Receipt or not self._written(run, receipt, before):
+            after = self._counts(run)
+            if type(receipt) is not Receipt or not self._written(run, receipt, before, after):
                 raise BadWire("bad_text")
         except BadWire:
             return dataclasses.replace(said, value=None)  # no receipt: the run's relay fails the run on it
         except Exception:  # noqa: BLE001 - a receipt that cannot be held to the books is none
             return dataclasses.replace(said, value=None)
-        self._receipts.append(said.value)
+        self._last, self._stood = receipt, after
         return dataclasses.replace(said, value=receipt)
+
+    def stands(self, run):
+        """Whether, with every table settled and before the run is called settled, the files are still the run
+        (review 8164055107): untouched since the last receipt was held to them, and read again whole - every
+        table's store and ledger against the plan with the figures of its answer, and every hand in the store the
+        hand the run dealt again when it took the receipt over."""
+        try:
+            if run is not self._run or self._counts(run) != self._stood or not self.intact():
+                return False
+            for number, (flow, pair, (plan, _)) in enumerate(zip(_flows_of(run), run._books, self._laid(run), strict=True)):
+                if tuple(pair) == (None, None) or not hasattr(pair[0], "_db") or type(flow.result) is not Settled:
+                    continue
+                if not self._reads_back(run, number, flow.result):
+                    return False
+                with _Fresh((_path_of(pair[0]), _path_of(pair[1]))) as (store, _):  # what is committed now (review 8166177579)
+                    if check_session(store, plan.session_id, list(flow.evidence[0])).status != MATCHED:
+                        return False
+            # What was read while the round went on is what stands when it is over (review 8165075743): a table
+            # read first and changed while the others were read is seen here.
+            return self._counts(run) == self._stood and self.intact()
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _needed(self, run):
+        """((tables settled, their permits) to start from, the receipts from there on): what a worker must be told
+        to stand where the run stands (CASH-05B). A table that is settled - its every receipt taken over by the run,
+        its hands dealt again by the run and read back from its books - is not sent again, and not dealt again by
+        the worker: only the receipts that reach a table not yet settled are, from the first of them."""
+        done, count = run._confirmed
+        permits = tuple(run._permits[:count])
+        if len(permits) != count:
+            raise BadWire("not_plain")
+        if self._last is None or not self._last.tables:
+            return (done, permits), ()
+        # The one table that may be begun and not settled is the last the last receipt speaks of, and what that
+        # says of it is the whole table so far (review 8164055107): its hands alone are sent, as one receipt that
+        # starts where the settled tables end. The settled tables that came in the same receipts are not.
+        entry = self._last.tables[-1]
+        if type(run) is TableRun:  # one table, which is all there is: from its first hand
+            return (0, ()), ((pack(Receipt(run._run_id, run._trial_id, (0, 0), permits, self._last.state, (entry,))),) if permits else ())
+        begun = permits.count(done + 1)
+        if not begun:
+            return (done, permits), ()
+        if entry[0] != done or permits[count - begun:] != (done + 1,) * begun:
+            raise BadWire("not_plain")
+        return (done, permits[:count - begun]), (pack(Receipt(run._run_id, run._trial_id, (done, count - begun), (done + 1,) * begun,
+                                                              "open", (entry,))),)
+
+    def _marks(self, run, upto):
+        """The first `upto` tables' files as they are and hold now, and what the run's connections have themselves
+        changed: what `_counts` says of them but the counts. Each file is read whole on a connection opened for it
+        (`_raw`) - two a settled table, before every permit: for ninety tables of two hands, seven hands a call,
+        15486 readings, where `_counts` makes 9720 and as many counts (review 8168442794; counted, not timed)."""
+        found = []
+        for (store, ledger), paths in list(zip(run._books, self._books, strict=True))[:upto]:
+            if not hasattr(store, "_db") or not hasattr(ledger, "_db") or paths == (None, None):
+                found.append(None)
+            else:
+                found.append((_raw(paths[0]), _raw(paths[1]), store._db.total_changes, ledger._db.total_changes))
+        return found
 
     def _counts(self, run):
         """Where each table's books stand, as they are committed now - read on connections opened for the reading,
@@ -589,14 +676,14 @@ class Handing:
                 store._db.total_changes, ledger._db.total_changes))
         return found
 
-    def _written(self, run, receipt, before):
+    def _written(self, run, receipt, before, after):
         """Whether what the receipt says was written is what the books show was (reviews 8155082574, 8156346681): for
         every table it says it settled, as many hands newly stored as its store has more, and as many entries of
         the ledger called as the ledger has more of what a call leaves; for every other table, nothing. A table
         with books answers in the batch path's own record and in no other: what a receipt calls its answer does not
         decide what it is held to. Only an answer that says it succeeded is held to this - a call that failed may
         have sent what did not arrive."""
-        after, said = self._counts(run), {}
+        said = {}
         for number, _, _, _, _, state, result in receipt.tables:
             if state == "settled" and result is not None and type(number) is int and 0 <= number < len(before) \
                     and before[number] is not None:
@@ -611,6 +698,11 @@ class Handing:
             stored, booked = said.get(number, (0, 0))
             if type(stored) is not int or type(booked) is not int or stored != now[0] - was[0] or booked != now[1] - was[1]:
                 return False
+            # Nothing is written through the connections held here - a worker writes on its own - so what these
+            # have themselves changed is what it was (review 8165616073), written table or not: a change made on
+            # them is not taken into where the books are held to stand.
+            if now[4:] != was[4:]:
+                return False
             # Books that this call was to leave alone were left alone: not a row more, and not written to at all.
             if (stored == 0 and now[2] != was[2]) or (booked == 0 and now[3] != was[3]):
                 return False
@@ -623,13 +715,7 @@ class Handing:
         another row stands, an amount a cent off, are in books this call was free to write. The cash-game chain's
         own reading of both files against the plan, which sends nothing, is done by the parent on its connections,
         and its figures are the answer's figures or the answer is not taken."""
-        # The plan and the funding as the parent was given them - not as a worker made them.
-        if type(run) is TableRun:
-            laid = [(run._made["plan"], run._made["funding"])]
-        elif type(run) is ScenarioRun:
-            laid = [(one.plan, one.funding) for one in run._scenarios]
-        else:
-            laid = [(one["plan"], one["funding"]) for one in tables(*run._given)]
+        laid = Handing._laid(run)
         if not 0 <= number < len(laid) or len(laid) != len(run._books):
             return False
         (plan, funding), held, api = laid[number], run._books[number], run._api
@@ -647,13 +733,27 @@ class Handing:
                     read = reconcile_left(store, ledger, dataclasses.replace(plan, planned_hands=had), funding, api)
         return read.ok is True and tuple(read.scores) == tuple(result.scores) and read.rake_cents == result.rake_cents
 
+    @staticmethod
+    def _laid(run):
+        """The (plan, funding) of each table as the parent was given them - not as a worker made them."""
+        if type(run) is TableRun:
+            return [(run._made["plan"], run._made["funding"])]
+        if type(run) is ScenarioRun:
+            return [(one.plan, one.funding) for one in run._scenarios]
+        return [(one["plan"], one["funding"]) for one in tables(*run._given)]
+
     def _bound(self, run):
         """What each table's files are, when the paths given are the run's own books in the run's own order; else None."""
         mine = run._books
         if mine is None or len(mine) != len(self._books):
             return None
+        # The files the run's books were when the run first told them, where it has (review 8165616073): a path
+        # that is no longer that file is not the run's, though the store's own path, looked up again, says it is.
+        kept = getattr(run, "_files", None)
+        if kept is not None and (type(kept) is not tuple or len(kept) != len(mine)):
+            return None
         found = []
-        for pair, held in zip(self._books, mine, strict=True):
+        for number, (pair, held) in enumerate(zip(self._books, mine, strict=True)):
             if type(pair) is not tuple or len(pair) != 2 or type(held) is not tuple or len(held) != 2:
                 return None
             if pair == (None, None) and held == (None, None):
@@ -662,7 +762,7 @@ class Handing:
             if any(type(path) is not str for path in pair) or None in held:
                 return None
             files = (_on_disk(pair[0]), _on_disk(pair[1]))
-            if files != (_file_of(held[0]), _file_of(held[1])):
+            if files != (_file_of(held[0]), _file_of(held[1])) or (kept is not None and files != kept[number]):
                 return None
             found.append(files)
         return tuple(found)

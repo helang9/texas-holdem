@@ -183,7 +183,11 @@ class _Relay:
         # given, and no other is asked.
         whole = type(said) is Supervised and said.ended == "returned" and said.group_gone is True
         if whole and run._take(said.value) is None:
-            return replace(said, value=len(said.value.permits))
+            # A supervisor that keeps the books of what it confirmed is asked once more when every table is settled
+            # (review 8164055107): the files, table by table, against the hands and answers taken over here.
+            stands = getattr(self._inner, "stands", None)
+            if run.state != "settled" or stands is None or stands(run) is True:
+                return replace(said, value=len(said.value.permits))
         run.state, run.result = "failed", None
         return replace(said, ended="raised", value=None) if whole else said
 
@@ -203,6 +207,7 @@ class ScenarioRun:
         self._flows, self._sources, self._seeds = None, None, None
         self._permits, self._done = [], 0
         self._confirmed, self._had = (0, 0), {}  # the progress the receipts taken over bear out; hands a table had then
+        self._skipped = 0  # CASH-05B: the tables a run made from an order stands after without dealing them (`_resume`)
         self.result = None
         self.state = "open"  # then "short", "failed" or "settled": none of them is left again
 
@@ -251,9 +256,18 @@ class ScenarioRun:
         if books is None or len(books) != len(scenarios) or any(type(pair) is not tuple or len(pair) != 2 for pair in books):
             return "bad_books"
         try:
-            held = [_file_of(one) for pair in books for one in pair if one is not None]
+            # Told once (review 8166722029): what is held apart below is what is kept, and a second telling may
+            # find other files where the first found these.
+            told = tuple(tuple(None if one is None else _file_of(one) for one in pair) for pair in books)
         except Exception:  # noqa: BLE001
             return "bad_books"  # which file one of them writes cannot be told
+        held = [one for pair in told for one in pair if one is not None]
+        if getattr(self, "_files", None) is None:
+            # What file each table's store and ledger was when it was first told (review 8165616073): kept, and
+            # what a supervisor's paths are held to - a path looked up again says what is there then.
+            self._files = told
+        elif self._files != told:
+            return "bad_books"  # other files than were first told
         if len(set(held)) != len(held):
             return "bad_books"  # one file for two scenarios, or for a store and a ledger - whatever connection holds it
         if self._groups is None:
@@ -375,6 +389,33 @@ class ScenarioRun:
                        for number in range(before[0], last + 1) for flow in (self._flows[number],))
         return Receipt(self._run_id, self._trial_id, before, tuple(self._permits[before[1]:]), self.state, tables)
 
+    def _resume(self, done, permits):
+        """CASH-05B: stand where the caller's confirmed progress is, the tables settled before it left as they are -
+        not dealt again here and not written. (Their files are opened all the same, by whoever makes this run from
+        an order: it answers for every table's files, in order - review 8155082574.) For a run made anew from an order, before any receipt is
+        taken over: `done` tables settled, `permits` the table of each permit given for them, in order. The code of
+        why it cannot be, or None. What is said here is the caller's own word for what it has confirmed - every
+        receipt of those tables taken over by it, dealt again by it and read back from its books; this run deals
+        only what comes after."""
+        try:
+            if self.state != "open" or self._permits or self._done or self._confirmed != (0, 0) or self._had:
+                return "order_differs"
+            if self._flows is None and self._plan():
+                return "order_differs"
+            if type(done) is not int or not 0 <= done <= len(self._flows) or type(permits) is not tuple \
+                    or any(type(n) is not int for n in permits) or list(permits) != sorted(permits) \
+                    or set(permits) != set(range(1, done + 1)):
+                return "order_differs"
+            self._done, self._permits, self._confirmed, self._skipped = done, list(permits), (done, len(permits)), done
+            if done == len(self._flows):
+                # After the last table (review 8164055107): the run is settled, and a call of it asks for nothing
+                # and answers that it is - which the caller takes only if that is where it stands itself. The
+                # tables' answers are the caller's; none is held here.
+                self.state = "settled"
+            return None
+        except Exception:  # noqa: BLE001
+            return "order_differs"
+
     def _take(self, receipt):
         """Take a call's receipt over: the code of why it cannot be, or None. In order, of this run, and every hand
         it adds dealt again here from the confirmed progress and found the same (`FullFlow._adopt`)."""
@@ -406,7 +447,9 @@ class ScenarioRun:
                     return code
                 added += [number + 1] * (len(flow.permits) - had)
                 self._had[number] = len(flow.permits)
-            done = next((number for number, flow in enumerate(self._flows) if flow.state != "settled"), len(self._flows))
+            # (the tables a resumed run stands after are the caller's: settled, and not this run's to look at)
+            done = next((number for number in range(self._skipped, len(self._flows)) if self._flows[number].state != "settled"),
+                        len(self._flows))
             if added != list(receipt.permits) or (receipt.state == "settled") != (done == len(self._flows)) \
                     or any(type(n) is not int for n in receipt.permits):
                 return "receipt_differs"

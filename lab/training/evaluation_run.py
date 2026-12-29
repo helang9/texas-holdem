@@ -109,7 +109,7 @@ class EvaluationRun(ScenarioRun):
         self._run_id, self._trial_id, self._live = run_id, trial_id, live
         self._flows, self._sources, self._seeds, self._tables = None, None, None, None
         self._permits, self._done = [], 0
-        self._confirmed, self._had = (0, 0), {}
+        self._confirmed, self._had, self._skipped = (0, 0), {}, 0
         self.result = None
         self.state = "open"
 
@@ -131,9 +131,18 @@ class EvaluationRun(ScenarioRun):
         if books is None or len(books) != len(laid) or any(type(pair) is not tuple or len(pair) != 2 for pair in books):
             return "bad_books"
         try:
-            held = [_file_of(one) for pair in books for one in pair if one is not None]
+            # Told once (review 8166722029): what is held apart below is what is kept, and a second telling may
+            # find other files where the first found these.
+            told = tuple(tuple(None if one is None else _file_of(one) for one in pair) for pair in books)
         except Exception:  # noqa: BLE001
             return "bad_books"  # which file one of them writes cannot be told
+        held = [one for pair in told for one in pair if one is not None]
+        if getattr(self, "_files", None) is None:
+            # What file each table's store and ledger was when it was first told (review 8165616073): kept, and
+            # what a supervisor's paths are held to - a path looked up again says what is there then.
+            self._files = told
+        elif self._files != told:
+            return "bad_books"  # other files than were first told
         if len(set(held)) != len(held) or len({one["plan"].session_id for one in laid}) != len(laid):
             return "bad_books"
         # Every source once: the arms and starting seats of a group share its deals, the arms of a seat its streams.
