@@ -99,7 +99,7 @@ from agents.seat_policy import Snapshot
 
 from .candidate_update import Refused, load_update
 from .cash_flow import FlowError
-from .cash_scenarios import ScenarioRun, _file_of
+from .cash_scenarios import ScenarioRun, _file_of, scenario_sources
 from .cash_sources import BadSource
 from .copy_evidence import entry as evidence_for
 from .copy_evidence import light, reread
@@ -740,11 +740,28 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         if stage in (0, 1) and item == "share":  # as the run's own entry would have said it, registering
             return Trial(False, f"{('training', 'evaluation')[stage]}:{what}")
         return Trial(False, f"{('training', 'evaluation')[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
+    # The training's seats too (review 8188489259): what each of its tables really plays from - the agents made for
+    # it, their streams, the table's state - against what the entry's own copy of the scenarios lays, worked out
+    # here from the root and the labels; noted apart from the run before it is registered, asked before every hand.
+    try:
+        laid = []
+        for one in scenarios:
+            mine = scenario_sources(ours["root"], one)
+            laid.append({"table": one.table, "funding": one.funding, "button": one.button, "rules": one.rules, "lineup": one.lineup,
+                         "streams": tuple(stream.seed for stream in mine["streams"]), "seeds": (mine["deal"].seed,), "hero": one.hero})
+        sitting = _Seats(training, laid)
+        seated = sitting.open() and _plays(training, laid)
+        if seated:
+            training._watch = sitting
+    except Exception:  # noqa: BLE001
+        seated = False
+    if not seated:
+        return Trial(False, "training:inputs_changed")
     try:
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
                                with_free=((evaluation_plan.run_id, f"cash:{later}"),),
                                with_reserve_ms=budgets[1].cpu_seconds * 1000,
-                               with_held=lambda: None if apart() is None else "not_held", **measures)
+                               with_held=lambda: None if apart() is None and sitting.held() else "not_held", **measures)
     except FlowError as failed:
         return Trial(False, f"training:{failed.code}")
     waiting["training"] = (plan.run_id, meter, training)
