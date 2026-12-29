@@ -974,6 +974,40 @@ def test_a_receipt_whose_rows_are_no_rows_is_refused_before_it_is_read_as_rows(t
     assert once_more.valid is False and given(again) == 0 and account(path)[0] == 250 * at
 
 
+TOP = {
+    "the receipt's permits a dictionary": lambda receipt: replace(receipt, permits=dict.fromkeys(receipt.permits)),
+    "the receipt's permits a list": lambda receipt: replace(receipt, permits=list(receipt.permits)),
+    "the receipt's tables a dictionary": lambda receipt: replace(receipt, tables={receipt.tables[0]: None}),
+    "the receipt's tables a list": lambda receipt: replace(receipt, tables=list(receipt.tables)),
+    "the table a list": lambda receipt: replace(receipt, tables=(list(receipt.tables[0]),)),
+    "as it is": lambda receipt: receipt,
+}
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [1, 2])
+@pytest.mark.parametrize("what", sorted(TOP))
+def test_a_receipt_whose_permits_or_tables_are_not_the_tuples_a_receipt_has_is_refused(tmp_path, journal, at, what):
+    """Review 8170814704, on the one table: what a receipt is made of is held to before any of it is gone over."""
+    host = Working(cost=S // 4)
+
+    def back(event):
+        if len(host.receipts) != at:
+            return event
+        try:
+            return (*event[:2], pack(TOP[what](unpack(event[2]))))
+        except Exception:  # noqa: BLE001 - what cannot be written at all comes back as no text
+            return (*event[:2], None)
+
+    host.back = back
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    if what == "as it is":
+        assert found.valid is True and given(host) == 4
+        return
+    assert found.valid is False and found.reason == "a:step_failed" and found.cost_ms == () and found.nets == ()
+    assert given(host) == at and account(path)[0] == 250 * at
+
+
 def locks_on(path):
     """The locks this process holds on the file at `path`, as the kernel tells them."""
     inode, found = os.stat(path).st_ino, []
