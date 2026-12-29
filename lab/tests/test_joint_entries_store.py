@@ -233,8 +233,12 @@ WHEN = ["before the entry", "after the training's first hand", "after the traini
 def every_row(made):
     """All that every store and every ledger holds, file by file: every row of every table - the results seat by
     seat too, which a count of entries does not tell apart (review 8190219840)."""
+    return rows_of(made.files)
+
+
+def rows_of(files):
     found = []
-    for pair in made.files:
+    for pair in files:
         rows = []
         for path in pair:
             db = sqlite3.connect(path)
@@ -500,6 +504,21 @@ def test_a_training_that_would_be_sent_with_other_accounts_writes_no_further_tab
 # -------------------------------------------------------------- the timing's first order (review 8192913512)
 
 
+def never_begun(tmp_path, journal, chunk, files, arm):
+    """The arm that failed holds, table for table and row for row, what files just made hold - and arm a, when it
+    is arm b that failed, what arm a of the case run whole holds: every account's rows (review 8194249020)."""
+    from .test_referee_rebuy_ledger_store import fresh
+
+    (tmp_path / "made-anew").mkdir()
+    fresh(tmp_path / "made-anew", journal)
+    anew = rows_of([(str(tmp_path / "made-anew" / "hands.db"), str(tmp_path / "made-anew" / "ledger.db"))])
+    assert rows_of(files[arm:arm + 1]) == anew
+    if arm:
+        (tmp_path / "whole").mkdir()
+        found, _, whole, _path, _ = timed(tmp_path / "whole", journal, chunk, host=Working(cost=S // 4), evidence=source(tmp_path, TIMED_AT))
+        assert found.valid is True and rows_of(files[:1]) == rows_of(whole[:1])
+
+
 @pytest.mark.parametrize("over, journal, chunk, arm", [("the queue's host", "WAL", 2, 0), ("the adapter over the wire", "DELETE", 1, 1),
                                                        ("the adapter over the wire", "WAL", 2, 1), ("the queue's host", "DELETE", 1, 0)])
 @pytest.mark.parametrize("change", [another_stream, streams_turned, other_accounts_sent, another_button])
@@ -514,6 +533,8 @@ def test_an_arm_of_the_timing_whose_first_order_would_say_another_table_starts_n
     assert found.valid is False and found.cost_ms == () and found.nets == () and found.reason.startswith("ab"[arm] + ":"), found.reason
     assert written(files) == [(2, 26), (0, 0)][1 - arm:] + [(0, 0)] * (1 - arm)
     assert [row[5:7] for row in trials] == [(2, 500), (0, 0)][1 - arm:], trials
+    never_begun(tmp_path, journal, chunk, files, arm)
+    assert len(getattr(host, "channels", getattr(getattr(host, "sim", None), "channels", ()))) in (0, arm * (2 // chunk))
     for number, (store, ledger) in enumerate(files):
         for path in (store, ledger):
             db = sqlite3.connect(path)
@@ -571,3 +592,63 @@ def test_a_seat_s_stream_drawn_from_at_the_worker_when_the_stage_s_first_permit_
         assert [n for n, (was, now) in enumerate(zip(untouched, every_row(made), strict=True)) if was != now] == list(range(TRAINED))[:4 * stage]
     finally:
         made.close()
+
+
+# -------------------------------------------------------------- the hands after the first, at the worker (8194249020)
+
+
+def later_seed_another(flow):
+    flow._seeds = (60, 62)
+
+
+def later_seed_gone(flow):
+    flow._seeds = (60,)
+
+
+@pytest.mark.parametrize("over, journal", [("the queue's host", "WAL"), ("the adapter over the wire", "DELETE")])
+@pytest.mark.parametrize("arm", [0, 1])
+@pytest.mark.parametrize("change", [later_seed_another, later_seed_gone])
+def test_an_arm_whose_later_seeds_are_changed_at_the_worker_under_its_first_permit_writes_nothing(tmp_path, monkeypatch, over, journal, arm, change):
+    """Two hands to a call; the worker's table, its first permit given, is to deal its second hand from another
+    seed, or has none - the order and the list say 60 and 61. One permit and its 250 ms stay, no second; the arm's
+    files are as files just made; arm a, when arm b fails, is the case's arm a row for row."""
+    host = Working(cost=S // 4) if over == "the queue's host" else Hosted(cost=S // 4, piece=4096)
+    runs = workers_runs(monkeypatch)
+
+    def reading(host):
+        watch = host.watch[arm]
+        if not getattr(watch, "wrapped", False):
+            watch.wrapped = True
+            under_permit(watch, 1, lambda: change(runs[-1].flow))
+
+    found, trials, files, _path, _ = timed(tmp_path, journal, 2, host=host, evidence=source(tmp_path, TIMED_AT), reading=reading)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5:7] for row in trials] == [(2, 500), (1, 250)][1 - arm:], trials
+    monkeypatch.undo()
+    never_begun(tmp_path, journal, 2, files, arm)
+
+
+@pytest.mark.parametrize("over, journal", [("the queue's host", "WAL"), ("the adapter over the wire", "DELETE")])
+@pytest.mark.parametrize("arm", [0, 1])
+def test_a_seat_s_stream_drawn_from_at_the_worker_between_an_arm_s_two_calls_gets_no_second_permit(tmp_path, monkeypatch, over, journal, arm):
+    """A hand to a call: the worker of the arm's second call has taken the first hand over from its receipt, and
+    before it goes on a seat's stream is drawn from once more. The second hand goes on from what the first left or
+    is not dealt: no second permit, the arm not settled, no valid result - not a valid timing of no difference."""
+    from training import chunk_handover
+
+    host = Working(cost=S // 4) if over == "the queue's host" else Hosted(cost=S // 4, piece=4096)
+    own, made = chunk_handover._run_of, []
+
+    def run_of(order, opened):
+        run = own(order, opened)
+        made.append(run)
+        if len(made) == 2 * arm + 2:
+            drawn_from(run.flow)
+        return run
+
+    monkeypatch.setattr(chunk_handover, "_run_of", run_of)
+    found, trials, files, _path, _ = timed(tmp_path, journal, 1, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5:7] for row in trials] == [(2, 500), (1, 250)][1 - arm:], trials
+    monkeypatch.undo()
+    never_begun(tmp_path, journal, 1, files, arm)
