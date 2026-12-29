@@ -8,6 +8,7 @@ is what the host is told to count.
 """
 
 import queue
+import sqlite3
 import threading
 
 import pytest
@@ -159,6 +160,69 @@ def permits(host, run_id=None):
 
 # --------------------------------------------------------------------------------------- the timing's two arms
 
+B, H = "BUYIN", "HAND_RESULT"
+# The case as a ledger holds it, a seat's buy-ins and hand results in order: (hand, what, off the table, on it) after
+# each. Every seat buys in for 20000 of its 500000; seat 1 wins the first hand, the other five buy in again for the
+# second, which seat 4 wins. 1200 of rake: the six nets sum to -1200.
+LOSER = ((1, B, 480_000, 20_000), (1, H, 480_000, 0), (2, B, 460_000, 20_000), (2, H, 460_000, 0))
+SEATS = {0: LOSER, 2: LOSER, 3: LOSER, 5: LOSER,
+         1: ((1, B, 480_000, 20_000), (1, H, 480_000, 119_400), (2, H, 480_000, 99_400)),
+         4: (*LOSER[:3], (2, H, 460_000, 119_400))}
+
+
+def amiss(files):
+    """Where an arm's ledger is not the case: (arm, seat, what is there, what should be). Read from the files."""
+    found, arms = [], {}
+    for arm, (_, ledger) in zip("ab", files, strict=True):
+        db = sqlite3.connect(ledger)
+        try:
+            rows = db.execute("SELECT trajectory_id, unit_index, type, bank_after_cents, table_after_cents FROM events"
+                              " WHERE type IN ('BUYIN', 'HAND_RESULT') ORDER BY trajectory_id, seq").fetchall()
+            closed = dict(db.execute("SELECT trajectory_id, bank_after_cents + table_after_cents FROM events WHERE type = 'CLOSE'"))
+        finally:
+            db.close()
+        arms[arm] = {seat: tuple(row[1:] for row in rows if row[0] == f"T0-{arm}-{seat}") for seat in range(6)}
+        for seat in range(6):
+            if arms[arm][seat] != SEATS[seat]:
+                found.append((arm, seat, arms[arm][seat], SEATS[seat]))
+            if closed.get(f"T0-{arm}-{seat}", 0) - 500_000 != NET[seat]:
+                found.append((arm, seat, "net", closed.get(f"T0-{arm}-{seat}")))
+        if len(rows) != sum(len(one) for one in SEATS.values()):
+            found.append((arm, None, len(rows), "rows"))
+    found += [("a/b", seat, arms["a"][seat], arms["b"][seat]) for seat in range(6) if arms["a"][seat] != arms["b"][seat]]
+    return found
+
+
+def test_the_case_is_five_seats_buying_in_again_and_two_winners():
+    assert NET == (-40_000, 79_400, -40_000, -40_000, 79_400, -40_000)
+    assert [seat for seat, events in SEATS.items() if sum(1 for one in events if one[1] == B) == 2] == [0, 2, 3, 5, 4]
+    assert all(events[-1][2] + events[-1][3] - 500_000 == NET[seat] for seat, events in SEATS.items())
+
+
+@pytest.mark.parametrize("change, seat", [
+    ("UPDATE events SET table_after_cents = 119399 WHERE trajectory_id = 'T0-b-1' AND type = 'HAND_RESULT' AND unit_index = 1", 1),
+    ("UPDATE events SET bank_after_cents = 460001 WHERE trajectory_id = 'T0-b-3' AND type = 'BUYIN' AND unit_index = 2", 3),
+    ("UPDATE events SET table_after_cents = 1 WHERE trajectory_id = 'T0-a-0' AND type = 'HAND_RESULT' AND unit_index = 2", 0),
+    ("DELETE FROM events WHERE trajectory_id = 'T0-a-5' AND type = 'BUYIN' AND unit_index = 2", 5),
+    ("UPDATE events SET unit_index = 7 WHERE trajectory_id = 'T0-b-4' AND type = 'HAND_RESULT' AND unit_index = 2", 4),
+], ids=["a cent on the table", "a cent off it", "a loser left a cent", "a buy-in gone", "another hand's number"])
+def test_a_ledger_a_cent_off_in_one_hand_of_one_seat_is_not_the_case(tmp_path, change, seat):
+    """P2 (review 8182759620): after a run that went well, `T0-b-1`'s first hand set to 119399 on the table - the
+    last hand, the counts and every assertion there was stayed as they were. Read hand by hand and seat by seat it
+    is found, in the arm and at the seat it is in, and the two arms no longer alike."""
+    found, _trials, files, _path, _host = timed(tmp_path, "WAL", 1, host=Wire(4096, per="call", cost=S // 4))
+    assert found.valid is True and amiss(files) == []
+    arm = "a" if "'T0-a-" in change else "b"
+    db = sqlite3.connect(files["ab".index(arm)][1])
+    db.execute("PRAGMA foreign_keys = OFF")
+    assert db.execute(change).rowcount == 1
+    db.commit()
+    db.close()
+    wrong = amiss(files)
+    assert written(files) == [(2, 26), (2, 26)] or "DELETE" in change  # the counts alone do not tell
+    assert (arm, seat) in {one[:2] for one in wrong} and ("a/b", seat) in {one[:2] for one in wrong}
+    assert {one[1] for one in wrong} <= {seat, None}
+
 
 @pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 @pytest.mark.parametrize("piece", [0, 4096, 5], ids=["whole", "4096 bytes", "five bytes"])
@@ -170,7 +234,7 @@ def test_the_case_of_hands_60_and_61_over_the_bounded_wire_is_the_case(tmp_path,
     found, trials, files, _path, host = timed(tmp_path, journal, chunk, host=Wire(piece, per="call", cost=S // 4))
     assert host.failures == [] and (found.valid, found.reason) == (True, None)
     assert found.nets == (NET, NET) == (CASE.nets, CASE.nets) and found.difference == (0,) * 6 and found.hands == (2, 2)
-    assert sum(NET) == -1200 and sum(1 for net in NET if net < 0) >= 0
+    assert sum(NET) == -1200 and amiss(files) == []  # each arm's own ledger, hand by hand and seat by seat
     assert found.cost_ms == (total // 2, total // 2) == (trials[0][6], trials[1][6]) and found.used_ms == total
     assert len(host.channels) == 2 * (2 // chunk) and permits(host, "speed-a") == permits(host, "speed-b") == 2
     assert [channel.shuts for channel in host.channels] == [1] * len(host.channels) and written(files) == [(2, 26), (2, 26)]
@@ -211,7 +275,11 @@ def test_the_trial_of_review_8181621703_over_the_bounded_wire(tmp_path, principa
             assert (arm["completion"], arm["bust"]) == ((Fraction(9, 10), Fraction(1, 10)) if bust else (1, 0))
             # the net: bb/100 over the hands planned - 60 a version - at a big blind of 200
             assert arm["bb100_planned"] * 200 * 60 / 100 == (83056 if bust else 82281)
-        assert len(made.host.channels) == 1 + (26 if chunk[1] == 7 else 1) or bust
+        # the calls: the training's one; the evaluation's 171 hands seven a call - 24 of seven, one of three and a
+        # last that finds nothing left to play - or its 180 in one
+        calls = [one.end.permits for one in made.host.channels if one.run_id == "run-e"]
+        assert [one.end.permits for one in made.host.channels if one.run_id == "run-t"] == [4]
+        assert calls == ([7] * 24 + [3, 0] if bust else [180]) and len(made.host.channels) == (1 + 26 if bust else 1 + 1)
     finally:
         made.close()
 
