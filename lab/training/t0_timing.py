@@ -42,7 +42,7 @@ from database.referee_rebuy_ledger import Settled
 from database.referee_session import MATCHED, check_session
 from engine.game_engine import Rules
 
-from .cash_flow import FlowError
+from .cash_flow import FlowError, plan_refused
 from .cash_scenarios import _file_of
 from .chunk_handover import _Fresh, _light, _looked, _path_of, _raw
 from .copy_evidence import entry as evidence_for
@@ -273,7 +273,8 @@ class _SentAs:
     def settles(self):
         try:
             held = self._run.flow._books
-            return type(held[0]) is type(self._plan) and held[0] == self._plan and held[1] is self._books[0] \
+            return tuple(self._run.flow._seeds) == tuple(CASE.seeds) and type(held[0]) is type(self._plan) and held[0] == self._plan \
+                and held[1] is self._books[0] \
                 and held[2] is self._books[1] and held[3] is self._api
         except Exception:  # noqa: BLE001
             return False
@@ -489,8 +490,13 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
     for number, arm in enumerate(ARMS):
         try:
             importlib.import_module("training.chunk_handover").pack(feed_plans[number])
+            hands = getattr(feed_plans[number], "planned_hands", CASE.hands)
+            bad = type(hands) is not int or hands != CASE.hands \
+                or plan_refused(feed_plans[number], CASE.table, CASE.rules, CASE.funding, len(CASE.seeds))
         except Exception:  # noqa: BLE001
-            return Timing(False, f"{arm}:bad_plan")
+            bad = True
+        if bad:
+            return Timing(False, f"{arm}:bad_plan")  # as the table would refuse it at its first hand - said before either arm
     listed = tuple(listed) if type(listed) in (tuple, list) and len(listed) == 2 else None
     # One wall clock for the whole timing, read in one order (review 8157444699): the arms' clocks are that clock,
     # and every reading of it - this entry's, the run's entry's, the guard's - is held to the one before, across the

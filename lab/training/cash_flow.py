@@ -51,6 +51,7 @@ One writer, virtual cents, the stand-in table. Nothing here starts a process.
 
 import copy
 import dataclasses
+import weakref
 from types import SimpleNamespace
 
 from agents.seat_policy import SeatAgent, Snapshot
@@ -78,6 +79,20 @@ def _fixed(names, kind):
     if type(names) not in (tuple, list) or any(type(name) is not kind for name in names) or len(set(names)) != len(names):
         return None
     return tuple(names)
+
+
+_LEFT = weakref.WeakKeyDictionary()  # for each table: what its last hand left it at, and its schedule as it began
+
+
+def plan_refused(plan, table, rules, funding, hands):
+    """Whether the settling would refuse this plan for a table of `hands` hands - asked before a permit (review
+    8144437254), and by an entry before anything is registered (review 8194249020)."""
+    try:
+        asked = SimpleNamespace(hands=[{"table": table, "rules": rules}] * hands)
+        chain = _chain()
+        return getattr(plan, "first_hand_seq", 2) != 2 or (chain is not None and _feed_error(asked, plan, funding, chain) is not None)
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def _playing(deal, at):
@@ -236,15 +251,9 @@ class FullFlow:
             return "deal_failed"  # a seed, the rules, the button or the table's name: nothing of this run may be dealt
         # What the settling is known to ask of its plan is asked now, before a permit (review 8144437254): a plan
         # the batch path will refuse at the end is not dealt on first.
-        plan = self._books[0]
-        try:
-            asked = SimpleNamespace(hands=[{"table": table, "rules": rules}] * len(self._seeds))
-            chain = _chain()
-            bad = getattr(plan, "first_hand_seq", 2) != 2 or (chain is not None and _feed_error(asked, plan, funding, chain) is not None)
-        except Exception:  # noqa: BLE001
-            bad = True
-        if bad:
+        if plan_refused(self._books[0], table, rules, funding, len(self._seeds)):
             return "bad_plan"
+        plan = self._books[0]
         self._deal = deal
         self._built = copy.deepcopy({  # what this table and its settling are made with, as they are now (CASH-03A)
             "run_id": self._run_id, "trial_id": self._trial_id, "table": table,
@@ -252,11 +261,17 @@ class FullFlow:
             "lineup": seated, "streams": self._streams, "hero": self._hero, "plan": plan, "marks": marks})
         self._at = {"stacks": list(buyin), "bank": [pair[0] - pair[1] for pair in funding], "rake": 0, "rebuys": [],
                     "button": button, "total": sum(pair[0] for pair in funding), "buyin": buyin}
+        # Where the table stands, and its whole schedule, noted apart from it (review 8194249020): each hand goes
+        # on from what the hand before left, and from nothing that was changed between two hands or two calls.
+        _LEFT[self] = (_playing(deal, self._at), tuple(self._seeds))
         return None
 
     def _next(self, permit):
         """One more hand, as `deal_rebuy_session` deals it: "no_permit", the code of a failure, or None when it is dealt."""
         at, number = self._at, len(self._hands) + 1
+        left = _LEFT.get(self)
+        if left is not None and (left[0] != _playing(self._deal, at) or left[1] != tuple(self._seeds)):
+            return "inputs_changed"  # before the permit: nobody is charged for a hand that would be another
         table, rules, seed = self._run[0], self._run[3], self._seeds[len(self._hands)]
         empty = [seat for seat, chips in enumerate(at["stacks"]) if chips == 0]
         broke = [seat for seat in empty if at["bank"][seat] < at["buyin"][seat]]
@@ -272,7 +287,8 @@ class FullFlow:
             return "no_permit"
         self._permits.append(number)
         if self._deal is not deal or self._at is not at or self._hands is not hands or len(hands) + 1 != number \
-                or (self._run[0], self._run[3], self._seeds[len(hands)]) != (table, rules, seed) or _playing(deal, at) != noted:
+                or (self._run[0], self._run[3], self._seeds[len(hands)]) != (table, rules, seed) or _playing(deal, at) != noted \
+                or (left is not None and left[1] != tuple(self._seeds)):
             return "inputs_changed"
         for seat in empty:
             at["rebuys"].append(Rebuy(number, seat, at["buyin"][seat], at["bank"][seat], at["bank"][seat] - at["buyin"][seat]))
@@ -287,6 +303,8 @@ class FullFlow:
         self._hands.append(hand)
         self._talks.append(tuple(self._deal.talk))  # what each seat was shown and answered in this hand (CASH-03A)
         at["button"] = (at["button"] + 1) % len(at["stacks"])
+        if left is not None:
+            _LEFT[self] = (_playing(deal, at), left[1])
         return None
 
     def _bears_out(self, result):
@@ -466,6 +484,9 @@ class FullFlow:
         # Whoever holds this table to where it writes is asked now, at the writing itself (review 8190219840): the
         # permit is given and the hand dealt, and what the table holds may have been changed since. It answers with
         # its own fixed plan, store, ledger and interface, and those are written by - or the table writes nothing.
+        left = _LEFT.get(self)
+        if left is not None and left[1] != tuple(self._seeds):
+            return "inputs_changed", None  # the hands were not dealt from the schedule the table began with
         bound = getattr(self, "_bound", None)
         if bound is not None:
             try:

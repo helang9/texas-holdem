@@ -365,9 +365,13 @@ def at_the_arm(monkeypatch, arm, change, when):
     real, seen = Inside.call, []
 
     def call(self, step, args, *more):
-        if self.run_id != ("speed-a", "speed-b")[arm] or seen:
+        if self.run_id != ("speed-a", "speed-b")[arm] or (seen and when != "second") or len(seen) > 1:
             return real(self, step, args, *more)
         seen.append(1)
+        if when == "second":
+            if len(seen) == 2:
+                change(step.__self__.flow)
+            return real(self, step, args, *more)
         flow, permit, given = step.__self__.flow, args[-1], []
         if when == "before":
             change(flow)
@@ -426,5 +430,57 @@ def test_a_feed_plan_that_cannot_be_written_down_begins_neither_arm(tmp_path, ar
 
     plans = [plan_of("a"), plan_of("b")]
     plans[arm] = replace(plans[arm], planned_hands=2.0)
+    found, trials, files, _ = ran(tmp_path, "WAL", plans=tuple(plans))
+    assert (found.valid, found.reason) == (False, f"{'ab'[arm]}:bad_plan") and trials == [] and hands_in(files) == [0, 0]
+
+
+# ------------------------------------------------------------- the hands after the first (review 8194249020)
+
+
+def later_seed_another(flow):
+    flow._seeds = (60, 62)
+
+
+def later_seed_gone(flow):
+    flow._seeds = (60,)
+
+
+def a_seed_more(flow):
+    flow._seeds = (60, 61, 62)
+
+
+@pytest.mark.parametrize("change", [later_seed_another, later_seed_gone, a_seed_more])
+@pytest.mark.parametrize("arm", [0, 1])
+def test_an_arm_whose_later_seeds_are_changed_when_its_first_permit_is_given_deals_and_writes_nothing(tmp_path, monkeypatch, change, arm):
+    """The first hand's seed as it was; the second another, gone, or one more after it - the list and the plan as
+    they were. The table's whole schedule is what it began with or no hand is dealt: one permit stays used, no
+    second, and the arm's table is not written - not, as it was, both hands and then a failure."""
+    at_the_arm(monkeypatch, arm, change, "given")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=2)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 1][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+@pytest.mark.parametrize("change", [stream_drawn, stream_another])
+@pytest.mark.parametrize("arm", [0, 1])
+def test_an_arm_s_seat_changed_between_its_two_calls_gets_no_second_permit(tmp_path, monkeypatch, change, arm):
+    """A hand to a call: the first call done, and before the second is made a seat's stream is drawn from once
+    more, or is another. The second hand goes on from what the first left or is not dealt: no second permit, the
+    arm's table not settled, no valid result - not, as it was, a valid timing with every seat's difference nought."""
+    at_the_arm(monkeypatch, arm, change, "second")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=1)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 1][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+@pytest.mark.parametrize("hands", [True, "2", 0, 1, 3, 2.0])
+@pytest.mark.parametrize("arm", [0, 1])
+def test_a_feed_plan_of_another_number_of_hands_begins_neither_arm(tmp_path, arm, hands):
+    """... and a number of hands that can be written down and is not the case's two - True, "2", 0, 1, 3: what the
+    table would refuse at its first hand is said before either arm is registered."""
+    from dataclasses import replace
+
+    plans = [plan_of("a"), plan_of("b")]
+    plans[arm] = replace(plans[arm], planned_hands=hands)
     found, trials, files, _ = ran(tmp_path, "WAL", plans=tuple(plans))
     assert (found.valid, found.reason) == (False, f"{'ab'[arm]}:bad_plan") and trials == [] and hands_in(files) == [0, 0]
