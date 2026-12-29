@@ -559,6 +559,16 @@ def _reach(names, listed, sources, packages):
     return found
 
 
+def standing(record, manifest, versions, wanted, entries, **more):
+    """For `copy_evidence.Source.loaded`: asked with nothing, it judges anew - what the process holds now, the
+    disk now, `versions()` now - and gives None when that is clear, else the first thing amiss as one word."""
+    def asked():
+        found = judged(record, manifest, sys.modules, versions(), wanted, entries, **more)
+        return None if found.clear else f"{found.amiss[0][0]}_{found.amiss[0][2]}"
+
+    return asked
+
+
 def source_of(root, host, simulated=False):
     """A `copy_evidence.Source` on this manifest and a copy at `root`. Verified by nobody: it is not in VERIFIED."""
     from .copy_evidence import Source

@@ -199,6 +199,21 @@ class Source:
     expected: Expected
     copy: Copy
     host: Seen
+    # CASH-09D: what says whether the modules this process really loaded are the expectation's - called with nothing,
+    # None when they stand, else a fixed word (`version_manifest.standing`). None here: nothing is asked.
+    loaded: object = None
+
+
+def _loaded(source):
+    """None when nothing is asked of what was loaded or it stands; else a word. Whatever the asking does or gives
+    that is not None or a plain word is `not_judged`."""
+    if source.loaded is None:
+        return None
+    try:
+        said = source.loaded()
+    except Exception:  # noqa: BLE001
+        return "not_judged"
+    return said if said is None or (type(said) is str and said and said.isascii() and said.replace("_", "").isalnum()) else "not_judged"
 
 
 def light(source):
@@ -249,6 +264,8 @@ def entry(stages, book, history, source, given, made_up, joint=together):
         return found.joint, "evidence:not_the_project_s", None
     if found.joint is None or before is None or before != after:
         return found.joint, "files:copy:changed_while_read", None
+    if (word := _loaded(source)) is not None:
+        return found.joint, f"loaded:{word}", None  # the files are right and what runs is not known to be them
     return found.joint, None, after
 
 
@@ -258,6 +275,8 @@ def reread(source, number, held):
     try:
         if light(source) != held or held is None:
             return "copy_changed"
+        if _loaded(source) is not None:
+            return "loaded_differs"  # CASH-09D: asked again before every later run, not only before the first
         wanted = {}
         for _, files in source.expected.held:
             for path, digest in files:
