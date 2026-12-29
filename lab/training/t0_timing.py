@@ -261,6 +261,12 @@ class _SentAs:
         # ... and where the table settles, called here or handed on: the arm's feed, store, ledger and interface as
         # the entry was given them - asked before every hand, and at the writing, where it writes by these.
         self._plan, self._books, self._api = copy.deepcopy(feed_plan), tuple(books), api
+        # ... and the table that will be begun, which is not begun yet (review 8195055113): this very table, with the
+        # name, money, button and rules, the snapshots seat by seat, the streams, the tested seat and the schedule
+        # it holds now - the case's. Asked before every hand, the first too.
+        if [(type(seed), seed) for seed in flow._seeds] != [(type(seed), seed) for seed in CASE.seeds]:
+            raise FlowError("inputs_changed")
+        self._flow, self._opens = flow, self._opening(flow)
         flow._bound = self.bound
         if kind != "table" or (made["table"], made["button"], made["hero"], tuple(made["streams"]), made["hero_may_bust"]) \
                 != (CASE.table, CASE.button, CASE.hero, tuple(CASE.streams), False) \
@@ -270,10 +276,21 @@ class _SentAs:
             raise FlowError("inputs_changed")
         self._word = handover.pack((kind, made))
 
+    @staticmethod
+    def _opening(flow):
+        return (copy.deepcopy(tuple(flow._run)), tuple(flow._lineup), tuple(seat.id for seat in flow._lineup),
+                [(type(stream), stream) for stream in flow._streams], (type(flow._hero), flow._hero),
+                [(type(seed), seed) for seed in flow._seeds])
+
     def settles(self):
         try:
-            held = self._run.flow._books
-            return tuple(self._run.flow._seeds) == tuple(CASE.seeds) and type(held[0]) is type(self._plan) and held[0] == self._plan \
+            flow = self._run.flow
+            now, was = self._opening(flow), self._opens
+            if flow is not self._flow or now[0] != was[0] or len(now[1]) != len(was[1]) \
+                    or any(one is not other for one, other in zip(now[1], was[1], strict=True)) or now[2:] != was[2:]:
+                return False
+            held = flow._books
+            return type(held[0]) is type(self._plan) and held[0] == self._plan \
                 and held[1] is self._books[0] \
                 and held[2] is self._books[1] and held[3] is self._api
         except Exception:  # noqa: BLE001

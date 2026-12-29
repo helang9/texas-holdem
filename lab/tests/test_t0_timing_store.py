@@ -484,3 +484,73 @@ def test_a_feed_plan_of_another_number_of_hands_begins_neither_arm(tmp_path, arm
     plans[arm] = replace(plans[arm], planned_hands=hands)
     found, trials, files, _ = ran(tmp_path, "WAL", plans=tuple(plans))
     assert (found.valid, found.reason) == (False, f"{'ab'[arm]}:bad_plan") and trials == [] and hands_in(files) == [0, 0]
+
+
+# ------------------------------------------------------------- the opening, and what is gone on with (8195055113)
+
+
+def button_moved(flow):
+    flow._run = (*flow._run[:2], 4, *flow._run[3:])
+
+
+def first_seat_another_s(flow):
+    flow._lineup = (flow._lineup[1], *tuple(flow._lineup)[1:])
+
+
+def first_stream_another(flow):
+    flow._streams = (107, *tuple(flow._streams)[1:])
+
+
+@pytest.mark.parametrize("change", [button_moved, first_seat_another_s, first_stream_another])
+@pytest.mark.parametrize("arm, chunk", [(0, 2), (1, 1)])
+def test_an_arm_s_table_changed_before_it_is_begun_gets_no_permit(tmp_path, monkeypatch, change, arm, chunk):
+    """Called here, the table is begun at its first call - from what it then holds. Its button, the snapshot of
+    its first seat or that seat's stream, changed before: the table to be begun is not the case's, and no permit is
+    given - not, as it was, two hands settled to other seats and then refused."""
+    at_the_arm(monkeypatch, arm, change, "before")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=chunk)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 0][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+def later_seed_of_another_kind(flow):
+    flow._seeds = (60, 61.0)
+
+
+@pytest.mark.parametrize("arm", [0, 1])
+def test_a_later_seed_that_equals_the_case_s_and_is_not_it_gets_no_second_permit(tmp_path, monkeypatch, arm):
+    at_the_arm(monkeypatch, arm, later_seed_of_another_kind, "given")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=2)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 1][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+def referee_gone(flow):
+    flow._deal = None
+
+
+@pytest.mark.parametrize("arm", [0, 1])
+def test_a_table_that_has_begun_and_has_no_referee_is_not_begun_again(tmp_path, monkeypatch, arm):
+    at_the_arm(monkeypatch, arm, referee_gone, "second")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=1)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 1][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+def test_a_table_copied_whole_goes_on_and_one_copied_flat_does_not():
+    """What is noted of a table is noted of that table: a copy made whole is noted as it is made, when the table
+    stands where its last hand left it; a flat copy is a table of which nothing is noted, and deals no hand."""
+    import copy
+
+    from training import cash_flow
+
+    class Table(cash_flow.FullFlow):
+        def __init__(self):
+            self._deal, self._at, self._seeds, self._hands = SimpleNamespace(agents=[]), {"stacks": [1]}, (60, 61), []
+
+    table = Table()
+    cash_flow._LEFT[table] = (cash_flow._playing(table._deal, table._at), cash_flow._exact(table._seeds))
+    assert cash_flow._LEFT.get(copy.deepcopy(table)) is not None and cash_flow._LEFT.get(copy.copy(table)) is None
+    assert copy.copy(table)._next(lambda: True) == "inputs_changed"
+    table._seeds = (60, 61.0)
+    assert cash_flow._LEFT.get(copy.deepcopy(table)) is None
