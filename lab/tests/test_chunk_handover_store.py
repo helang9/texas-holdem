@@ -1515,3 +1515,79 @@ def test_a_supervisor_s_clock_that_runs_ahead_of_the_guard_s_settles_nothing(tmp
         assert (record.outcome.status, record.outcome.hands) == ("stopped", 2) and made.state == "settled" and hands_in(files) == [1, 1]
         return
     account_stopped(tmp_path, journal, record, made, found, host, 1, done=1)
+
+
+# ------------------------------------------------------------------------------------------------- review 8168972633
+
+
+@JOURNALS
+@pytest.mark.parametrize("word, settled", [("group_gone", False), ("least_cpu_us", False), ("wall_us", False), (None, True)])
+def test_the_first_call_s_record_of_another_kind_of_value_as_the_second_comes_back_is_no_settled_run(tmp_path, journal, word, settled, monkeypatch):
+    """Review 8168972633, on the two tables: the first record's `group_gone` made 1 for True, or a time made
+    250000.0 for 250000, as the second call comes back: equal, and not what was recorded. Settled, with evidence."""
+    def change(records, _):
+        was = dict(records[0])
+        records[0].update({"group_gone": 1} if word == "group_gone" else {word: float(records[0][word])} if word else {})
+        assert records[0] == was
+
+    calls = with_the_record_of(monkeypatch, 2, change)
+    record, made, found, host, _ = ran(tmp_path, journal)
+    assert len(calls) == 2 and given(host) == 2
+    if settled:
+        assert (record.outcome.status, record.outcome.hands) == ("stopped", 2) and made.state == "settled" and not isinstance(found, str)
+        return
+    assert (record.outcome.status, record.outcome.code, record.halted) == ("failed", "step_failed", False)  # measured: what was used is known
+    assert record.outcome.cpu_ms == 20 and made.state == "failed" and made.result is None and isinstance(found, str)
+    monkeypatch.undo()
+    again, _, _, host, _ = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and given(host) == 2
+
+
+BESIDES = {
+    "the first table's files put aside": lambda supervisor, tmp_path, journal: aside(tmp_path, journal),
+    "the supervisor under another run's name": lambda supervisor, tmp_path, journal: setattr(supervisor, "run_id", "run-x"),
+    "the first record another run's": lambda supervisor, tmp_path, journal: supervisor.records[0].update(run_id="run-x"),
+}
+UNKNOWN = {
+    "no records": lambda records: records.clear(),
+    "group not gone": lambda records: records[-1].update(group_gone=False),
+    "cpu_us none": lambda records: records[-1].update(cpu_us=None),
+    None: lambda records: None,
+}
+
+
+@JOURNALS
+@pytest.mark.parametrize("besides", sorted(BESIDES))
+@pytest.mark.parametrize("unknown", [None, "no records", "group not gone", "cpu_us none"])
+def test_a_second_call_not_measured_stops_the_account_whatever_else_is_wrong_with_it(tmp_path, journal, besides, unknown, monkeypatch):
+    """Review 8168442794, on the two tables: a second call that came back to other files, another name or a changed
+    record before it was `step_failed`, not halted, 43199980 ms on the cash account - whether or not its own record
+    said what it used and that its group was gone. And then another run on the same book is given nothing either."""
+    real, calls = GroupSupervisor.call, []
+
+    def call(self, *args):
+        said = real(self, *args)
+        calls.append(said)
+        if len(calls) == 2:
+            BESIDES[besides](self, tmp_path, journal)
+            UNKNOWN[unknown](self.records)
+        return said
+
+    monkeypatch.setattr(GroupSupervisor, "call", call)
+    record, made, found, host, _ = ran(tmp_path, journal)
+    assert len(calls) == 2
+    monkeypatch.undo()
+    if unknown is None:  # the control: measured, and a failure
+        assert (record.outcome.status, record.outcome.code, record.halted, record.outcome.cpu_ms) == ("failed", "step_failed", False, 20)
+        assert given(host) == 2 and made.state == "failed" and isinstance(found, str)
+        return
+    assert (record.outcome.code, record.halted) == ("group_not_stopped", True) and given(host) == 2
+    assert made.state == "failed" and isinstance(found, str)
+    from training.ledger_audit import audit
+
+    book = TrialBook(str(tmp_path / "t0.db"))
+    try:
+        seen = audit(book, ())
+        assert seen.stops != () and seen.left_ms["cash"] is None
+    finally:
+        book.close()
