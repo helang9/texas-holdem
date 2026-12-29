@@ -17,9 +17,19 @@ import pytest
 from database.referee_rebuy_deal import Rebuy, deal_rebuy_session
 from training import cash_flow
 from training.first_trial_drill import FIRST_BUDGET
-from training.ledger_audit import ON_RECORD, audit
+from training.ledger_audit import ON_RECORD, Earlier, audit
+from training.prestart_check import Listed
 from training.t0_entry import Plan, charge_after, run_t0
-from training.t0_timing import ARMS, CALLER, CASE, MISSING, SHOVE, Timing, timing
+from training.t0_timing import (
+    ARMS,
+    CALLER,
+    CASE,
+    MISSING,
+    SHOVE,
+    Timing,
+    arm_inputs,
+    timing,
+)
 from training.trial_guard import Budget, Roles, Supervised, TrialBook
 
 from .test_cash_scenarios import check, settle
@@ -43,6 +53,10 @@ class Inside:
 
     def __init__(self, clock, run_id, cost):
         self.task, self.version, self.run_id, self.clock, self.cost, self.calls = CASE.task, SHA, run_id, clock, cost, []
+        self.system, self.records = SimpleNamespace(run_id=run_id), []  # CASH-06B: the run its groups are made under; no call yet
+
+    def missing(self):
+        return ()
 
     def ready(self):
         return True
@@ -59,9 +73,19 @@ class Inside:
         return Supervised("returned", value, True, 0)
 
 
+def lines(run_ids=("speed-a", "speed-b"), feeds=None, version=SHA, depends_on=(), **change):
+    """The two arms as a list would have them (CASH-06B); `change` is of arm b's line."""
+    feeds = feeds or (FEED, FEED)
+    found = [Listed("speed", CASE.task, version, run_ids[number], f"speed:t0-{arm}", depends_on, arm_inputs(arm, feeds[number]),
+                    CASE.budget.cpu_seconds, CASE.budget.hands) for number, arm in enumerate(ARMS)]
+    return found[0], replace(found[1], **change)
+
+
 def ran(path, costs=(0.25, 0.25), chunk=1, run_ids=("speed-a", "speed-b"), settling=settle, before=None, **more):
     clock = SimpleNamespace(own=1.0, kids=0.0, late=0.0)  # `late`: what the wall clock is ahead of the processor
     watch = tuple(Inside(clock, run_id, cost) for run_id, cost in zip(run_ids, costs, strict=True))
+    if "under" in more:  # the run arm b's groups are really made under
+        watch[1].system.run_id = more.pop("under")
     clock.counted, clock.less, clock.shown = 0, {}, {}  # the meter's readings, counted; `less`: what a test has one of them show less by
 
     def meter():
@@ -87,7 +111,7 @@ def ran(path, costs=(0.25, 0.25), chunk=1, run_ids=("speed-a", "speed-b"), settl
     try:
         with patch.object(cash_flow, "settle_run", settling), patch.object(cash_flow, "check_session", check):
             found = timing(book, SHA, run_ids, (FEED, FEED), ((None, None), (None, None)), None, watch, (dict(measures), dict(measures)),
-                           **{"enabled": True, "history": (), **more})
+                           **{"enabled": True, "history": (), "made_up": True, "listed": lines(run_ids), **more})
         try:
             trials = book.trials()
         except Exception:  # noqa: BLE001 - a test that closed the book under the timing
@@ -530,7 +554,8 @@ def taken_over(path, clock, journal=None, who=("cash", "run-1", "x", True), chan
     book = TrialBook(path)
     watch = Inside(clock, who[1], 0.25)
     meter = lambda: (clock.own, clock.kids)
-    plan = dataclasses.replace(Plan(who[0], CASE.task, SHA, who[1], path, first=who[3], enabled=True), **(change or {}))
+    given = arm_inputs(who[2][-1], FEED) if who[2] in ("t0-a", "t0-b") else ()  # an arm's run is given what the timing gives it
+    plan = dataclasses.replace(Plan(who[0], CASE.task, SHA, who[1], path, inputs=given, first=who[3], enabled=True), **(change or {}))
     watch.task, watch.version = plan.task, plan.version  # the supervisor is the changed plan's own
     try:
         record = run_t0(plan, book, who[2], FIRST_BUDGET, Roles((1,), (2,), ("x",), ("y",)),
@@ -1143,3 +1168,102 @@ def test_a_count_within_what_a_run_can_be_charged_with_is_kept_whatever_the_budg
     assert (used, left, stopped, taken) == (500 + more, None, True, False)
     record, calls, _ = taken_over(path, clock, history=())
     assert (record.outcome.status, calls) == ("refused", [])
+
+
+# ------------------------------------------------------------------------------- CASH-06B: both arms held to their list
+
+
+OTHER_SHA = "e" * 40
+
+
+def spent(left):
+    return (Earlier("speed", "earlier", SHA, "old", 7_200_000 - left, True),)
+
+
+@pytest.mark.parametrize("chunk", [1, 2])
+def test_with_both_arms_budgets_left_on_a_made_up_book_the_arms_run_as_listed(path, chunk):
+    """Plan 8174207159 (2): 120000 ms of the speed share left on a fixture's records - the two arms of sixty seconds
+    go, by the stand-in path: seeds 60 and 61, five seats buy in again, the same nets, rake 1200, no difference;
+    250 ms a reading, so 1000 or 500 for both. The cash share's first start is not touched."""
+    found, trials, _, _ = ran(path, chunk=chunk, history=spent(120_000))
+    assert found.valid is True and found.nets == (CASE.nets, CASE.nets) and found.difference == (0,) * 6
+    assert CASE.nets == (-40000, 79400, -40000, -40000, 79400, -40000) and CASE.rake == 1200 and CASE.again == (0, 2, 3, 4, 5)
+    assert found.used_ms == 1000 // chunk and found.cost_ms == (500 // chunk,) * 2 and len(trials) == 2
+    for number, arm in enumerate(ARMS):  # each arm registered as it was listed: what is added, what it is given
+        plan = found.records[number].plan
+        assert (plan.depends_on, plan.inputs) == ((), arm_inputs(arm, FEED)) and "seeds:60-61" in plan.inputs
+    book = TrialBook(path)
+    try:
+        seen = audit(book, spent(120_000))
+        assert seen.first_taken is False and seen.used_ms["cash"] == 0 and seen.left_ms["speed"] == 120_000 - 1000 // chunk
+    finally:
+        book.close()
+
+
+def test_one_millisecond_short_of_both_arms_budgets_begins_neither(path):
+    found, trials, watch, _ = ran(path, history=spent(119_999))
+    assert (found.valid, found.reason, trials, found.records) == (False, "a:share_exhausted", [], ())
+    assert [one.calls for one in watch] == [[], []]
+
+
+@pytest.mark.parametrize("history, reason", [
+    ((), "a:records:records_left_out"), (ON_RECORD, "a:balance_unknown"), ((*ON_RECORD, *ON_RECORD), "a:balance_unknown"),
+    (spent(120_000), "a:records:records_left_out"),
+], ids=["no records", "the project's", "the project's twice", "a fixture's, not said to be one"])
+def test_the_project_s_speed_share_has_no_balance_whatever_records_are_handed_in(path, history, reason):
+    """Plan 8174207159 (2), review 8129000724: the record on file is a least of 64820 ms and no more is known. Records
+    left out, empty or doubled give no balance - and a fixture's are a fixture's only when said to be."""
+    found, trials, watch, _ = ran(path, history=history, made_up=False)
+    assert (found.valid, found.reason, trials, found.records) == (False, reason, [], ())
+    assert [one.calls for one in watch] == [[], []]
+
+
+ARM_B = {
+    "another commit, as good as any": ({"listed": lines(version=OTHER_SHA)}, "a:version:"),  # the list's, not the checkout's
+    "another commit for arm b": ({"listed": lines(version=OTHER_SHA)[:1] + lines()[1:]}, "a:version:"),
+    "arm b of another task": ({"listed": lines(task="another")}, "b:task:"),
+    "arm b given another feed": ({"listed": lines(inputs=arm_inputs("b", SimpleNamespace(session_id="other")))}, "b:inputs:differs"),
+    "arm b given arm a's": ({"listed": lines(inputs=arm_inputs("a", FEED))}, "b:inputs:differs"),
+    "arm b with something added": ({"listed": (lines()[0], replace(lines()[1], depends_on=(OTHER_SHA,)))}, "b:depends_on:differs"),
+    "arm b of another budget": ({"listed": lines(cpu_seconds=61)}, "b:budget:differs"),
+    "arm b's trial another": ({"listed": lines(trial="speed:t0-c")}, "b:run_id:another_trial"),
+    "arm b a first start": ({"listed": lines(first=True)}, "b:run_id:another_trial"),
+    "arm b's groups under another run": ({"under": "speed-x"}, "b:run_id:system_of_another_run"),
+    "no list": ({"listed": None}, "a:not_listed"),
+    "one line": ({"listed": lines()[:1]}, "a:not_listed"),
+    "lines that are not lines": ({"listed": ("a", "b")}, "both:stages:bad_input"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(ARM_B))
+def test_an_arm_that_is_not_what_its_line_of_the_list_says_begins_neither_arm(path, what):
+    """Plan 8174207159 (1, 2): one thing of arm b's - or of the list - other than it should be. Arm a, by itself, is
+    as listed, and is not registered: no trial in the book, no call of either supervisor, and the reason says where."""
+    change, reason = ARM_B[what]
+    found, trials, watch, _ = ran(path, history=spent(120_000), **change)
+    assert found.valid is False and found.reason.startswith(reason) and (trials, found.records) == ([], ())
+    assert [one.calls for one in watch] == [[], []] and [one.records for one in watch] == [[], []]
+
+
+def test_what_is_added_to_the_checkout_is_the_plans_and_the_lists_alike(path):
+    found, trials, _, _ = ran(path, history=spent(120_000), depends_on=(OTHER_SHA,), listed=lines(depends_on=(OTHER_SHA,)))
+    assert found.valid is True and [one.plan.depends_on for one in found.records] == [(OTHER_SHA,)] * 2
+    short, trials, _, _ = ran(path + "2", history=spent(120_000), depends_on=("abc",), listed=lines(depends_on=("abc",)))
+    assert short.valid is False and trials == []  # not a full commit
+
+
+def test_the_check_of_both_arms_comes_after_the_outer_reading_and_before_arm_a_is_registered(path, monkeypatch):
+    from training import t0_timing
+
+    seen, real = [], t0_timing.together
+
+    def both(stages, book, history, made_up=False):
+        seen.append((clock_of[0].counted, book.trials(), [one.plan.run_id for one in stages]))
+        return real(stages, book, history, made_up=made_up)
+
+    clock_of = []
+    monkeypatch.setattr(t0_timing, "together", both)
+    found, _, _, _ = ran(path, history=spent(120_000), before=lambda clock, book: clock_of.append(clock))
+    assert found.valid is True and len(seen) == 1
+    read, registered, runs = seen[0]
+    assert read >= 1 and registered == [] and runs == ["speed-a", "speed-b"]  # the outer meter read; no trial yet

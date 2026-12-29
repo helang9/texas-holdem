@@ -23,7 +23,7 @@ from training.trial_guard import TrialBook
 from .test_referee_rebuy_ledger import NET
 from .test_referee_rebuy_ledger_store import fresh
 from .test_referee_submit_store import opened, rows
-from .test_t0_timing import SHA, Inside
+from .test_t0_timing import SHA, Inside, lines
 
 JOURNALS = pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 RULES = (("sb", 100), ("bb", 200), ("ante", 0), ("rake_bps", 500), ("cap", 600))
@@ -50,7 +50,8 @@ def ran(tmp_path, journal, chunk=1, cost=0.25, paths=None, plans=None, book="t0.
     book = TrialBook(path)
     try:
         found = timing(book, SHA, ("speed-a", "speed-b"), plans or (plan_of("a"), plan_of("b")), books, cl, watch,
-                       (dict(measures), dict(measures)), **{"enabled": True, "history": (), **more})
+                       (dict(measures), dict(measures)),
+                       **{"enabled": True, "history": (), "made_up": True, "listed": lines(feeds=plans or (plan_of("a"), plan_of("b"))), **more})
         return found, book.trials(), files, path
     finally:
         book.close()

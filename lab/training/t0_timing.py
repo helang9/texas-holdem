@@ -29,6 +29,7 @@ timing bound to them is refused `balance_unknown` until that is settled.
 """
 
 import dataclasses
+import hashlib
 import importlib
 import json
 from dataclasses import dataclass
@@ -43,7 +44,9 @@ from .cash_flow import FlowError
 from .cash_scenarios import _file_of
 from .chunk_handover import _Fresh, _looked, _path_of, _raw
 from .hand_evidence import BadEvidence
+from .joint_prestart import Stage, together
 from .ledger_audit import ON_RECORD, audit, names_cross
+from .prestart_check import GAP
 from .t0_entry import (
     _MOST_AFTER,
     Plan,
@@ -331,7 +334,17 @@ def _tail(book, run_id):
     return rows[0] if len(rows) == 1 and type(rows[0][0]) is int else None
 
 
-def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, *, enabled=False, history=ON_RECORD) -> Timing:
+def arm_inputs(arm, feed_plan):
+    """The names of what an arm is really given (CASE-06B): the case's schedule, seeds, line-up and streams, and the
+    arm's own feed - each by what it is, so that the same name is never another input."""
+    mark = lambda value: hashlib.sha256(repr(value).encode()).hexdigest()[:16]
+    return (f"case:{CASE.name}", f"arm:{arm}", "seeds:" + "-".join(str(seed) for seed in CASE.seeds),
+            f"schedule:{mark((CASE.table, CASE.funding, CASE.button, CASE.rules, CASE.hands, CASE.hero))}",
+            f"lineup:{mark(CASE.lineup)}", f"streams:{mark(CASE.streams)}", f"feed:{mark(feed_plan)}")
+
+
+def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, *, enabled=False, history=ON_RECORD,
+           listed=None, depends_on=(), made_up=False) -> Timing:
     """Run the case's two arms in `book` and read their cost off it. See the module.
 
     `run_ids`, `feed_plans`, `books` ((store, ledger) of each arm), `supervisors` and `measures` are pairs, arm a
@@ -343,7 +356,13 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
     records are read - and each arm, however it ends once it was begun, is charged what was spent on its evidence
     and its way out (`t0_entry.charge_after`), to its own run. Before either arm is begun, both arms' names are held
     to the book and the records, and their books must be four empty files of their own. At the end the book is read
-    again: the share must show exactly the two arms' cost more than before, or there is no cost to give."""
+    again: the share must show exactly the two arms' cost more than before, or there is no cost to give.
+
+    `listed` is the two arms' lines of the list the timing was fixed in (`prestart_check.Listed`), `depends_on` the
+    full commits added to the checkout; each arm's inputs are named here from what it is really given
+    (`arm_inputs`). Both arms are held to their lines together (`joint_prestart.together`) before arm a is
+    registered. `made_up=True` says the records are a fixture's, not the project's: on the project's own the speed
+    share has no balance, and no timing is begun."""
     if enabled is not True:
         return Timing(False, "closed")
     pairs = (run_ids, feed_plans, books, supervisors, measures)
@@ -361,7 +380,8 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
     plans = []
     for number, arm in enumerate(ARMS):
         try:
-            plans.append(Plan("speed", CASE.task, version, run_ids[number], path, enabled=True))
+            plans.append(Plan("speed", CASE.task, version, run_ids[number], path, depends_on, arm_inputs(arm, feed_plans[number]),
+                              enabled=True))
             bad = _plan_error(plans[-1])
         except Exception:  # noqa: BLE001 - a run id no plan can be made of
             bad = "bad_plan"
@@ -399,6 +419,19 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
         return Timing(False, "a:balance_unknown" if left is None else "a:share_exhausted")
     if code := _apart_and_empty(books):
         return Timing(False, code)
+    # CASH-06B (plan 8174207159): the two arms as their list has them - task, run and trial names, the full version,
+    # what is added to the checkout, what each is really given, the one core's budget, the supervisor and the run
+    # its groups are made under - both, on the one book and these records, before arm a is registered. After the
+    # outer reading: what it costs is arm a's. It reads only, and is no leave: each arm's entry registers under the
+    # book's lock on what it reads there then.
+    try:
+        stages = tuple(Stage(listed[number], plans[number], f"t0-{arm}", CASE.budget, supervisors[number]) for number, arm in enumerate(ARMS))
+    except Exception:  # noqa: BLE001 - no list of two lines
+        return Timing(False, "a:not_listed")
+    both = together(stages, book, history, made_up=made_up)
+    if not both.clear:
+        stage, item, _, what = both.gaps[0] if both.gaps else ("together", "stages", GAP, "not_clear")
+        return Timing(False, f"{ARMS[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
     records, wanted, whole, inside, used = [], [], [], [], None
     settled, watch = [], None  # (the flow, its files' marks) of each arm once it is confirmed; arm b's supervisor
     roles = Roles(CASE.seeds, CASE.apart, (CALLER.id,), ("t0-timing-apart",))
