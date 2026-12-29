@@ -80,6 +80,20 @@ def _fixed(names, kind):
     return tuple(names)
 
 
+def _playing(deal, at):
+    """What the next hand would be dealt from, as it is now: every seat's agent - which it is, the snapshot it
+    decides by, its stream and the state that is in, what it remembers of the hand and of the others - and where
+    the table stands. Nothing here is drawn from or changed."""
+    seats = []
+    for agent in list(getattr(deal, "agents", ())):
+        stream = getattr(agent, "_stream", None)
+        state = stream.getstate() if callable(getattr(stream, "getstate", None)) else None
+        seats.append((id(agent), id(getattr(agent, "snapshot", None)), getattr(getattr(agent, "snapshot", None), "id", None), id(stream),
+                      state, getattr(agent, "seat", None), repr(getattr(agent, "_seen", None)), repr(getattr(agent, "_acts", None)),
+                      getattr(agent, "raise_opportunities", None), getattr(agent, "raises", None)))
+    return seats, repr(at)
+
+
 class FullFlow:
     def __init__(self, table, funding, button, rules, roles, lineup, streams, hero, plan, store, ledger, api, *, run_id, trial_id,
                  live, hero_may_bust=False):
@@ -248,9 +262,18 @@ class FullFlow:
         broke = [seat for seat in empty if at["bank"][seat] < at["buyin"][seat]]
         if broke:  # a rebuy that cannot be paid: before the permit, nobody is charged
             return "busted" if self._may_bust and broke == [self._hero] and self._hands else "deal_failed"
+        # What the hand is dealt from is noted before the permit is asked and held to once it is given (review
+        # 8193721090): the referee and its seats as they are - each seat's agent, its snapshot, its stream and
+        # the state that is in, what it has seen - and the table as it stands. The permit is for that hand; a
+        # seat whose stream was drawn from, or is another, while it was asked plays another. The permit stays used.
+        deal, hands = self._deal, self._hands
+        noted = _playing(deal, at)
         if permit() is not True:
             return "no_permit"
         self._permits.append(number)
+        if self._deal is not deal or self._at is not at or self._hands is not hands or len(hands) + 1 != number \
+                or (self._run[0], self._run[3], self._seeds[len(hands)]) != (table, rules, seed) or _playing(deal, at) != noted:
+            return "inputs_changed"
         for seat in empty:
             at["rebuys"].append(Rebuy(number, seat, at["buyin"][seat], at["bank"][seat], at["bank"][seat] - at["buyin"][seat]))
             at["bank"][seat], at["stacks"][seat] = at["bank"][seat] - at["buyin"][seat], at["buyin"][seat]

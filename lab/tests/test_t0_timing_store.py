@@ -339,3 +339,92 @@ def test_a_whole_reading_that_takes_arm_b_past_its_limit_is_no_valid_timing(tmp_
     found, trials, _, path = ran(tmp_path, journal, 2, history=spent(120_000), clock=clock)
     assert len(calls) == every and found.valid is False and found.used_ms is None and len(trials) == 2
     assert left_of(path) in (None, 59_500)  # all of it booked - or the book stopped on it
+
+
+# ------------------------------------------------------------- after the permit, called here (review 8193721090)
+
+
+def stream_drawn(flow):
+    flow._deal.agents[0]._stream.random()
+
+
+def stream_another(flow):
+    from random import Random
+
+    flow._deal.agents[0]._stream = Random(107)
+
+
+def accounts_crossed(flow):
+    from .test_entries_read import other_accounts
+
+    other_accounts(flow)
+
+
+def at_the_arm(monkeypatch, arm, change, when):
+    """`change(flow)` at arm's first call: before it is made ("before"), or when its first permit has been given."""
+    real, seen = Inside.call, []
+
+    def call(self, step, args, *more):
+        if self.run_id != ("speed-a", "speed-b")[arm] or seen:
+            return real(self, step, args, *more)
+        seen.append(1)
+        flow, permit, given = step.__self__.flow, args[-1], []
+        if when == "before":
+            change(flow)
+            return real(self, step, args, *more)
+
+        def asked(*said):
+            answer = permit(*said)
+            if answer is True:
+                given.append(1)
+                if len(given) == 1:
+                    change(flow)
+            return answer
+
+        return real(self, step, (*args[:-1], asked), *more)
+
+    monkeypatch.setattr(Inside, "call", call)
+
+
+def hands_in(files):
+    had = []
+    for store, _ in files:
+        db = sqlite3.connect(store)
+        try:
+            had.append(db.execute("SELECT count(*) FROM hands").fetchone()[0])
+        finally:
+            db.close()
+    return had
+
+
+@pytest.mark.parametrize("change", [stream_drawn, stream_another, accounts_crossed])
+@pytest.mark.parametrize("arm, chunk", [(0, 2), (1, 1), (0, 1), (1, 2)])
+def test_an_arm_s_table_changed_when_its_first_permit_is_given_deals_and_writes_nothing(tmp_path, monkeypatch, change, arm, chunk):
+    """The permit is for the hand as it stood when it was asked: a seat's stream drawn from once more, or another,
+    or the accounts the table settles to each other's, once the permit is given - the hand is not dealt, no permit
+    follows, the arm's table is not written and there is no valid result. The permit stays used. Arm a's failing
+    starts no arm b; arm b's leaves arm a's two hands."""
+    at_the_arm(monkeypatch, arm, change, "given")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=chunk)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 1][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+@pytest.mark.parametrize("arm, chunk", [(0, 2), (1, 1)])
+def test_an_arm_s_table_set_to_other_accounts_before_its_first_call_gets_no_permit(tmp_path, monkeypatch, arm, chunk):
+    at_the_arm(monkeypatch, arm, accounts_crossed, "before")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=chunk)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 0][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+@pytest.mark.parametrize("arm", [0, 1])
+def test_a_feed_plan_that_cannot_be_written_down_begins_neither_arm(tmp_path, arm):
+    """A number of hands that is 2.0 and not 2: no plan an order can carry. Said so before either arm is begun -
+    by a code, not by raising - and nothing is registered."""
+    from dataclasses import replace
+
+    plans = [plan_of("a"), plan_of("b")]
+    plans[arm] = replace(plans[arm], planned_hands=2.0)
+    found, trials, files, _ = ran(tmp_path, "WAL", plans=tuple(plans))
+    assert (found.valid, found.reason) == (False, f"{'ab'[arm]}:bad_plan") and trials == [] and hands_in(files) == [0, 0]

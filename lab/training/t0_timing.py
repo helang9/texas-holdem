@@ -28,6 +28,7 @@ and the entry it then goes through still asks for a plan that is enabled and for
 timing bound to them is refused `balance_unknown` until that is settled.
 """
 
+import copy
 import dataclasses
 import hashlib
 import importlib
@@ -249,11 +250,18 @@ class _SentAs:
     is made and found to be the case's - its table, accounts, money, rules, button, line-up, tested seat and the
     streams of every seat - with the roles and the feed the entry was given. Held apart from the run."""
 
-    def __init__(self, table, roles, feed_plan):
+    def __init__(self, table, roles, feed_plan, books, api):
         handover = importlib.import_module("training.chunk_handover")
         self._pack, self._made_of, self._run = handover.pack, handover.made_of, table
-        kind, made = handover.unpack(handover.pack(handover.made_of(table)))
+        try:
+            kind, made = handover.unpack(handover.pack(handover.made_of(table)))
+        except Exception:  # noqa: BLE001 - a plan that cannot be written down is no plan to be sent (review 8193721090)
+            raise FlowError("bad_plan") from None
         flow = table.flow
+        # ... and where the table settles, called here or handed on: the arm's feed, store, ledger and interface as
+        # the entry was given them - asked before every hand, and at the writing, where it writes by these.
+        self._plan, self._books, self._api = copy.deepcopy(feed_plan), tuple(books), api
+        flow._bound = self.bound
         if kind != "table" or (made["table"], made["button"], made["hero"], tuple(made["streams"]), made["hero_may_bust"]) \
                 != (CASE.table, CASE.button, CASE.hero, tuple(CASE.streams), False) \
                 or tuple(tuple(pair) for pair in made["funding"]) != tuple(tuple(pair) for pair in flow._run[1]) \
@@ -261,6 +269,19 @@ class _SentAs:
                 or tuple(seat.id for seat in made["lineup"]) != tuple(seat.id for seat in _LINEUP):
             raise FlowError("inputs_changed")
         self._word = handover.pack((kind, made))
+
+    def settles(self):
+        try:
+            held = self._run.flow._books
+            return type(held[0]) is type(self._plan) and held[0] == self._plan and held[1] is self._books[0] \
+                and held[2] is self._books[1] and held[3] is self._api
+        except Exception:  # noqa: BLE001
+            return False
+
+    def bound(self, flow):
+        if flow is not self._run.flow or not self.settles():
+            raise ValueError("inputs_changed")
+        return (copy.deepcopy(self._plan), self._books[0], self._books[1], self._api)
 
     def sends(self, kind, made):
         try:
@@ -463,6 +484,13 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
     # supervisors and measures, and the list's two lines - what the caller's lists hold afterwards is not looked at.
     run_ids, feed_plans, supervisors, measures = tuple(run_ids), tuple(feed_plans), tuple(supervisors), tuple(measures)
     books = tuple(tuple(pair) for pair in books)
+    # Both arms' feed plans can be written down as an order would carry them, before either arm is begun (review
+    # 8193721090): one that cannot - a number of hands that is no whole number - is no plan, and nothing is registered.
+    for number, arm in enumerate(ARMS):
+        try:
+            importlib.import_module("training.chunk_handover").pack(feed_plans[number])
+        except Exception:  # noqa: BLE001
+            return Timing(False, f"{arm}:bad_plan")
     listed = tuple(listed) if type(listed) in (tuple, list) and len(listed) == 2 else None
     # One wall clock for the whole timing, read in one order (review 8157444699): the arms' clocks are that clock,
     # and every reading of it - this entry's, the run's entry's, the guard's - is held to the one before, across the
@@ -572,10 +600,10 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
                              feed_plans[number], [books[number]], api, run_id=plan.run_id, trial_id=f"speed:t0-{arm}",
                              live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
             flow = table.flow
+            sent = table._watch = _SentAs(table, roles, feed_plans[number], books[number], api)
             # What the arm would be sent as, fixed here from the case, the roles and the arm's own feed as the entry
             # was given them (review 8192913512): every order of the arm's - the first too - is held to it before
             # anything is started on it, and it is asked again under the arm's registration lock.
-            sent = table._watch = _SentAs(table, roles, feed_plans[number])
             # What was confirmed is looked after while an arm runs, before it is entered and before every hand of it
             # is given leave for: the four files the paths were when the supervisors were made (review 8165272768),
             # every record of the calls before, and - while arm b runs - arm a's settled files, untouched.
@@ -585,8 +613,8 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             # Whose, and where - its task, its whole version, its run or its system's (review 8175893470).
             loose = lambda: [(ARMS[n], ":".join(where)) for n in (0, 1)
                              for where in (apart_from(supervisors[n], plans[n]),) if where is not None]
-            still = lambda marks=tuple(was for _, was in settled), loose=loose: _all_intact(supervisors) and not loose() and not moved() and all(
-                _mark(books[n]) == was for n, was in enumerate(marks))
+            still = lambda marks=tuple(was for _, was in settled), loose=loose, sent=sent: _all_intact(supervisors) and not loose() \
+                and not moved() and all(_mark(books[n]) == was for n, was in enumerate(marks)) and sent.settles()
             if loose():
                 raise _Loose(*loose()[0])
             if moved() or (number and held is not None and reread(evidence, number, held)):
