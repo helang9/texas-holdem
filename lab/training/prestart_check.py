@@ -28,17 +28,24 @@ them against each other:
                           this very run - its kind, task, version, dependencies and inputs, known to be it - with
                           at least what the calls used. A name alone does not book them. Unbooked, the share's
                           balance is not known - a gap - and what they used at the least is in the evidence,
-                          counted nowhere twice. Records that could not be read to their end leave no share a
-                          balance; what was read of them is still counted.
+                          counted nowhere twice - and that share is shown no balance in the evidence either.
+                          Records that could not be read to their end leave no share a balance; what was read of
+                          them is still counted.
   book                    nothing in the book stops it: no run left, no trial open, no halt, no closing
                           unconfirmed, no two records of one run that differ. The first trial's one start not used.
                           The book is read as it stands committed in the file the plan names, on a connection of
                           this check's own, opened to read only, in one transaction for every item (review
                           8172709248): the caller's connection may hold a view from before another's commit - a
                           cursor not read to its end, a transaction begun - or a file since moved away. That
-                          connection is not read from, committed, rolled back or stepped. A caller's book that is
-                          not the plan's file, or that has a transaction open - what it has written is not in the
-                          file - is a gap; so is a file that cannot be read.
+                          connection is not read from, committed, rolled back or stepped. A gap, each of them
+                          (review 8173122495): a caller's book that is not known to be the very file the path
+                          names now - the file it opened is held by device and inode from its opening, and a path
+                          that has come to name another, either way round, is not it; a caller with a transaction
+                          open, or anyone at all with writing in the file not yet finished - a statement that
+                          writes and has not been read to its end holds the file's write lock, which is asked for
+                          here for an instant and given straight back, nothing written; a file that cannot be
+                          read, or that lacks one of a trial book's own tables or columns: such a file is not an
+                          empty book, and no table is made for it.
   reclaimed               every call this supervisor has on record is a whole line as the supervisor writes them -
                           this run's labels, an end that is known, the group's time read and the least known of
                           it the same whole number, the wall time a whole number, the group confirmed gone - and
@@ -68,6 +75,14 @@ ITEMS = ("task", "run_id", "version", "depends_on", "inputs", "budget", "isolati
          "entry")
 HELD, GAP, CONFLICT = "held", "gap", "conflict"
 _ENDS = ("returned", "raised", "stopped")  # how a call may be known to have ended
+# A trial book's own tables (`TrialBook`): (column, type, not null, place in the primary key)
+_SHAPE = {
+    "trial": [("trial_id", "TEXT", 1, 1), ("state", "TEXT", 1, 0), ("code", "TEXT", 1, 0), ("budget_cpu_seconds", "INTEGER", 1, 0),
+              ("budget_hands", "INTEGER", 1, 0), ("hands", "INTEGER", 1, 0), ("cpu_ms", "INTEGER", 1, 0)],
+    "once": [("name", "TEXT", 1, 1), ("trial_id", "TEXT", 1, 0), ("task", "TEXT", 1, 0), ("version", "TEXT", 1, 0),
+             ("run_id", "TEXT", 1, 0)],
+    "unconfirmed": [("trial_id", "TEXT", 1, 1)],
+}
 _LINE = {"task", "version", "run_id", "ended", "cpu_us", "least_cpu_us", "wall_us", "group_gone"}
 
 
@@ -131,22 +146,42 @@ def _opened(plan, book):
         return None, "book_unverifiable"
     doubt = None
     try:
-        if os.path.realpath(getattr(book, "_path", "")) != os.path.realpath(path):
-            doubt = "book_mismatch"
+        there = os.stat(path)
+        if os.path.realpath(getattr(book, "_path", "")) != os.path.realpath(path) or type(book._file) is not tuple \
+                or book._file != (there.st_dev, there.st_ino):
+            doubt = "book_mismatch"  # another path, or the path's file is not the one the caller opened
         elif book._db.in_transaction is not False:
             doubt = "book_in_transaction"  # what the caller has begun, and may have written, is not in the file
     except Exception:  # noqa: BLE001
         doubt = "book_mismatch"
     view = object.__new__(TrialBook)  # no table is made: nothing is written by looking
-    view._path = path
+    view._path, view._file, name = path, None, f"file:{quote(os.path.realpath(path))}"
     try:
-        view._db = sqlite3.connect(f"file:{quote(os.path.realpath(path))}?mode=ro", uri=True, isolation_level=None, timeout=0)
+        view._db = sqlite3.connect(name + "?mode=ro", uri=True, isolation_level=None, timeout=0)
     except sqlite3.Error:
         return None, "book_unverifiable"
     try:
+        # Writing that is not finished - a transaction of anyone's, a statement that writes and was not read to
+        # its end - holds the write lock. Asked for while the view is open, so that this is never the last
+        # connection to close; given back at once; nothing is written.
+        probe = sqlite3.connect(name + "?mode=rw", uri=True, isolation_level=None, timeout=0)
+        try:
+            probe.execute("BEGIN IMMEDIATE")
+            probe.execute("ROLLBACK")
+        except sqlite3.Error:
+            doubt = doubt or "book_being_written"
+        finally:
+            probe.close()
         view._db.execute("BEGIN")
         view._db.execute("SELECT count(*) FROM sqlite_master").fetchall()  # the one view everything below is read in
-    except sqlite3.Error:
+        shape = {table: [(row[1], row[2].upper(), row[3], row[5]) for row in view._db.execute(f"PRAGMA table_info({table})")]
+                 for table in _SHAPE}
+        now = os.stat(path)
+        if shape != _SHAPE:
+            raise sqlite3.DatabaseError  # not a trial book: not an empty one either
+        if (now.st_dev, now.st_ino) != (there.st_dev, there.st_ino):
+            doubt = "book_mismatch"  # changed about while it was opened
+    except (sqlite3.Error, OSError, NameError):
         view._db.close()
         return None, "book_unverifiable"
     return view, doubt
@@ -312,9 +347,13 @@ def _read(found, evidence, made_up, view, doubt, kind, plan, name, budget, super
             found["reclaimed"] = (CONFLICT, why)
         else:
             found["reclaimed"] = (HELD, "")
-        if unbooked and found["share"][0] != GAP:
-            # a use that nobody has booked: not nothing, and not to be put on top of a sum it may be part of
-            found["share"] = (GAP, "calls_unaccounted")
+        if unbooked and kind is not None:
+            # a use that nobody has booked: not nothing, and not to be put on top of a sum it may be part of - the
+            # share it is of has no balance to show (review 8173122495)
+            if found["share"][0] != GAP:
+                found["share"] = (GAP, "calls_unaccounted")
+            evidence[:] = [(key, tuple((share, None if share == kind else left) for share, left in value)) if key == "left_ms"
+                           else (key, value) for key, value in evidence]
     try:
         code = "book_unverifiable" if view is None else entry_error(plan, view, name, budget, supervisor, history)
     except Exception:  # noqa: BLE001

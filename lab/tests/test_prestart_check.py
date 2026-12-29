@@ -74,6 +74,8 @@ def content(path):
     db = sqlite3.connect(path)
     try:
         return db.serialize()
+    except sqlite3.OperationalError:  # a file of no bytes has nothing to serialize
+        return open(path, "rb").read()
     finally:
         db.close()
 
@@ -345,11 +347,20 @@ def test_a_record_of_the_same_name_books_the_calls_only_if_it_is_this_run_with_a
     assert found.clear is False and states(found)["run_id"][0] == CONFLICT and states(found).get("reclaimed") == reclaimed
     used = dict(of(found, "used_ms"))["cash"]
     assert used == CASH - 10_000 + (record.cpu_ms if record.kind == "cash" else 0)  # the record's own sum, and no more
+    left = dict(of(found, "left_ms"))
     if reclaimed is None:
-        assert states(found)["share"] == (CONFLICT, "share_exhausted")
-    else:
-        assert states(found)["share"] == (GAP, "calls_unaccounted")
+        assert states(found)["share"] == (CONFLICT, "share_exhausted") and left["cash"] == 10_000 - record.cpu_ms  # 9500, 9300
+    else:  # review 8173122495: not booked, and no balance shown for the share they are of - the others' as they were
+        assert states(found)["share"] == (GAP, "calls_unaccounted") and left["cash"] is None
         assert of(found, "calls")[:3] == (1, 0, 500_000)
+    assert left["speed"] is None and left["mtt"] == 36_000_000 - (record.cpu_ms if record.kind == "mtt" else 0)
+
+
+def test_calls_that_no_record_books_leave_the_share_no_balance_to_show(path):
+    found = the_project_s(path, (*ON_RECORD, *NEARLY_USED), lines=[LINE])
+    assert states(found)["share"] == (GAP, "calls_unaccounted") and states(found)["reclaimed"] == (CONFLICT, "calls_unaccounted")
+    assert dict(of(found, "left_ms")) == {"cash": None, "mtt": 36_000_000, "speed": None}
+    assert dict(of(found, "used_ms"))["cash"] == CASH - 10_000 and of(found, "calls") == (1, 0, 500_000, None)
 
 
 @pytest.mark.parametrize("used, reclaimed", [(700, None), (701, (CONFLICT, "calls_exceed_what_is_booked"))])
@@ -455,6 +466,104 @@ def test_an_empty_book_a_cursor_over_nothing_changed_and_a_caller_with_writing_o
         assert book._db.in_transaction is True and book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)]
         book._db.execute("ROLLBACK")
         assert checked_on(book, path, **FIRST).clear is True
+    finally:
+        book.close()
+
+
+def test_a_caller_whose_used_book_was_moved_away_and_an_empty_one_put_in_its_place_is_not_told_that_it_is_free(tmp_path, path):
+    """P1 (review 8173122495), the other way round: the first trial booked, the caller's connection A opened on that
+    book, the file moved away and a whole empty book made at the path. A still has its `once`; the path's file has
+    none - `clear`, the first start free, 43200000 ms. The path's file is not the one A opened: a gap."""
+    first_run_by_another(path, "delete")
+    book = TrialBook(path)
+    try:
+        os.rename(path, str(tmp_path / "moved.db"))
+        TrialBook(path).close()
+        assert book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)]
+        found = checked_on(book, path, **FIRST)
+        assert found.clear is False and states(found)["book"] == (GAP, "book_mismatch")
+        assert book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)]
+    finally:
+        book.close()
+    moved = TrialBook(str(tmp_path / "moved.db"))
+    try:
+        taken(checked_on(moved, str(tmp_path / "moved.db"), **FIRST))  # the book that was moved, asked of where it is
+    finally:
+        moved.close()
+
+
+def test_a_book_whose_file_cannot_be_told_from_its_opening_is_not_known_to_be_the_path_s(path):
+    book = TrialBook(path)
+    try:
+        assert checked_on(book, path, **FIRST).clear is True
+        for unknown in (None, (0, 0), "inode"):
+            book._file = unknown
+            found = checked_on(book, path, **FIRST)
+            assert found.clear is False and states(found)["book"] == (GAP, "book_mismatch")
+    finally:
+        book.close()
+
+
+DAMAGE = {
+    "no table of trials": "DROP TABLE trial", "no table of what is started once": "DROP TABLE once",
+    "no table of closings unconfirmed": "DROP TABLE unconfirmed",
+    "one column for what is started once": "DROP TABLE once; CREATE TABLE once (item TEXT)",
+    "a column that may be empty": "DROP TABLE unconfirmed; CREATE TABLE unconfirmed (trial_id TEXT PRIMARY KEY)",
+    "nothing but a table of something else": "DROP TABLE trial; DROP TABLE once; DROP TABLE unconfirmed; CREATE TABLE other (x)",
+}
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("what", sorted(DAMAGE))
+def test_a_file_that_lacks_a_table_or_a_column_of_a_trial_book_is_not_an_empty_book(path, journal, what):
+    """P1 (review 8173122495): an empty book short of `trial`, `once` or `unconfirmed`, or with a `once` of one
+    column, was a book with nothing in it: clear. It cannot be verified, and nothing is made good by the check."""
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    try:
+        assert checked_on(book, path, **FIRST).clear is True  # as it is made: an empty book
+        book._db.executescript(DAMAGE[what])
+        tables = book._db.execute("SELECT name, sql FROM sqlite_master ORDER BY name").fetchall()
+        found = checked_on(book, path, **FIRST)
+        assert found.clear is False and states(found)["book"] == states(found)["share"] == (GAP, "book_unverifiable")
+        assert states(found)["entry"] == (CONFLICT, "book_unverifiable") and "left_ms" not in dict(found.evidence)
+        assert book._db.execute("SELECT name, sql FROM sqlite_master ORDER BY name").fetchall() == tables  # no table made
+    finally:
+        book.close()
+
+
+def test_a_file_of_no_bytes_is_not_an_empty_book(path):
+    open(path, "wb").close()
+    book = object.__new__(TrialBook)  # a caller's book on that file, however it came by it
+    book._path, book._db = path, sqlite3.connect(path, isolation_level=None)
+    book._file = (os.stat(path).st_dev, os.stat(path).st_ino)
+    try:
+        found = checked_on(book, path, **FIRST)
+        assert found.clear is False and states(found)["book"] == (GAP, "book_unverifiable") and os.path.getsize(path) == 0
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_a_statement_that_writes_and_was_not_read_to_its_end_is_writing_not_yet_in_the_file(path, journal):
+    """P1 (review 8173122495): `INSERT INTO once ... RETURNING name` on a connection that commits by itself, its
+    row not fetched: `in_transaction` is False, the connection sees its row, the file has none - and the first
+    start was free. The file's write lock is held: a gap. The caller's row is the caller's to fetch; fetched, the
+    writing is in the file and is read."""
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    try:
+        reading = book._db.execute("SELECT name FROM sqlite_master")
+        reading.fetchone()
+        assert checked_on(book, path, **FIRST).clear is True  # a cursor that only reads: nothing against it
+        reading.fetchall()
+        cursor = book._db.execute("INSERT INTO once VALUES ('first', 'cash:a', 't', ?, 'run-1') RETURNING name", (SHA,))
+        assert book._db.in_transaction is False
+        found = checked_on(book, path, **FIRST)
+        assert found.clear is False and states(found)["book"] == (GAP, "book_being_written")
+        assert cursor.fetchall() == [("first",)]  # not fetched for it
+        after = checked_on(book, path, **FIRST)
+        assert after.clear is False and states(after)["book"][0] == CONFLICT and of(after, "first_taken") is True
     finally:
         book.close()
 

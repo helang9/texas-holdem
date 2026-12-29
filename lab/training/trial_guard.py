@@ -238,6 +238,13 @@ class TrialBook:
             " run_id TEXT NOT NULL) STRICT")
         # Trials whose closing was committed and has not yet been found in the file by a second connection.
         self._db.execute("CREATE TABLE IF NOT EXISTS unconfirmed (trial_id TEXT PRIMARY KEY) STRICT")
+        # Which file this is, as it was when it was opened (CASH-05D, review 8173122495): a path may come to name
+        # another file while this connection goes on reading the one it opened. None when that cannot be told.
+        try:
+            found = os.stat(path)
+            self._file = (found.st_dev, found.st_ino)
+        except (OSError, TypeError, ValueError):
+            self._file = None
 
     def close(self):
         self._db.close()
