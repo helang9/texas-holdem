@@ -39,8 +39,13 @@ What is NOT fixed here, each one a gap the judgment of the project's own copy sh
   * `VERSIONS` are those this joint copy was read on (8197417560), each exact: they fix this reproduction and are
     not the repository's requirement. Nothing here reads them off the machine: the caller hands in what it read.
   * This module is not in the manifest - a file cannot hold its own digest. Its digest is fixed elsewhere and
-    handed in (`apart`), for the paths of `OUTSIDE` and no other; and it and its package are loaded before there
-    is a watch (`FIRST`): of those two there is no note, only the file as it is on the disk when judged.
+    handed in (`apart`), for the paths of `OUTSIDE` and no other.
+  * It imports nothing of the project when it is loaded, so that a watch can begin before anything of it is
+    there: loaded by its path under a name outside `PACKAGES`, it has every module - `training` itself too -
+    loaded under the watch. What was there before is proven by nothing, whatever the disk says now; no name is
+    let off (review 8198421806). The bytes the watcher itself runs from are vouched for by nobody here
+    (`ATTESTED` is empty), so no judgment is the project's.
+  * A record that was stopped, or whose place another watch of the same packages took, proves nothing any more.
   * A judgment is `checked` (the files, imports and versions, read) and `proven` (what was loaded, load by load);
     clear is both. A table with nothing loaded is checked at most.
   * A manifest or a record marked simulated makes the judgment simulated: clear or not, it says nothing of the
@@ -54,8 +59,6 @@ import sys
 from dataclasses import dataclass
 from importlib.abc import MetaPathFinder
 from importlib.machinery import PathFinder, SourceFileLoader
-
-from .copy_evidence import Copy, Expected, _inside
 
 PACKAGES = ("agents", "analytics", "database", "engine", "solvers", "training")
 ENTRIES = (("training.t0_timing",), ("training.cash_trial",))
@@ -89,7 +92,7 @@ D01 = ("c785d58b6fa000222ef39bc075ec307693b4eb88", (("engine/game_engine.py", "a
 # own requirements. A text ending in ".*" would be a rule by prefix; none of these is one.
 VERSIONS = (("python", "3.12.14"), ("pokerkit", "0.7.8"), ("sqlite", "3.53.1"))
 OUTSIDE = ("training/version_manifest.py",)  # the only paths a digest fixed elsewhere may be handed in for (`apart`)
-FIRST = ("training", "training.version_manifest")  # what must be loaded before there can be a watch at all
+ATTESTED = ()  # records whose watcher - this file, as it was really loaded - was verified apart from its caller: none is
 
 # (path, commit, sha256) - written out by RULES from the commits; `rebuilt` makes it again.
 MANIFEST = (
@@ -312,6 +315,19 @@ def rebuilt(tree):
 # ------------------------------------------------------------------------------------- what a source imports
 
 
+def _inside(root, path):
+    """As `copy_evidence._inside`, which is not imported here: nothing of the project's may be, before the watch."""
+    if type(path) is not str or not path or "\0" in path or os.path.isabs(path) or path.startswith(("/", "\\")):
+        return None
+    parts = path.split("/")
+    if any(part in ("", ".", "..") or "\\" in part for part in parts):
+        return None
+    base = os.path.realpath(root, strict=True)
+    said = os.path.join(base, *parts)
+    real = os.path.realpath(said, strict=True)
+    return said if os.path.commonpath((base, real)) == base and real != base else None
+
+
 def _path_of(name, listed):
     flat = name.replace(".", "/")
     for path in (flat + ".py", flat + "/__init__.py"):
@@ -390,8 +406,6 @@ def needs(entries, sources, packages=PACKAGES):
         seen.add(name)
         path = _path_of(name, sources)
         if path is None:
-            if name in sure:
-                amiss.append((name.replace(".", "/") + ".py", "no_such_module"))
             continue
         paths.add(path)
         try:
@@ -407,11 +421,16 @@ def needs(entries, sources, packages=PACKAGES):
         parts = name.split(".")
         todo.extend(".".join(parts[:end]) for end in range(1, len(parts)))  # its packages are loaded with it
         todo.extend(mine)
+    # Asked at the end, of all that was named for certain anywhere: a name met first as one that may be only a name,
+    # and only later as a module, is not passed over for having been met (review 8198421806).
+    amiss.extend((name.replace(".", "/") + ".py", "no_such_module") for name in sure if _path_of(name, sources) is None)
     return tuple(sorted(paths)), tuple(sorted(other)), tuple(sorted(set(amiss)))
 
 
 def expected(manifest=None, needed=None, simulated=False):
     """The manifest as `copy_evidence.Expected`: for each commit the files it gives, and each entry's paths."""
+    from training.copy_evidence import Expected
+
     manifest, needed, held = MANIFEST if manifest is None else manifest, NEEDED if needed is None else needed, {}
     for path, commit, digest in manifest:
         held.setdefault(commit, []).append((path, digest))
@@ -426,6 +445,7 @@ class Record:
         self.root, self.packages = os.path.realpath(root, strict=True), tuple(packages)
         self.loaded, self.odd, self._finder = {}, {}, None  # `loaded`: the last load of each name
         self.history, self.objects, self.before = [], {}, ()  # every load, in order; the module each ran in; what was there first
+        self.loaders, self.ended = {}, None  # the loader each name was loaded by; why this record is over, once it is
 
 
 class _Loader(SourceFileLoader):
@@ -442,6 +462,7 @@ class _Loader(SourceFileLoader):
 
     def exec_module(self, module):
         self._record.objects[module.__name__] = module
+        self._record.loaders[module.__name__] = self
         super().exec_module(module)
 
 
@@ -465,6 +486,9 @@ class _Finder(MetaPathFinder):
 def watch(root, packages=PACKAGES):
     """From now on every module of `packages` this process loads is noted as it is read. The record."""
     record = Record(root, packages)
+    for finder in sys.meta_path:
+        if type(finder) is _Finder and set(finder._record.packages) & set(record.packages):
+            finder._record.ended = finder._record.ended or "overtaken"  # what is loaded now is noted elsewhere: for good
     record.before = tuple(sorted(name for name in list(sys.modules) if type(name) is str and name.partition(".")[0] in record.packages))
     record._finder = _Finder(record)
     sys.meta_path.insert(0, record._finder)
@@ -472,6 +496,7 @@ def watch(root, packages=PACKAGES):
 
 
 def unwatch(record):
+    record.ended = record.ended or "stopped"  # whatever is loaded from now on, this record does not know of it
     if record._finder in sys.meta_path:
         sys.meta_path.remove(record._finder)
 
@@ -511,18 +536,25 @@ def _disk(root, path):
         return None, "not_read"
 
 
+def _over(record):
+    """Why a record no longer says what is loaded, or None while it is the one the process asks first."""
+    if record.ended is not None:
+        return record.ended
+    return None if sys.meta_path and sys.meta_path[0] is record._finder else "not_asked_first"
+
+
 _STATIC = ("disk", "needed", "imports", "versions", "apart", "judgment")
 
 
-def judged(record, manifest, modules, versions, wanted, entries, handover=HANDOVER, apart=(), simulated=False, outside=OUTSIDE, first=FIRST):
+def judged(record, manifest, modules, versions, wanted, entries, handover=HANDOVER, apart=(), simulated=False, outside=OUTSIDE):
     """See the module. `modules` is what the process holds ({name: module}, `sys.modules`), `versions` what was read
     of the dependencies outside the copy ({name: text}), `wanted` what each must be. Never raises for these.
 
     What was loaded is judged load by load (review 8197417560): a load that was not the manifest's stays amiss
     though the name was loaded again, dropped from the table, or stands for another object now; a name loaded twice
-    is amiss whatever the bytes. What was there before the watch is proven by nothing - but for `first`, which
-    cannot be otherwise and is held to the file now on the disk. Each entry and each module of the handover must
-    have been loaded under the watch: a table with nothing in it proves nothing."""
+    is amiss whatever the bytes. What was there before the watch is proven by nothing. A record that is over, or
+    is not the first the process asks, says nothing of what is loaded now. Each entry and each module of the
+    handover must have been loaded under the watch: a table with nothing in it proves nothing."""
     try:
         listed = {path: digest for path, _commit, digest in manifest}
         amiss, loaded = set(), []
@@ -540,6 +572,8 @@ def judged(record, manifest, modules, versions, wanted, entries, handover=HANDOV
                 listed[path] = digest
         if not entries or any(not one for one in entries):
             amiss.add(("judgment", "entries", "none"))
+        if (why := _over(record)) is not None:
+            amiss.add(("loaded", "record", why))
         held = {name for name in list(modules) if type(name) is str and name.partition(".")[0] in record.packages}
         noted = {}
         for name, place, digest in record.history:
@@ -548,16 +582,7 @@ def judged(record, manifest, modules, versions, wanted, entries, handover=HANDOV
             if name in record.before:
                 if name in noted:
                     amiss.add(("loaded", name, "loaded_twice"))
-                if name not in first:
-                    amiss.add(("loaded", name, "before_watch"))  # though it is in the table no more
-                    continue
-                place = getattr(modules.get(name), "__file__", None)
-                place = os.path.realpath(place) if type(place) is str else None
-                inside = place is not None and os.path.commonpath((record.root, place)) == record.root and place != record.root
-                path = os.path.relpath(place, record.root).replace(os.sep, "/") if inside else None
-                data, why = _disk(record.root, path) if path is not None else (None, "not_there")
-                if path not in listed or why is not None or hashlib.sha256(data).hexdigest() != listed[path]:
-                    amiss.add(("loaded", name, "before_watch"))
+                amiss.add(("loaded", name, "before_watch"))  # though it is in the table no more, or the disk is right now
                 continue
             if name in record.odd:
                 amiss.add(("loaded", name, record.odd[name]))
@@ -571,6 +596,8 @@ def judged(record, manifest, modules, versions, wanted, entries, handover=HANDOV
                 amiss.add(("loaded", name, "dropped"))
             elif modules[name] is not record.objects.get(name):
                 amiss.add(("loaded", name, "object_replaced"))
+            elif getattr(getattr(modules[name], "__spec__", None), "loader", None) is not record.loaders.get(name):
+                amiss.add(("loaded", name, "loaded_elsewhere"))  # the same object, run again by a loader that notes nothing
             for place, digest in noted[name]:
                 inside = os.path.commonpath((record.root, place)) == record.root and place != record.root
                 path = os.path.relpath(place, record.root).replace(os.sep, "/") if inside else None
@@ -621,7 +648,8 @@ def judged(record, manifest, modules, versions, wanted, entries, handover=HANDOV
         proven = not any(part == "loaded" for part, _, _ in amiss)
         clear = checked and proven and not amiss
         ours = (manifest is MANIFEST and tuple(entries) == ENTRIES and tuple(handover) == HANDOVER and tuple(wanted) == VERSIONS
-                and record.packages == PACKAGES and modules is sys.modules and outside is OUTSIDE and first is FIRST)
+                and record.packages == PACKAGES and modules is sys.modules and outside is OUTSIDE
+                and any(record is one for one in ATTESTED))
         return Judgment(clear, clear and simulated is False and ours, tuple(sorted(amiss)), tuple(loaded), checked, proven)
     except Exception:  # noqa: BLE001 - not judged is not clear
         return Judgment(False, False, (("judgment", "", "bad_input"),), ())
@@ -685,6 +713,6 @@ def standing(record, manifest, versions, wanted, entries, **more):
 
 def source_of(root, host, simulated=False):
     """A `copy_evidence.Source` on this manifest and a copy at `root`. Verified by nobody: it is not in VERIFIED."""
-    from .copy_evidence import Source
+    from training.copy_evidence import Copy, Source
 
     return Source(expected(simulated=simulated), Copy(root, simulated), host)
