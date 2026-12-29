@@ -1214,6 +1214,58 @@ def test_arm_b_s_supervisor_made_another_s_at_a_reading_gives_no_leave_after_it(
         assert turned == [at - 7]  # leave given before the change: none after it
 
 
+A_SYSTEM = [(20, 3, 750), (21, 3, 750)]  # as arm b's first, second hand is given leave for: hands before it, used ms
+
+
+@JOURNALS
+@pytest.mark.parametrize("at, hands, used", A_SYSTEM)
+def test_arm_a_s_supervisor_made_another_s_as_arm_b_is_given_leave_gives_none_after_it(tmp_path, journal, at, hands, used):
+    """P1 (review 8177017745), the other way round: arm a done, its system made `speed-x`'s as a hand of arm b is to
+    be given leave for - that hand is not."""
+    read, turned = [], []
+
+    def reading(host):
+        read.append(1)
+        if len(read) == at:
+            turned.append(given(host))
+            host.watch[0]._inner.system = CgroupSystem(host, root=GROUP_ROOT, run_id="speed-x", enabled=True)
+
+    found, _, _, path, host = ran(tmp_path, journal, 2, history=spent(120_000), reading=reading)
+    trials, registered = reopened(path)
+    assert turned == [at - 18] and given(host) == turned[0]  # leave given before the change: none after it
+    assert (found.valid, found.reason) == (False, "a:run_id:system_of_another_run") and registered == ["speed-a", "speed-b"]
+    assert sum(row[5] for row in trials) == given(host) and not any("speed-x" in folder for folder in host.used)
+
+
+@JOURNALS
+def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(tmp_path, journal):
+    """P1 (review 8177017745): at the 27th reading - arm b's closing - `t0.db` moved to `used.db` and an empty book,
+    made before, put in its place. Valid; by the same records 119000 ms left in the moved book, 120000 at the path."""
+    spare = str(tmp_path / "spare.db")
+    TrialBook(spare).close()
+    read = []
+
+    def reading(host):
+        read.append(1)
+        if len(read) == 27:
+            for side in ("", "-wal", "-shm"):
+                if os.path.exists(str(tmp_path / "t0.db") + side):
+                    os.rename(str(tmp_path / "t0.db") + side, str(tmp_path / "used.db") + side)
+            os.rename(spare, str(tmp_path / "t0.db"))
+
+    found, _, _, path, host = ran(tmp_path, journal, 2, history=spent(120_000), reading=reading)
+    assert len(read) == 27 and (found.valid, found.reason) == (False, "book_mismatch") and given(host) == 4
+    assert reopened(path) == ([], [])  # the path's book: nothing of either arm
+    trials, registered = reopened(str(tmp_path / "used.db"))
+    assert registered == ["speed-a", "speed-b"] and sum(row[6] for row in trials) == 1000  # what was used stays, there
+    for where, left in ((str(tmp_path / "used.db"), 119_000), (path, 120_000)):
+        book = TrialBook(where)
+        try:
+            assert audit(book, spent(120_000)).left_ms["speed"] == left
+        finally:
+            book.close()
+
+
 @pytest.mark.parametrize("at", [1, 2, 3, 4, 5, 6])
 @pytest.mark.parametrize("item, to", [("version", "e" * 40), ("task", "another task")])
 def test_arm_a_s_supervisor_given_another_version_or_task_before_it_is_registered_starts_nothing(tmp_path, item, to, at):

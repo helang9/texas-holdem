@@ -1355,3 +1355,39 @@ def test_a_book_put_in_the_path_s_place_after_both_arms_were_checked_is_not_regi
         assert empty.trials() == [] and audit(empty, ()).names == ()
     finally:
         empty.close()
+
+
+@pytest.mark.parametrize("chunk, last, used", [(1, 31, 1000), (2, 27, 500)])
+def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(path, chunk, last, used):
+    """P1 (review 8177017745): as the last reading was taken - arm b's closing - the book was moved away and an empty
+    one made at its path. Valid, with what was used: in a book the path no longer names."""
+    import os
+
+    def swap(clock, book):
+        def now(clock):
+            del clock.shown[last]
+            os.rename(path, path + ".moved")
+            TrialBook(path).close()
+            return clock.own, clock.kids
+
+        clock.shown[last] = now
+
+    found, _, _, clock = ran(path, chunk=chunk, history=spent(120_000), before=swap)
+    assert last not in clock.shown and clock.counted == last  # the change was made, at the last reading
+    assert (found.valid, found.reason) == (False, "book_mismatch") and len(found.records) == 2
+    moved = TrialBook(path + ".moved")
+    try:
+        assert sum(row[6] for row in moved.trials()) == used and len(moved.trials()) == 2  # what was used stays, there
+    finally:
+        moved.close()
+    empty = TrialBook(path)
+    try:
+        assert empty.trials() == []
+    finally:
+        empty.close()
+
+
+@pytest.mark.parametrize("chunk, readings", [(1, 31), (2, 27)])
+def test_the_last_reading_of_a_timing_is_the_one_these_cases_change_at(path, chunk, readings):
+    found, _, _, clock = ran(path, chunk=chunk, history=spent(120_000))
+    assert found.valid is True and clock.counted == readings

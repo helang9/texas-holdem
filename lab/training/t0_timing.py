@@ -32,6 +32,7 @@ import dataclasses
 import hashlib
 import importlib
 import json
+import os
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -630,6 +631,15 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
     # supervisors asked whose they are. What was used stays used; it is no timing.
     if loose():
         return Timing(False, ":".join(loose()[0]), tuple(records))
+    # ... and the book (review 8177017745): the file this connection wrote both arms to is the one the plans' path
+    # names now. A book moved away at the last reading holds what was used; the one at the path holds nothing of it.
+    try:
+        there = os.stat(plans[0].book_path)
+        same = type(book._file) is tuple and book._file == (there.st_dev, there.st_ino)
+    except Exception:  # noqa: BLE001
+        same = False
+    if not same:
+        return Timing(False, "book_mismatch", tuple(records))
     difference = tuple(b - a for a, b in zip(*wanted, strict=True))
     if any(difference):
         return Timing(False, "b:arms_differ", tuple(records), tuple(wanted), difference)
