@@ -43,6 +43,12 @@ from .test_entries_read import (
 from .test_host_adapter import START, Sim, every_end_closed_once, starts
 from .test_referee_rebuy_ledger import NET
 from .test_t0_timing import SHA as TIMED_AT
+from .test_t0_timing_store import (
+    button_moved,
+    cap_lowered,
+    first_seat_another_s,
+    first_stream_another,
+)
 from .test_table_handover_store import (
     another_button,
     another_stream,
@@ -708,5 +714,48 @@ def test_a_later_seed_of_another_kind_at_the_worker_under_the_first_permit_gets_
     found, trials, files, _path, _ = timed(tmp_path, journal, 2, host=host, evidence=source(tmp_path, TIMED_AT), reading=reading)
     assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
     assert [row[5:7] for row in trials] == [(2, 500), (1, 250)][1 - arm:], trials
+    monkeypatch.undo()
+    never_begun(tmp_path, journal, 2, files, arm)
+
+
+# -------------------------------------------------------------- the worker's table as it is prepared (8195947181)
+
+
+def as_the_worker_prepares(monkeypatch, arm, change):
+    """`change(flow)` when the worker of the arm's first call prepares the table it made from the order - the
+    entry's own table, the order and what it says the table is made with as they were."""
+    from training import t0_timing, table_run
+
+    made, own, done = t0_timing.TableRun, table_run.TableRun.prepared, []
+    here = []
+
+    def entry_s(*args, **more):
+        here.append(made(*args, **more))
+        return here[-1]
+
+    def prepared(self):
+        if not done and self._trial_id == f"speed:t0-{'ab'[arm]}" and all(self is not one for one in here):
+            done.append(1)
+            change(self.flow)
+        return own(self)
+
+    monkeypatch.setattr(t0_timing, "TableRun", entry_s)
+    monkeypatch.setattr(table_run.TableRun, "prepared", prepared)
+    return done
+
+
+@pytest.mark.parametrize("over, journal", [("the queue's host", "WAL"), ("the adapter over the wire", "DELETE")])
+@pytest.mark.parametrize("arm", [0, 1])
+@pytest.mark.parametrize("change", [button_moved, first_seat_another_s, first_stream_another, cap_lowered])
+def test_a_worker_s_table_that_is_not_the_order_s_as_it_is_prepared_gets_no_permit(tmp_path, monkeypatch, over, journal, arm, change):
+    """The order says the case; the table the worker made of it holds another button, first seat, first stream or
+    cap as it is prepared. What the table opens as was said from the order before: it is not begun, no permit is
+    given, the arm's files are files just made and there is no valid result - not, with stream 107 for 101, a
+    valid timing of no difference. Arm b's failing leaves arm a the case's, row for row."""
+    host = Working(cost=S // 4) if over == "the queue's host" else Hosted(cost=S // 4, piece=4096)
+    done = as_the_worker_prepares(monkeypatch, arm, change)
+    found, trials, files, _path, _ = timed(tmp_path, journal, 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert done == [1] and found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5:7] for row in trials] == [(2, 500), (0, 0)][1 - arm:], trials
     monkeypatch.undo()
     never_begun(tmp_path, journal, 2, files, arm)
