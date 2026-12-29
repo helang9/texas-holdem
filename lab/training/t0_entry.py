@@ -785,6 +785,10 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     releasing = more.pop("releasing", None)
     if releasing is not None and (type(releasing) is not str or not releasing):
         return refused("bad_keyword")
+    reserve = more.pop("with_reserve_ms", 0)  # CASH-06: judged below, with `with_free`
+    # CASH-06 (review 8175893470): what the caller holds this run to, asked once more under the registration's own
+    # lock - a callable that gives None, or the code this run is refused with: nothing registered, nothing started.
+    held = more.pop("with_held", None)
     # What is left is the guard's, and only what a caller may set of it: a keyword that is none of these - one
     # misspelt, or one the entry sets itself - is known now, before anything is claimed or registered, and not
     # when the guard is called under a run that is already in the book (review 8141967673).
@@ -825,6 +829,12 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             type(pair) not in (tuple, list) or len(pair) != 2 or any(type(x) is not str for x in pair) for pair in with_free):
         return refused("bad_with_free")
     with_free = tuple(tuple(pair) for pair in with_free)
+    # CASH-06 (review 8174635870): what the runs that are to follow are to have left of this run's share once this
+    # one has its own - their frozen limits, in milliseconds. Held under the lock, with their names.
+    if type(reserve) is not int or reserve < 0 or (reserve and not with_free):
+        return refused("bad_with_reserve")
+    if held is not None and not callable(held):
+        return refused("bad_with_held")
     if code := precheck(plan, book, name, budget, supervisor):
         return refused(code)
     note = {"seq": None, "held": False}
@@ -1112,6 +1122,16 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         names = [plan.run_id, trial_id, *(one for pair in with_free for one in pair)]
         if len(set(names)) != len(names):
             return back("later_names_cross")
+        if with_free:
+            # The first of runs that go together (review 8174635870): the book this connection is on is the file the
+            # plan's path names now - the one the runs to follow will be registered in.
+            try:
+                there = os.stat(plan.book_path)
+                same_file = type(book._file) is tuple and book._file == (there.st_dev, there.st_ino)
+            except Exception:  # noqa: BLE001
+                same_file = False
+            if not same_file:
+                return back("book_mismatch")
         for later_run, later_trial in with_free:
             if any(row[0] == later_run for row in runs):
                 return back("later_run_started_before")
@@ -1125,6 +1145,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         share = SHARES[plan.kind] * 1000
         if own + budget.cpu_seconds * 1000 > share:
             return back("share_exhausted", False, share - own)
+        if own + budget.cpu_seconds * 1000 + reserve > share:
+            return back("later_share_short", False, share - own)  # this run could go; those to follow it could not
         if releasing is not None and (db.execute("DELETE FROM unconfirmed WHERE trial_id = ?", (releasing,)).rowcount != 1
                                       or book.unconfirmed(db) != []):
             return back("settle_unconfirmed", True)  # rolled back: the mark is there
@@ -1135,8 +1157,17 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             # leave to start.
             from .ledger_audit import registration_error
 
-            if found := registration_error(plan, book, name, budget, history, with_free):
+            if found := registration_error(plan, book, name, budget, history, with_free, reserve):
                 return back(*found)
+        # Last before the row is written (review 8176299883): after every reading taken and every record read
+        # under this lock - what the caller holds this run to may have changed at any of them.
+        if held is not None:
+            try:
+                why = held()
+            except Exception:  # noqa: BLE001 - what cannot be asked is not known to hold
+                why = "held_unknown"
+            if why is not None:
+                return back(why if type(why) is str and why else "held_unknown")
         row = (plan.run_id, plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on),
                json.dumps(plan.inputs), trial_id, _PENDING, "")
         if db.execute("INSERT INTO run VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row).rowcount != 1 or row not in (_runs(db) or []):
@@ -1183,6 +1214,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     # behind that is a step back at once, and what lay before it is kept (review 8136641248).
     meter._first, meter.last = [started[0]], started[0]
     more["seen"] = lambda: meter.high
+    if held is not None:
+        more["held"] = held  # ... and after every reading the guard takes for a hand (review 8176299883)
     outcome = entry(book, trial_id, within, roles, allowance, step, supervisor=supervisor, **more)  # an exception leaves it pending
     after = _used(book, plan.kind)
     read = book._history()  # one reading: the trial's row, and the hands booked, are taken from it or from nothing

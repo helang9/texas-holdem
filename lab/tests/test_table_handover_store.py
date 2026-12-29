@@ -20,7 +20,7 @@ from training.cgroup_system import CgroupSystem
 from training.chunk_handover import Handing, pack, unpack
 from training.group_supervisor import GroupSupervisor
 from training.ledger_audit import audit
-from training.t0_timing import CASE, timing
+from training.t0_timing import CASE, simulated_timing, timing
 from training.trial_guard import TrialBook
 
 from .test_cgroup_system import ROOT as GROUP_ROOT
@@ -29,14 +29,14 @@ from .test_chunk_handover import Working
 from .test_referee_rebuy_ledger import NET
 from .test_referee_rebuy_ledger_store import fresh
 from .test_referee_submit_store import opened
-from .test_t0_timing import SHA
+from .test_t0_timing import SHA, lines, spent
 from .test_t0_timing_store import plan_of, written
 
 JOURNALS = pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 RUNS = ("speed-a", "speed-b")
 
 
-def ran(tmp_path, journal, chunk=1, host=None, pairs=None, runs=None, **more):
+def ran(tmp_path, journal, chunk=1, host=None, pairs=None, runs=None, reading=None, **more):
     """The case's two arms, each on a pair of files of its own, every call an order to a worker of the one host."""
     files = []
     for arm in "ab":
@@ -49,6 +49,8 @@ def ran(tmp_path, journal, chunk=1, host=None, pairs=None, runs=None, **more):
     host.shown = True  # the meter counts the groups that are gone
 
     def meter():
+        if reading is not None:
+            reading(host)  # what a test has happen as the meter is read
         return 1.0, sum(used for folder, used in host.used.items() if not host.members[folder]) / S
 
     given = {"meter": meter, "outer_meter": meter, "clock": lambda: host.now / S, "cores": lambda: 1, "chunk": chunk}
@@ -59,8 +61,11 @@ def ran(tmp_path, journal, chunk=1, host=None, pairs=None, runs=None, **more):
     host.watch = watch
     book = TrialBook(path)
     try:
-        found = timing(book, SHA, runs, (plan_of("a"), plan_of("b")), books, cl, watch, (dict(given), dict(given)),
-                       **{"enabled": True, "history": (), **more})
+        # CASH-06B (review 8175502618): a fixture's records, by the entry for fixtures, with the two lines of its list
+        feeds = (plan_of("a"), plan_of("b"))
+        found = simulated_timing(book, SHA, runs, feeds, books, cl, watch, (dict(given), dict(given)),
+                                 **{"enabled": True, "history": (), "listed": lines(runs, feeds), **more})
+        assert found.made_up is True
         return found, book.trials(), files, path, host
     finally:
         book.close()
@@ -509,6 +514,7 @@ def test_arm_a_changed_once_the_last_round_has_read_it_is_no_result(tmp_path, jo
 def test_the_last_round_with_nothing_changed_is_the_result(tmp_path, journal, monkeypatch):
     calls = changed_in_the_last_round(monkeypatch, lambda: None)
     found, _, _, _, host = ran(tmp_path, journal)
+    # four, all of them while arm b is counted (review 8177947356): none after the last reading
     assert len(calls) == 4 and found.valid is True and found.used_ms == 1000
     # two calls an arm, a record each - and two records that say the same are two records
     for watch in host.watch:
@@ -1134,3 +1140,184 @@ def test_files_that_could_not_be_told_when_the_supervisor_was_made_start_nothing
     assert failed and found.valid is False and found.reason == "a:files_differ" and found.cost_ms == () and found.records == ()
     assert given(host) == 0 and host.channels == [] and written([files[0]]) == [(0, 0)]  # nothing registered, nothing begun
     assert written(files_under(tmp_path)) == [(0, 0), (0, 0)] and path
+
+
+# ------------------------------------------------------- CASH-06B: the supervisor's system, to the end (review 8175502618)
+
+
+def test_the_project_s_entry_is_not_this_fixture_s(tmp_path):
+    """The chain's fixture goes in by `simulated_timing`; the project's entry, handed the same, begins nothing."""
+    book = TrialBook(str(tmp_path / "t0.db"))
+    try:
+        found = timing(book, SHA, RUNS, (plan_of("a"), plan_of("b")), ((None, None), (None, None)), cl, (None, None),
+                       ({"meter": lambda: (1.0, 0.0), "outer_meter": lambda: (1.0, 0.0), "clock": lambda: 1.0},) * 2,
+                       enabled=True, history=(), listed=lines(RUNS, (plan_of("a"), plan_of("b"))))
+        assert found.valid is False and found.made_up is False and book.trials() == []
+    finally:
+        book.close()
+
+
+def reopened(path):
+    book = TrialBook(path)
+    try:
+        made = book._db.execute("SELECT count(*) FROM sqlite_master WHERE name = 'run'").fetchall() == [(1,)]
+        return book.trials(), [row[0] for row in book._db.execute("SELECT run_id FROM run ORDER BY rowid")] if made else []
+    finally:
+        book.close()
+
+
+SPEED_X = [
+    # at reading; arm; registered runs; calls to a worker; hands given leave for; used ms
+    (None, None, ["speed-a", "speed-b"], 2, 4, 1000),
+    (1, "b", [], 0, 0, 0), (2, "b", [], 0, 0, 0),
+    (3, "b", [], 0, 0, 0),  # under arm a's registration lock
+    (7, "b", ["speed-a"], 1, 0, 0), (8, "b", ["speed-a"], 1, 1, 250),  # as arm a's first, second hand is given leave for
+    (15, "b", ["speed-a"], 1, 2, 500),  # arm b's first reading: arm a is done
+    (26, "b", ["speed-a", "speed-b"], 2, 4, 1000), (27, "b", ["speed-a", "speed-b"], 2, 4, 1000),  # as arm b is closed: after all of it
+]
+
+
+@JOURNALS
+@pytest.mark.parametrize("at, arm, runs, calls, hands, used", SPEED_X, ids=[f"reading {case[0]}" for case in SPEED_X])
+@pytest.mark.parametrize("item, to", [("system", "speed-x"), ("version", "e" * 40), ("task", "another task")])
+def test_arm_b_s_supervisor_made_another_s_at_a_reading_gives_no_leave_after_it(tmp_path, journal, at, arm, runs, calls, hands, used, item, to):
+    """P1 (reviews 8175502618, 8176299883): 120000 ms left, two hands a call, 250 ms a hand. Arm b's supervisor given a
+    system of `speed-x` on the same host - or another whole version, or another task - as the n-th reading of the
+    meter is taken. Before arm a's row is written, also under its lock: nothing registered, no worker called. As
+    a hand of arm a is given leave for: that hand is not, what was used before stays. As arm b is to begin:
+    it is not. As arm b is closed, after all of it: what was used stays used, and it is no valid timing. In none
+    of them a group under another run's name."""
+    read, turned = [], []
+
+    def reading(host):
+        read.append(len(host.channels))
+        if len(read) == at:
+            turned.append(given(host))
+            if item == "system":
+                host.watch[1]._inner.system = CgroupSystem(host, root=GROUP_ROOT, run_id=to, enabled=True)
+            else:
+                setattr(host.watch[1]._inner, item, to)
+
+    found, _, _, path, host = ran(tmp_path, journal, 2, history=spent(120_000), reading=reading)
+    trials, registered = reopened(path)
+    assert (turned != []) is (at is not None)  # the reading was taken, and the change made at it
+    if at is None:
+        assert found.valid is True and found.reason is None and found.used_ms == used and len(read) == 27
+    else:
+        where = {"system": "run_id:system_of_another_run", "version": "version:supervisor_of_another_version",
+                 "task": "task:supervisor_of_another_task"}[item]
+        early = {"version": "b:version:differs", "task": "b:task:differs"}.get(item) if at < 3 else None
+        assert found.valid is False and found.reason in (f"b:{where}", early), found.reason
+    assert registered == runs and len(host.channels) == calls and given(host) == hands
+    assert (sum(row[5] for row in trials), sum(row[6] for row in trials)) == (hands, used), trials
+    assert not any("speed-x" in folder for folder in host.used)
+    if at in (7, 8):
+        assert turned == [at - 7]  # leave given before the change: none after it
+
+
+A_SYSTEM = [(20, 2, 500), (21, 3, 750)]  # as arm b's first, second hand is given leave for: hands before it, used ms
+
+
+@JOURNALS
+@pytest.mark.parametrize("at, hands, used", A_SYSTEM)
+def test_arm_a_s_supervisor_made_another_s_as_arm_b_is_given_leave_gives_none_after_it(tmp_path, journal, at, hands, used):
+    """P1 (review 8177017745), the other way round: arm a done, its system made `speed-x`'s as a hand of arm b is to
+    be given leave for - that hand is not."""
+    read, turned = [], []
+
+    def reading(host):
+        read.append(1)
+        if len(read) == at:
+            turned.append(given(host))
+            host.watch[0]._inner.system = CgroupSystem(host, root=GROUP_ROOT, run_id="speed-x", enabled=True)
+
+    found, _, _, path, host = ran(tmp_path, journal, 2, history=spent(120_000), reading=reading)
+    trials, registered = reopened(path)
+    assert turned == [at - 18] and given(host) == turned[0]  # leave given before the change: none after it
+    assert (found.valid, found.reason) == (False, "a:run_id:system_of_another_run") and registered == ["speed-a", "speed-b"]
+    assert given(host) == hands and (sum(row[5] for row in trials), sum(row[6] for row in trials)) == (hands, used)
+    assert not any("speed-x" in folder for folder in host.used)
+
+
+@JOURNALS
+@pytest.mark.parametrize("arm", ["a", "b"])
+@pytest.mark.parametrize("what", ["hands.db", "ledger.db", "the folder", None])
+def test_an_arm_s_file_put_away_at_the_last_reading_is_no_valid_timing(tmp_path, journal, arm, what):
+    """P1 (review 8177432439): at the 27th reading - the last, as arm b is closed - arm a's `hands.db` moved away and
+    an empty one put at its path. Valid, 1000 ms, no difference at any seat: with `[(0, 26), (2, 26)]` at the
+    plans' paths. Either arm, either file, or the whole folder with what lies beside the files."""
+    (tmp_path / "spare").mkdir()
+    fresh(tmp_path / "spare", journal)
+    read = []
+
+    def reading(host):
+        read.append(1)
+        if len(read) == 27 and what is not None:
+            if what == "the folder":
+                os.rename(str(tmp_path / arm), str(tmp_path / "away"))
+                os.rename(str(tmp_path / "spare"), str(tmp_path / arm))
+            else:
+                (tmp_path / "away").mkdir()
+                for side in ("", "-wal", "-shm"):
+                    if os.path.exists(str(tmp_path / arm / what) + side):
+                        os.rename(str(tmp_path / arm / what) + side, str(tmp_path / "away" / what) + side)
+                os.rename(str(tmp_path / "spare" / what), str(tmp_path / arm / what))
+
+    found, _, files, path, host = ran(tmp_path, journal, 2, history=spent(120_000), reading=reading)
+    trials, registered = reopened(path)
+    assert len(read) == 27 and given(host) == 4  # the change was made at the last reading, after every hand
+    assert registered == ["speed-a", "speed-b"] and sum(row[6] for row in trials) == 1000  # both arms stay, and what they used
+    if what is None:
+        assert found.valid is True and found.used_ms == 1000 and written(files) == [(2, 26), (2, 26)]
+        return
+    assert (found.valid, found.reason, found.nets) == (False, f"{arm}:files_differ", ())  # no report of it
+
+
+@JOURNALS
+def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(tmp_path, journal):
+    """P1 (review 8177017745): at the 27th reading - arm b's closing - `t0.db` moved to `used.db` and an empty book,
+    made before, put in its place. Valid; by the same records 119000 ms left in the moved book, 120000 at the path."""
+    spare = str(tmp_path / "spare.db")
+    TrialBook(spare).close()
+    read = []
+
+    def reading(host):
+        read.append(1)
+        if len(read) == 27:
+            for side in ("", "-wal", "-shm"):
+                if os.path.exists(str(tmp_path / "t0.db") + side):
+                    os.rename(str(tmp_path / "t0.db") + side, str(tmp_path / "used.db") + side)
+            os.rename(spare, str(tmp_path / "t0.db"))
+
+    found, _, _, path, host = ran(tmp_path, journal, 2, history=spent(120_000), reading=reading)
+    assert len(read) == 27 and (found.valid, found.reason) == (False, "book_mismatch") and given(host) == 4
+    assert reopened(path) == ([], [])  # the path's book: nothing of either arm
+    trials, registered = reopened(str(tmp_path / "used.db"))
+    assert registered == ["speed-a", "speed-b"] and sum(row[6] for row in trials) == 1000  # what was used stays, there
+    for where, left in ((str(tmp_path / "used.db"), 119_000), (path, 120_000)):
+        book = TrialBook(where)
+        try:
+            assert audit(book, spent(120_000)).left_ms["speed"] == left
+        finally:
+            book.close()
+
+
+@pytest.mark.parametrize("at", [1, 2, 3, 4, 5, 6])
+@pytest.mark.parametrize("item, to", [("version", "e" * 40), ("task", "another task")])
+def test_arm_a_s_supervisor_given_another_version_or_task_before_it_is_registered_starts_nothing(tmp_path, item, to, at):
+    """Review 8175893470: at any reading before arm a's first call - while both arms are checked, after, under the
+    registration's lock, or once it is registered - no permit, and no registration where it was not yet made; the
+    reason names arm a and the item."""
+    read = []
+
+    def reading(host):
+        read.append(1)
+        if len(read) == at:
+            setattr(host.watch[0]._inner, item, to)
+
+    found, trials, _, _, host = ran(tmp_path, "DELETE", 2, history=spent(120_000), reading=reading)
+    reasons = (f"a:{item}:differs", f"a:{item}:supervisor_of_another_{item}")
+    assert found.valid is False and found.reason in reasons
+    # by the fifth reading arm a is registered: it stays so, with nothing begun under it and no hand given leave for
+    assert [row[0] for row in trials] == ["speed:t0-a"][: at > 4] and sum(row[5] + row[6] for row in trials) == 0
+    assert [one._inner.records for one in host.watch] == [[], []]

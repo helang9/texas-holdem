@@ -213,13 +213,13 @@ def audit(book, history) -> Audit:
                  waiting, names, first_taken)
 
 
-def registration_error(plan, book, name, budget, history, with_free=()):
+def registration_error(plan, book, name, budget, history, with_free=(), reserve_ms=0):
     """For `t0_entry.run_t0`, inside the transaction that registers the run: (code, whether the book is stopped)
     when the book as it stands there and the records do not let this run start, else None. By then the entry has
     taken over the run that waited: none may wait still. `with_free`: the (run, trial) names of the runs that are
     to follow this one - held against the same records here, so that a run whose successor cannot be is not begun
     (review 8155651642)."""
-    code = _judged(plan, book, name, budget, history, waiting=False, later=with_free)
+    code = _judged(plan, book, name, budget, history, waiting=False, later=with_free, reserve_ms=reserve_ms)
     return None if code is None else (code, code.startswith("halted:"))
 
 
@@ -250,7 +250,7 @@ def names_error(plan, book, name, history):
     return "trial_on_record" if f"{plan.kind}:{name}" in found.names else None
 
 
-def _judged(plan, book, name, budget, history, waiting, later=()):
+def _judged(plan, book, name, budget, history, waiting, later=(), reserve_ms=0):
     try:
         history = tuple(history)  # once, for the names and for the sums alike
     except TypeError:
@@ -276,7 +276,10 @@ def _judged(plan, book, name, budget, history, waiting, later=()):
     left = found.left_ms[plan.kind]
     if left is None:
         return "balance_unknown"
-    return "share_exhausted" if left < budget.cpu_seconds * 1000 else None
+    if left < budget.cpu_seconds * 1000:
+        return "share_exhausted"
+    # CASH-06: the runs to follow this one have their frozen limits left too, by the book and the records beside it
+    return "later_share_short" if left < budget.cpu_seconds * 1000 + reserve_ms else None
 
 
 # What the project's own records show was run before the book, with what they do not show. Read off Issue #1 only;

@@ -29,8 +29,10 @@ timing bound to them is refused `balance_unknown` until that is settled.
 """
 
 import dataclasses
+import hashlib
 import importlib
 import json
+import os
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -41,9 +43,12 @@ from engine.game_engine import Rules
 
 from .cash_flow import FlowError
 from .cash_scenarios import _file_of
-from .chunk_handover import _Fresh, _looked, _path_of, _raw
+from .chunk_handover import _Fresh, _light, _looked, _path_of, _raw
 from .hand_evidence import BadEvidence
+from .joint_prestart import Stage, together
+from .joint_prestart import loose as apart_from
 from .ledger_audit import ON_RECORD, audit, names_cross
+from .prestart_check import GAP
 from .t0_entry import (
     _MOST_AFTER,
     Plan,
@@ -115,6 +120,7 @@ class Timing:
     per_hand_ms: tuple = ()  # the whole flow's cost over the hands, exact
     used_ms: int | None = None  # what the speed share shows used more than before: the two arms, and nothing else
     missing: tuple = MISSING
+    made_up: bool = False  # an answer of `simulated_timing`, on a fixture's records: not the project's
 
 
 def expected(plan, feed_plan, arm):
@@ -174,6 +180,18 @@ def _mark(pair):
         return False
 
 
+def _light_mark(pair):
+    """`_mark` without reading a page (review 8178472751): which files an arm's are and when each was last written
+    to, and what its own connections have changed. For after the last reading, when what is done is counted to
+    no one: it opens nothing. None for books with no files, False for files that cannot be told."""
+    if tuple(pair) == (None, None) or not all(hasattr(held, "_db") for held in pair):
+        return None
+    try:
+        return tuple((_light(_path_of(held)), held._db.total_changes) for held in pair)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _intact(supervisor):
     """Whether a supervisor that keeps what it confirmed - the files its paths were, its records of every call -
     says it still stands; one that keeps nothing is not asked."""
@@ -184,7 +202,7 @@ def _intact(supervisor):
         return False
 
 
-def _reads_again(pair, flow):
+def _reads_again(pair, flow, case=True):
     """Whether an arm's files, read now, are the arm that was settled (review 8163540338): the cash-game chain's own
     reading of store and ledger against the plan, its figures the flow's result, and every hand of the flow the
     hand in the store. For books of the chain; others - a made-up settlement, no files - are not read here."""
@@ -199,13 +217,25 @@ def _reads_again(pair, flow):
             return (read.ok is True and tuple(read.scores) == tuple(flow.result.scores) and read.rake_cents == flow.result.rake_cents
                     and check_session(store, plan.session_id, list(flow.evidence[0])).status == MATCHED
                     and (_looked(_path_of(pair[0]), "SELECT count(*) FROM hands"), _looked(_path_of(pair[1]), _UNITS))
-                    == (CASE.hands, CASE.entries) == (flow.result.stored, flow.result.booked))
+                    == (flow.result.stored, flow.result.booked)
+                    and (not case or (CASE.hands, CASE.entries) == (flow.result.stored, flow.result.booked)))
     except Exception:  # noqa: BLE001
         return False
 
 
 def _all_intact(supervisors):
     return all(_intact(one) for one in supervisors)
+
+
+_LOOSE = "supervisor_of_another"  # a mark: the reason given is the arm's and the place's
+
+
+class _Loose(FlowError):
+    """An arm's supervisor is not its plan's run's: `arm` says whose."""
+
+    def __init__(self, arm, where):
+        super().__init__(where)
+        self.arm = arm
 
 
 class _Watching:
@@ -227,7 +257,13 @@ class _Watching:
                 if self.broke or not self._still():
                     self.broke = True
                     return False
-                return real(*said)
+                leave = real(*said)
+                # ... and once more when the guard has answered (review 8176299883): it reads the meter to, and
+                # what was confirmed may have changed at that reading. A leave is given on what stands after it.
+                if leave and not self._still():
+                    self.broke = True
+                    return False
+                return leave
 
             args = (*args[:3], permit)
         return self._inner.call(step, args, cpu_left, wall_left)
@@ -331,7 +367,32 @@ def _tail(book, run_id):
     return rows[0] if len(rows) == 1 and type(rows[0][0]) is int else None
 
 
-def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, *, enabled=False, history=ON_RECORD) -> Timing:
+def arm_inputs(arm, feed_plan):
+    """The names of what an arm is really given (CASE-06B): the case's schedule, seeds, line-up and streams, and the
+    arm's own feed - each by what it is, so that the same name is never another input."""
+    mark = lambda value: hashlib.sha256(repr(value).encode()).hexdigest()[:16]
+    return (f"case:{CASE.name}", f"arm:{arm}", "seeds:" + "-".join(str(seed) for seed in CASE.seeds),
+            f"schedule:{mark((CASE.table, CASE.funding, CASE.button, CASE.rules, CASE.hands, CASE.hero))}",
+            f"lineup:{mark(CASE.lineup)}", f"streams:{mark(CASE.streams)}", f"feed:{mark(feed_plan)}")
+
+
+def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, *, enabled=False, history=ON_RECORD,
+           listed=None, depends_on=()) -> Timing:
+    """The project's entry: bound to the project's own records (`ledger_audit.ON_RECORD`), whatever `history` it is
+    handed - records that leave those out are records left out. There is no switch here that stands a fixture's
+    records in for them (review 8174635870). See `_timing`."""
+    return _timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, enabled, history, listed, depends_on, False)
+
+
+def simulated_timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, *, enabled=False, history=(),
+                     listed=None, depends_on=()) -> Timing:
+    """The same on a fixture's records, for tests: every answer it gives says so (`made_up`), valid or not. It is
+    not the project's entry and its answers are not the project's."""
+    found = _timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, enabled, history, listed, depends_on, True)
+    return dataclasses.replace(found, made_up=True)
+
+
+def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, enabled, history, listed, depends_on, made_up) -> Timing:
     """Run the case's two arms in `book` and read their cost off it. See the module.
 
     `run_ids`, `feed_plans`, `books` ((store, ledger) of each arm), `supervisors` and `measures` are pairs, arm a
@@ -343,7 +404,15 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
     records are read - and each arm, however it ends once it was begun, is charged what was spent on its evidence
     and its way out (`t0_entry.charge_after`), to its own run. Before either arm is begun, both arms' names are held
     to the book and the records, and their books must be four empty files of their own. At the end the book is read
-    again: the share must show exactly the two arms' cost more than before, or there is no cost to give."""
+    again: the share must show exactly the two arms' cost more than before, or there is no cost to give.
+
+    `listed` is the two arms' lines of the list the timing was fixed in (`prestart_check.Listed`), `depends_on` the
+    full commits added to the checkout; each arm's inputs are named here from what it is really given
+    (`arm_inputs`). Both arms are held to their lines together (`joint_prestart.together`) before arm a is
+    registered. On the project's own records the speed share has no balance, and no timing is begun.
+
+    The pairs are fixed as they are handed in (review 8174635870): what a caller's list is made to hold while the
+    records are read is not what is run - each arm is listed, planned, run and read again from the one feed plan."""
     if enabled is not True:
         return Timing(False, "closed")
     pairs = (run_ids, feed_plans, books, supervisors, measures)
@@ -352,6 +421,11 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             or any(not isinstance(given, dict) or "history" in given or "outer_start" in given or "outer_seen" in given
                    or not all(callable(given.get(key)) for key in ("meter", "outer_meter", "clock")) for given in measures):
         return Timing(False, "bad_arms")
+    # Fixed here, before anything outside is read (review 8174635870): the arms' run ids, feed plans, books,
+    # supervisors and measures, and the list's two lines - what the caller's lists hold afterwards is not looked at.
+    run_ids, feed_plans, supervisors, measures = tuple(run_ids), tuple(feed_plans), tuple(supervisors), tuple(measures)
+    books = tuple(tuple(pair) for pair in books)
+    listed = tuple(listed) if type(listed) in (tuple, list) and len(listed) == 2 else None
     # One wall clock for the whole timing, read in one order (review 8157444699): the arms' clocks are that clock,
     # and every reading of it - this entry's, the run's entry's, the guard's - is held to the one before, across the
     # arms too. A reading that is none, or less than the last, is remembered: nothing is begun or given out after it.
@@ -361,7 +435,8 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
     plans = []
     for number, arm in enumerate(ARMS):
         try:
-            plans.append(Plan("speed", CASE.task, version, run_ids[number], path, enabled=True))
+            plans.append(Plan("speed", CASE.task, version, run_ids[number], path, depends_on, arm_inputs(arm, feed_plans[number]),
+                              enabled=True))
             bad = _plan_error(plans[-1])
         except Exception:  # noqa: BLE001 - a run id no plan can be made of
             bad = "bad_plan"
@@ -399,7 +474,20 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
         return Timing(False, "a:balance_unknown" if left is None else "a:share_exhausted")
     if code := _apart_and_empty(books):
         return Timing(False, code)
+    # CASH-06B (plan 8174207159): the two arms as their list has them - task, run and trial names, the full version,
+    # what is added to the checkout, what each is really given, the one core's budget, the supervisor and the run
+    # its groups are made under - both, on the one book and these records, before arm a is registered. After the
+    # outer reading: what it costs is arm a's. It reads only, and is no leave: each arm's entry registers under the
+    # book's lock on what it reads there then.
+    if listed is None:
+        return Timing(False, "a:not_listed")  # no list of exactly two lines
+    stages = tuple(Stage(listed[number], plans[number], f"t0-{arm}", CASE.budget, supervisors[number]) for number, arm in enumerate(ARMS))
+    both = together(stages, book, history, made_up=made_up)
+    if not both.clear:
+        stage, item, _, what = both.gaps[0] if both.gaps else ("together", "stages", GAP, "not_clear")
+        return Timing(False, f"{ARMS[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
     records, wanted, whole, inside, used = [], [], [], [], None
+    lights = []  # what each arm's files were, by `_light_mark`, when last read whole
     settled, watch = [], None  # (the flow, its files' marks) of each arm once it is confirmed; arm b's supervisor
     roles = Roles(CASE.seeds, CASE.apart, (CALLER.id,), ("t0-timing-apart",))
     for number, arm in enumerate(ARMS):
@@ -440,16 +528,36 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             # What was confirmed is looked after while an arm runs, before it is entered and before every hand of it
             # is given leave for: the four files the paths were when the supervisors were made (review 8165272768),
             # every record of the calls before, and - while arm b runs - arm a's settled files, untouched.
-            still = lambda marks=tuple(was for _, was in settled): _all_intact(supervisors) and all(
+            # ... and each arm's supervisor is its plan's run's, down to the system that makes its groups (review
+            # 8175502618): asked before an arm is entered and before every hand, of both arms - one that became
+            # another run's after both were checked starts nothing more.
+            # Whose, and where - its task, its whole version, its run or its system's (review 8175893470).
+            loose = lambda: [(ARMS[n], ":".join(where)) for n in (0, 1)
+                             for where in (apart_from(supervisors[n], plans[n]),) if where is not None]
+            still = lambda marks=tuple(was for _, was in settled), loose=loose: _all_intact(supervisors) and not loose() and all(
                 _mark(books[n]) == was for n, was in enumerate(marks))
+            if loose():
+                raise _Loose(*loose()[0])
             if not still():
                 raise FlowError("arm_a_differs" if _all_intact(supervisors) else "files_differ")
             watch = supervisor = _Watching(supervisors[number], still)
+            if arm_inputs(arm, feed_plans[number]) != plan.inputs:
+                raise FlowError("inputs_changed")  # the feed this arm would be dealt from is not the one it was listed with
+            if number == 0:
+                # Under arm a's own registration lock (review 8174635870): arm b's names free, the book the file
+                # its path names, and arm b's frozen limit left of the share beside arm a's.
+                given["with_free"] = ((plans[1].run_id, "speed:t0-b"),)
+                given["with_reserve_ms"] = CASE.budget.cpu_seconds * 1000
+            # ... and both supervisors asked whose they are once more under each arm's registration lock (review
+            # 8175893470): one that became another's after the look above is refused there - nothing registered.
+            given["with_held"] = lambda loose=loose: _LOOSE if loose() else None
             record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given)
+            if record.outcome.status == "refused" and record.outcome.code == _LOOSE:
+                raise _Loose(*(loose() or [(arm, "run_id:system_of_another_run")])[0])
         except FlowError as failed:
             if number:
                 counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], order.back)
-            return Timing(False, f"{arm}:{failed.code}", tuple(records))
+            return Timing(False, f"{getattr(failed, 'arm', arm)}:{failed.code}", tuple(records))
         records.append(record)
         outcome = record.outcome
         if outcome.status == "refused":
@@ -463,12 +571,16 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             # Whole: ended by itself, or stopped at its limit of hands and at nothing else - the budget is the case's hands.
             ended = outcome.status == "completed" or (outcome.status, outcome.code) == ("stopped", "hand_limit")
             if watch is not None and watch.broke:
-                code = "arm_a_differs" if number and _all_intact(supervisors) else "files_differ"
+                code = _LOOSE if loose() else "arm_a_differs" if number and _all_intact(supervisors) else "files_differ"
+            elif (ended or outcome.code == "not_held") and loose():
+                code = _LOOSE  # the guard asked, after a reading of its own, and gave no more leave
             elif not ended or outcome.hands != CASE.hands or flow.state != "settled":
                 code = "not_settled" if ended else outcome.code
             elif record.halted or record.over:
                 code = "halted" if record.halted else "over"
             else:
+                if arm_inputs(arm, feed_plans[number]) != plan.inputs:
+                    raise BadEvidence("inputs_changed")
                 _, totals = flow.verified_evidence(expected(plan, feed_plans[number], arm))
                 hands, _ = flow.evidence
                 again = tuple(seat for seat, chips in enumerate(hands[0]["report"]["stacks"]) if chips == 0)
@@ -484,6 +596,8 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
                 else:
                     wanted.append(tuple(totals["net"]))
                     settled.append((flow, mark))
+            if code is None and loose():
+                code = _LOOSE  # whatever it did, it was not this arm's run's to the end
             if code is None and number == 1:
                 # Before there is a result: both arms' files once more, whole - untouched since each was confirmed,
                 # and read again as the arm that was settled, hand for hand.
@@ -492,6 +606,10 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
                 # ... and what was read while the round went on is what stands when it is over (review 8165272768):
                 # an arm read first and changed while the other was read is seen here.
                 other = other or stand()
+                # ... with what tells, without a page read, that no one has touched them since (review 8178472751):
+                # taken here, where taking it is counted, after all that was read; all that is looked at later.
+                lights = [_light_mark(books[n]) for n in range(len(settled))]
+                other = other or [n for n, one in enumerate(lights) if one is False] or stand()
                 code = None if not other else "not_written_whole" if other == [1] else "arm_a_differs"
             if code is None and number == 1:
                 # The last look at the book, which the timing cannot do without, is the last arm's cost like its
@@ -520,10 +638,39 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             code = "usage_unknown"
         if code is None and (booked[1] or tail[1] or late):
             code = "over"
+        if code is _LOOSE:
+            whose = loose() or [(arm, "run_id:system_of_another_run")]
+            return Timing(False, ":".join(whose[0]), tuple(records))  # the arm whose supervisor it is, and where
         if code is not None:
             return Timing(False, f"{arm}:{code}", tuple(records))
         inside.append(outcome.cpu_ms)
         whole.append(outcome.cpu_ms + tail[0] + booked[0])
+    # After the last reading taken of anything (review 8176299883), and before there is a result: both arms'
+    # supervisors asked whose they are. What was used stays used; it is no timing.
+    if loose():
+        return Timing(False, ":".join(loose()[0]), tuple(records))
+    # ... and the book (review 8177017745): the file this connection wrote both arms to is the one the plans' path
+    # names now. A book moved away at the last reading holds what was used; the one at the path holds nothing of it.
+    try:
+        there = os.stat(plans[0].book_path)
+        same = type(book._file) is tuple and book._file == (there.st_dev, there.st_ino)
+    except Exception:  # noqa: BLE001
+        same = False
+    if not same:
+        return Timing(False, "book_mismatch", tuple(records))
+    # ... and both arms' own files (review 8177432439): the look at them above came before arm b was closed, and
+    # readings were taken since. Each arm's hands and ledger are still the files that were confirmed, and untouched,
+    # and its supervisor's records the ones confirmed - or there is no timing. What was used stays used.
+    # No more than that (reviews 8177947356, 8178472751): reading both arms again, hand for hand, and every page
+    # of their files, is work, and was done above, where it is counted to arm b; what is done after the last
+    # reading is counted to no one - which files they are, when each was last written, and the records held.
+    try:
+        changed = len(settled) != 2 or len(lights) != 2 or [n for n, was in enumerate(lights) if _light_mark(books[n]) != was
+                                                           or not _intact(supervisors[n])]
+    except Exception:  # noqa: BLE001
+        changed = True
+    if changed:
+        return Timing(False, f"{ARMS[changed[0]] if type(changed) is list else 'a'}:files_differ", tuple(records))
     difference = tuple(b - a for a, b in zip(*wanted, strict=True))
     if any(difference):
         return Timing(False, "b:arms_differ", tuple(records), tuple(wanted), difference)

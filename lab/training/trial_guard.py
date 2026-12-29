@@ -727,7 +727,7 @@ def run_first_trial(book, trial_id, budget, roles, allowance, step, *, superviso
 
 
 def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None, meter=process_meter, clock=time.monotonic,
-              chunk=1, cores=bound_cores, once=None, seen=None) -> Outcome:
+              chunk=1, cores=bound_cores, once=None, seen=None, held=None) -> Outcome:
     """Have `supervisor` call `step(request, train_seeds, train_opponents, permit)` until a limit, the end, or a failure.
 
     The step must call `permit()` before every hand and train that hand only
@@ -757,6 +757,16 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
         return Outcome(REFUSED, code)
 
     cpu_limit, hands = budget.cpu_seconds * 1_000_000, 0
+
+    def loose():
+        """Whether what the caller holds this trial to (`held`: a callable that gives None while it stands) no
+        longer does - or cannot be asked."""
+        if held is None:
+            return False
+        try:
+            return held() is not None
+        except Exception:  # noqa: BLE001
+            return True
     call = {"granted": 0, "left": 0, "live": None}  # the call in progress; `live` is the one permit that counts
 
     def closed(state, code, whole=False):
@@ -791,7 +801,9 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
     def issue():
         """A permit for one call. It answers for that call alone: kept, it is worth nothing in the next."""
         def permit():
-            if call["live"] is not permit or call["left"] <= 0 or not watch.read() or limit():
+            # `held` last (review 8176299883): after the reading this permit takes - what the caller holds the
+            # trial to may have changed at it - and before the hand is given leave for.
+            if call["live"] is not permit or call["left"] <= 0 or not watch.read() or limit() or loose():
                 if call["live"] is permit:
                     call["left"] = 0  # once refused, refused for the rest of the call
                 return False
@@ -808,6 +820,8 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
             return closed(FAILED, code)
         if code := limit():
             return closed(STOPPED, code)
+        if loose():
+            return closed(FAILED, "not_held")  # what was used is booked; nothing more is begun
         request = min(chunk, budget.hands - hands)
         call.update(granted=0, left=request)
         args = (request, roles.train_seeds, roles.train_opponents, issue())

@@ -17,13 +17,13 @@ cl = pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py
 feed = pytest.importorskip("database.cash_feed", reason="database/cash_feed.py of #20 is not in this branch")
 
 from training.ledger_audit import audit
-from training.t0_timing import CASE, timing
+from training.t0_timing import CASE, simulated_timing
 from training.trial_guard import TrialBook
 
 from .test_referee_rebuy_ledger import NET
 from .test_referee_rebuy_ledger_store import fresh
 from .test_referee_submit_store import opened, rows
-from .test_t0_timing import SHA, Inside
+from .test_t0_timing import SHA, Inside, lines
 
 JOURNALS = pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 RULES = (("sb", 100), ("bb", 200), ("ante", 0), ("rake_bps", 500), ("cap", 600))
@@ -33,7 +33,7 @@ def plan_of(arm):
     return feed.FeedPlan(f"S-t0-{arm}", "T", 2, RULES, tuple((seat, f"T0-{arm}-{seat}") for seat in range(6)), 2)
 
 
-def ran(tmp_path, journal, chunk=1, cost=0.25, paths=None, plans=None, book="t0.db", **more):
+def ran(tmp_path, journal, chunk=1, cost=0.25, paths=None, plans=None, book="t0.db", clock=None, **more):
     files = []
     for arm in "ab":
         (tmp_path / arm).mkdir(exist_ok=True)
@@ -42,15 +42,16 @@ def ran(tmp_path, journal, chunk=1, cost=0.25, paths=None, plans=None, book="t0.
         files.append((str(tmp_path / arm / "hands.db"), str(tmp_path / arm / "ledger.db")))
     files = files if paths is None else paths(files)
     books = [(opened(src), cl.CashLedger(dst)) for src, dst in files]  # every one a connection of its own
-    clock = SimpleNamespace(own=1.0)
+    clock = clock or SimpleNamespace(own=1.0)
     watch = tuple(Inside(clock, run_id, cost) for run_id in ("speed-a", "speed-b"))
     meter = lambda: (clock.own, 0.0)
     measures = {"meter": meter, "outer_meter": meter, "clock": lambda: clock.own, "cores": lambda: 1, "chunk": chunk}
     path = str(tmp_path / book)
     book = TrialBook(path)
     try:
-        found = timing(book, SHA, ("speed-a", "speed-b"), plans or (plan_of("a"), plan_of("b")), books, cl, watch,
-                       (dict(measures), dict(measures)), **{"enabled": True, "history": (), **more})
+        found = simulated_timing(book, SHA, ("speed-a", "speed-b"), plans or (plan_of("a"), plan_of("b")), books, cl, watch,
+                                 (dict(measures), dict(measures)),
+                                 **{"enabled": True, "history": (), "listed": lines(feeds=plans or (plan_of("a"), plan_of("b"))), **more})
         return found, book.trials(), files, path
     finally:
         book.close()
@@ -135,3 +136,206 @@ def test_asked_again_nothing_is_dealt_stored_or_booked_again(tmp_path, journal):
     again, rows_again, files, _ = ran(tmp_path, journal)
     assert found.valid is True and again.valid is False and again.reason == "a:run_on_record" and rows_again == trials
     assert [len(rows(src)["hands"]) for src, _ in files] == [2, 2]
+
+
+def sessions(files):
+    """Every session id written to either arm's files, whatever table holds it."""
+    found = set()
+    for pair in files:
+        for file in pair:
+            db = sqlite3.connect(file)
+            try:
+                for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+                    if "session_id" in [row[1] for row in db.execute(f"PRAGMA table_info({table})")]:
+                        found |= {row[0] for row in db.execute(f"SELECT DISTINCT session_id FROM {table}")}
+            finally:
+                db.close()
+    return found
+
+
+@JOURNALS
+@pytest.mark.parametrize("then", ["another feed for arm b", "arm b's taken away", "one more", "none for arm b"])
+def test_a_feed_put_in_the_caller_s_list_as_the_records_are_read_is_not_what_is_run(tmp_path, journal, then):
+    """P1 (review 8174635870): the lines made from the two feed plans; as the records were read, arm b's plan in the
+    caller's list was changed for one of another session. Arm b was listed and registered with the first and dealt
+    from the second: valid, and `S-changed` in the books. The pairs are fixed before anything is read."""
+    from dataclasses import replace
+
+    from .test_t0_timing import spent
+
+    plans = [plan_of("a"), plan_of("b")]
+    listed = lines(feeds=tuple(plans))
+
+    def records():
+        yield from spent(120_000)
+        if then == "another feed for arm b":
+            plans[1] = replace(plans[1], session_id="S-changed")
+        elif then == "arm b's taken away":
+            del plans[1]
+        elif then == "one more":
+            plans.append(replace(plans[1], session_id="S-changed"))
+        else:
+            plans[1] = None
+
+    found, trials, files, _ = ran(tmp_path, journal, 2, plans=plans, listed=listed, history=records())
+    assert found.valid is True and found.made_up is True and len(trials) == 2
+    assert sessions(files) == {"S-t0-a", "S-t0-b"}  # dealt from what was listed, and from nothing else
+
+
+@JOURNALS
+def test_a_feed_changed_before_the_call_is_not_the_one_listed(tmp_path, journal):
+    from dataclasses import replace
+
+    from .test_t0_timing import spent
+
+    plans = [plan_of("a"), plan_of("b")]
+    listed = lines(feeds=tuple(plans))
+    plans[1] = replace(plans[1], session_id="S-changed")
+    found, trials, files, _ = ran(tmp_path, journal, 2, plans=plans, listed=listed, history=spent(120_000))
+    assert (found.valid, found.reason, trials) == (False, "b:inputs:differs", []) and sessions(files) == set()
+
+
+# ------------------------------------------------ what reading the arms again costs is counted (review 8177947356)
+
+
+def read_again_at_a_cost(monkeypatch, clock, at, seconds):
+    """The real reading again of an arm, counted; the `at`-th costs `seconds` of the one meter before it answers."""
+    from training import t0_timing
+
+    real, calls = t0_timing._reads_again, []
+
+    def reads_again(pair, flow):
+        calls.append(1)
+        said = real(pair, flow)
+        if len(calls) == at:
+            clock.own += seconds
+        return said
+
+    monkeypatch.setattr(t0_timing, "_reads_again", reads_again)
+    return calls
+
+
+def left_of(path, left=120_000):
+    from training.ledger_audit import audit
+
+    from .test_t0_timing import spent
+
+    book = TrialBook(path)
+    try:
+        return audit(book, spent(left)).left_ms["speed"]
+    finally:
+        book.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [None, 1, 2, 3, 4])
+def test_every_reading_again_of_an_arm_is_counted_to_an_arm(tmp_path, journal, monkeypatch, at):
+    """P1 (review 8177947356): 120000 ms left, two hands a call, 500 ms for both arms. An eighth of a second more at
+    one reading again of an arm: 625 ms, by the result and by the book reopened. The arms were read again twice
+    more after the last reading, and what the fifth or sixth cost was in no one's count - valid at 500 ms, with
+    119500 left. There are four, all counted."""
+    from .test_t0_timing import spent
+
+    clock = SimpleNamespace(own=1.0)
+    calls = read_again_at_a_cost(monkeypatch, clock, at, 0.125)
+    found, trials, _, path = ran(tmp_path, journal, 2, history=spent(120_000), clock=clock)
+    used = 500 if at is None else 625
+    assert len(calls) == 4 and found.valid is True and found.used_ms == used
+    assert [row[0] for row in trials] == ["speed:t0-a", "speed:t0-b"] and left_of(path) == 120_000 - used  # booked once, and all of it
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [3, 4])
+def test_a_reading_again_that_takes_an_arm_past_its_limit_is_no_valid_timing(tmp_path, journal, monkeypatch, at):
+    """... and sixty seconds at one of them: arm b is at 60250 ms, past its sixty seconds - no valid timing, and all
+    of it booked."""
+    from .test_t0_timing import spent
+
+    clock = SimpleNamespace(own=1.0)
+    calls = read_again_at_a_cost(monkeypatch, clock, at, 60.0)
+    found, trials, _, path = ran(tmp_path, journal, 2, history=spent(120_000), clock=clock)
+    assert len(calls) <= 4 and found.valid is False and found.used_ms is None and len(trials) == 2
+    assert left_of(path) is None or left_of(path) <= 120_000 - 60_500  # all of it booked - or the book stopped on it
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [1, 2, 3, 4])
+def test_a_reading_again_that_fails_is_no_valid_timing_and_is_not_done_twice(tmp_path, journal, monkeypatch, at):
+    from training import t0_timing
+
+    from .test_t0_timing import spent
+
+    real, calls = t0_timing._reads_again, []
+
+    def reads_again(pair, flow):
+        calls.append(1)
+        return real(pair, flow) and len(calls) != at
+
+    monkeypatch.setattr(t0_timing, "_reads_again", reads_again)
+    found, _, _, path = ran(tmp_path, journal, 2, history=spent(120_000))
+    assert at <= len(calls) <= 4 and found.valid is False and found.used_ms is None  # and none after the last reading
+    assert left_of(path) is None or 0 < 120_000 - left_of(path) <= 500  # what was used, once
+
+
+# ---------------------------------------- nothing is opened or read after the last reading (review 8178472751)
+
+
+def raw_at_a_cost(monkeypatch, clock, at, seconds):
+    """The real reading of a file whole, counted wherever it is called from; the `at`-th costs `seconds` first."""
+    from training import chunk_handover, t0_timing
+
+    real, calls = chunk_handover._raw, []
+
+    def raw(path):
+        calls.append(1)
+        said = real(path)
+        if len(calls) == at:
+            clock.own += seconds
+        return said
+
+    monkeypatch.setattr(chunk_handover, "_raw", raw)
+    monkeypatch.setattr(t0_timing, "_raw", raw)
+    return calls
+
+
+@JOURNALS
+def test_every_whole_reading_of_an_arm_s_file_is_counted_to_an_arm(tmp_path, journal, monkeypatch):
+    """P1 (review 8178472751): after the last reading each arm's files were marked once more by reading every page
+    of the four of them, on connections opened for it: an eighth of a second at the 27th of 30 such readings was
+    in no one's count. Whatever reading of a file it is that costs it, it is booked - and after the last reading
+    no file is opened: which files they are and when each was last written is all that is looked at."""
+    from .test_t0_timing import spent
+
+    (tmp_path / "plain").mkdir()
+    clock = SimpleNamespace(own=1.0)
+    calls = raw_at_a_cost(monkeypatch, clock, None, 0)
+    found, _, _, path = ran(tmp_path / "plain", journal, 2, history=spent(120_000), clock=clock)
+    assert found.valid is True and found.used_ms == 500 and left_of(path) == 119_500
+    every = len(calls)
+    assert every >= 20
+    for at in range(1, every + 1):
+        (tmp_path / str(at)).mkdir()
+        clock = SimpleNamespace(own=1.0)
+        del calls[:]
+        monkeypatch.undo()
+        calls = raw_at_a_cost(monkeypatch, clock, at, 0.125)
+        found, _, _, path = ran(tmp_path / str(at), journal, 2, history=spent(120_000), clock=clock)
+        assert (len(calls), found.valid, found.used_ms, left_of(path)) == (every, True, 625, 119_375), at
+
+
+@JOURNALS
+def test_a_whole_reading_that_takes_arm_b_past_its_limit_is_no_valid_timing(tmp_path, journal, monkeypatch):
+    """... and sixty seconds at the last of them: arm b at 60250 ms - no valid timing, 60500 booked."""
+    from .test_t0_timing import spent
+
+    (tmp_path / "plain").mkdir()
+    clock = SimpleNamespace(own=1.0)
+    calls = raw_at_a_cost(monkeypatch, clock, None, 0)
+    ran(tmp_path / "plain", journal, 2, history=spent(120_000), clock=clock)
+    every = len(calls)
+    monkeypatch.undo()
+    clock = SimpleNamespace(own=1.0)
+    calls = raw_at_a_cost(monkeypatch, clock, every, 60.0)
+    found, trials, _, path = ran(tmp_path, journal, 2, history=spent(120_000), clock=clock)
+    assert len(calls) == every and found.valid is False and found.used_ms is None and len(trials) == 2
+    assert left_of(path) in (None, 59_500)  # all of it booked - or the book stopped on it
