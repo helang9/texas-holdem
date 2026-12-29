@@ -868,6 +868,72 @@ def test_a_first_receipt_that_starts_from_false_starts_from_nowhere(tmp_path, jo
     assert found.valid is False and found.reason == "a:step_failed" and given(host) == 1 and account(path)[0] == 250
 
 
+def first_hand_s_history(text, inner, outer):
+    """The receipt of `text` with the first row of its first hand's history made an `inner`, the history an `outer`."""
+    receipt = unpack(text)
+    table = list(receipt.tables[0])
+    hand = dict(table[1][0])
+    history = hand["report"]["history"]
+    assert type(history) is tuple and type(history[0]) is tuple and history[0][2] == "sb"
+    hand["report"] = {**hand["report"], "history": outer((inner(history[0]), *history[1:]))}
+    table[1] = (hand, *table[1][1:])
+    return pack(replace(receipt, tables=(tuple(table),)))
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [1, 2])
+@pytest.mark.parametrize("inner, outer, valid", [(list, tuple, False), (tuple, list, False), (tuple, tuple, True)])
+def test_a_receipt_with_a_row_of_a_hand_s_history_that_is_a_list_is_refused_as_the_evidence_refuses_it(tmp_path, journal, at, inner, outer, valid):
+    """P2 (review 8170047163), a regression of the head before: lists and tuples were made alike all the way down,
+    and a first hand whose first action came back a list - `record_differs` to the evidence - was taken: four
+    permits, valid. As it first comes back, and again with the second hand."""
+    from training.hand_evidence import BadEvidence, rebuild
+
+    host, seen = Working(cost=S // 4), []
+
+    def back(event):
+        if len(host.receipts) != at:
+            return event
+        text = first_hand_s_history(event[2], inner, outer)
+        _, hands, talks, *_ = unpack(text).tables[0]
+        try:
+            rebuild(hands[0], talks[0])
+            seen.append(None)
+        except BadEvidence as failed:
+            seen.append(failed.code)
+        return (*event[:2], text)
+
+    host.back = back
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    if valid:
+        assert seen == [None] and found.valid is True and given(host) == 4
+        return
+    # A row that is a list is the evidence's `record_differs`. The history itself a list of rows that are tuples
+    # the evidence reads; it is not the hand dealt here all the same, and is refused here as it was before.
+    assert seen == ["record_differs" if inner is list else None]
+    assert found.valid is False and found.reason == "a:step_failed" and found.cost_ms == () and found.nets == ()
+    assert given(host) == at and account(path)[0] == 250 * at
+    again = Working(cost=S // 4)
+    once_more, _, _, _, _ = ran(tmp_path, journal, host=again)
+    assert once_more.valid is False and given(again) == 0 and account(path)[0] == 250 * at
+
+
+@JOURNALS
+def test_a_receipt_whose_hands_come_in_a_list_is_the_receipt(tmp_path, journal):
+    """The control: the row the hands come in is a list or a tuple, as it always was - nothing inside a hand is."""
+    host = Working(cost=S // 4)
+
+    def back(event):
+        receipt = unpack(event[2])
+        table = list(receipt.tables[0])
+        table[1], table[2] = list(table[1]), list(table[2])
+        return (*event[:2], pack(replace(receipt, tables=(tuple(table),))))
+
+    host.back = back
+    found, _, _, _, host = ran(tmp_path, journal, host=host)
+    assert found.valid is True and given(host) == 4 and found.used_ms == 1000
+
+
 def locks_on(path):
     """The locks this process holds on the file at `path`, as the kernel tells them."""
     inode, found = os.stat(path).st_ino, []
