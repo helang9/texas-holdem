@@ -259,11 +259,13 @@ def test_the_rules_take_all_of_the_first_replace_what_is_named_and_add_only_what
         vm.BOOKING: {"database/x.py": b"booking x", "database/y.py": b"booking y"},
         vm.RESUME: {"database/y.py": b"resume y", "database/z.py": b"resume z"},
         vm.LEDGER: {"database/cash_ledger.py": b"ledger", "database/z.py": b"ledger z"},
+        vm.ASKED: {"training/copy_evidence.py": b"asked", "training/a.py": b"asked a"},
     }
     said = {path: (commit, digest) for path, commit, digest in vm.rebuilt(trees.__getitem__)}
     want = {"training/a.py": (vm.MAIN, b"main a"), "training/cgroup_system.py": (vm.SUPERVISOR, b"sup group"), "training/host_adapter.py": (vm.SUPERVISOR, b"sup host"),
             "training/wire_handover.py": (vm.WIRE, b"wire"), "database/x.py": (vm.MAIN, b"main x"), "database/y.py": (vm.BOOKING, b"booking y"),
-            "database/z.py": (vm.RESUME, b"resume z"), "database/cash_ledger.py": (vm.LEDGER, b"ledger")}
+            "database/z.py": (vm.RESUME, b"resume z"), "database/cash_ledger.py": (vm.LEDGER, b"ledger"),
+            "training/copy_evidence.py": (vm.ASKED, b"asked")}
     assert said == {path: (commit, hashlib.sha256(data).hexdigest()) for path, (commit, data) in want.items()}
     with pytest.raises(KeyError):
         vm.rebuilt(lambda commit: {} if commit == vm.WIRE else trees[commit])
@@ -282,10 +284,11 @@ def test_the_manifest_written_out_is_whole_and_of_full_commits():
 
 
 def test_the_files_here_that_the_manifest_takes_from_this_branch_s_base_are_those():
-    """The working tree is #78's for every path the manifest takes from it - or the manifest is not this version's."""
+    """The working tree is #78's for every path the manifest takes from it, and 09D's for the one it takes from that -
+    or the manifest is not this version's."""
     lab = os.path.dirname(os.path.dirname(os.path.abspath(vm.__file__)))
     for path, commit, digest in vm.MANIFEST:
-        if commit == vm.MAIN:
+        if commit in (vm.MAIN, vm.ASKED):
             with open(os.path.join(lab, *path.split("/")), "rb") as file:
                 assert hashlib.sha256(file.read()).hexdigest() == digest, path
 
@@ -325,8 +328,7 @@ def test_the_project_s_own_judgment_cannot_be_clear_while_a_version_is_fixed_now
 def test_the_manifest_as_an_expectation_and_a_source_nobody_verified(tmp_path):
     want = vm.expected()
     assert type(want) is Expected and want.simulated is False and want.needed == vm.NEEDED
-    assert [commit for commit, _ in want.held] == [vm.MAIN, vm.SUPERVISOR, vm.BOOKING, vm.LEDGER, vm.WIRE] or {commit for commit, _ in want.held} == {
-        vm.MAIN, vm.SUPERVISOR, vm.WIRE, vm.BOOKING, vm.LEDGER}
+    assert {commit for commit, _ in want.held} == {vm.MAIN, vm.SUPERVISOR, vm.WIRE, vm.BOOKING, vm.LEDGER, vm.ASKED}
     assert sorted((path, digest) for _, files in want.held for path, digest in files) == sorted((path, digest) for path, _, digest in vm.MANIFEST)
     source = vm.source_of(str(tmp_path), Seen(*[None] * len(Seen.__dataclass_fields__)), simulated=True)
     assert type(source) is Source and source.copy.simulated is True and source.expected.simulated is True and VERIFIED == ()
