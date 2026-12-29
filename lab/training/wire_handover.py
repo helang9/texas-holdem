@@ -125,6 +125,7 @@ def decode(line: bytes) -> dict:
 
 
 PIECE = 64 * 1024  # bytes handed to one `write` at the most
+TRIES = 32  # reads and writes together that one `poll` makes at the most, whatever its clock says
 
 
 class _Lines:
@@ -259,14 +260,21 @@ class SupervisorEnd(_End):
     was called, and with no clock asks each once. A line that has not all come, a message that could not all be
     written: `("idle",)`, and the supervisor's loop looks at its limits before it polls again. What was written of
     a message is not written again, a permit is counted when it is given and once, and no question is handed on
-    while a permit is still on its way out."""
+    while a permit is still on its way out.
 
-    def __init__(self, read, write, shut, run_id, chunk, text, limit=LIMIT, clock=None):
+    The clock is one clock for the end's whole life (review 8182162803): every reading of it - before each read,
+    before each write, as a message is handed on, as an answer is taken, in this poll or the next - is held against
+    the last one, and a reading less than that is a clock that tells no time: `bad_clock`, the call lost, no
+    question handed on, no permit, no call returned. Readings that stand still are a clock all the same; then it is
+    `tries` that hands control back: a poll reads and writes no more than that many times together."""
+
+    def __init__(self, read, write, shut, run_id, chunk, text, limit=LIMIT, clock=None, tries=TRIES):
         super().__init__(read, write, limit)
         if type(run_id) is not str or not run_id or type(chunk) is not int or chunk < 1 or type(text) is not str or not callable(shut) \
-                or not (clock is None or callable(clock)):
+                or not (clock is None or callable(clock)) or type(tries) is not int or tries < 1:
             raise ValueError("bad_end")
         self._shut, self._clock = shut, clock  # `shut` closes what this end writes on, and nothing else: it goes on reading
+        self._tries, self._last = tries, None  # the clock's last reading: no reading after it is less
         self._run_id, self._chunk, self._asked, self._open, self._done = run_id, chunk, 0, False, None
         self._closing = None  # the receipt, held until the call is known to have ended with it; then how far that is
         self._to_shut = False  # the count is queued: what this end writes on is closed when it has all gone out
@@ -282,16 +290,22 @@ class SupervisorEnd(_End):
             now = self._clock()
         except Exception:  # noqa: BLE001
             raise WireFault("bad_clock") from None
-        if type(now) is not int:
+        if type(now) is not int or (self._last is not None and now < self._last):
             raise WireFault("bad_clock")
+        self._last = now
         return now
 
     def _bound(self, timeout_us):
-        """(may read, may write) for one call: by the clock while less than `timeout_us` have gone by; with no clock
-        or no time, once each."""
+        """(may read, may write) for one call: by the clock while less than `timeout_us` have gone by, `tries` times
+        together at the most; with no clock or no time, once each."""
         if self._clock is not None and type(timeout_us) is int and timeout_us > 0:
-            began = self._now()
-            within = lambda: 0 <= self._now() - began < timeout_us
+            began, left = self._now(), [self._tries]
+
+            def within():
+                if left[0] < 1 or self._now() - began >= timeout_us:
+                    return False
+                left[0] -= 1
+                return True
             return within, within
 
         def once():
@@ -312,7 +326,10 @@ class SupervisorEnd(_End):
         if self._done is not None:
             return self._done
         try:
-            return self._turn(*self._bound(timeout_us))
+            event = self._turn(*self._bound(timeout_us))
+            if self._clock is not None:
+                self._now()  # once more as it is handed on: a clock that went back meanwhile hands nothing on
+            return event
         except WireFault as failed:
             self._break(failed.code)
             return ("lost",)
@@ -369,8 +386,10 @@ class SupervisorEnd(_End):
         if self.broken is not None or not self._open:
             return
         self._open = False
-        self.permits += yes is True
         try:
+            if self._clock is not None:
+                self._now()  # a clock that went back since the question: no permit, counted or written
+            self.permits += yes is True
             self._queue(self._run_id, self._chunk, "permit", seq=self._asked, yes=yes is True)
             self._flush(self._bound(None)[1])
         except WireFault as failed:

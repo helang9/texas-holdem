@@ -12,7 +12,14 @@ import pytest
 from training import wire_handover as wire
 from training.chunk_handover import WORK
 from training.chunk_handover import work as real_work
-from training.wire_handover import SupervisorEnd, WireFault, decode, encode, serve
+from training.wire_handover import (
+    TRIES,
+    SupervisorEnd,
+    WireFault,
+    decode,
+    encode,
+    serve,
+)
 
 from .test_cgroup_system import ROOT as ROOT_OF
 from .test_chunk_handover import Working, handed
@@ -828,12 +835,12 @@ def test_a_clock_that_tells_no_time_loses_the_call(clock):
     assert end.poll(7) == ("lost",) and end.broken == "bad_clock" and slow.reads == 0
 
 
-def test_a_clock_that_goes_back_ends_the_poll():
+def test_a_clock_that_goes_back_loses_the_call():
     slow = Slow()
     times = iter([100, 50, 100, 100])
     end = SupervisorEnd(slow.read, slow.write, slow.shut, "run-t", 1, "the order", clock=lambda: next(times))
     slow.coming = encode("run-t", 1, "ask", seq=1, word="w")
-    assert end.poll(7) == ("idle",) and slow.reads == 0
+    assert end.poll(7) == ("lost",) and end.broken == "bad_clock" and slow.reads == 0
 
 
 def test_an_order_that_goes_out_in_pieces_is_one_order_and_the_call_goes_on():
@@ -931,3 +938,175 @@ def test_a_worker_s_message_goes_out_whole_through_an_end_that_takes_a_little_at
     work, played = worked(1)
     assert serve(down.read, write, "run-t", work, idle=idle) is None and played == [1] and waits
     assert up.all == encode("run-t", 1, "ask", seq=1, word="w") + encode("run-t", 1, "receipt", text="the receipt") + encode("run-t", 1, "ended")
+
+
+# ------------------------------------ one clock for the end's whole life, and a bound that no clock undoes (8182162803)
+
+
+class Scripted:
+    """An end whose clock says what a script says: `steps[n]` is added at the n-th read or write (1 where the script
+    is out). A read hands over `first` bytes the first time and one after that; a write takes all it is offered."""
+
+    def __init__(self, steps=(), first=1, start=100, takes=None):
+        self.now, self.steps, self.first, self.coming, self.closed = start, list(steps), first, b"", False
+        self.reads, self.out, self.writes, self.takes, self.seen = 0, b"", 0, takes, []
+
+    def step(self):
+        self.seen.append(self.now)
+        self.now += self.steps.pop(0) if self.steps else 1
+
+    def read(self):
+        self.step()
+        self.reads += 1
+        if not self.coming:
+            return None if self.closed else b""
+        size = self.first if self.reads == 1 else 1
+        out, self.coming = self.coming[:size], self.coming[size:]
+        return out
+
+    def write(self, data):
+        self.step()
+        self.writes += 1
+        take = len(data) if self.takes is None else min(self.takes, len(data))
+        self.out += data[:take]
+        return take
+
+    def end(self, **more):
+        return SupervisorEnd(self.read, self.write, lambda: None, "run-1", 1, "the order", clock=lambda: self.now, **more)
+
+
+def through_the_loop(steps):
+    """Review 8182162803's case: the made-up host and `GroupSupervisor` on one clock that starts at 100; the tick and
+    the wall-clock left both 7 microseconds, processor time enough. A 64-byte question, 57 bytes at the first read
+    and a byte at each after it; then, were it ever permitted, a receipt and a clean end."""
+    from training.group_supervisor import GroupSupervisor
+
+    from .test_cgroup_system import Host, system
+
+    wire = Scripted(steps, first=57, start=0)
+
+    class Hosted(Host):
+        def start(self, path, step, args):
+            self.calls.append(("start", path))
+            self.members[path] = 1
+            host, wire.now = self, self.now
+
+            class Clocked:
+                def __init__(self):
+                    self.end = SupervisorEnd(wire.read, lambda data: None, lambda: None, "run-1", 1, "the order", clock=lambda: wire.now)
+
+                def poll(self, timeout_us):
+                    event = self.end.poll(timeout_us)
+                    host.now = max(host.now, wire.now)  # the supervisor's own clock is another, and does not go back
+                    return event
+
+                def answer(self, yes):
+                    self.end.answer(yes)
+                    if self.end.permits:
+                        wire.coming += encode("run-1", 1, "receipt", text="the receipt") + encode("run-1", 1, "ended")
+                        wire.closed, wire.steps = True, [0] * 1000  # the end of it takes no time
+
+            self.channels.append(Clocked())
+            return self.channels[-1]
+
+    host = Hosted()
+    host.now = 100
+    host.clock_us = lambda: max(host.now, wire.now)
+    wire.coming = encode("run-1", 1, "ask", seq=1, word="w")
+    assert len(wire.coming) == 64
+    watcher = GroupSupervisor(system(host), "t", "v", "run-1", tick_us=7)
+    found = watcher.call(None, (1, lambda: True), 10**9, 7)
+    return found, host, wire
+
+
+def test_the_question_that_takes_eight_reads_is_not_answered_in_seven_microseconds():
+    found, host, wire = through_the_loop([])
+    assert found.ended == "stopped" and wire.reads == 7 and host.channels[0].end.permits == 0
+    assert ("write", ROOT_OF + "/run-1-1/cgroup.kill", "1") in host.calls
+
+
+@pytest.mark.parametrize("steps, seen", [([1, -1], [100, 101, 100]), ([1, 1, -2], [100, 101, 102, 100]), ([1, 1, 1, -1], [100, 101, 102, 103, 102]),
+                                         ([3, -4], [100, 103, 99])],
+                         ids=["back to where it began", "back to the start after two", "back and still past the start", "back before the start"])
+def test_a_clock_that_goes_back_in_the_middle_of_a_question_gives_no_permit(steps, seen):
+    """P1 (review 8182162803): the readings were held against the poll's first one only. 100, 101, 100, 101 ... 105
+    read the question whole in eight reads, permitted it and gave back a call returned in six microseconds. A
+    reading less than the one before it loses the call there: no question, no permit, nothing returned."""
+    found, host, wire = through_the_loop(steps)
+    end = host.channels[0].end
+    assert wire.seen == seen[:-1] and wire.now == seen[-1]  # no read after the reading that went back
+    assert end.broken == "bad_clock" and end.permits == 0 and found.ended != "returned" and found.value is None
+    assert end.poll(7) == ("lost",) and wire.reads == len(seen) - 1
+
+
+def test_a_clock_that_goes_back_between_two_polls_or_between_a_read_and_a_write_loses_the_call():
+    wire = Scripted(takes=1)
+    end = wire.end()
+    assert end.poll(4) == ("idle",) and wire.writes == 5 and wire.now == 105  # the order going out a byte at a time: 1 + 4
+    wire.now = 103  # past where the first poll began, and less than its last reading
+    assert end.poll(4) == ("lost",) and end.broken == "bad_clock" and wire.writes == 5
+    wire = Scripted([1] * 10_000, first=64)  # the order out, a question in - and the clock goes back before the permit's write
+    end = wire.end()
+    wire.coming = encode("run-1", 1, "ask", seq=1, word="w")
+    events = [end.poll(1000) for _ in range(4)]
+    assert ("ask", "w") in events and end.broken is None
+    wire.now -= 1
+    end.answer(True)
+    assert end.broken == "bad_clock" and end.permits == 0 and b'"permit"' not in wire.out and end.poll(7) == ("lost",)
+
+
+def test_a_clock_that_goes_back_as_a_call_s_end_is_read_gives_back_no_call_returned():
+    wire = Scripted([0] * 10_000)
+    end = wire.end(tries=1)
+    wire.coming = encode("run-1", 1, "receipt", text="the receipt") + encode("run-1", 1, "ended")
+    wire.closed = True
+    events = []
+    while not events or events[-1] == ("idle",):
+        if len(wire.coming) == 1:
+            wire.steps = [-1]  # at the last byte before the close is read
+        events.append(end.poll(7))
+    assert events[-1] == ("lost",) and end.broken == "bad_clock" and end.poll(7) == ("lost",)
+
+
+def test_a_clock_that_stands_still_hands_control_back_all_the_same():
+    """Review 8182162803: readings of 100 for ever. One poll(7) read a 256-byte limit's worth of bytes; an order
+    taken a byte a write went out whole in one. A poll makes no more than `TRIES` reads and writes together."""
+    wire = Scripted([0] * 10_000)
+    end = wire.end(limit=256)
+    wire.coming = b"x" * 1000
+    events, per = [], []
+    while not events or events[-1] == ("idle",):
+        before = wire.reads + wire.writes
+        events.append(end.poll(7))
+        per.append(wire.reads + wire.writes - before)
+    assert max(per) <= TRIES and events[-1] == ("lost",) and end.broken == "too_long" and wire.reads == 256 and len(per) >= 8
+    wire = Scripted([0] * 10_000, takes=1)
+    end = wire.end()
+    line = encode("run-1", 1, "order", text="the order")
+    assert wire.writes == 1 and len(line) > 1 + 2 * TRIES
+    assert end.poll(7) == ("idle",) and wire.writes == 1 + TRIES and wire.reads == 0
+    assert end.poll(7) == ("idle",) and wire.writes == 1 + 2 * TRIES and wire.reads == 0
+    assert end.poll(7) == ("idle",) and wire.out == line and wire.writes == len(line)  # gone on where it was: nothing written twice
+    wire = Scripted([0] * 10_000, takes=1)
+    end = wire.end(tries=5)
+    assert [end.poll(7) for _ in range(3)] == [("idle",)] * 3 and wire.writes + wire.reads == 16
+
+
+def test_readings_of_one_moment_go_on_with_a_permit_that_is_one_permit():
+    wire = Scripted([0] * 10_000, takes=3)
+    end = wire.end()
+    wire.coming = encode("run-1", 1, "ask", seq=1, word="w") + encode("run-1", 1, "ask", seq=2, word="w")
+    events = []
+    while ("ask", "w") not in events:
+        events.append(end.poll(7))
+    end.answer(True)
+    while events[-1] != ("ask", "w") or events.count(("ask", "w")) < 2:
+        events.append(end.poll(7))
+    assert end.permits == 1 and wire.out == encode("run-1", 1, "order", text="the order") + encode("run-1", 1, "permit", seq=1, yes=True)
+    assert set(wire.seen) == {100}
+
+
+@pytest.mark.parametrize("tries", [0, -1, True, 1.5, None])
+def test_a_bound_that_is_none_makes_no_end(tries):
+    with pytest.raises(ValueError):
+        SupervisorEnd(lambda: b"", lambda data: None, lambda: None, "run-t", 1, "the order", tries=tries)
