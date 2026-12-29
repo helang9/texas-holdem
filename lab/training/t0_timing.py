@@ -42,7 +42,7 @@ from database.referee_rebuy_ledger import Settled
 from database.referee_session import MATCHED, check_session
 from engine.game_engine import Rules
 
-from .cash_flow import FlowError, plan_refused
+from .cash_flow import FlowError, opened_as_told, opens_as, plan_refused
 from .cash_scenarios import _file_of
 from .chunk_handover import _Fresh, _light, _looked, _path_of, _raw
 from .copy_evidence import entry as evidence_for
@@ -623,6 +623,10 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
                              feed_plans[number], [books[number]], api, run_id=plan.run_id, trial_id=f"speed:t0-{arm}",
                              live=lambda run_id, trial_id: run_in_progress(path, run_id, trial_id))
             flow = table.flow
+            # Said of the table from the case itself, before anything is read off it (review 8195947181).
+            opens_as(flow, CASE.table, CASE.funding, CASE.button, CASE.rules, _LINEUP, CASE.streams, CASE.hero, CASE.seeds)
+            if not opened_as_told(flow):
+                raise FlowError("inputs_changed")
             sent = table._watch = _SentAs(table, roles, feed_plans[number], books[number], api)
             # What the arm would be sent as, fixed here from the case, the roles and the arm's own feed as the entry
             # was given them (review 8192913512): every order of the arm's - the first too - is held to it before
