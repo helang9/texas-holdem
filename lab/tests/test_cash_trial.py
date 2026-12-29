@@ -2269,3 +2269,282 @@ def test_other_callables_on_the_same_counts_that_show_as_much_and_then_more_are_
     made = Made(tmp_path)
     found, trials = made.run(chunk=(4, 180), evaluating=other_readers(made, **fault))
     assert found.valid is True and (trials[0][5], trials[1][5]) == (4, 180)
+
+
+# --------------------------------------------------------------------------------- CASH-06C (plan 8174207159, item 3)
+#
+# Reviews 8175502618, 8175893470, 8176299883, 8177017745, 8177432439. All on a fixture's records, by the entry for
+# fixtures; nothing here is the project's balance.
+
+
+def cash_used(ms):
+    from training.ledger_audit import Earlier
+
+    return (Earlier("cash", "earlier", SHA, "old", ms, True),)
+
+
+class Turnable(Watch):
+    """A supervisor whose system a test can make another run's, and that tells a test when a call of it came back."""
+
+    under, back = None, None
+
+    @property
+    def system(self):
+        return SimpleNamespace(run_id=self.under or self.run_id)
+
+    def call(self, step, args, cpu_left, wall_left):
+        said = super().call(step, args, cpu_left, wall_left)
+        if self.back is not None:
+            self.back()
+        return said
+
+
+def counted(made, chunk, history, at=None, then=None):
+    """Measures whose every reading of the meter is counted; at the `at`-th, `then()` is done first."""
+    read = []
+
+    def meter():
+        read.append(1)
+        if len(read) == at:
+            then()
+        return made.clock.meter()
+
+    both = {"meter": meter, "outer_meter": meter, "clock": made.clock.wall, "cores": lambda: 1}
+    return read, {"measures": {**both, "chunk": chunk[0], "history": history}, "evaluating": {**both, "chunk": chunk[1], "history": history}}
+
+
+def test_with_41340000_ms_used_the_trial_goes_and_with_one_more_it_does_not_begin(tmp_path):
+    """The cash share is 43200000 ms; the two runs' limits 1800 s and 60 s. With 41340000 used both fit, to the
+    millisecond: the trial goes by the stand-in path - four hands of training, hand-8 and hand-28 at +3160 for the
+    parent and +14613 for the trial, the trial kept, 180 hands of evaluation, a report that is no verdict. With
+    41340001 used: nothing registered, the first start not taken."""
+    made = Made(tmp_path / "fits" if (tmp_path / "fits").mkdir() is None else tmp_path)
+    history = cash_used(41_340_000)
+    found, trials = made.run(chunk=(4, 180), measures={**made.measures(4), "history": history},
+                             evaluating={**made.measures(180), "history": history})
+    assert found.valid is True and found.made_up is True and found.kept is True
+    assert [(row[0], row[5]) for row in trials] == [("cash:a", 4), ("cash:a-evaluation", 180)]
+    assert found.report["scored"] is True and found.report["verdict"] == "insufficient_evidence"
+    assert '"parent_net": 3160' in found.update_text.replace('":', '": ').replace("  ", " ") or "3160" in found.update_text
+    assert "14613" in found.update_text
+    (tmp_path / "short").mkdir()
+    short = Made(tmp_path / "short")
+    history = cash_used(41_340_001)
+    found, trials = short.run(chunk=(4, 180), measures={**short.measures(4), "history": history},
+                              evaluating={**short.measures(180), "history": history})
+    assert found.made_up is True and found.reason.endswith(("share_exhausted", "share_short", "share_short_for_both")), found.reason
+    not_even_registered(short, found, trials, found.reason)
+
+
+def changed(made, what):
+    """The trial's training or evaluation made with one thing other than its list says - and the runs made to match."""
+    live = lambda run_id, trial_id: run_in_progress(made.path, run_id, trial_id)
+
+    def feed(plan, **change):
+        return SimpleNamespace(**{**vars(plan), **change})
+
+    scenarios, plans_ = list(made.scenarios), list(made.plans)
+    if what == "the rake's cap":
+        scenarios = [replace(one, rules=replace(one.rules, cap=1)) for one in scenarios]
+    elif what == "the button":
+        scenarios = [replace(scenarios[0], button=4), *scenarios[1:]]
+    elif what == "a session":
+        scenarios = [replace(scenarios[0], plan=feed(scenarios[0].plan, session_id="S-changed")), *scenarios[1:]]
+    elif what == "a seat's account":
+        seats = (scenarios[0].plan.seats[0], (1, "another"), *scenarios[0].plan.seats[2:])
+        scenarios = [replace(scenarios[0], plan=feed(scenarios[0].plan, seats=seats)), *scenarios[1:]]
+    elif what == "where it starts":
+        scenarios = [replace(scenarios[0], plan=feed(scenarios[0].plan, first_hand_seq=3)), *scenarios[1:]]
+    elif what == "an evaluation session":
+        plans_ = [feed(plans_[0], session_id="S-changed"), *plans_[1:]]
+    made.scenarios, made.plans = scenarios, plans_
+    made.training = ScenarioRun(ROOT, scenarios, Roles(made.train_seeds, made.deals, (TRAINER.id,), LINED), made.manifest["groups"],
+                                [(None, None)] * len(scenarios), None, run_id="run-t", trial_id="cash:a", live=live, evaluation_hands=2)
+    made.evaluations = {end: EvaluationRun(*made.locked[end], RULES, made.plans, Roles(made.deals, made.train_seeds, LINED, (TRAINER.id,)),
+                                           [(None, None)] * 90, None, run_id="run-e", trial_id="cash:a-evaluation", live=live)
+                        for end in ("trial", "parent")}
+    made.evaluation = made.evaluations["trial"]
+    return made
+
+
+@pytest.mark.parametrize("what, phase", [("the rake's cap", "training"), ("the button", "training"), ("a session", "training"),
+                                         ("a seat's account", "training"), ("where it starts", "training"),
+                                         ("an evaluation session", "evaluation")])
+def test_a_run_made_with_one_thing_other_than_its_list_says_is_not_registered(tmp_path, what, phase):
+    """P1 (review 8175502618): the list taken, then the four training tables' rake capped at 1 instead of 600 and the
+    run made to match - the plan's inputs named nothing of the rules: valid, at +3449 / +15224 instead of +3160 /
+    +14613. Or the first feed plan's session another. The whole rules, the button and every field of a feed plan -
+    session, accounts seat by seat, where it starts - are named, for the training and for both evaluations."""
+    made = Made(tmp_path)
+    _, old = made.listed()
+    plan, evaluation_plan = made.plan, made.evaluation_plan
+    changed(made, what)
+    history = cash_used(41_340_000)
+    found, trials = made.run(chunk=(4, 180), listed=old, evaluation_plan=evaluation_plan,
+                             measures={**made.measures(4), "history": history}, evaluating={**made.measures(180), "history": history})
+    assert made.plan == plan  # the plans as listed: what changed is what the runs are given
+    # a button or a start the run itself is not made with is refused as that, before its inputs are named
+    assert found.reason == f"{phase}:inputs_differ" or (what in ("the button", "where it starts") and found.reason.startswith("training:"))
+    not_even_registered(made, found, trials, found.reason)
+
+
+@pytest.mark.parametrize("then", ["put right when the records are read", "put right at the first reading", "three lines, then two",
+                                  "one line, then two"])
+def test_a_list_that_was_wrong_when_handed_in_is_wrong(tmp_path, then):
+    """P1 (review 8175893470): two lines handed in, the second of another whole version than its plan; as the records
+    were read to their end - or the meter first read - the caller put the right line in its place: valid, 4 + 180
+    permits. The lines are fixed, as copies, before anything is read: what was handed in is what is judged."""
+    made = Made(tmp_path)
+    _, right = made.listed()
+    wrong = replace(right[1], version="2" * 40)
+    lines = {"three lines, then two": [right[0], wrong, right[1]], "one line, then two": [right[0]]}.get(then, [right[0], wrong])
+
+    def mend():
+        if then == "three lines, then two":
+            del lines[1]
+        elif then == "one line, then two":
+            lines.append(right[1])
+        else:
+            lines[1] = right[1]
+
+    class Records:
+        def __iter__(self):
+            yield from cash_used(41_340_000)
+            if then != "put right at the first reading":
+                mend()
+
+    _, more = counted(made, (4, 180), Records(), at=1 if then == "put right at the first reading" else None, then=mend)
+    found, trials = made.run(chunk=(4, 180), listed=lines, **more)
+    assert list(lines) == list(right)  # the caller's list was put right - after it was handed in
+    not_even_registered(made, found, trials, "evaluation:version:differs" if then.startswith("put right") else "training:not_listed")
+
+
+@pytest.mark.parametrize("then", ["another version for the second", "one taken away", "one more", "none in its place"])
+def test_a_list_that_was_right_when_handed_in_stays_right(tmp_path, then):
+    """... and the other way round: a right list changed by its caller as the records are read changes nothing."""
+    made = Made(tmp_path)
+    _, right = made.listed()
+    lines = list(right)
+
+    class Records:
+        def __iter__(self):
+            yield from cash_used(41_340_000)
+            if then == "another version for the second":
+                lines[1] = replace(lines[1], version="2" * 40)
+            elif then == "one taken away":
+                del lines[1]
+            elif then == "one more":
+                lines.append(lines[1])
+            else:
+                lines[1] = None
+
+    records = Records()
+    found, trials = made.run(chunk=(4, 180), listed=lines, measures={**made.measures(4), "history": records},
+                             evaluating={**made.measures(180), "history": records})
+    assert list(lines) != list(right) and found.valid is True and [row[5] for row in trials] == [4, 180]
+
+
+def test_the_readings_of_a_whole_trial_are_counted(tmp_path):
+    made = Made(tmp_path, watch=Turnable)
+    read, more = counted(made, (4, 180), cash_used(41_340_000))
+    found, _ = made.run(chunk=(4, 180), **more)
+    assert found.valid is True and len(read) == READINGS, len(read)
+
+
+READINGS = 207  # the readings of the meter a whole trial of chunks (4, 180) takes: the last is where the cases below change
+
+
+@pytest.mark.parametrize("item", ["system", "version", "task"])
+@pytest.mark.parametrize("when", ["before anything", "as the training's call comes back", "at the last reading"])
+def test_the_evaluation_s_supervisor_made_another_s_is_not_evaluated_under(tmp_path, item, when):
+    """P1 (reviews 8175502618, 8176299883): the evaluation's supervisor given a system of `run-x` - or another whole
+    version, or task - at the first reading: nothing registered. As the training's first call comes back: the
+    training's four hands stay, the evaluation is not registered and gets no permit - 180 were given to `run-x`.
+    At the last reading, after all of it: what was used stays, and there is no valid trial."""
+    made = Made(tmp_path, watch=Turnable)
+
+    def turn():
+        if item == "system":
+            made.watch[1].under = "run-x"
+        else:
+            setattr(made.watch[1], item, "2" * 40 if item == "version" else "another task")
+        assert getattr(made.watch[1], "under" if item == "system" else item) != {"version": SHA, "task": TASK}.get(item)
+
+    at = {"before anything": 1, "at the last reading": READINGS}.get(when)
+    if when == "as the training's call comes back":
+        made.watch[0].back = turn
+    read, more = counted(made, (4, 180), cash_used(41_340_000), at=at, then=turn)
+    found, trials = made.run(chunk=(4, 180), **more)
+    where = {"system": "run_id:system_of_another_run", "version": "version:supervisor_of_another_version",
+             "task": "task:supervisor_of_another_task"}[item]
+    early = {"version": "evaluation:version:differs", "task": "evaluation:task:differs"}.get(item, f"evaluation:{where}")
+    if when == "before anything":
+        not_even_registered(made, found, trials, found.reason)
+        assert found.reason in (f"evaluation:{where}", early, "evaluation:version_mismatch")  # the entry's own word for either
+    elif when == "as the training's call comes back":
+        assert (found.valid, found.reason, found.report) == (False, f"evaluation:{where}", None)
+        assert [(row[0], row[5]) for row in trials] == [("cash:a", 4)] and made.watch[1].calls == []
+    else:
+        assert len(read) == READINGS and (found.valid, found.reason, found.report) == (False, f"evaluation:{where}", None)
+        assert [(row[0], row[5]) for row in trials] == [("cash:a", 4), ("cash:a-evaluation", 180)]  # used, and kept
+
+
+@pytest.mark.parametrize("when", ["as the training's call comes back", "at the last reading"])
+def test_a_book_moved_away_during_the_trial_is_not_reported_on(tmp_path, when):
+    """P1 (review 8177017745), for the trial: the book moved away and an empty one put at its path. What was used
+    stays in the book that was moved; nothing is registered in the other, and there is no valid trial."""
+    import os
+
+    made = Made(tmp_path, watch=Turnable)
+    spare = str(tmp_path / "spare.db")
+    TrialBook(spare).close()
+
+    def swap():
+        os.rename(made.path, made.path + ".moved")
+        os.rename(spare, made.path)
+
+    if when == "as the training's call comes back":
+        made.watch[0].back = swap
+    _, more = counted(made, (4, 180), cash_used(41_340_000), at=READINGS if when == "at the last reading" else None, then=swap)
+    found, _ = made.run(chunk=(4, 180), **more)
+    assert found.valid is False and found.report is None and "book" in found.reason, found.reason
+    moved, empty = TrialBook(made.path + ".moved"), TrialBook(made.path)
+    try:
+        assert empty.trials() == [] and [row[0] for row in moved.trials()][:1] == ["cash:a"]
+        assert made.watch[1].calls == [] or when == "at the last reading"
+    finally:
+        moved.close()
+        empty.close()
+
+
+@pytest.mark.parametrize("trial, reason, at", [(trial, reason, at) for at in (1, 2) for trial, reason in
+                                               (("cash:prev", ("share_short", "share_short_for_both")),
+                                                ("cash:a-evaluation", ("trial_exists", "trial_on_record")))])
+def test_what_another_books_before_the_training_is_registered_stops_both(tmp_path, trial, reason, at):
+    """P1 (review 8175502618): exactly both limits left - 1860000 ms. At a reading before the training's registration
+    takes the book's lock - the two this entry takes there - another connection books 1 ms of the cash share, or takes the evaluation's trial name. Whether the
+    look at both runs or the training's own registration finds it: nothing of this trial is registered, no hand is
+    given leave for, and the first start is not taken."""
+    from training.ledger_audit import audit
+
+    from .test_t0_entry import earlier as booked
+
+    made = Made(tmp_path)
+
+    def another():
+        other = TrialBook(made.path)
+        try:
+            booked(other, trial, 1)
+        finally:
+            other.close()
+
+    read, more = counted(made, (4, 180), cash_used(41_340_000), at=at, then=another)
+    found, trials = made.run(chunk=(4, 180), **more)
+    assert len(read) >= at and found.valid is False and found.report is None and found.reason.endswith(reason), found.reason
+    assert [row[0] for row in trials] == [trial] and made.watch[0].calls == [] and made.watch[1].calls == []
+    book = TrialBook(made.path)
+    try:
+        seen = audit(book, cash_used(41_340_000))
+        assert seen.first_taken is False and set(seen.names) - {"old"} == {"old-" + trial, trial}  # the other's run and trial alone
+    finally:
+        book.close()

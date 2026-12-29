@@ -760,4 +760,13 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # After the last reading taken of anything, and before there is a result: both supervisors and the book.
     if (why := apart()) is not None:
         return replace(kept, reason=why, evaluation=judged, pending_ms=booked[0])
+    # ... and the evidence (review 8177432439): what the report was made of and what the update was made of, read
+    # again after the last reading - the same, or there is no result. What was used stays used.
+    try:
+        once_more, _ = evaluated(evaluation, theirs)
+        training.verified_evidence(ours)
+    except Exception:  # noqa: BLE001
+        once_more = None
+    if once_more != found:
+        return replace(kept, reason="report:evidence_changed", evaluation=judged, pending_ms=booked[0])
     return replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])

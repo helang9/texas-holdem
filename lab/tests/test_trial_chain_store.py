@@ -20,7 +20,7 @@ FeedPlan = pytest.importorskip("database.cash_feed", reason="database/cash_feed.
 
 from training.candidate_update import load_update
 from training.cash_scenarios import ScenarioRun
-from training.cash_trial import first_trial
+from training.cash_trial import first_trial, simulated_first_trial
 from training.cgroup_system import CgroupSystem
 from training.chunk_handover import Handing
 from training.evaluation_run import EvaluationRun, tables
@@ -106,8 +106,13 @@ class Stored(Made):
             "measures": self.measures(chunk[0]), "evaluating": self.measures(chunk[1]), **self.change, **change}
         if "listed" not in asked:
             asked["evaluation_plan"], asked["listed"] = self.listed(asked)
+        # CASH-06C: records a test hands in are a fixture's, and go in by the entry for fixtures, whose answers say so.
+        fixture = any(type(asked.get(key)) is dict and "history" in asked[key] for key in ("measures", "evaluating"))
+        entry = simulated_first_trial if fixture else first_trial
         try:
-            return first_trial(self.plan, book, "a", **asked), book.trials()
+            found = entry(self.plan, book, "a", **asked)
+            assert found.made_up is fixture
+            return found, book.trials()
         finally:
             book.close()
 
