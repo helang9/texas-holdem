@@ -31,7 +31,14 @@ from training.t0_timing import CASE
 from .test_cash_trial import SHA
 from .test_cgroup_system import S
 from .test_chunk_handover import Working
-from .test_entries_read import other_accounts, under_permit, workers_runs
+from .test_entries_read import (
+    at_return,
+    evaluation_sent_otherwise,
+    other_accounts,
+    training_sent_otherwise,
+    under_permit,
+    workers_runs,
+)
 from .test_host_adapter import START, Sim, every_end_closed_once, starts
 from .test_referee_rebuy_ledger import NET
 from .test_t0_timing import SHA as TIMED_AT
@@ -418,5 +425,65 @@ def test_a_worker_s_evaluation_table_changed_under_a_permit_writes_neither_of_it
         assert (found.valid, found.report) == (False, None) and found.reason.startswith("evaluation:"), found.reason
         assert len(given) == nth and [row[5:7] for row in trials] == [(4, 40), (nth, 10 * nth)], trials
         assert [n for n, (was, now) in enumerate(zip(untouched, every_row(made), strict=True)) if was != now] == list(range(TRAINED))
+    finally:
+        made.close()
+
+
+# -------------------------------------------------------------- what is sent, on real files (review 8191996874)
+
+
+def ran(made, tmp_path, chunk):
+    history = used()
+    return made.run(chunk=chunk, measures={**made.measures(chunk[0]), "history": history},
+                    evaluating={**made.measures(chunk[1]), "history": history}, evidence=source(tmp_path, SHA))
+
+
+@pytest.mark.parametrize("host, journal", [(HOSTS[0], "WAL"), (HOSTS[1], "DELETE")])
+@pytest.mark.parametrize("end", ["trial", "parent"])
+def test_an_evaluation_that_would_be_sent_with_other_accounts_before_the_entry_uses_nothing(tmp_path, end, host, journal):
+    """The plans an evaluation holds to be sent are not the tables it holds: one of them put anew before the entry,
+    two seats' accounts each other's, the tables as they were. Nothing registered, no permit, no update, not a row."""
+    made = handed_to(Stored(tmp_path, journal), host)
+    try:
+        assert made.training.prepared() is None and all(run.prepared() is None for run in made.evaluations.values())
+        untouched = every_row(made)
+        evaluation_sent_otherwise(made.evaluations[end])
+        found, trials = ran(made, tmp_path, (4, 2))
+        assert (found.valid, found.report, found.update_text, found.reason) == (False, None, None, "evaluation:inputs_changed"), found.reason
+        assert trials == [] and every_row(made) == untouched
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("host, journal, chunk, stage, nth, hands", [
+    (HOSTS[1], "DELETE", (4, 2), 0, 1, [(4, 40)]), (HOSTS[1], "DELETE", (2, 2), 0, 2, [(4, 40)]),
+    (HOSTS[0], "WAL", (4, 1), 1, 1, [(4, 40), (1, 10)])])
+def test_an_evaluation_that_would_be_sent_with_other_accounts_later_writes_none_of_its_tables(tmp_path, host, journal, chunk, stage, nth, hands):
+    """... put anew when the training's last call is back, or the evaluation's first: what was used stays, the
+    training's four tables stay, no further permit, and not a row in any of the evaluation's files; no report."""
+    made = handed_to(Stored(tmp_path, journal), host)
+    try:
+        untouched = every_row(made)
+        at_return(made.watch[stage], nth, lambda: evaluation_sent_otherwise(made.evaluation))
+        found, trials = ran(made, tmp_path, chunk)
+        assert (found.valid, found.report) == (False, None), found.reason
+        assert [row[5:7] for row in trials] == hands, trials
+        assert [n for n, (was, now) in enumerate(zip(untouched, every_row(made), strict=True)) if was != now] == list(range(TRAINED))
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("host, journal", [(HOSTS[0], "WAL"), (HOSTS[1], "DELETE")])
+def test_a_training_that_would_be_sent_with_other_accounts_writes_no_further_table(tmp_path, host, journal):
+    """... and the training's second scenario and plan, when its first call - of one table - is back: one permit and
+    its 10 ms, the first table as written and no other; no update, no evaluation."""
+    made = handed_to(Stored(tmp_path, journal), host)
+    try:
+        untouched = every_row(made)
+        at_return(made.watch[0], 1, lambda: training_sent_otherwise(made.training))
+        found, trials = ran(made, tmp_path, (1, 2))
+        assert (found.valid, found.report, found.update_text) == (False, None, None) and found.reason.startswith("training:"), found.reason
+        assert [row[5:7] for row in trials] == [(1, 10)], trials
+        assert [n for n, (was, now) in enumerate(zip(untouched, every_row(made), strict=True)) if was != now] == [0]
     finally:
         made.close()
