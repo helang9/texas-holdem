@@ -1697,7 +1697,7 @@ SHAPES = {
     "the first receipt's permits a dictionary of another table": (1, lambda receipt: replace(receipt, permits={2: None}), False),
     "the second receipt's permits a dictionary": (2, lambda receipt: replace(receipt, permits=dict.fromkeys(receipt.permits)), False),
     "the first receipt's permits a list": (1, lambda receipt: replace(receipt, permits=list(receipt.permits)), False),
-    "the first receipt's tables a dictionary": (1, lambda receipt: replace(receipt, tables=dict.fromkeys(receipt.tables)), False),
+    "the first receipt's tables a dictionary": (1, lambda receipt: replace(receipt, tables=dict(enumerate(receipt.tables))), False),
     "the second receipt's tables a list": (2, lambda receipt: replace(receipt, tables=list(receipt.tables)), False),
     "the second receipt's table a list": (2, lambda receipt: replace(receipt, tables=(list(receipt.tables[0]),)), False),
     "the first table's permits a dictionary": (1, in_the_table(0, lambda table: table.__setitem__(3, dict.fromkeys(table[3]))), False),
@@ -1718,18 +1718,20 @@ def test_a_receipt_not_made_as_a_receipt_is_made_is_not_gone_over_on_the_two_tab
     evidence. In the receipt or in a table of it, the first table's or the last's. A list for a tuple inside a
     table - its hands, its talks, its permits - is the row it always was."""
     at, change, whole = SHAPES[what]
-    host = Working()
+    host, sent = Working(), []
 
     def back(event):
         if len(host.receipts) != at:
             return event
-        try:
-            return (*event[:2], pack(change(unpack(event[2]))))
-        except Exception:  # noqa: BLE001 - what cannot be written at all comes back as no text
-            return (*event[:2], None)
+        was = unpack(event[2])
+        text = pack(change(was))  # (a receipt that cannot be written is another case: no text)
+        came = unpack(text)
+        sent.append(came == change(was) and (type(came.permits), type(came.tables)) == (type(change(was).permits), type(change(was).tables)))
+        return (*event[:2], text)
 
     host.back = back
     record, made, found, host, files = ran(tmp_path, journal, host=host)
+    assert sent == [True]  # what was sent is what came, kinds of row and all (review 8171503235)
     if whole:
         assert (record.outcome.status, record.outcome.hands) == ("stopped", 2) and made.state == "settled" and not isinstance(found, str)
         return
