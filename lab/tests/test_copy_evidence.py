@@ -201,6 +201,33 @@ def test_a_declared_path_is_walked_as_it_is_written(tmp_path, copy, link, there)
         assert asked(tmp_path, copy).complete is True
 
 
+def test_a_path_that_cannot_be_resolved_is_not_opened(tmp_path, copy, monkeypatch):
+    """Review 8184309218: the three files as they were; resolving `database/store.py` alone fails (EIO), the root
+    and the others resolve. Where it comes to is then not known to be inside the copy: it is not opened, a reading
+    that failed, not loaded - and with the resolving mended the list is whole again."""
+    import errno
+
+    from training import copy_evidence
+
+    real, broken = os.path.realpath, [True]
+
+    def resolving(path, *more, **strict):
+        if broken[0] and str(path).endswith("database/store.py"):
+            raise OSError(errno.EIO, "Input/output error")
+        return real(path, *more, **strict)
+
+    monkeypatch.setattr(copy_evidence.os.path, "realpath", resolving)
+    opened = []
+    found = asked(tmp_path, copy, opened=opened)
+    assert found.complete is False and found.project is False and sorted(opened) == sorted(CODE)
+    assert ("files", "copy", HELD, "read:2", PROJECT) in found.lines
+    assert at(found) == {("files", f"{n}:{what}:database/store.py"): (GAP, why, UNKNOWN)
+                         for n in (0, 1) for what, why in (("needed", "not_loaded"), ("read", "read_failed"))}
+    broken[0], opened[:] = False, []
+    again = asked(tmp_path, copy, opened=opened)
+    assert again.complete is True and again.project is True and sorted(opened) == sorted(PATHS)
+
+
 def test_a_file_cut_short_as_it_is_read_is_not_the_file(tmp_path, copy, monkeypatch):
     """Through the real reading: the second piece of the file fails."""
     import builtins

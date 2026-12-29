@@ -71,10 +71,10 @@ def _inside(root, path):
         return None
     base = os.path.realpath(root, strict=True)
     said = os.path.join(base, *parts)
-    try:
-        real = os.path.realpath(said, strict=True)  # every part of the way is there, links and what they name alike
-    except OSError:
-        return said  # not there: said so by the reading, which goes by the path as it was declared
+    # Every part of the way is there, links and what they name alike - or this raises, and nothing is read: a
+    # place not known to be inside the copy is not opened (review 8184309218). A part that is not there is a file
+    # not there; any other failure is a reading that failed.
+    real = os.path.realpath(said, strict=True)
     return said if os.path.commonpath((base, real)) == base and real != base else None
 
 
@@ -120,6 +120,8 @@ def read_copy(copy, needed, stand_in=None):
                     else:
                         found = digest(place)
                         read[path] = (found, None) if type(found) is str and len(found) == 64 else (None, "read_failed")
+                except (FileNotFoundError, NotADirectoryError):
+                    read[path] = (None, "not_there")
                 except Exception:  # noqa: BLE001 - a reading that broke off is a file not read
                     read[path] = (None, "read_failed")
             found, why = read[path]
