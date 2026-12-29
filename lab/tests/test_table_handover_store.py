@@ -514,7 +514,8 @@ def test_arm_a_changed_once_the_last_round_has_read_it_is_no_result(tmp_path, jo
 def test_the_last_round_with_nothing_changed_is_the_result(tmp_path, journal, monkeypatch):
     calls = changed_in_the_last_round(monkeypatch, lambda: None)
     found, _, _, _, host = ran(tmp_path, journal)
-    assert len(calls) == 4 and found.valid is True and found.used_ms == 1000
+    # four as the round goes, and both arms once more after the last reading (review 8177432439)
+    assert len(calls) == 6 and found.valid is True and found.used_ms == 1000
     # two calls an arm, a record each - and two records that say the same are two records
     for watch in host.watch:
         records = watch._inner.records
@@ -1214,7 +1215,7 @@ def test_arm_b_s_supervisor_made_another_s_at_a_reading_gives_no_leave_after_it(
         assert turned == [at - 7]  # leave given before the change: none after it
 
 
-A_SYSTEM = [(20, 3, 750), (21, 3, 750)]  # as arm b's first, second hand is given leave for: hands before it, used ms
+A_SYSTEM = [(20, 2, 500), (21, 3, 750)]  # as arm b's first, second hand is given leave for: hands before it, used ms
 
 
 @JOURNALS
@@ -1234,7 +1235,42 @@ def test_arm_a_s_supervisor_made_another_s_as_arm_b_is_given_leave_gives_none_af
     trials, registered = reopened(path)
     assert turned == [at - 18] and given(host) == turned[0]  # leave given before the change: none after it
     assert (found.valid, found.reason) == (False, "a:run_id:system_of_another_run") and registered == ["speed-a", "speed-b"]
-    assert sum(row[5] for row in trials) == given(host) and not any("speed-x" in folder for folder in host.used)
+    assert given(host) == hands and (sum(row[5] for row in trials), sum(row[6] for row in trials)) == (hands, used)
+    assert not any("speed-x" in folder for folder in host.used)
+
+
+@JOURNALS
+@pytest.mark.parametrize("arm", ["a", "b"])
+@pytest.mark.parametrize("what", ["hands.db", "ledger.db", "the folder", None])
+def test_an_arm_s_file_put_away_at_the_last_reading_is_no_valid_timing(tmp_path, journal, arm, what):
+    """P1 (review 8177432439): at the 27th reading - the last, as arm b is closed - arm a's `hands.db` moved away and
+    an empty one put at its path. Valid, 1000 ms, no difference at any seat: with `[(0, 26), (2, 26)]` at the
+    plans' paths. Either arm, either file, or the whole folder with what lies beside the files."""
+    (tmp_path / "spare").mkdir()
+    fresh(tmp_path / "spare", journal)
+    read = []
+
+    def reading(host):
+        read.append(1)
+        if len(read) == 27 and what is not None:
+            if what == "the folder":
+                os.rename(str(tmp_path / arm), str(tmp_path / "away"))
+                os.rename(str(tmp_path / "spare"), str(tmp_path / arm))
+            else:
+                (tmp_path / "away").mkdir()
+                for side in ("", "-wal", "-shm"):
+                    if os.path.exists(str(tmp_path / arm / what) + side):
+                        os.rename(str(tmp_path / arm / what) + side, str(tmp_path / "away" / what) + side)
+                os.rename(str(tmp_path / "spare" / what), str(tmp_path / arm / what))
+
+    found, _, files, path, host = ran(tmp_path, journal, 2, history=spent(120_000), reading=reading)
+    trials, registered = reopened(path)
+    assert len(read) == 27 and given(host) == 4  # the change was made at the last reading, after every hand
+    assert registered == ["speed-a", "speed-b"] and sum(row[6] for row in trials) == 1000  # both arms stay, and what they used
+    if what is None:
+        assert found.valid is True and found.used_ms == 1000 and written(files) == [(2, 26), (2, 26)]
+        return
+    assert (found.valid, found.reason, found.nets) == (False, f"{arm}:files_differ", ())  # no report of it
 
 
 @JOURNALS
