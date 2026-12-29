@@ -929,6 +929,96 @@ def test_a_book_opened_on_a_kept_descriptor_of_another_file_is_not_its_path_s(tm
         alone.close()
 
 
+@pytest.mark.parametrize("kept, journal", [("a plain handle", "delete"), ("a connection", "delete"), ("none", "delete"),
+                                           ("a plain handle", "wal"), ("none", "wal")])  # a log moved from under two connections is no fixture
+def test_the_one_file_new_to_this_process_may_be_another_opening_s(tmp_path, path, monkeypatch, journal, kept):
+    """P1 (review 8176299883): the used book at the path, held by a connection in a read, with a descriptor of it
+    left to the library; a spare empty book beside it. When the connection was made - on the kept descriptor: no
+    new one - the used book was moved away, the empty one put at the path, opened here and kept open. The one
+    file new to this process was the empty book, and was taken for the connection's: clear, the first start free,
+    43200000 ms left - on a connection that reads the used book."""
+    from training import trial_guard
+
+    spare, moved = str(tmp_path / "spare.db"), str(tmp_path / "used.db")
+    TrialBook(spare).close()
+    first_run_by_another(path, journal)
+    used, empty = [(os.stat(one).st_dev, os.stat(one).st_ino) for one in (path, spare)]
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute("BEGIN")
+    holder.execute("SELECT count(*) FROM once").fetchall()
+    passing = sqlite3.connect(path)
+    passing.execute("SELECT count(*) FROM sqlite_master").fetchall()
+    passing.close()
+    real, more = sqlite3.connect, []
+
+    def connect(*args, **given):
+        monkeypatch.setattr(trial_guard.sqlite3, "connect", real)  # once
+        made = real(*args, **given)
+        for side in ("", "-wal", "-shm"):
+            if os.path.exists(path + side):
+                os.rename(path + side, moved + side)
+        os.rename(spare, path)
+        if kept == "a plain handle":
+            more.append(open(path, "rb"))  # noqa: SIM115
+        elif kept == "a connection":
+            more.append(real(path))
+            more[-1].execute("SELECT count(*) FROM once").fetchall()
+        return made
+
+    monkeypatch.setattr(trial_guard.sqlite3, "connect", connect)
+    try:
+        book = TrialBook(path)
+    except sqlite3.OperationalError:
+        # In the log's mode the library may find the log moved from under it and open nothing: no book, no check.
+        assert journal == "wal"
+        book = None
+    holder.execute("ROLLBACK")
+    try:
+        if book is None:
+            return
+        assert book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)]  # the used book
+        assert (os.stat(path).st_dev, os.stat(path).st_ino) == empty and book._file != empty and book._file in (used, None)
+        found = checked_on(book, path, **FIRST)
+        assert found.clear is False and states(found)["book"] in ((GAP, "book_mismatch"), (GAP, "book_unverifiable"))
+    finally:
+        if book is not None:
+            book.close()
+        holder.close()
+        for one in more:
+            one.close()
+    alone = TrialBook(moved)
+    try:
+        assert alone._file == used
+        taken(checked_on(alone, moved, **FIRST))
+    finally:
+        alone.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_a_book_opened_while_other_databases_are_kept_open_here_is_its_path_s_file(tmp_path, path, journal):
+    """The control: a book newly opened, in either mode, beside another database of this process in the log's mode
+    and one outside it - known by the file it brought and the index it writes under, or the lock it takes."""
+    others = []
+    for name, mode in (("x.db", "wal"), ("y.db", "delete")):
+        others.append(sqlite3.connect(str(tmp_path / name)))
+        others[-1].execute(f"PRAGMA journal_mode = {mode}")
+        others[-1].execute("CREATE TABLE t (x)")
+        others[-1].commit()
+        others[-1].execute("SELECT count(*) FROM t").fetchall()
+    import gc
+
+    first_run_by_another(path, journal)
+    gc.collect()  # what that run let go of without closing
+    book = TrialBook(path)
+    try:
+        assert book._file == (os.stat(path).st_dev, os.stat(path).st_ino)
+        taken(checked_on(book, path, **FIRST))
+    finally:
+        book.close()
+        for one in others:
+            one.close()
+
+
 def test_a_book_opened_on_a_descriptor_the_library_kept_is_still_known_to_be_its_path_s_file(path):
     """Found by CASH-06B's full run: a connection closed while another of this process held the file leaves its
     descriptor with the library, which opens the next connection on it - nothing new is opened, and the book's
