@@ -331,6 +331,7 @@ class _Seats:
         # `books`: for each table, in order, its hand store and its ledger, each with the file it writes as the entry
         # found it when it held the runs' files apart (review 8189376659) - not read off the tables again
         self._run, self._laid, self._kept, self._swept, self._books = run, laid, None, None, books
+        self.others = ()  # notes of other runs, gone through with this one's whenever all of its tables are
 
     def open(self):
         try:
@@ -339,10 +340,21 @@ class _Seats:
             if len(flows) != len(self._laid) or kept != [_unplayed(one) for one in self._laid] or len(self._books) != len(flows) \
                     or not all(self._written(at) for at in range(len(flows))):
                 return False
+            for flow in flows:
+                flow._bound = self.bound  # asked again where the table writes
         except Exception:  # noqa: BLE001
             return False
         self._kept = kept
         return True
+
+    def bound(self, flow):
+        """At the writing: the plan, the store, the ledger and the interface this table is to write by - the note's
+        own, not the table's - when the table still holds the same; raises when it does not, or is none of this run's."""
+        at = next(number for number, one in enumerate(self._run.flows) if one is flow)
+        if not (_plays_one(flow, self._laid[at]) and self._written(at)):
+            raise ValueError("inputs_changed")
+        (store, _), (ledger, _) = self._books[at]
+        return (copy.deepcopy(self._laid[at]["plan"]), store, ledger, self._run._api)
 
     def _written(self, at):
         """The table writes where the entry found its run's books to be: this very store and this very ledger, in
@@ -371,7 +383,7 @@ class _Seats:
         try:
             run = self._run
             if run._confirmed != self._swept:
-                if not self.still():
+                if not self.still() or not all(other.still() for other in self.others):
                     return False
                 self._swept = run._confirmed
                 return True
@@ -773,6 +785,20 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         seated = False
     if not seated:
         return Trial(False, "training:inputs_changed")
+    # ... and both evaluations' tables, now, before the training is registered (review 8190219840): what each really
+    # plays from and where it really writes, noted here and gone through again with the training's own tables under
+    # its registration's lock and when each of its calls begins. One that is amiss uses nothing of the training's.
+    try:
+        watching = {end: _Seats(evaluation[end], lays[end], placed[1 if end == "trial" else 2]) for end in ENDS}
+        seated = all(_as_laid(evaluation[end], lays[end]) and watching[end].open() for end in ENDS)
+        if seated:
+            for end in ENDS:
+                evaluation[end]._watch = watching[end]
+            sitting.others = tuple(watching.values())
+    except Exception:  # noqa: BLE001
+        seated = False
+    if not seated:
+        return Trial(False, "evaluation:inputs_changed")
     try:
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
                                with_free=((evaluation_plan.run_id, f"cash:{later}"),),
@@ -860,10 +886,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         # ... and the run that is handed in plays, table for table, what it was listed with: the order of its tables,
         # each one's snapshots, deals, streams and tested seat - as its flows hold them now (review 8186328298)
         # ... and each table's seats as they really are (review 8187398016): noted here, apart from the run
-        seats = _Seats(evaluation[end], lays[end], placed[1 if end == "trial" else 2])
-        laid_still = _as_laid(evaluation[end], lays[end]) and seats.open()
-        if laid_still:
-            evaluation[end]._watch = seats
+        seats = watching[end]  # the note made before the training, not a new one made from the tables as they are now
+        laid_still = _as_laid(evaluation[end], lays[end]) and evaluation[end]._watch is seats and seats.still()
     except Exception:  # noqa: BLE001
         laid_still = False
     if renamed != evaluation_plan.inputs or not laid_still:

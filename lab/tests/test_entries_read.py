@@ -450,9 +450,10 @@ def test_all_the_tables_are_gone_through_once_a_call_and_only_the_one_whose_turn
     # the last table: once when the evaluation is registered, once for each call that begins before its turn - 26
     # in all - and at its own hands (before each, after it, at its permit, and before and after its receipt is
     # taken over); not at each of the 180 permits
-    assert 26 <= looked[-1] <= 1 + 26 + 5 * hands[-1], (looked[-1], hands[-1])
+    # (and, since review 8190219840, before the training is registered and when its one call begins)
+    assert 26 <= looked[-1] <= 3 + 26 + 5 * hands[-1], (looked[-1], hands[-1])
     # the first: when it is registered, when the first call begins, and at its own hands - whatever comes after it
-    assert looked[0] <= 2 + 5 * hands[0], (looked[0], hands[0])
+    assert looked[0] <= 4 + 5 * hands[0], (looked[0], hands[0])
     assert sum(looked) < 180 * len(flows) // 4, sum(looked)
 
 
@@ -560,3 +561,53 @@ def test_the_evaluation_settling_to_other_accounts_after_the_training_is_not_beg
     found, trials = went(made, one)
     assert (found.valid, found.report, found.reason) == (False, None, "evaluation:inputs_changed"), found.reason
     assert [row[5] for row in trials] == [4] and made.watch[1].calls == []
+
+
+# ------------------------------------------------------------------- at the writing itself (review 8190219840)
+
+
+def under_permit(watch, nth, change):
+    """The supervisor's call, its permit wrapped: when the nth permit of this stage has been given, `change()` -
+    after the hand was asked about and before it is dealt and written."""
+    call, given = watch.call, []
+
+    def called(step, args, *more):
+        permit = args[-1]
+
+        def asked(*said):
+            answer = permit(*said)
+            if answer is True:
+                given.append(1)
+                if len(given) == nth:
+                    change()
+            return answer
+
+        return call(step, (*args[:-1], asked), *more)
+
+    watch.call = called
+    return given
+
+
+@pytest.mark.parametrize("chunk", [1, 4])
+def test_accounts_changed_when_the_permit_is_given_are_found_at_the_writing(tmp_path, chunk):
+    """The first hand's permit given - and then the table's accounts are others. The permit and its use stay; the
+    table settles nothing; no further permit, whatever the call's length; no update, no evaluation."""
+    made, one = Made(tmp_path), source(tmp_path)
+    given = under_permit(made.watch[0], 1, lambda: other_accounts(made.training._flows[0]))
+    history = used()
+    found, trials = made.run(chunk=(chunk, 2), measures={**made.measures(chunk), "history": history},
+                             evaluating={**made.measures(2), "history": history}, evidence=one)
+    assert (found.valid, found.report, found.update_text) == (False, None, None) and found.reason.startswith("training:"), found.reason
+    assert len(given) == 1 and [row[5] for row in trials] == [1] and made.watch[1].calls == []
+    assert made.training.flows[0].state != "settled" and made.training.flows[0].result is None
+
+
+def test_accounts_changed_at_the_evaluation_s_second_permit_leave_its_table_unsettled(tmp_path):
+    made, one = Made(tmp_path), source(tmp_path)
+    given = under_permit(made.watch[1], 2, lambda: other_accounts(made.evaluation._flows[0]))
+    history = used()
+    found, trials = made.run(chunk=(4, 2), measures={**made.measures(4), "history": history},
+                             evaluating={**made.measures(2), "history": history}, evidence=one)
+    assert (found.valid, found.report) == (False, None) and found.reason.startswith("evaluation:"), found.reason
+    assert len(given) == 2 and [row[5] for row in trials] == [4, 2]
+    assert made.evaluation.flows[0].state != "settled" and made.evaluation.flows[0].result is None
