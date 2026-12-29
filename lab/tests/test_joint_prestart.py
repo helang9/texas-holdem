@@ -217,6 +217,39 @@ def test_the_two_stages_are_fixed_before_anything_is_asked_whatever_is_done_to_t
         book.close()
 
 
+@pytest.mark.parametrize("kind", ["cash", "speed"])
+def test_a_supervisor_whose_system_becomes_another_run_s_as_it_is_asked_what_it_lacks_is_not_clear(path, kind):
+    """P1 (review 8175502618): the later supervisor, asked what it lacks, put a system of run-x in its own's place
+    and answered as before. The run the groups are made under had been read already: clear - the supervisor
+    `run-e`, its system `run-x`. Asked again at the end."""
+    TrialBook(path).close()
+    more = {"kind": kind, "budgets": (Budget(60, 2), Budget(60, 2))} if kind == "speed" else {}
+    stages, _ = pair(path, **more)
+
+    class Turning(GroupSupervisor):
+        def missing(self):
+            self.system = CgroupSystem(Host(), root=ROOT, run_id="run-x", enabled=True)
+            return super().missing()
+
+    def asked_with(watcher):
+        book = TrialBook(path)
+        try:
+            with pytest.MonkeyPatch.context() as patched:
+                patched.setattr(prestart_check, "ON_RECORD", ())
+                return together((stages[0], replace(stages[1], supervisor=watcher)), book, (), made_up=True)
+        finally:
+            book.close()
+
+    plain = GroupSupervisor(CgroupSystem(Host(), root=ROOT, run_id="run-e", enabled=True), TASK, SHA, "run-e")
+    assert asked_with(plain).clear is True
+    turning = Turning(CgroupSystem(Host(), root=ROOT, run_id="run-e", enabled=True), TASK, SHA, "run-e")
+    found = asked_with(turning)
+    assert turning.run_id == "run-e" and turning.system.run_id == "run-x"
+    assert found.clear is False and where(found)[(1, "run_id")] == (CONFLICT, "system_of_another_run")
+    before = GroupSupervisor(CgroupSystem(Host(), root=ROOT, run_id="run-x", enabled=True), TASK, SHA, "run-e")
+    assert where(asked_with(before))[(1, "run_id")] == (CONFLICT, "system_of_another_run")  # turned before it was asked
+
+
 @pytest.mark.parametrize("then", ["one taken away", "one more", "none in its place", "another's budget"])
 def test_a_list_changed_as_the_records_are_read_to_their_end_raises_nothing_and_changes_nothing(path, then):
     TrialBook(path).close()

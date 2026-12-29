@@ -464,6 +464,11 @@ class Handing:
     def _names(self):
         try:
             names = tuple(getattr(self._inner, name) for name in ("task", "version", "run_id"))
+            # ... down to the system that really makes the groups (review 8175502618): a supervisor whose system is
+            # another run's is not this run's supervisor, whatever it is called itself - at every call and permit.
+            system = getattr(self._inner, "system", None)
+            if system is not None and system.run_id != names[2]:
+                return None
         except Exception:  # noqa: BLE001
             return None
         return names if all(type(name) is str and name for name in names) else None

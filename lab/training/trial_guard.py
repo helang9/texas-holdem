@@ -237,12 +237,20 @@ def _open_files():
     return found
 
 
+def _named(path):
+    try:
+        found = os.stat(path)
+    except (OSError, TypeError, ValueError):
+        return None
+    return (found.st_dev, found.st_ino) if stat.S_ISREG(found.st_mode) else None
+
+
 class TrialBook:
     """Every trial ever opened, in one SQLite file. One writer."""
 
     def __init__(self, path):
         self._path = path
-        before = _open_files()
+        before, named = _open_files(), _named(path)
         self._db = sqlite3.connect(path, isolation_level=None)
         opened = _open_files()
         self._db.execute(
@@ -265,6 +273,13 @@ class TrialBook:
         new = None if before is None or opened is None else \
             {file for name, file in opened.items() if before.get(name) != file}
         self._file = next(iter(new)) if new is not None and len(new) == 1 else None
+        if new is not None and not new:
+            # Nothing new: the library opens a file this process has open already - by another connection, or one
+            # that was closed while another still held it - on the descriptor it has (found by a second run of a
+            # book in the log's mode, review 8175502618). Then the path's file is the one, when it named the same
+            # file before the opening and after it and that file is open here.
+            after = _named(path)
+            self._file = named if named is not None and named == after and named in opened.values() else None
 
     def close(self):
         self._db.close()
