@@ -439,7 +439,19 @@ class FullFlow:
         if [type(n) for n in self._permits] != [int] * len(hands) or self._permits != list(range(1, len(hands) + 1)):
             return "permits_differ", None
         dealt = RebuyDealt(COMPLETE, COMPLETE, None, None, hands, tuple(at["rebuys"]), tuple(at["bank"]), tuple(at["stacks"]), at["rake"])
-        plan, store, ledger, api = self._books
+        books = self._books
+        # Whoever holds this table to where it writes is asked now, at the writing itself (review 8190219840): the
+        # permit is given and the hand dealt, and what the table holds may have been changed since. It answers with
+        # its own fixed plan, store, ledger and interface, and those are written by - or the table writes nothing.
+        bound = getattr(self, "_bound", None)
+        if bound is not None:
+            try:
+                books = bound(self)
+            except Exception:  # noqa: BLE001 - what cannot be asked is not known to hold
+                books = None
+            if type(books) is not tuple or len(books) != 4:
+                return "inputs_changed", None
+        plan, store, ledger, api = books
         if self._busted is not None and dataclasses.is_dataclass(plan):
             plan = dataclasses.replace(plan, planned_hands=len(hands))  # the session is the hands the seat had: all of them
         try:
