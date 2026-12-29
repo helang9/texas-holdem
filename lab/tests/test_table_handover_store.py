@@ -772,6 +772,55 @@ def test_a_time_used_at_least_that_is_no_count_is_no_call_to_build_on(tmp_path, 
     stopped_account(tmp_path, journal, path, found, host, 2)
 
 
+OTHER_KIND = {
+    "group_gone": lambda record: record.update(group_gone=1),
+    "least_cpu_us": lambda record: record.update(least_cpu_us=float(record["least_cpu_us"])),
+    "wall_us": lambda record: record.update(wall_us=float(record["wall_us"])),
+    "cpu_us": lambda record: record.update(cpu_us=float(record["cpu_us"])),
+    None: lambda record: record.update(group_gone=True),  # the control: written again as it was
+}
+
+
+@JOURNALS
+@pytest.mark.parametrize("word", ["group_gone", "least_cpu_us", "wall_us", "cpu_us", None])
+@pytest.mark.parametrize("when, hands", [("before the second permit", 1), ("as the second receipt comes back", 2),
+                                         ("as arm b's first receipt comes back", 3)])
+def test_a_record_once_held_that_is_then_of_another_kind_of_value_is_no_result(tmp_path, journal, word, when, hands):
+    """P1 (review 8168972633): the records before were held to by being equal, and 1 equals True, 250000.0 equals
+    250000 - what is refused of a call's own record passed in a record already taken. Arm a's first record changed
+    so, before a permit, as a receipt comes back, while arm b runs: four permits, valid, both arms' nets."""
+    host = Working(cost=S // 4)
+
+    def change():
+        record = host.watch[0]._inner.records[0]
+        was = dict(record)
+        OTHER_KIND[word](record)
+        assert record == was  # equal, to Python
+
+    if when == "before the second permit":
+        real, starts = host.start, []
+
+        def start(*args, **more):
+            starts.append(1)
+            if len(starts) == 2:
+                assert len(host.channels) == 1
+                change()
+            return real(*args, **more)
+
+        host.start = start
+    else:
+        at_return(host, hands, change)
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    if word is None:
+        assert found.valid is True and given(host) == 4 and found.used_ms == 1000
+        return
+    assert found.valid is False and found.cost_ms == () and found.nets == () and given(host) == hands
+    assert account(path)[0] == 250 * hands  # what was used is known, and kept
+    again = Working(cost=S // 4)
+    once_more, _, _, _, _ = ran(tmp_path, journal, host=again)
+    assert once_more.valid is False and given(again) == 0
+
+
 def locks_on(path):
     """The locks this process holds on the file at `path`, as the kernel tells them."""
     inode, found = os.stat(path).st_ino, []
