@@ -33,6 +33,7 @@ from .test_cgroup_system import S
 from .test_chunk_handover import Working
 from .test_entries_read import (
     at_return,
+    drawn_from,
     evaluation_sent_otherwise,
     other_accounts,
     training_sent_otherwise,
@@ -522,3 +523,51 @@ def test_an_arm_of_the_timing_whose_first_order_would_say_another_table_starts_n
             finally:
                 db.close()
             assert (rows > 0) == (number < arm), (number, path, rows)
+
+
+# -------------------------------------------------------------- after the permit, at the worker's table (8193721090)
+
+
+def another_stream_seated(flow):
+    from random import Random
+
+    flow._deal.agents[0]._stream = Random(107)
+
+
+@pytest.mark.parametrize("over, journal, chunk, arm", [("the queue's host", "WAL", 2, 1), ("the adapter over the wire", "DELETE", 1, 0)])
+@pytest.mark.parametrize("change", [drawn_from, another_stream_seated])
+def test_a_seat_s_stream_changed_at_the_worker_when_the_arm_s_first_permit_is_given_deals_nothing(tmp_path, monkeypatch, over, journal, chunk, arm, change):
+    """The order, the seeds it names, the permit and the receipt as they were: at the worker's own table, the first
+    permit given, a seat's stream is drawn from once more or is another. The hand is not dealt and the arm's table
+    not written; one permit and its 250 ms stay; no valid result. Arm b's failing leaves arm a's two hands."""
+    host = Working(cost=S // 4) if over == "the queue's host" else Hosted(cost=S // 4, piece=4096)
+    runs = workers_runs(monkeypatch)
+
+    def reading(host):
+        watch = host.watch[arm]
+        if not getattr(watch, "wrapped", False):
+            watch.wrapped = True
+            under_permit(watch, 1, lambda: change(runs[-1].flow))
+
+    found, trials, files, _path, _ = timed(tmp_path, journal, chunk, host=host, evidence=source(tmp_path, TIMED_AT), reading=reading)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5:7] for row in trials] == [(2, 500), (1, 250)][1 - arm:], trials
+    assert written(files) == [(2, 26), (0, 0)][1 - arm:] + [(0, 0)] * (1 - arm)
+
+
+@pytest.mark.parametrize("stage, hands", [(0, [(1, 10)]), (1, [(4, 40), (1, 10)])])
+def test_a_seat_s_stream_drawn_from_at_the_worker_when_the_stage_s_first_permit_is_given_deals_nothing(tmp_path, monkeypatch, stage, hands):
+    """... and in the trial of 4 and 180 hands: the training's first permit - one permit, 10 ms, no update, no
+    evaluation, not a row; the evaluation's - the training's four tables and its update stay, one permit, 10 ms,
+    not a row in the evaluation's files, no report."""
+    made = handed_to(Stored(tmp_path, "WAL", given={"principal": 40_000}), HOSTS[0])
+    try:
+        untouched = every_row(made)
+        runs = workers_runs(monkeypatch)
+        given = under_permit(made.watch[stage], 1, lambda: drawn_from(runs[-1].flows[0]))
+        found, trials = ran(made, tmp_path, (4, 180))
+        assert (found.valid, found.report) == (False, None) and (found.update_text is None) == (stage == 0), found.reason
+        assert len(given) == 1 and [row[5:7] for row in trials] == hands, trials
+        assert [n for n, (was, now) in enumerate(zip(untouched, every_row(made), strict=True)) if was != now] == list(range(TRAINED))[:4 * stage]
+    finally:
+        made.close()
