@@ -10,6 +10,7 @@ fixture's and says so.
 """
 
 import hashlib
+import sqlite3
 
 import pytest
 
@@ -30,7 +31,7 @@ from training.t0_timing import CASE
 from .test_cash_trial import SHA
 from .test_cgroup_system import S
 from .test_chunk_handover import Working
-from .test_entries_read import other_accounts
+from .test_entries_read import other_accounts, under_permit
 from .test_host_adapter import START, Sim, every_end_closed_once, starts
 from .test_referee_rebuy_ledger import NET
 from .test_t0_timing import SHA as TIMED_AT
@@ -214,6 +215,23 @@ WRITES = ["two seats settled to each other's accounts", "the books of the table 
 WHEN = ["before the entry", "after the training's first hand", "after the training"]
 
 
+def every_row(made):
+    """All that every store and every ledger holds, file by file: every row of every table - the results seat by
+    seat too, which a count of entries does not tell apart (review 8190219840)."""
+    found = []
+    for pair in made.files:
+        rows = []
+        for path in pair:
+            db = sqlite3.connect(path)
+            try:
+                names = [name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+                rows.append(tuple((name, tuple(sorted(db.execute(f"SELECT * FROM {name}"), key=repr))) for name in names))
+            finally:
+                db.close()
+        found.append(tuple(rows))
+    return found
+
+
 def miswritten(made, when, what):
     """One table made to write elsewhere, where the table itself holds it: the scenarios, the listing, what each
     table noted of its making and the runs' own lists of books stay as they were."""
@@ -243,8 +261,8 @@ def test_a_table_that_would_write_elsewhere_or_to_other_accounts_writes_nothing(
         made.handed()
     try:
         assert made.training.prepared() is None and all(run.prepared() is None for run in made.evaluations.values())
-        untouched = made.booked()
-        assert all(len(hands) == 0 for hands, _ in untouched)
+        untouched = every_row(made)
+        assert all(len(hands) == 0 for hands, _ in made.booked())
         first = 1 if when == WHEN[1] else 4
         stage = 0 if when == WHEN[1] else 1  # the call after which it is done
         call, done = made.watch[0].call, []
@@ -264,7 +282,7 @@ def test_a_table_that_would_write_elsewhere_or_to_other_accounts_writes_nothing(
         found, trials = made.run(chunk=(first, 2), measures={**made.measures(first), "history": history},
                                  evaluating={**made.measures(2), "history": history}, evidence=source(tmp_path, SHA))
         booked = made.booked()
-        changed = [n for n, (was, now) in enumerate(zip(untouched, booked, strict=True)) if was != now]
+        changed = [n for n, (was, now) in enumerate(zip(untouched, every_row(made), strict=True)) if was != now]
         assert (found.valid, found.report) == (False, None), found.reason
         if when == WHEN[0]:
             assert found.reason == "training:inputs_changed" and trials == [] and changed == []
@@ -274,5 +292,72 @@ def test_a_table_that_would_write_elsewhere_or_to_other_accounts_writes_nothing(
         else:
             assert found.reason == "evaluation:inputs_changed" and [row[5] for row in trials] == [4], (found.reason, trials)
             assert changed == list(range(TRAINED)) and all(len(hands) == 1 for hands, _ in booked[:TRAINED])
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("journal, chunk", [("WAL", 1), ("DELETE", 4)])
+@pytest.mark.parametrize("what", [WRITES[0], WRITES[2]])
+def test_a_table_changed_when_its_permit_is_given_writes_nothing_anywhere(tmp_path, journal, chunk, what):
+    """Review 8190219840: the training's first permit given, and then its table would settle to other accounts, or
+    into the evaluation's first files. The permit and what it used stay; not a row is written to any file, the
+    evaluation's or its own; no further permit though the call was for four; no update, no evaluation."""
+    made = Stored(tmp_path, journal)
+    try:
+        assert made.training.prepared() is None and all(run.prepared() is None for run in made.evaluations.values())
+        untouched = every_row(made)
+        given = under_permit(made.watch[0], 1, lambda: miswritten(made, WHEN[0], what))
+        history = used()
+        found, trials = made.run(chunk=(chunk, 2), measures={**made.measures(chunk), "history": history},
+                                 evaluating={**made.measures(2), "history": history}, evidence=source(tmp_path, SHA))
+        assert (found.valid, found.report, found.update_text) == (False, None, None) and found.reason.startswith("training:"), found.reason
+        assert len(given) == 1 and [row[5:7] for row in trials] == [(1, 250)], trials
+        assert every_row(made) == untouched
+    finally:
+        made.close()
+
+
+def test_accounts_changed_at_the_evaluation_s_second_permit_write_neither_of_its_table_s_hands(tmp_path):
+    """... and at the second permit of the evaluation's first table: the training's four tables stay as written,
+    both permits stay used, the table is not settled and neither of its hands is written; no report."""
+    made = Stored(tmp_path, "DELETE")
+    try:
+        assert made.training.prepared() is None and all(run.prepared() is None for run in made.evaluations.values())
+        untouched = every_row(made)
+        given = under_permit(made.watch[1], 2, lambda: other_accounts(made.evaluation._flows[0]))
+        history = used()
+        found, trials = made.run(chunk=(4, 2), measures={**made.measures(4), "history": history},
+                                 evaluating={**made.measures(2), "history": history}, evidence=source(tmp_path, SHA))
+        assert (found.valid, found.report) == (False, None) and found.reason.startswith("evaluation:"), found.reason
+        assert len(given) == 2 and [row[5] for row in trials] == [4, 2]
+        now = every_row(made)
+        assert [n for n, (was, is_) in enumerate(zip(untouched, now, strict=True)) if was != is_] == list(range(TRAINED))
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("path", ["called here", "through workers"])
+@pytest.mark.parametrize("what", ["into the training's first files", "the first two tables' files in each other's place"])
+@pytest.mark.parametrize("end", ["trial", "parent"])
+def test_an_evaluation_table_set_to_write_elsewhere_before_the_entry_uses_nothing_of_the_training_s(tmp_path, end, what, path):
+    """Review 8190219840: before the entry, a table of either evaluation - the one that will be run or the other -
+    holds other files than its place's. Nothing is registered, no permit, no update, not a row written."""
+    made = Stored(tmp_path, "WAL")
+    if path == "through workers":
+        made.handed()
+    try:
+        assert made.training.prepared() is None and all(run.prepared() is None for run in made.evaluations.values())
+        untouched = every_row(made)
+        flows = made.evaluations[end]._flows
+        first, second = flows[0], flows[1]
+        if what.startswith("into"):
+            first._books = (first._books[0], *made.books[0], first._books[3])
+        else:
+            first._books, second._books = (first._books[0], *second._books[1:3], first._books[3]), (second._books[0], *first._books[1:3], second._books[3])
+        history = used()
+        found, trials = made.run(chunk=(4, 2), measures={**made.measures(4), "history": history},
+                                 evaluating={**made.measures(2), "history": history}, evidence=source(tmp_path, SHA))
+        assert (found.valid, found.report, found.update_text, found.reason) == (False, None, None, "evaluation:inputs_changed"), found.reason
+        assert trials == [] and every_row(made) == untouched
     finally:
         made.close()
