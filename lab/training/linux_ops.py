@@ -215,6 +215,7 @@ class LinuxOps:
         self._made, self._gone, self._meters, self._why = [], set(), {}, None
         self._retired, self._owed, self._surveyed = set(), [], None  # groups taken away; children not known gone; the survey
         self._children = []  # every fork this object made
+        self._emptied, self._again = set(), set()  # groups read as empty once their worker had been in; of those, with somebody in now
         self._asked = {}  # group -> what was last read of it from outside, where that was `said to be empty`
         self._voids = []  # what this object is held to beside itself: see `hold`
         for name in ("exists", "environ", "network", "clock_us"):
@@ -252,6 +253,27 @@ class LinuxOps:
     def _held(self):
         if not self.holds():
             raise Refused("frozen" if self.frozen is not None else "not_held")
+        if self._again:
+            raise Refused("groups_left")
+
+    def _noted(self, path, there):
+        """What an asking of a group came to, whoever asked: somebody is there, or nobody. A group is seen gone once
+        and not asked again - that stands until somebody is read in it all the same (review 8203185368): then it is
+        not gone, and nothing is ready, made or released until its two files say again that it is. Not frozen: two
+        files that agree are no gap (review 8200492309)."""
+        if there:
+            if path in self._gone or path in self._emptied:
+                self._again.add(path)
+            self._gone.discard(path)
+        else:
+            self._again.discard(path)
+            if any(child.path == path and child.joined for child in self._children):
+                self._emptied.add(path)
+        return there
+
+    def _back(self):
+        """How many groups seen gone have somebody in them again. Only those are asked, each time."""
+        return sum(1 for path in tuple(self._again) if self._still(path))
 
     def _freeze(self, code):
         self._why = self._why or code
@@ -292,8 +314,9 @@ class LinuxOps:
         said to be empty it is not said to be anything else. That is `exit_evidence_conflict` the first time it is
         read, whatever the next reading says. (Said not to be empty when nobody was listed is no such thing: the
         list is short first.) An asking may be of two readings from outside - the system and the adapter read what is
-        said and then who is listed: `read_file` takes the second for the same asking as the first. From one asking to the next nothing is held: two files that agree somebody is there
-        are no gap, whatever an earlier asking found (review 8200492309)."""
+        said and then who is listed: `read_file` takes the second for the same asking as the first. From one asking to
+        the next nothing is held: two files that agree somebody is there are no gap, whatever an earlier asking found
+        (review 8200492309)."""
         if name == "cgroup.events":
             said = field(text, "populated", 1)
             if said is None or said is False:
@@ -308,6 +331,9 @@ class LinuxOps:
         return there
 
     def _member(self, path, name, text, seen=()):
+        return self._noted(path, self._agreed(path, name, text, seen))
+
+    def _agreed(self, path, name, text, seen):
         """Whether a group of this object's has a member, from its two files: `text` is what `name` said just now,
         and the other is read after it. They are never read at one instant, and a member may go between them: that
         is no gap. Where the two disagree both are read again, until one of these:
@@ -430,7 +456,7 @@ class LinuxOps:
         calls = self._on()
         self._checked()
         there = calls.groups(self._root)
-        left = self._owing() or self._unsettled() or type(there) is not tuple or any(self._root + "/" + one not in self._made for one in there)
+        left = self._owing() or self._unsettled() or self._back() or type(there) is not tuple or any(self._root + "/" + one not in self._made for one in there)
         cores = self._reads.affinity()
         if left or self.frozen is not None:  # frozen last: what was asked just now may have found something amiss
             raise Refused("groups_left")
@@ -478,6 +504,7 @@ class LinuxOps:
         there = calls.groups(self._root)
         if type(there) is not tuple or any(self._root + "/" + one not in self._made for one in there):
             raise Refused("groups_left")  # one this object did not make - an earlier run's, under whatever name
+        self._back()
         if any(self._still(one) for one in self._made if one.rpartition("/")[2] in there):
             raise Refused("groups_left")
         if any(self._settled(child) is not None for child in self._children):
@@ -542,7 +569,8 @@ class LinuxOps:
             return self.frozen
         self._made.remove(path)  # no longer this object's: a directory of the same name is another group
         self._retired.add(path)
-        self._gone.discard(path)
+        for seen in (self._gone, self._emptied, self._again):
+            seen.discard(path)
         del self._meters[path]
         return True
 
@@ -609,6 +637,8 @@ class LinuxOps:
             return None
         if any(self._settled(child) is not None for child in self._children):
             return None  # one before is not known to have ended, or what it used is not
+        if self._back():
+            return None
         try:
             self._checked(fresh=True)
         except Refused:
@@ -660,7 +690,8 @@ class LinuxOps:
         self._held()
         child, made_for = worker.child, worker.child.path
         child.joined, child.path = True, path  # before it is tried: a write that breaks off may have been taken
-        self._gone.discard(path)  # empty until now, perhaps, and seen so: not any more
+        for seen in (self._gone, self._emptied, self._again):
+            seen.discard(path)  # empty until now, perhaps, and seen so: not any more
         self._asked.pop(path, None)
         try:
             calls.write_text(path + "/cgroup.procs", str(worker.pid))

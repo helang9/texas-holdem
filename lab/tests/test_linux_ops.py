@@ -5,6 +5,7 @@ import pytest
 
 from training import worker_gate
 from training.cgroup_system import CgroupSystem, NotStarted
+from training.group_supervisor import GroupSupervisor, Unsupervisable
 from training.host_adapter import OPS, HostAdapter, StartFailed
 from training.linux_ops import (
     GATE_PATH,
@@ -1719,3 +1720,181 @@ def test_a_close_that_fails_as_a_worker_is_made_is_not_tried_again(number):
     ops, _adapter, _system, _broke = spawn_fails(sim)
     closes = [entry[1] for entry in sim.log if entry[0] == "close"]
     assert len(closes) == len(set(closes)) == len(sim.end_of) and sim.procs[101]["exited"] is True and ops._owing() == 0
+
+
+# --------------------------------------------------------------- review 8203185368: a group seen gone, and somebody in it
+
+
+def two_gone(sim):
+    """Two calls of one system, each group's worker ended, waited for and accounted for; everything ready."""
+    ops, adapter, system, first = started(sim)
+    groups = [first]
+    for number in (1, 2):
+        if number == 2:
+            groups.append(system.spawn(WORK, ("the order",)))
+        sim.files[ROOT + f"/run-t-{number}/cpu.stat"] = "usage_usec 200000\n"
+        groups[-1].kill()
+        assert groups[-1].gone() is True and (groups[-1].cpu_us(), groups[-1].waited_us()) == (200_000, 200_000)
+        assert system.missing() == ()
+    return ops, adapter, system, groups
+
+
+def occupied(sim, path, by="555\n"):
+    sim.files.update({path + "/cgroup.procs": by, path + "/cgroup.events": f"populated {1 if by else 0}\n"})
+
+
+def on(adapter, system, who):
+    return system if who == "the same system" else CgroupSystem(adapter, ROOT, "run-u", enabled=True)
+
+
+@pytest.mark.parametrize("asks", ["gone", "the events", "the list"])
+@pytest.mark.parametrize("number", [1, 2])
+@pytest.mark.parametrize("who", ["the same system", "another on the adapter"])
+def test_a_group_seen_gone_and_read_with_somebody_in_it_starts_nothing_until_it_is_empty_again(who, number, asks):
+    sim = Sim()
+    ops, adapter, system, groups = two_gone(sim)
+    path = ROOT + f"/run-t-{number}"
+    occupied(sim, path)
+    if asks == "gone":
+        assert groups[number - 1].gone() is False
+    else:
+        ops.read_file(path + ("/cgroup.events" if asks == "the events" else "/cgroup.procs"))
+    done = (sim.names().count("mkdir"), sim.names().count("fork"))
+    for _ in range(2):
+        next_one = on(adapter, system, who)
+        assert next_one.missing() == ("one_core",)
+        with pytest.raises(NotStarted, match="not_ready"):
+            next_one.spawn(WORK, ("the order",))
+        with pytest.raises(Refused, match="groups_left"):
+            ops.mkdir(ROOT + "/run-v-1")
+    assert (sim.names().count("mkdir"), sim.names().count("fork")) == done == (2, 2) and ops.frozen is None
+    occupied(sim, path, "")
+    next_one = on(adapter, system, who)
+    assert next_one.missing() == () and next_one.spawn(WORK, ("the order",)) is not None and sim.names().count("fork") == 3
+
+
+@pytest.mark.parametrize("at", ["mkdir", "pipe", "write_text", "bind", "write"])
+def test_somebody_read_in_an_old_group_midway_through_a_start_ends_the_start(at):
+    """Read by whoever asks, as the start goes on: no fork, no worker released after it."""
+    sim = Sim()
+    ops, _adapter, system, groups = two_gone(sim)
+    real, told = getattr(sim, at), []
+
+    def call(*given, **more):
+        said = real(*given, **more)
+        if not told and (at != "write_text" or given[0].endswith("cgroup.procs")):
+            told.append((sim.names().count("fork"), ))
+            occupied(sim, ROOT + "/run-t-1")
+            assert groups[0].gone() is False
+        return said
+
+    setattr(sim, at, call)
+    with pytest.raises(Exception, match="start_failed|not_forked|not_ready|groups_left"):
+        system.spawn(WORK, ("the order",))
+    assert told and sim.names().count("fork") == told[0][0] and all(proc["exited"] for proc in sim.procs.values())
+    assert sum(1 for entry in sim.log if entry[0] == "write" and entry[2] == (WORK + "\n").encode()) == 2 and ops.frozen is None
+
+
+def test_an_old_group_read_as_it_was_costs_no_asking_of_every_group_there_was():
+    sim = Sim()
+    ops, _adapter, system, _groups = two_gone(sim)
+    asked, real = [], sim.read
+    sim.read = lambda path, size=None: (asked.append(path) if size is None else None) or real(path, size)
+    assert system.missing() == () and not any("/run-t-1/" in path for path in asked)
+    assert ops._again == set()
+
+
+def test_somebody_in_an_old_group_within_one_asking_still_freezes():
+    sim = Sim()
+    ops, _adapter, _system, groups = two_gone(sim)
+    sim.files[ROOT + "/run-t-1/cgroup.procs"] = "555\n"  # said to be empty, and somebody listed
+    with pytest.raises(Exception, match="exit_evidence_conflict"):
+        groups[0].gone()
+    occupied(sim, ROOT + "/run-t-1", "")
+    assert ops.frozen == "exit_evidence_conflict"
+
+
+# ------------------------------------------------------------------ review 8203185368: the worker of a call that failed
+
+
+def supervised(sim, act=lambda: None):
+    ops = ops_on(sim)
+    adapter = HostAdapter(ops, enabled=True)
+    system = CgroupSystem(adapter, ROOT, "run-t", enabled=True)
+    return ops, adapter, GroupSupervisor(system, "task", "0" * 40, "run-t")
+
+
+def failing_at(sim, monkeypatch, where):
+    """cpu.stat of the group cannot be read once: midway through the call, or as the call is ended."""
+    path, ending, told = ROOT + "/run-t-1/cpu.stat", [], []
+    real, end = sim.read, GroupSupervisor._end
+
+    def read(asked, size=None):
+        if asked == path and not told and bool(ending) == (where == "the last reading"):
+            told.append(where)
+            raise FileNotFoundError(asked)
+        return real(asked, size)
+
+    def ended(self, *given, **more):
+        ending.append(True)
+        return end(self, *given, **more)
+
+    sim.read = read
+    monkeypatch.setattr(GroupSupervisor, "_end", ended)
+    monkeypatch.setattr("training.host_adapter._Channel.poll", lambda self, _us: ("done", "returned", 1))
+    return told
+
+
+@pytest.mark.parametrize("waits", ["ended", "not yet", "breaks"])
+@pytest.mark.parametrize("where", ["midway", "the last reading"])
+def test_the_worker_of_a_call_that_failed_is_waited_for_before_the_failure_is_given_on(monkeypatch, where, waits):
+    sim = Sim()
+    sim.wait_once = True
+    ops, adapter, supervisor = supervised(sim)
+    told = failing_at(sim, monkeypatch, where)
+    sim.unwaited = waits == "not yet"
+    if waits == "breaks":
+        def wait(pid):
+            sim.log.append(("wait", pid))
+            raise ChildProcessError(pid)
+
+        sim.wait = wait
+    if where == "the last reading":  # the worker ended by itself, as one that returned does
+        poll = lambda self, _us: (sim._gone(101), ("done", "returned", 1))[1]
+        monkeypatch.setattr("training.host_adapter._Channel.poll", poll)
+    with pytest.raises(FileNotFoundError if where == "midway" else Unsupervisable) as failed:
+        supervisor.call(WORK, ("the order", lambda: True), 10**9, 10**9)
+    assert told == [where] and failed.value.least_cpu_us == 0 and ops.frozen == "usage_missing"
+    assert ops._children[0].used == (200_000 if waits == "ended" else None)
+    assert supervisor.records[-1]["ended"] == "unknown" and len(supervisor.records) == 1 and "rmdir" not in sim.names()
+    tries = sim.names().count("wait")
+    assert tries >= 1
+    sim.unwaited = False
+    if waits == "breaks":
+        with pytest.raises(Refused, match="wait_unknown"):
+            adapter.waited(ROOT + "/run-t-1")
+    else:
+        assert adapter.waited(ROOT + "/run-t-1") == adapter.waited(ROOT + "/run-t-1") == 200_000
+    assert sim.names().count("wait") == tries + (waits == "not yet")  # had once, and not asked for again
+    assert ops.retire(ROOT + "/run-t-1", lambda *_: True) == "usage_missing" and supervisor.missing() != ()
+
+
+def test_the_worker_of_a_call_that_ended_well_is_waited_for_once(monkeypatch):
+    sim = Sim()
+    sim.wait_once = True
+    _ops, _adapter, supervisor = supervised(sim)
+    monkeypatch.setattr("training.host_adapter._Channel.poll", lambda self, _us: (sim._gone(101), ("done", "returned", 1))[1])
+    sim_usage = ROOT + "/run-t-1/cpu.stat"
+    real = sim._gone
+    sim._gone = lambda pid: (real(pid), sim.files.update({sim_usage: "usage_usec 200000\n"}))[0]
+    said = supervisor.call(WORK, ("the order", lambda: True), 10**9, 10**9)
+    assert (said.ended, said.cpu_us, said.waited_us) == ("returned", 200_000, 200_000) and sim.waits == {101: 1}
+
+
+def test_the_adapter_says_from_memory_whether_the_operations_do_nothing_more():
+    sim = Sim()
+    ops, adapter, _system, _group = started(sim)
+    before = len(sim.log)
+    assert adapter.frozen() is None
+    ops._freeze("usage_missing")
+    assert adapter.frozen() == "usage_missing" and len(sim.log) == before
