@@ -104,7 +104,11 @@ class GroupSupervisor:
             if made is not None:
                 # killed only if the start was tried: members that were there before it are not known to be ours
                 tried = getattr(failed, "started", False) is True
-                _, least = self._end(made, "not_started", 0, began, kill=tried, failing=True)
+                try:
+                    _, least = self._end(made, "not_started", 0, began, kill=tried, failing=True)
+                finally:
+                    if tried:
+                        self._waited(made, 0)
                 if tried:  # what a group used that held someone before anything was started is not this trial's
                     _note(failed, least)
             else:
@@ -155,12 +159,22 @@ class GroupSupervisor:
                     raise Unsupervisable("bad_event")
             clean = ended != "stopped" and group.gone() is True
         except BaseException as failed:
-            _, least = self._end(group, "unknown", used, began, kill=True, failing=True)
+            try:
+                _, least = self._end(group, "unknown", used, began, kill=True, failing=True)
+            finally:
+                # The worker is this process's to wait for here too (review 8203185368), as after a call that did
+                # not fail: asked once, without waiting, after the kill. What it says is in no account - the failure
+                # is, and the least above - and one that has not ended stays the system's to answer for.
+                self._waited(group, used)
             _note(failed, least)  # the least the group is known to have used goes with the failure, for the trial's account
             raise
         if not clean and ended == "returned":  # it came back and left something running: not a return to build on
             ended, value = "raised", None
-        gone, used = self._end(group, ended, used, began, kill=not clean)
+        try:
+            gone, used = self._end(group, ended, used, began, kill=not clean)
+        except BaseException:
+            self._waited(group, used)  # the last reading was none: the call fails, and its worker is waited for all the same
+            raise
         return Supervised(ended, value, gone, used, self._waited(group, used))
 
     @staticmethod

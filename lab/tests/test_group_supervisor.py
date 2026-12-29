@@ -483,3 +483,51 @@ def test_a_last_clock_reading_that_fails_keeps_the_group_s_time_that_was_read(bo
     assert (line["ended"], line["wall_us"], line["cpu_us"], line["least_cpu_us"]) == ("unknown", None, round(spend * S),
                                                                                     round(spend * S))
     assert found == Outcome("failed", "supervisor_failed", 0, cpu_ms) and book.charged() is None  # not less than it used
+
+
+# ------------------------------------------------------------------ review 8203185368: the worker of a call that failed
+
+
+class Collected(Faulty):
+    """A group whose worker's time comes into the children's count when it is waited for, and not before."""
+
+    collected = 0
+    says = None
+
+    def waited_us(self):
+        if isinstance(self.says, BaseException):
+            raise self.says
+        if self.says != "not yet" and not self.collected:
+            self.collected += 1
+        self.asked = getattr(self, "asked", 0) + 1
+        return round(self.cpu * S) if self.collected else 0
+
+
+class CollectedSim(FaultySim):
+    says = None
+
+    def spawn(self, step, args):
+        self.groups.append(Collected(self, self.scripts.pop(0), **self.faults))
+        self.groups[-1].says = self.says
+        return self.groups[-1]
+
+    def meter(self):
+        return 5.0, 2.0 + sum(group.cpu for group in self.groups if group.collected)
+
+
+@pytest.mark.parametrize("says", [None, "not yet", OSError("MARK-9")])
+@pytest.mark.parametrize("cpu_at", [2, 3, 4])
+def test_a_call_that_failed_waits_for_its_worker_once_and_is_charged_no_more_for_it(book, cpu_at, says):
+    sim = CollectedSim(hand(), cpu_at=cpu_at, cpu_says=OSError("MARK-8"))
+    sim.says = says
+    found, watcher = trial(book, sim)
+    # All of the budget, as before, and the book closed: the worker's second in the children's count adds nothing to it.
+    assert found == Outcome("failed", "supervisor_failed", 0, 1_800_000) and book.charged() is None
+    assert sim.groups[0].collected == (says is None) and sim.groups[0].asked == 1 and len(watcher.records) == 1
+
+
+def test_the_first_failure_is_the_one_given_on_whatever_the_wait_says():
+    sim = CollectedSim(hand(), cpu_at=2, cpu_says=OSError("MARK-8"))
+    sim.says = OSError("MARK-9")
+    with pytest.raises(OSError, match="MARK-8"):
+        call(sim)
