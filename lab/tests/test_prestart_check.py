@@ -3,6 +3,7 @@
 Issue #1, plan 8162722153 (4). Nothing is started, measured or booked by what is tested here.
 """
 
+import os
 import sqlite3
 from dataclasses import replace
 
@@ -207,20 +208,21 @@ def test_records_missing_partly_known_or_at_odds_are_named_and_nothing_is_clear(
 SPEED = {"kind": "speed", "listed": listed(kind="speed", trial="speed:b")}
 
 
-def the_project_s(path, history, made_up=False, **change):
+def the_project_s(path, history, made_up=False, lines=None, **change):
     """The check as the project's entry is given it: the file's own records, not a stand-in for them."""
     wanted = change.pop("listed", listed())
     plan = Plan(**{"kind": "cash", "task": TASK, "version": SHA, "run_id": "run-2", "book_path": path, "depends_on": (DEP,),
                    "inputs": ("seeds-1",), "enabled": True, **change})
     host = Host()
     watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-2", enabled=True), TASK, SHA, "run-2")
+    watcher.records = lines or []
     book = TrialBook(path)
     before = content(path)
     try:
         found = prestart(wanted, plan, book, "b", TEN, watcher, history, made_up=made_up)
     finally:
         book.close()
-    assert content(path) == before and watcher.records == [] and not [call for call in host.calls if call[0] != "read"]
+    assert content(path) == before and watcher.records == (lines or []) and not [call for call in host.calls if call[0] != "read"]
     return found
 
 
@@ -315,10 +317,213 @@ def test_calls_on_the_supervisor_s_record_before_a_start_are_a_use_nobody_has_bo
 def test_calls_of_a_run_that_a_record_knows_are_that_record_s_and_are_not_charged_again(path):
     """The same line, of a run that is on record with what it used: the record's sum stands, once - and the run's
     name is taken, which is the conflict."""
-    history = (*NEARLY_USED, Earlier("cash", TASK, SHA, "run-2", 500, True))
+    history = (*NEARLY_USED, same_run(500))
     found, _, _ = asked(path, lines=[LINE], history=history, on_record=history)
     assert "reclaimed" not in states(found) and states(found)["run_id"] == (CONFLICT, "run_on_record")
     assert dict(of(found, "used_ms"))["cash"] == CASH - 10_000 + 500 and states(found)["share"] == (CONFLICT, "share_exhausted")
+    assert of(found, "calls") == (1, 0, 500_000, 500)
+
+
+def same_run(cpu_ms, **change):
+    return replace(Earlier("cash", TASK, SHA, "run-2", cpu_ms, True, depends_on=(DEP,), inputs=("seeds-1",)), **change)
+
+
+@pytest.mark.parametrize("record, reclaimed", [
+    (same_run(500), None), (same_run(700), None),
+    (same_run(0), (CONFLICT, "calls_exceed_what_is_booked")), (same_run(499), (CONFLICT, "calls_exceed_what_is_booked")),
+    (same_run(700, kind="mtt"), (CONFLICT, "calls_of_another_run")), (same_run(700, version="e" * 40), (CONFLICT, "calls_of_another_run")),
+    (same_run(700, task="another task"), (CONFLICT, "calls_of_another_run")), (same_run(700, depends_on=()), (CONFLICT, "calls_of_another_run")),
+    (same_run(700, inputs=()), (CONFLICT, "calls_of_another_run")), (same_run(700, identified=False), (CONFLICT, "calls_of_another_run")),
+], ids=["500 ms", "700 ms", "nothing", "499 ms", "of the mtt share", "another version", "another task", "other dependencies",
+        "other inputs", "not known to be this run"])
+def test_a_record_of_the_same_name_books_the_calls_only_if_it_is_this_run_with_at_least_what_they_used(path, record, reclaimed):
+    """P2 (review 8172709248): a record called `run-2` that had used nothing - or was of the mtt share - made a call
+    of 500000 microseconds booked, and the ten seconds still to be had. The name is taken either way; what the
+    calls used is booked only by this run's own record, of at least as much, and then not charged again."""
+    history = (*ON_RECORD, *NEARLY_USED, record)
+    found = the_project_s(path, history, lines=[LINE])
+    assert found.clear is False and states(found)["run_id"][0] == CONFLICT and states(found).get("reclaimed") == reclaimed
+    used = dict(of(found, "used_ms"))["cash"]
+    assert used == CASH - 10_000 + (record.cpu_ms if record.kind == "cash" else 0)  # the record's own sum, and no more
+    if reclaimed is None:
+        assert states(found)["share"] == (CONFLICT, "share_exhausted")
+    else:
+        assert states(found)["share"] == (GAP, "calls_unaccounted")
+        assert of(found, "calls")[:3] == (1, 0, 500_000)
+
+
+@pytest.mark.parametrize("used, reclaimed", [(700, None), (701, (CONFLICT, "calls_exceed_what_is_booked"))])
+def test_a_run_in_the_book_books_its_supervisor_s_calls_up_to_what_the_book_has_of_it(path, used, reclaimed):
+    day = Day(HAND, [("return", 0)])
+    day.enter(path, depends_on=(DEP,), inputs=("seeds-1",))
+    line = {**LINE, "run_id": "run-1", "cpu_us": used * 1000, "least_cpu_us": used * 1000}
+    found, _, _ = asked(path, lines=[line], run_id="run-1", listed=listed(run_id="run-1"))
+    assert states(found)["run_id"] == (CONFLICT, "run_on_record") and states(found).get("reclaimed") == reclaimed
+    assert dict(of(found, "used_ms"))["cash"] == 700 and of(found, "calls") == (1, 0, used * 1000, 700)
+
+
+# ------------------------------------------------------------------------------------------------- the book as it stands
+
+
+FIRST = {"first": True, "listed": listed(first=True)}
+
+
+def first_run_by_another(path, journal):
+    found, _ = Day(HAND, [("return", 0)], journal=journal).enter(path, first=True)
+    assert found.outcome.cpu_ms == 700
+
+
+def checked_on(book, path, **change):
+    """The project's check asked on a connection the caller holds; what the caller holds is left as it was."""
+    wanted = change.pop("listed", listed())
+    plan = Plan(**{"kind": "cash", "task": TASK, "version": SHA, "run_id": "run-2", "book_path": path, "depends_on": (DEP,),
+                   "inputs": ("seeds-1",), "enabled": True, **change})
+    host = Host()
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-2", enabled=True), TASK, SHA, "run-2")
+    before = content(path), book._db.in_transaction, book._db.total_changes
+    found = prestart(wanted, plan, book, "b", TEN, watcher, ON_RECORD)
+    assert (content(path), book._db.in_transaction, book._db.total_changes) == before
+    assert watcher.records == [] and not [call for call in host.calls if call[0] != "read"]
+    return found
+
+
+def taken(found):
+    assert found.clear is False and states(found)["book"] == (CONFLICT, "started_before")
+    assert states(found)["entry"] == (CONFLICT, "started_before") and of(found, "first_taken") is True
+    assert dict(of(found, "used_ms"))["cash"] == 700 and dict(of(found, "left_ms"))["cash"] == 43_199_300
+
+
+@pytest.mark.parametrize("held", ["a cursor not read to its end", "a transaction begun and a table read"])
+def test_a_caller_whose_connection_still_sees_the_book_before_the_first_trial_is_not_told_that_it_is_free(path, held):
+    """P1 (review 8172709248): the book in WAL; connection A with a cursor one row into `sqlite_master` - or a
+    transaction begun and the empty tables read; the first trial run and booked on another connection, 700 ms.
+    Asked on A: `clear`, the first start free, nothing used, 43200000 ms. The file says 700 used, 43199300 left,
+    started before - and that is what is read, on a connection of the check's own. A's cursor and transaction are
+    left as they were."""
+    book = TrialBook(path)
+    book._db.execute("PRAGMA journal_mode = wal")
+    try:
+        if held.startswith("a cursor"):
+            cursor = book._db.execute("SELECT name FROM sqlite_master")
+            first = cursor.fetchone()
+            assert book._db.in_transaction is False
+        else:
+            book._db.execute("BEGIN")
+            assert book._db.execute("SELECT count(*) FROM trial").fetchall() == [(0,)]
+        first_run_by_another(path, "wal")
+        if not held.startswith("a cursor"):
+            assert book._db.execute("SELECT count(*) FROM trial").fetchall() == [(0,)]  # A's view: the book before
+        taken(checked_on(book, path, **FIRST))
+        if held.startswith("a cursor"):
+            assert first is not None and len(cursor.fetchall()) >= 2  # the rest of its rows, still its to read
+        else:
+            assert book._db.in_transaction is True and book._db.execute("SELECT count(*) FROM trial").fetchall() == [(0,)]
+            book._db.execute("ROLLBACK")
+    finally:
+        book.close()
+
+
+def test_a_caller_whose_file_was_moved_away_and_another_book_put_in_its_place_is_told_what_the_place_holds(tmp_path, path):
+    """... and in DELETE: the caller's connection kept, its empty file moved away, a book with the first trial used
+    made at the path. The plan names the path; what is there is what is read."""
+    book = TrialBook(path)
+    try:
+        os.rename(path, str(tmp_path / "moved.db"))
+        first_run_by_another(path, "delete")
+        assert book.trials() == []  # the caller's: the empty book that was moved
+        taken(checked_on(book, path, **FIRST))
+        assert book.trials() == []
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_an_empty_book_a_cursor_over_nothing_changed_and_a_caller_with_writing_of_its_own_not_yet_in_the_file(path, journal):
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    try:
+        assert checked_on(book, path, **FIRST).clear is True  # an empty book: the first start is to be had
+        cursor = book._db.execute("SELECT name FROM sqlite_master")
+        cursor.fetchone()
+        free = checked_on(book, path, **FIRST)  # a cursor held, and nothing changed since: the same answer
+        assert free.clear is True and of(free, "first_taken") is False and len(cursor.fetchall()) >= 2
+        book._db.execute("BEGIN")
+        book._db.execute("INSERT INTO once VALUES ('first', 'cash:a', 't', ?, 'run-1')", (SHA,))
+        mine = checked_on(book, path, **FIRST)  # what the caller has written is not in the file: not told to be free
+        assert mine.clear is False and states(mine)["book"][0] == GAP
+        assert states(mine)["book"][1] in ("book_in_transaction", "book_unverifiable")
+        assert book._db.in_transaction is True and book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)]
+        book._db.execute("ROLLBACK")
+        assert checked_on(book, path, **FIRST).clear is True
+    finally:
+        book.close()
+
+
+def test_a_book_that_is_not_the_plan_s_file_or_a_file_that_is_not_there_is_a_gap(tmp_path, path):
+    other = TrialBook(str(tmp_path / "other.db"))
+    TrialBook(path).close()
+    try:
+        found = checked_on(other, path)
+        assert found.clear is False and states(found)["book"] == (GAP, "book_mismatch")
+    finally:
+        other.close()
+    book = TrialBook(path)
+    try:
+        plan = Plan("cash", TASK, SHA, "run-2", str(tmp_path / "none.db"), (DEP,), ("seeds-1",), enabled=True)
+        found = prestart(listed(), plan, book, "b", TEN, None, ON_RECORD)
+        assert states(found)["book"] == states(found)["share"] == (GAP, "book_mismatch") or \
+            states(found)["book"] == (GAP, "book_unverifiable")
+        assert states(found)["entry"] == (CONFLICT, "book_unverifiable") and not os.path.exists(str(tmp_path / "none.db"))
+    finally:
+        book.close()
+
+
+# ------------------------------------------------------------------------------------------------- readings that fail
+
+
+class Unreadable:
+    """A supervisor one of whose words cannot be read."""
+
+    def __init__(self, inner, key):
+        self.__dict__["_inner"], self.__dict__["_key"] = inner, key
+
+    def __getattr__(self, key):
+        if key == self._key:
+            raise OSError
+        return getattr(self._inner, key)
+
+
+@pytest.mark.parametrize("key, item, what", [("task", "task", "not_said"), ("version", "version", "not_said"), ("run_id", "run_id", "not_said"),
+                                             ("records", "reclaimed", "no_record"), ("system", "run_id", "system_not_told"),
+                                             ("missing", "isolation", ",".join(REQUIRED))])
+def test_a_supervisor_one_of_whose_words_cannot_be_read_is_a_gap_and_not_an_error(path, key, item, what):
+    """P2 (review 8172709248): a label or the record of calls that raised when read was raised on."""
+    plan = Plan("cash", TASK, SHA, "run-2", path, (DEP,), ("seeds-1",), enabled=True)
+    host = Host()
+    watcher = Unreadable(GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-2", enabled=True), TASK, SHA, "run-2"), key)
+    book = TrialBook(path)
+    before = content(path)
+    try:
+        found = prestart(listed(), plan, book, "b", TEN, watcher, ON_RECORD)
+    finally:
+        book.close()
+    assert found.clear is False and states(found)[item] == (GAP, what)
+    assert content(path) == before and not [call for call in host.calls if call[0] != "read"]
+
+
+@pytest.mark.parametrize("read", [0, 1, 2])
+def test_records_that_fail_while_they_are_read_leave_no_balance_and_keep_what_was_read(path, read):
+    """... and records that gave the file's own and a use of 43190000 ms of the cash share and then failed were
+    refused with the cash share shown unused and whole. What was read is counted; no share is given a balance."""
+    def records():
+        yield from (*ON_RECORD, *NEARLY_USED)[:read]
+        raise OSError
+
+    found = the_project_s(path, records())
+    assert found.clear is False and states(found)["records"] == (GAP, "bad_history") and of(found, "records_read_whole") is False
+    assert dict(of(found, "used_ms")) == {"cash": CASH - 10_000 if read == 2 else 0, "mtt": 0, "speed": 64820}  # the file's, read or not
+    assert dict(of(found, "left_ms")) == {"cash": None, "mtt": None, "speed": None}
+    assert states(found)["share"] == (GAP, "records_not_read") and of(found, "left_out") == (() if read else (ON_RECORD[0].run_id,))
 
 
 # ------------------------------------------------------------------------------------------------- the system's own run

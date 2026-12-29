@@ -24,11 +24,21 @@ them against each other:
   share                   `ledger_audit.audit`'s own sums: a record given twice counted once, a run that failed
                           counted like one that did not, a use only partly known leaving its share's balance
                           unknown - a gap, with the least that is known - and the share holding the budget asked.
-                          Calls this supervisor has on record for a run that neither the book nor a record knows
-                          are a use nobody has booked: the share's balance is not known - a gap - and what they
-                          used at the least is in the evidence, counted nowhere twice.
+                          Calls this supervisor has on record are a use: booked only if the book or a record has
+                          this very run - its kind, task, version, dependencies and inputs, known to be it - with
+                          at least what the calls used. A name alone does not book them. Unbooked, the share's
+                          balance is not known - a gap - and what they used at the least is in the evidence,
+                          counted nowhere twice. Records that could not be read to their end leave no share a
+                          balance; what was read of them is still counted.
   book                    nothing in the book stops it: no run left, no trial open, no halt, no closing
                           unconfirmed, no two records of one run that differ. The first trial's one start not used.
+                          The book is read as it stands committed in the file the plan names, on a connection of
+                          this check's own, opened to read only, in one transaction for every item (review
+                          8172709248): the caller's connection may hold a view from before another's commit - a
+                          cursor not read to its end, a transaction begun - or a file since moved away. That
+                          connection is not read from, committed, rolled back or stepped. A caller's book that is
+                          not the plan's file, or that has a transaction open - what it has written is not in the
+                          file - is a gap; so is a file that cannot be read.
   reclaimed               every call this supervisor has on record is a whole line as the supervisor writes them -
                           this run's labels, an end that is known, the group's time read and the least known of
                           it the same whole number, the wall time a whole number, the group confirmed gone - and
@@ -43,12 +53,16 @@ the names taken, what waits, what is lacking.
 for nor counted, and the answer says so (`Checked.made_up`) - it is no answer about the project, whatever it holds.
 """
 
+import json
+import os
+import sqlite3
 from dataclasses import dataclass
+from urllib.parse import quote
 
 from .group_supervisor import REQUIRED
 from .ledger_audit import ON_RECORD, _bad, audit, entry_error
-from .t0_entry import _SHA, SHARES, Plan
-from .trial_guard import Budget
+from .t0_entry import _SHA, SHARES, Plan, _runs, _tails
+from .trial_guard import Budget, TrialBook
 
 ITEMS = ("task", "run_id", "version", "depends_on", "inputs", "budget", "isolation", "records", "share", "book", "reclaimed",
          "entry")
@@ -109,6 +123,60 @@ def _line_error(line, labels):
     return None if line["group_gone"] is True else (CONFLICT, "group_not_known_gone")
 
 
+def _opened(plan, book):
+    """The plan's book as it stands committed in its file: (a book on a read-only connection of its own, inside one
+    read transaction - or None; why what the caller holds cannot be taken for it - or None)."""
+    path = plan.book_path
+    if type(path) is not str or not os.path.isabs(path) or not os.path.isfile(path):
+        return None, "book_unverifiable"
+    doubt = None
+    try:
+        if os.path.realpath(getattr(book, "_path", "")) != os.path.realpath(path):
+            doubt = "book_mismatch"
+        elif book._db.in_transaction is not False:
+            doubt = "book_in_transaction"  # what the caller has begun, and may have written, is not in the file
+    except Exception:  # noqa: BLE001
+        doubt = "book_mismatch"
+    view = object.__new__(TrialBook)  # no table is made: nothing is written by looking
+    view._path = path
+    try:
+        view._db = sqlite3.connect(f"file:{quote(os.path.realpath(path))}?mode=ro", uri=True, isolation_level=None, timeout=0)
+    except sqlite3.Error:
+        return None, "book_unverifiable"
+    try:
+        view._db.execute("BEGIN")
+        view._db.execute("SELECT count(*) FROM sqlite_master").fetchall()  # the one view everything below is read in
+    except sqlite3.Error:
+        view._db.close()
+        return None, "book_unverifiable"
+    return view, doubt
+
+
+def _booked(view, history, plan, run_id):
+    """What the book and the records say was used by the run of this name, when it is this plan's run: the most of
+    them in milliseconds, or the reason the calls are not booked."""
+    mine, found, other = (plan.kind, plan.task, plan.version, plan.depends_on, plan.inputs), [], False
+    for one in history:
+        if one.run_id == run_id:
+            if one.identified and (one.kind, one.task, one.version, one.depends_on, one.inputs) == mine:
+                found.append(one.cpu_ms)
+            else:
+                other = True
+    try:
+        runs, tails = _runs(view._db), _tails(view._db)
+        for run in runs or ():
+            if run[0] == run_id:
+                if (run[3], run[1], run[2], tuple(json.loads(run[5])), tuple(json.loads(run[6]))) == mine:
+                    found.append(json.loads(run[9])[3] + tails[run_id][0])
+                else:
+                    other = True
+    except Exception:  # noqa: BLE001, S110 - no table of runs, or a row that cannot be read: no run of the book's books them
+        pass
+    if found:
+        return max(found), None
+    return None, "calls_of_another_run" if other else "calls_unaccounted"
+
+
 def prestart(listed, plan, book, name, budget, supervisor, history, made_up=False) -> Checked:
     """See the module. Never raises for what it is given; reads the book and asks the supervisor's system what it
     lacks, and nothing else."""
@@ -117,7 +185,13 @@ def prestart(listed, plan, book, name, budget, supervisor, history, made_up=Fals
     if type(listed) is not Listed or type(plan) is not Plan:
         found = dict.fromkeys(ITEMS, (GAP, "bad_input"))
         return _checked(found, evidence, made_up)
-    said = lambda key: getattr(supervisor, key, None)
+
+    def said(key):
+        try:
+            return getattr(supervisor, key, None)
+        except Exception:  # noqa: BLE001 - what cannot be read is not said
+            return None
+
     found["task"] = _one((listed.task, plan.task, said("task")))
     found["run_id"] = _one((listed.run_id, plan.run_id, said("run_id")))
     found["version"] = _one((listed.version, plan.version, said("version")), full=True)
@@ -153,37 +227,55 @@ def prestart(listed, plan, book, name, budget, supervisor, history, made_up=Fals
     found["isolation"] = (HELD, "") if lacking == () else (GAP, ",".join(lacking))
     evidence.append(("lacking", lacking))
     # the records: fixed, each held to be well made before anything is done with it, none of the file's left out
+    given, broken = [], False
     try:
-        given = tuple(history)
-    except Exception:  # noqa: BLE001
-        given = None
-    good = tuple(one for one in given or () if not _bad(one))
+        for one in history:
+            given.append(one)  # noqa: PERF402 - one at a time: what was read before a failure is kept
+    except Exception:  # noqa: BLE001 - what was read before it failed is kept: the least that is known
+        broken = True
+    good = tuple(one for one in given if not _bad(one))
     on_file = () if made_up else tuple(ON_RECORD)
     left_out = tuple(one for one in on_file if not any(one == other for other in good))
-    if given is None or len(good) != len(given):
+    if broken or len(good) != len(given):
         found["records"] = (GAP, "bad_history")
     elif left_out:
         found["records"] = (GAP, "records_left_out")
     else:
         found["records"] = (HELD, "")
     history = (*good, *left_out)  # what is counted: what was given that is well made, and the file's whether given or not
-    evidence.extend([("records", (len(given or ()), len(good), len(dict.fromkeys(good)))),  # given, well made, each once
-                     ("left_out", tuple(one.run_id for one in left_out))])
+    evidence.extend([("records", (len(given), len(good), len(dict.fromkeys(good)))),  # read, well made, each once
+                     ("left_out", tuple(one.run_id for one in left_out)), ("records_read_whole", not broken)])
     kind = plan.kind if type(plan.kind) is str and plan.kind in SHARES else None
+    view, doubt = _opened(plan, book)
     try:
-        seen = audit(book, history)
+        return _read(found, evidence, made_up, view, doubt, kind, plan, name, budget, supervisor, said, history, broken, trial)
+    finally:
+        if view is not None:
+            try:
+                view._db.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            view._db.close()
+
+
+def _read(found, evidence, made_up, view, doubt, kind, plan, name, budget, supervisor, said, history, broken, trial):
+    try:
+        seen = audit(view, history) if view is not None else None
     except Exception:  # noqa: BLE001 - a book that cannot be read is not known to hold anything
         seen = None
     if seen is None or kind is None:
-        found["share"] = found["book"] = (GAP, "book_unverifiable" if kind else "bad_kind")
+        found["share"] = found["book"] = (GAP, (doubt or "book_unverifiable") if kind else "bad_kind")
     else:
-        evidence.extend([("used_ms", tuple(sorted(seen.used_ms.items()))), ("left_ms", tuple(sorted(seen.left_ms.items()))),
+        left_ms = dict.fromkeys(seen.left_ms) if broken else seen.left_ms  # records not read to their end: no balance
+        evidence.extend([("used_ms", tuple(sorted(seen.used_ms.items()))), ("left_ms", tuple(sorted(left_ms.items()))),
                          ("unknown", tuple(sorted(seen.unknown.items()))), ("stops", seen.stops), ("waiting", seen.waiting),
                          ("names", seen.names), ("first_taken", seen.first_taken)])
         if seen.stops:
             found["book"] = (CONFLICT, ",".join(dict.fromkeys(code for code, _ in seen.stops)))
         elif plan.first and seen.first_taken:
             found["book"] = (CONFLICT, "started_before")
+        elif doubt:
+            found["book"] = (GAP, doubt)
         else:
             found["book"] = (HELD, "")
         if found["run_id"][0] == HELD and (plan.run_id in seen.names or trial in seen.names):
@@ -193,6 +285,8 @@ def prestart(listed, plan, book, name, budget, supervisor, history, made_up=Fals
             found["share"] = (GAP, "balance_unknown")  # the least known is in the evidence; the rest is not known
         elif left is None:
             found["share"] = (GAP, "balance_not_told")  # the book is stopped: no share has a balance
+        elif broken:
+            found["share"] = (GAP, "records_not_read")
         elif found["budget"][0] == GAP:
             found["share"] = (GAP, "budget_not_said")
         else:
@@ -206,19 +300,23 @@ def prestart(listed, plan, book, name, budget, supervisor, history, made_up=Fals
         errors = [error for error in (_line_error(line, labels) for line in lines) if error]
         least = sum(line["least_cpu_us"] for line in lines
                     if type(line) is dict and type(line.get("least_cpu_us")) is int and line["least_cpu_us"] > 0)
-        known = seen is not None and labels[2] in seen.names  # the run these calls are of is the book's, or a record's
-        evidence.append(("calls", (len(lines), len(errors), least)))  # lines, lines not whole, the least they used (microseconds)
+        # booked: this very run, in the book or on record, with at least what its calls used (review 8172709248)
+        booked, why = _booked(view, history, plan, labels[2]) if lines and view is not None else (None, "calls_unaccounted")
+        if booked is not None and booked * 1000 < least:
+            why = "calls_exceed_what_is_booked"
+        evidence.append(("calls", (len(lines), len(errors), least, booked)))  # lines, not whole, their least (us), booked (ms)
+        unbooked = bool(lines) and (booked is None or booked * 1000 < least)
         if errors:
             found["reclaimed"] = next((error for error in errors if error[0] == CONFLICT), errors[0])
-        elif lines and not known:
-            found["reclaimed"] = (CONFLICT, "calls_unaccounted")
+        elif unbooked:
+            found["reclaimed"] = (CONFLICT, why)
         else:
             found["reclaimed"] = (HELD, "")
-        if lines and not known and found["share"][0] != GAP:
-            # a use that is in no book and on no record: not nothing, and not to be put on top of a sum it may be part of
+        if unbooked and found["share"][0] != GAP:
+            # a use that nobody has booked: not nothing, and not to be put on top of a sum it may be part of
             found["share"] = (GAP, "calls_unaccounted")
     try:
-        code = entry_error(plan, book, name, budget, supervisor, history)
+        code = "book_unverifiable" if view is None else entry_error(plan, view, name, budget, supervisor, history)
     except Exception:  # noqa: BLE001
         code = "unverifiable"
     found["entry"] = (HELD, "") if code is None else (CONFLICT, code)
