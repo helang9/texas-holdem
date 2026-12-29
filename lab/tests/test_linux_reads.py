@@ -8,10 +8,13 @@ from training.linux_reads import (
     CONDITIONS,
     DEDICATED,
     HERE,
+    LIMIT,
     Blocked,
     LinuxReads,
     NotEnabled,
     SystemReads,
+    field,
+    placed,
 )
 
 ROOT = "/sys/fs/cgroup/user.slice/" + DEDICATED
@@ -32,6 +35,7 @@ class Made:
             ROOT + "/cgroup.procs": "",
             ROOT + "/cgroup.events": "populated 0\nfrozen 0\n",
             ROOT + "/cgroup.kill": "",
+            "/sys/fs/cgroup/user.slice/cgroup.procs": "1\n",
             ROOT + "/cpu.stat": ["usage_usec 500\nuser_usec 300\n", "usage_usec 500\nuser_usec 300\n"],
         }
         self.owners, self.unwritable, self.me = {}, set(), 1000
@@ -280,3 +284,172 @@ def test_the_real_readings_read_files_and_change_none(tmp_path):
     assert reads.read(str(file)) == "usage_usec 12\n" and reads.exists(str(file)) is True and reads.exists(str(tmp_path / "none")) is False
     assert reads.owner(str(file)) == reads.uid() and reads.writable(str(file)) is True
     assert sorted((path.name, path.stat().st_mtime_ns, path.read_bytes()) for path in tmp_path.iterdir()) == before
+
+
+# ------------------------------------------------------------- review 8197417560
+
+ABOVE = "/sys/fs/cgroup/user.slice/cgroup.procs"
+
+
+def moved(made):
+    """This process is in another group the last time it is asked."""
+    made.files["/proc/self/cgroup"] = ["0::/user.slice/session-1.scope\n"] * 2 + ["0::/user.slice/session-2.scope\n"]
+
+
+def writable_breaks(made):
+    own = made.writable
+
+    def writable(path):
+        if path == ABOVE:
+            raise PermissionError(path)
+        return own(path)
+
+    made.writable = writable
+
+
+@pytest.mark.parametrize("change, state, code", [
+    (lambda made: None, "yes", None),
+    (lambda made: made.unwritable.add(ABOVE), "no", "not_delegated"),
+    (writable_breaks, "unknown", "owner_unreadable"),
+    (moved, "unknown", "source_changed"),
+    (put("/proc/self/cgroup", "0::/\n"), "yes", None),  # at the top: the nearest group above both is the mount itself
+])
+def test_moving_a_worker_in_needs_the_nearest_group_above_both_to_be_writable(change, state, code):
+    """The worker is made where this process is and moved under the root: `cgroup.procs` of the nearest group
+    above both is asked - read only - besides the root's own three."""
+    made = Made()
+    made.files["/sys/fs/cgroup/cgroup.procs"] = ""
+    change(made)
+    survey = LinuxReads(made, enabled=True).survey(ROOT)
+    assert {name: (said, why) for name, said, why in survey.items}["delegated"] == (state, code) and survey.ready is (state == "yes")
+    assert not any(asked[0] not in ("read", "exists", "owner", "writable", "names") for asked in made.asked)
+    if state == "no":
+        assert ("writable", ABOVE) in made.asked
+
+
+@pytest.mark.parametrize("events, state, code", [
+    ("populated 0\nfrozen 0\n", "yes", None),
+    ("frozen 0\npopulated 0\n", "yes", None),
+    ("populated 0\nfrozen 1\n", "no", "frozen"),
+    ("populated 0\n", "unknown", "frozen_unreadable"),
+    ("populated 0\nfrozen 0\nfrozen 0\n", "unknown", "frozen_unreadable"),
+    ("populated 0\nfrozen 2\n", "unknown", "frozen_unreadable"),
+    ("populated 0\nfrozen\n", "unknown", "frozen_unreadable"),
+])
+def test_a_frozen_group_has_nobody_in_it_and_cannot_be_run_in(events, state, code):
+    made = Made()
+    made.files[ROOT + "/cgroup.events"] = events
+    found_all = found(made)
+    assert found_all["not_frozen"] == (state, code) and found_all["no_member"] == ("yes", None)
+    assert LinuxReads(made, enabled=True).survey(ROOT).ready is (state == "yes")
+
+
+BAD_USAGE = ["usage_usec 500\nusage_usec -1\n", "usage_usec -1\nusage_usec 500\n", "usage_usec 500\nusage_usec 500\n", "usage_usec 500\nusage_usec\n",
+             "usage_usec 500 \n", "usage_usec  500\n", "usage_usec 0500\n", "usage_usec 5e2\n", "usage_usec\t500\n", "usage_usec 500\nusage_usec x\n",
+             "usage_usec 9223372036854775808\n", "usage_usec +5\n", "usage_usec \u0665\n"]
+GOOD_USAGE = [("usage_usec 500\n", 500), ("user_usec 1\nusage_usec 500\nsystem_usec 2\n", 500), ("usage_usec 0\n", 0),
+              ("nr_usage_usec 7\nusage_usec 500\nusage_usec_more 9\n", 500), ("usage_usec 9223372036854775807\n", 2**63 - 1)]
+
+
+@pytest.mark.parametrize("text", BAD_USAGE)
+def test_a_usage_said_twice_or_not_whole_is_no_usage_whichever_line_comes_first(text):
+    made = Made()
+    made.files[ROOT + "/cpu.stat"] = text
+    assert found(made)["group_usage"] == ("no", "usage_missing")
+    with pytest.raises(Blocked) as blocked:
+        LinuxReads(made, enabled=True).meter(ROOT).usage_us()
+    assert blocked.value.code == "usage_missing"
+
+
+@pytest.mark.parametrize("text, used", GOOD_USAGE)
+def test_a_usage_said_once_among_lines_of_other_names_is_read(text, used):
+    made = Made()
+    made.files[ROOT + "/cpu.stat"] = text
+    assert found(made)["group_usage"] == ("yes", None) and LinuxReads(made, enabled=True).meter(ROOT).usage_us() == used
+
+
+BAD_EVENTS = [("populated 0\npopulated 2\nfrozen 0\n", "exit_evidence_conflict"), ("populated 2\npopulated 0\nfrozen 0\n", "exit_evidence_conflict"),
+              ("populated 0\npopulated 0\nfrozen 0\n", "exit_evidence_conflict"), ("populated 2\nfrozen 0\n", "exit_evidence_conflict"),
+              ("populated\nfrozen 0\n", "exit_evidence_conflict"), ("populated 0 \nfrozen 0\n", "exit_evidence_conflict"),
+              ("populated 00\nfrozen 0\n", "exit_evidence_conflict"), ("frozen 0\n", "exit_evidence_missing")]
+
+
+@pytest.mark.parametrize("events, code", BAD_EVENTS)
+def test_an_exit_said_twice_or_not_whole_is_no_exit(events, code):
+    made = Made()
+    made.files[ROOT + "/cgroup.events"] = events
+    assert found(made)["no_member"] == ("no", code)
+    with pytest.raises(Blocked) as blocked:
+        LinuxReads(made, enabled=True).meter(ROOT).gone()
+    assert blocked.value.code == code
+
+
+@pytest.mark.parametrize("procs", ["41 42\n", "x\n", "\n\n", " \n", "41\n\n"])
+def test_a_list_of_members_that_is_no_list_of_numbers_is_a_conflict(procs):
+    made = Made()
+    made.files.update({ROOT + "/cgroup.procs": procs, ROOT + "/cgroup.events": "populated 1\nfrozen 0\n"})
+    with pytest.raises(Blocked) as blocked:
+        LinuxReads(made, enabled=True).meter(ROOT).gone()
+    assert blocked.value.code == "exit_evidence_conflict"
+
+
+def test_the_one_field_is_read_strictly():
+    assert field("a 1\nb 2\n", "b", 9) == 2 and field("a 1\n", "b", 9) is None and field("b 2\nb 2\n", "b", 9) is False
+    assert field("b 10\n", "b", 9) is False and field("bb 2\n", "b", 9) is None and field(None, "b", 9) is False and field("b 2", "b", 9) == 2
+
+
+SUB = "31 24 0:27 /slice/abc /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n"
+
+
+@pytest.mark.parametrize("mounts, own, state, code", [
+    (MOUNTS, "0::/user.slice/session-1.scope\n", "yes", None),
+    (MOUNTS, "0::/user.slice/" + DEDICATED + "/run-1\n", "no", "supervisor_inside"),
+    (SUB, "0::/slice/abc/user.slice/session-1.scope\n", "yes", None),
+    (SUB, "0::/slice/abc/user.slice/" + DEDICATED + "/run-1\n", "no", "supervisor_inside"),
+    (SUB, "0::/slice/abc/user.slice/" + DEDICATED + "\n", "no", "supervisor_inside"),
+    (SUB, "0::/user.slice/" + DEDICATED + "/run-1\n", "unknown", "own_group_unreadable"),  # not under what the mount shows
+    (SUB, "0::/slice/abcd/user.slice/x\n", "unknown", "own_group_unreadable"),
+    (SUB, "0::/slice/abc/../abc/user.slice/x\n", "unknown", "own_group_unreadable"),
+])
+def test_where_this_process_is_is_worked_out_through_the_root_of_the_mount(mounts, own, state, code):
+    made = Made()
+    made.files.update({"/proc/self/mountinfo": mounts, "/proc/self/cgroup": own})
+    assert found(made)["apart"] == (state, code)
+
+
+@pytest.mark.parametrize("mounts, state, code", [
+    (MOUNTS + "40 31 0:30 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n", "unknown", "mounts_ambiguous"),
+    (MOUNTS + "40 31 0:30 / /sys/fs/cgroup rw - tmpfs tmpfs rw\n", "unknown", "mounts_ambiguous"),
+    (MOUNTS + "40 31 0:30 / /sys/fs/cgroup/user.slice rw - tmpfs tmpfs rw\n", "no", "not_cgroup_v2"),
+    (MOUNTS.rstrip("\n"), "unknown", "mounts_unreadable"),
+    (MOUNTS + "garbage\n", "unknown", "mounts_unreadable"),
+    (MOUNTS + "50 24 0:40 / /mnt/other rw - ext4 /dev/x rw\n", "yes", None),
+])
+def test_two_mounts_at_the_one_place_or_a_table_cut_short_are_not_judged(mounts, state, code):
+    made = Made()
+    made.files["/proc/self/mountinfo"] = mounts
+    assert found(made)["cgroup_v2"] == (state, code)
+
+
+def test_a_table_longer_than_a_reading_is_not_taken_for_whole(tmp_path):
+    """A tmpfs over the group, on the last line of a table of more than LIMIT characters: read whole it is refused.
+    `SystemReads.read` does not hand back the beginning as if it were the file, and a reading of LIMIT characters or
+    more is not judged."""
+    filler = "50 24 0:40 / /mnt/other rw - ext4 /dev/x rw\n" * (LIMIT // 44 + 2)
+    whole = MOUNTS + filler + "40 31 0:30 / /sys/fs/cgroup/user.slice rw - tmpfs tmpfs rw\n"
+    file = tmp_path / "mountinfo"
+    file.write_text(whole, encoding="ascii")
+    with pytest.raises(OverflowError):
+        SystemReads().read(str(file))
+    for text in (whole[:LIMIT], whole[:LIMIT + 5], whole):
+        made = Made()
+        made.files["/proc/self/mountinfo"] = text
+        assert found(made)["cgroup_v2"][0] != "yes" and LinuxReads(made, enabled=True).survey(ROOT).ready is False
+    short = tmp_path / "short"
+    short.write_text("x" * LIMIT, encoding="ascii")
+    assert len(SystemReads().read(str(short))) == LIMIT
+
+
+def test_a_group_is_placed_through_the_mount_s_root():
+    assert placed("/", "/sys/fs/cgroup", "/a/b") == "/sys/fs/cgroup/a/b" and placed("/a", "/sys/fs/cgroup", "/a/b") == "/sys/fs/cgroup/b"
+    assert placed("/a", "/sys/fs/cgroup", "/a") == "/sys/fs/cgroup" and placed("/a", "/m", "/ab") is None and placed("/a/b", "/m", "/a") is None
