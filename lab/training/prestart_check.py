@@ -45,9 +45,15 @@ them against each other:
                           journal beside it, or a write-ahead log and no index of it - writing that is going on,
                           or that was broken off and would be undone by whoever next opens the file to write:
                           such a file is not opened here at all, by anything, and it and its journal are left
-                          byte for byte (review 8173363720). Only where no journal is there to be played back is
-                          the file's write lock asked for, for an instant, and given straight back with nothing
-                          written - a statement that writes and has not been read to its end holds it. A file that cannot be
+                          byte for byte (review 8173363720). So is a file with a log or an index beside it that
+                          this process does not itself keep open (review 8173742649): the last to close such a
+                          book writes its log back and clears it, the first to open one makes it a log and an
+                          index. What lies beside a file is looked for beside the file the path really names,
+                          links followed. A book nobody keeps open is read as a file that does not change - no
+                          lock, no log, no index - and must not have changed meanwhile. Only where this process
+                          keeps the book open, in the log's mode, is the file's write lock asked for, for an
+                          instant, and given straight back with nothing written - a statement that writes and
+                          has not been read to its end holds it. A file that cannot be
                           read, or that lacks one of a trial book's own tables or columns: such a file is not an
                           empty book, and no table is made for it.
   reclaimed               every call this supervisor has on record is a whole line as the supervisor writes them -
@@ -73,7 +79,7 @@ from urllib.parse import quote
 from .group_supervisor import REQUIRED
 from .ledger_audit import ON_RECORD, _bad, audit, entry_error
 from .t0_entry import _SHA, SHARES, Plan, _runs, _tails
-from .trial_guard import Budget, TrialBook
+from .trial_guard import Budget, TrialBook, _open_files
 
 ITEMS = ("task", "run_id", "version", "depends_on", "inputs", "budget", "isolation", "records", "share", "book", "reclaimed",
          "entry")
@@ -158,42 +164,61 @@ def _opened(plan, book):
             doubt = "book_in_transaction"  # what the caller has begun, and may have written, is not in the file
     except Exception:  # noqa: BLE001
         doubt = "book_mismatch"
-    # A journal beside the file: someone is writing, or was and never finished. Whoever opens such a file to write -
-    # or only asks for its write lock - plays the journal back and so changes the file. It is not opened.
-    size = lambda beside: os.stat(path + beside).st_size if os.path.exists(path + beside) else 0
+    # The file the path really names, links followed, and what lies beside THAT (review 8173742649).
+    real = os.path.realpath(path)
+    beside = lambda end: os.stat(real + end) if os.path.exists(real + end) else None
     try:
-        if size("-journal") > 0 or (size("-wal") > 0 and not os.path.exists(path + "-shm")):
-            return None, "book_being_written"
+        journal, log, index, was = beside("-journal"), beside("-wal"), beside("-shm"), os.stat(real)
     except OSError:
         return None, "book_unverifiable"
+    # A journal: someone is writing, or was and never finished. Whoever opens such a file to write - or only asks
+    # for its write lock - plays the journal back, and so changes the file. It is not opened, by anything.
+    if journal is not None and journal.st_size > 0:
+        return None, "book_being_written"
+    # A log ahead of the file. It can be read without anything being written back or cleared only while someone
+    # else keeps the book open: the last to close a book in this mode writes its log into it and takes the log
+    # away, and the first to open one makes a log and an index for it. That someone is known here only when it is
+    # this process - it has the index open. Otherwise: an index or a log with anything in it is a book that this
+    # check cannot read without changing it, and it is left alone.
+    held = _open_files()
+    live = index is not None and held is not None and (index.st_dev, index.st_ino) in held.values()
+    if not live and (index is not None or (log is not None and log.st_size > 0)):
+        return None, "book_being_written"
     view = object.__new__(TrialBook)  # no table is made: nothing is written by looking
-    view._path, view._file, name = path, None, f"file:{quote(os.path.realpath(path))}"
+    view._path, view._file, name = path, None, f"file:{quote(real)}"
     try:
-        view._db = sqlite3.connect(name + "?mode=ro", uri=True, isolation_level=None, timeout=0)
+        # With nobody keeping it open: read as a file that does not change - no lock taken, no log or index made -
+        # and held, below, not to have changed meanwhile.
+        view._db = sqlite3.connect(name + ("?mode=ro" if live else "?mode=ro&immutable=1"), uri=True, isolation_level=None, timeout=0)
     except sqlite3.Error:
         return None, "book_unverifiable"
     try:
-        # Writing that is not finished - a transaction of anyone's, a statement that writes and was not read to
-        # its end - holds the write lock. Asked for while the view is open, so that this is never the last
-        # connection to close; given back at once; nothing is written.
-        probe = sqlite3.connect(name + "?mode=rw", uri=True, isolation_level=None, timeout=0)
-        try:
-            probe.execute("BEGIN IMMEDIATE")
-            probe.execute("ROLLBACK")
-        except sqlite3.Error:
-            doubt = doubt or "book_being_written"
-        finally:
-            probe.close()
         view._db.execute("BEGIN")
         view._db.execute("SELECT count(*) FROM sqlite_master").fetchall()  # the one view everything below is read in
+        if live:
+            # Writing that is not finished - a statement that writes and was not read to its end - holds the write
+            # lock and leaves nothing in any file. Asked for only here, where the one who keeps the book open keeps
+            # this from being the last connection to close and the view above has read the log already; given
+            # back at once; nothing written. (Without a log, such writing has a journal, and was found above.)
+            probe = sqlite3.connect(name + "?mode=rw", uri=True, isolation_level=None, timeout=0)
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+                probe.execute("ROLLBACK")
+            except sqlite3.Error:
+                doubt = doubt or "book_being_written"
+            finally:
+                probe.close()
         shape = {table: [(row[1], row[2].upper(), row[3], row[5]) for row in view._db.execute(f"PRAGMA table_info({table})")]
                  for table in _SHAPE}
-        now = os.stat(path)
+        now = os.stat(real)
         if shape != _SHAPE:
             raise sqlite3.DatabaseError  # not a trial book: not an empty one either
         if (now.st_dev, now.st_ino) != (there.st_dev, there.st_ino):
             doubt = "book_mismatch"  # changed about while it was opened
-    except (sqlite3.Error, OSError, NameError):
+        if not live and ((now.st_size, now.st_mtime_ns) != (was.st_size, was.st_mtime_ns)
+                         or any(os.path.exists(real + end) for end in ("-journal", "-wal", "-shm"))):
+            raise sqlite3.DatabaseError  # written to while it was read as a file that does not change
+    except (sqlite3.Error, OSError):
         view._db.close()
         return None, "book_unverifiable"
     return view, doubt

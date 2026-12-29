@@ -614,6 +614,137 @@ def test_a_log_ahead_of_the_file_with_no_index_of_it_is_not_opened_either(tmp_pa
     assert found.clear is False and states(found)["book"] == (GAP, "book_being_written")
 
 
+def beside(path):
+    """The file, its journal, its log and the index of its log - each byte for byte, or None where there is none."""
+    return tuple(open(path + end, "rb").read() if os.path.exists(path + end) else None for end in ("", "-journal", "-wal", "-shm"))
+
+
+def broken_off(path, copy):
+    """Review 8173363720's book: writing in DELETE spilled to the file and copied, with its journal, before the commit."""
+    import shutil
+
+    book = TrialBook(path)
+    try:
+        book._db.execute("PRAGMA cache_size = 2")
+        book._db.execute("BEGIN")
+        book._db.execute("INSERT INTO once VALUES ('first', 'cash:a', 't', ?, 'run-1')", (SHA,))
+        book._db.execute("INSERT INTO trial VALUES ('cash:a', ?, 'none', 1, 1, 0, 0)", ("x" * 65536,))
+        shutil.copyfile(path, copy)
+        shutil.copyfile(path + "-journal", copy + "-journal")
+        book._db.execute("ROLLBACK")
+    finally:
+        book.close()
+
+
+def logged(path, copy, *ends):
+    """An empty book in WAL with one thing in its log, copied - with those of its log and index - while it was open."""
+    import shutil
+
+    book = TrialBook(path)
+    try:
+        book._db.execute("PRAGMA journal_mode = wal")
+        book._db.execute("PRAGMA user_version = 1")
+        assert os.path.getsize(path + "-wal") > 0 and os.path.exists(path + "-shm")
+        for end in ("", *ends):
+            shutil.copyfile(path + end, copy + end)
+    finally:
+        book.close()
+
+
+def asked_of(path, book="held"):
+    """`prestart` itself, straight - nothing of the test's touches the file first; compared before the caller closes."""
+    caller = held(path) if book == "held" else None
+    plan = Plan("cash", TASK, SHA, "run-2", path, (DEP,), ("seeds-1",), first=True, enabled=True)
+    host = Host()
+    watcher = GroupSupervisor(CgroupSystem(host, root=ROOT, run_id="run-2", enabled=True), TASK, SHA, "run-2")
+    real = os.path.realpath(path)
+    before = beside(real)
+    try:
+        found = prestart(FIRST["listed"], plan, caller, "b", TEN, watcher, ON_RECORD)
+        assert beside(real) == before  # nothing played back, written back, cleared or made
+        assert not [call for call in host.calls if call[0] != "read"]
+    finally:
+        if caller is not None:
+            caller.close()
+    return found
+
+
+@pytest.mark.parametrize("kind", ["delete", "wal"])
+def test_what_lies_beside_a_book_is_looked_for_beside_the_file_a_link_leads_to(tmp_path, path, kind):
+    """P1 (review 8173742649): the plan's path a link to the book. The journal was looked for beside the link's
+    name - none - and the file the link leads to was opened and played back: 86016 bytes became 28672, the
+    journal gone, and the answer `clear`. It is looked for where the file is."""
+    os.mkdir(str(tmp_path / "there"))
+    target, link = str(tmp_path / "there" / "book.db"), str(tmp_path / "link.db")
+    if kind == "delete":
+        broken_off(path, target)
+    else:
+        logged(path, target, "-wal")
+    os.symlink(target, link)
+    was = beside(target)
+    assert was[1] if kind == "delete" else was[2] and was[3] is None
+    found = asked_of(link)
+    assert beside(target) == was and not os.path.exists(target + "-shm") and sorted(os.listdir(str(tmp_path / "there"))) == sorted(
+        "book.db" + end for end, there in zip(("", "-journal", "-wal", "-shm"), was, strict=True) if there is not None)
+    assert found.clear is False and states(found)["book"] == states(found)["share"] == (GAP, "book_being_written")
+    assert "left_ms" not in dict(found.evidence)
+
+
+@pytest.mark.parametrize("index", ["as it was", "of no bytes"])
+def test_a_log_and_its_index_that_nobody_keeps_open_are_not_written_back_or_cleared(tmp_path, path, index):
+    """P1 (review 8173742649): file, log and index copied from an open book; nobody has the copy open. The caller
+    opened it and ran nothing; the check read it - and, the last to close it, wrote the log into the file and
+    cleared it: 4152 bytes of log became 0, the file's bytes changed, `clear`. Left as it is: a gap."""
+    copy = str(tmp_path / "copied.db")
+    logged(path, copy, "-wal", "-shm")
+    if index == "of no bytes":
+        open(copy + "-shm", "wb").close()
+    was = beside(copy)
+    assert was[2] and was[3] is not None
+    found = asked_of(copy)
+    assert beside(copy) == was
+    assert found.clear is False and states(found)["book"] == (GAP, "book_being_written")
+    assert asked_of(copy, book=None).clear is False and beside(copy) == was  # and with no caller's book at all
+
+
+def test_a_book_in_the_log_s_mode_closed_whole_is_read_with_no_log_or_index_made_for_it(tmp_path, path):
+    """Review 8173742649: closed as it should be, only the file is left - and the check, reading it, made it a log
+    and an index. Read as a file that does not change: an empty book, and nothing beside it."""
+    book = TrialBook(path)
+    book._db.execute("PRAGMA journal_mode = wal")
+    book.close()
+    was = beside(path)
+    assert was[1:] == (None, None, None)
+    found = asked_of(path)
+    assert beside(path) == was and found.clear is True and of(found, "first_taken") is False
+    taken_before = TrialBook(str(tmp_path / "used.db"))
+    taken_before._db.execute("PRAGMA journal_mode = wal")
+    taken_before._db.execute("INSERT INTO once VALUES ('first', 'cash:a', 't', ?, 'run-1')", (SHA,))
+    taken_before.close()
+    assert beside(str(tmp_path / "used.db"))[1:] == (None, None, None)
+    used = asked_of(str(tmp_path / "used.db"))  # and one that was used: read the same way, and found used
+    assert used.clear is False and states(used)["book"][0] == CONFLICT and of(used, "first_taken") is True
+    assert beside(str(tmp_path / "used.db"))[1:] == (None, None, None)
+
+
+def test_a_book_kept_open_in_the_log_s_mode_keeps_its_log_as_it_is(path):
+    """The other side of it (review 8173742649): a caller that keeps the book open - its log is read, the write
+    lock asked for, and the log is what it was."""
+    book = TrialBook(path)
+    try:
+        book._db.execute("PRAGMA journal_mode = wal")
+        book._db.execute("PRAGMA user_version = 1")
+        log = os.path.getsize(path + "-wal")
+        assert log > 0
+        assert checked_on(book, path, **FIRST).clear is True
+        assert os.path.getsize(path + "-wal") == log and os.path.exists(path + "-shm")
+        book._db.execute("INSERT INTO once VALUES ('first', 'cash:a', 't', ?, 'run-1')", (SHA,))
+        found = checked_on(book, path, **FIRST)
+        assert found.clear is False and of(found, "first_taken") is True
+    finally:
+        book.close()
+
+
 def test_a_path_made_to_name_another_file_while_the_book_is_being_opened_is_not_that_book_s_file(tmp_path, path, monkeypatch):
     """P1 (review 8173363720): the used book opened - and, before the opening had returned, moved away and an empty
     book put at the path. The connection is on the used book; the path's file, looked at afterwards, is the empty
