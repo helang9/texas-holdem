@@ -37,6 +37,11 @@ a gap; an answer with nothing missing is a list checked and no more - no leave t
              they lack and the calls on record. Not known is a gap, as is lacking; said to be there where a
              supervisor's system says it lacks it, a conflict.
 
+Each commit's files are lines of their own, each file loaded says which commit it is of, and each path needed is a
+line: two lists that are each in order and differ - a file listed under the other commit, another path needed - are
+two answers. Blank is nothing: a path, a digest or a source of spaces is one not given. A mark - `made_up`,
+`Files.simulated`, `Seen.simulated` - that is not True or False is no mark: nothing is listed for it.
+
 `basis` says what a line rests on: "project" - the project's own records and files; "simulated" - made-up
 material, in tests; "unknown" - nothing to rest on, which stays that. With `made_up=True` or a `Files` or `Seen`
 marked simulated, the lines that rest on them are simulated, `project` is False, and the answer says nothing about
@@ -96,9 +101,14 @@ class Listing:
     permits: int = 0  # permits this gave: none, ever
 
 
+def _said(text):
+    """A text that says something: blank is not a path, a digest or a source (review 8182759620)."""
+    return type(text) is str and bool(text.strip())
+
+
 def _pairs(value):
     """((text, text), ...) with every first text once - or None."""
-    if type(value) is not tuple or not all(type(one) is tuple and len(one) == 2 and all(type(x) is str and x for x in one) for one in value):
+    if type(value) is not tuple or not all(type(one) is tuple and len(one) == 2 and all(_said(x) for x in one) for one in value):
         return None
     return value if len({one[0] for one in value}) == len(value) else None
 
@@ -132,9 +142,12 @@ def _files(stages, files, lines, basis):
                 line(item, GAP, "commit_list_empty")
             else:
                 line(item, HELD, f"files:{len(held[commit])}")
-        whole = {}
+                for path, digest in held[commit].items():  # which commit lists which file, with which digest
+                    line(f"{item}:{path}", HELD, digest)
+        whole, of = {}, {}
         for commit in named:
             for path, digest in held.get(commit, {}).items():
+                of.setdefault(path, commit)
                 if whole.setdefault(path, digest) != digest:
                     line(f"{number}:{path}", CONFLICT, "commits_differ")
         mine = _pairs(loaded[number]) if loaded is not None else None
@@ -143,15 +156,17 @@ def _files(stages, files, lines, basis):
             line(f"{number}:loaded", GAP, "not_shown")
         for path, digest in mine or ():
             if whole.get(path) == digest:
-                line(f"{number}:{path}", HELD, digest)
+                line(f"{number}:loaded:{path}", HELD, f"{digest}:of:{of[path]}")
             else:
                 line(f"{number}:{path}", CONFLICT, "file_differs" if path in whole else "file_of_no_commit")
         want = needed[number] if needed is not None else None
-        if type(want) is not tuple or not want or not all(type(path) is str and path for path in want) or len(set(want)) != len(want):
+        if type(want) is not tuple or not want or not all(_said(path) for path in want) or len(set(want)) != len(want):
             line(f"{number}:needed", GAP, "not_said")
             continue
-        for path in want:
-            if path not in dict(mine or ()):
+        for path in want:  # each path this run says it needs, and whether it is among what it loads
+            if path in dict(mine or ()):
+                line(f"{number}:needed:{path}", HELD, "loaded")
+            else:
                 line(f"{number}:needed:{path}", GAP, "not_loaded")
     if len(stages) == 2 and all(seen) and stages[0].plan.version == stages[1].plan.version:
         first, second = dict(seen[0]), dict(seen[1])
@@ -189,7 +204,7 @@ def _checked(joint, stages, read, lines, basis):
     for one in read.given:
         try:
             use = f"{one.kind}:{'all' if one.complete is True else 'at_least'}:{one.cpu_ms}ms"
-            if type(one.source) is not str or not one.source:  # nowhere to look it up: not known to be the project's
+            if not _said(one.source):  # nowhere to look it up: not known to be the project's
                 lines.append(("history", f"record:{one.run_id}", GAP, f"{use}:no_source", UNKNOWN))
                 continue
             # a use only partly known is a gap for the share it is of - where a run here is of that share
@@ -265,7 +280,8 @@ def listing(stages, book, history, files, host, made_up=False) -> Listing:
         fixed = tuple(stages) if type(stages) in (tuple, list) else ()
         if len(fixed) != 2 or not all(type(one) is Stage for one in fixed) or type(files) is not Files or type(host) is not Seen:
             raise TypeError
-        made_up = made_up is True
+        if type(made_up) is not bool or type(files.simulated) is not bool or type(host.simulated) is not bool:
+            raise TypeError  # a mark that is neither yes nor no (review 8182759620): not taken for the project's, not listed
         read = _Read(history)  # once: what was read before a reading broke off is kept, for the two runs' checks and for this list
         joint = together(fixed, book, read, made_up=made_up)
         ours = SIMULATED if made_up else PROJECT

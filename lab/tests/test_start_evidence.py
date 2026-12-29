@@ -97,8 +97,22 @@ def test_made_up_material_however_complete_says_nothing_about_the_project(path):
     assert {one[0] for one in found.lines if one[4] == SIMULATED} == {"files", "inputs"}  # the rest is the project's, and is shown apart
     found = listed(path, host=replace(ALL, simulated=True))
     assert found.complete is True and found.project is False and {one[0] for one in found.lines if one[4] == SIMULATED} == {"host"}
-    found = listed(path, host=replace(ALL, simulated="no"), files=replace(FILES, simulated=None))  # not said to be the project's: not the project's
-    assert found.project is False and {one[0] for one in found.lines if one[4] == SIMULATED} == {"files", "inputs", "host"}
+
+
+@pytest.mark.parametrize("mark", [1, "true", None, 0, "", "no"])
+@pytest.mark.parametrize("where", ["made_up", "files", "host"])
+def test_a_mark_that_is_neither_yes_nor_no_is_not_taken_for_the_project_s(path, where, mark):
+    """P1 (review 8182759620): `made_up=1`, "true" or None was read as not made up, and every line marked the
+    project's. Nothing is listed for such a mark - with the two booleans beside it for comparison."""
+    TrialBook(path).close()
+    change = {"made_up": {"made_up": mark}, "files": {"files": replace(FILES, simulated=mark)}, "host": {"host": replace(ALL, simulated=mark)}}[where]
+    found = listed(path, **change)
+    assert (found.complete, found.project, found.joint) == (False, False, None) and {one[3] for one in found.lines} == {"bad_input"}
+    assert {one[4] for one in found.lines} == {UNKNOWN}
+    yes = {"made_up": {"made_up": True, "history": ()}, "files": {"files": replace(FILES, simulated=True)}, "host": {"host": replace(ALL, simulated=True)}}[where]
+    assert (listed(path, **yes).complete, listed(path, **yes).project) == (True, False)
+    no = {"made_up": {"made_up": False}, "files": {"files": replace(FILES, simulated=False)}, "host": {"host": replace(ALL, simulated=False)}}[where]
+    assert (listed(path, **no).complete, listed(path, **no).project) == (True, True)
 
 
 @pytest.mark.parametrize("which", [0, 1])
@@ -280,7 +294,7 @@ def test_two_sets_of_material_are_two_lists(path):
     two = listed(path, files=replace(FILES, inputs=(other, GIVEN[1])))
     assert one.complete is two.complete is True and one != two
     assert [line for line in two.lines if line not in one.lines] == [("inputs", "0:snapshot-0", HELD, C, PROJECT)]
-    assert ("files", "0:training/cash_trial.py", HELD, A, PROJECT) in one.lines and ("files", f"1:version:{SHA}", HELD, "files:2", PROJECT) in one.lines
+    assert ("files", "0:loaded:training/cash_trial.py", HELD, f"{A}:of:{SHA}", PROJECT) in one.lines and ("files", f"1:version:{SHA}", HELD, "files:2", PROJECT) in one.lines
 
 
 def breaking(*records):
@@ -341,3 +355,39 @@ def test_a_record_that_does_not_say_where_it_is_from_is_a_gap_and_its_use_is_kep
     assert found.complete is False and found.project is False
     assert at(found) == {("history", "record:old"): (GAP, "cash:all:1234ms:no_source", UNKNOWN)}
     assert [line[3] for line in found.lines if line[1].endswith(":cash:balance")] == [f"left:{43_200_000 - 1234}ms"] * 2
+
+
+# ----------------------------------------------------------------------------------------- review 8182759620
+
+
+@pytest.mark.parametrize("blank", [" ", "\t", "\n ", ""])
+def test_blank_is_not_a_digest_a_path_or_a_source(path, blank):
+    """P1 (review 8182759620): a snapshot's digest of one space, or a record's source of one, was taken as given."""
+    TrialBook(path).close()
+    inputs = (tuple((name, blank if name == "snapshot-0" else digest) for name, digest in GIVEN[0]), GIVEN[1])
+    found = listed(path, files=replace(FILES, inputs=inputs))
+    assert found.project is False and {key for key in at(found)} == {("inputs", f"0:{name}") for name, _ in GIVEN[0]}
+    found = listed(path, history=(*ON_RECORD, Earlier("cash", "earlier", SHA, "old", 1234, True, source=blank)))
+    assert found.project is False and at(found) == {("history", "record:old"): (GAP, "cash:all:1234ms:no_source", UNKNOWN)}
+    assert [line[3] for line in found.lines if line[1].endswith(":cash:balance")] == [f"left:{43_200_000 - 1234}ms"] * 2
+    loaded = ((CODE[0], (CODE[1][0], blank)) + LIB, CODE + LIB)
+    assert ("files", "0:loaded") in at(listed(path, files=replace(FILES, loaded=loaded)))
+    held = ((SHA, ((blank, A), CODE[1])), (DEP, LIB))
+    assert ("files", "list") in at(listed(path, files=replace(FILES, held=held)))
+    assert at(listed(path, files=replace(FILES, needed=(PATHS, PATHS[:2] + (blank,))))) == {("files", "1:needed"): (GAP, "not_said", UNKNOWN)}
+
+
+def test_two_lists_each_in_order_are_two_answers(path):
+    """P2 (review 8182759620): a file listed under the dependency in place of the version, or only one path said to
+    be needed, gave the very answer of the list as it was. Both are complete - and are told apart."""
+    TrialBook(path).close()
+    one = listed(path)
+    swapped = listed(path, files=replace(FILES, held=((SHA, CODE[:1] + LIB), (DEP, CODE[1:]))))
+    fewer = listed(path, files=replace(FILES, needed=(PATHS[-1:], PATHS[-1:])))
+    assert one.complete is swapped.complete is fewer.complete is True and len({one, swapped, fewer}) == 3
+    assert ("files", f"0:version:{SHA}:database/store.py", HELD, C, PROJECT) in swapped.lines
+    assert ("files", f"0:depends_on:{DEP}:database/store.py", HELD, C, PROJECT) in one.lines
+    assert ("files", "0:loaded:database/store.py", HELD, f"{C}:of:{SHA}", PROJECT) in swapped.lines
+    assert ("files", "0:loaded:database/store.py", HELD, f"{C}:of:{DEP}", PROJECT) in one.lines
+    needs = lambda found: sorted(line[1] for line in found.lines if ":needed:" in line[1])
+    assert needs(fewer) == [f"{n}:needed:database/store.py" for n in (0, 1)] and len(needs(one)) == 6
