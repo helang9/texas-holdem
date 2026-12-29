@@ -281,13 +281,13 @@ class FullFlow:
     def _alike(one, other):
         """Whether two values are the same to the letter (review 8169517874): equal, and of one kind all the way
         down - True is no 1 and 1.0 no 1, though each equals the other, and a hand numbered True is no hand. A
-        list and a tuple of the same things are alike: what came over a wire is told from what was dealt by
-        nothing else."""
+        list is no tuple either (review 8170047163): a row of a hand's history that is a list is a row the
+        evidence refuses, and is refused here as it was before."""
         alike = FullFlow._alike
-        if isinstance(one, (list, tuple)) and isinstance(other, (list, tuple)):
-            return len(one) == len(other) and all(alike(a, b) for a, b in zip(one, other, strict=True))
         if type(one) is not type(other):
             return False
+        if type(one) in (list, tuple):
+            return len(one) == len(other) and all(alike(a, b) for a, b in zip(one, other, strict=True))
         if type(one) is dict:
             return len(one) == len(other) and all(any(alike(key, name) and alike(value, other[name]) for name in other if name == key)
                                                   for key, value in one.items())
@@ -304,7 +304,10 @@ class FullFlow:
             if [type(n) for n in permits] != [int] * len(permits):
                 return "receipt_differs"
             alike = self._alike
-            if alike((self.state, self._permits, busted, hands, talks, result),
+            # The rows a receipt brings its hands, talks and permits in are made the rows held here, as they always
+            # were - and nothing inside them is.
+            hands, talks, permits = list(hands), [tuple(talk) for talk in talks], list(permits)
+            if alike((self.state, list(self._permits), busted, hands, talks, result),
                      (state, permits, self._busted, self._hands, self._talks, self.result)):
                 # This flow is the one that was stepped. What it settled in this call is held to its hands all the
                 # same (review 8147712514): the call that settled a table wrongly is the last, on either path.
@@ -324,9 +327,9 @@ class FullFlow:
                 return "receipt_differs"
             for number in range(had, len(hands)):
                 if self._next(lambda: True) is not None or not alike(self._hands[-1], hands[number]) \
-                        or not alike(self._talks[-1], talks[number]):
+                        or not alike(tuple(self._talks[-1]), talks[number]):
                     return "receipt_differs"
-            if not alike(self._permits, permits):
+            if not alike(list(self._permits), permits):
                 return "receipt_differs"
             if busted is not None and (type(busted) is not int or busted != len(self._hands) or self._next(lambda: False) != "busted"):
                 return "receipt_differs"
