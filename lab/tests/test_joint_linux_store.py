@@ -17,18 +17,18 @@ import pytest
 pytest.importorskip("database.hand_store", reason="database/hand_store.py of #20 is not in this branch")
 pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py of #4 is not in this branch")
 HostAdapter = pytest.importorskip("training.host_adapter", reason="training/host_adapter.py of #76 is not in this branch").HostAdapter
-LinuxOps = pytest.importorskip("training.linux_ops", reason="training/linux_ops.py of 09C is not in this branch").LinuxOps
-LinuxReads = pytest.importorskip("training.linux_reads", reason="training/linux_reads.py of 09B is not in this branch").LinuxReads
+_ops = pytest.importorskip("training.linux_ops", reason="training/linux_ops.py of 09C is not in this branch")
+_reads = pytest.importorskip("training.linux_reads", reason="training/linux_reads.py of 09B is not in this branch")
+_wire = pytest.importorskip("training.wire_handover", reason="training/wire_handover.py of #76 is not in this branch")
+_gate = pytest.importorskip("training.worker_gate", reason="training/worker_gate.py of 09C is not in this branch")
+# (Taken from there and not imported: a file this branch has not got is sorted elsewhere by Ruff than one it has.)
+LinuxOps, GATE_PATH, GATE_SHA256, PYTHON_PATH = _ops.LinuxOps, _ops.GATE_PATH, _ops.GATE_SHA256, _ops.PYTHON_PATH
+LinuxReads, DEDICATED, decode, serve, WORK = _reads.LinuxReads, _reads.DEDICATED, _wire.decode, _wire.serve, _gate.WORK
 
 import importlib
 import os
 import sys
 from dataclasses import replace
-
-from training.linux_ops import GATE_PATH, GATE_SHA256, PYTHON_PATH
-from training.linux_reads import DEDICATED
-from training.wire_handover import decode, serve
-from training.worker_gate import WORK
 
 from training import version_manifest as vm
 from training.chunk_handover import work as real_work
