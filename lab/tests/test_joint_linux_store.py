@@ -414,6 +414,10 @@ class Loaded:
         self.lights += 1
         said = self._standing.light()
         if not self.swapped and self.lights == self.after:
+            frame, self.within = sys._getframe(), []
+            while frame is not None:
+                self.within.append(frame.f_code.co_name)
+                frame = frame.f_back
             self.swap()
         return said
 
@@ -585,12 +589,16 @@ def test_between_whole_checks_what_is_loaded_is_one_of_the_marks(tmp_path, loade
     assert light(src)[-1] == ("loaded", "loaded_changed") and loaded() == "loaded_twice" and light(src)[-1] == ("loaded", "loaded_not_judged")
 
 
-def what_was_answered(now, then, forks):
+def what_was_answered(now, then, forks, within):
     """The swap comes after an asking was answered `all well`, and what that one answer was for still comes: one
     permit, or one worker made that is let do nothing - and never both, nor a second of either. Its number of permits."""
     more = [sum(new) - sum(old) for new, old in zip(now, then, strict=True)]
     workers = [len(new) - len(old) for new, old in zip(now, then, strict=True)]
     assert sorted(more) in ([0, 0], [0, 1]) and sorted(workers) in ([0, 0], [0, 1]) and sum(more) + sum(workers) <= 1 and forks == sum(workers), (now, then, forks)
+    # Which asking it was: one more permit only where the swap came inside that very permit's own last asking, one
+    # more worker only where it came in the guard's asking as the call was begun. After any other asking, neither.
+    assert not sum(more) or "permit" in within, within
+    assert not sum(workers) or ("permit" not in within and "run_trial" in within and "loose" in within), within
     return sum(more)
 
 
@@ -622,7 +630,7 @@ def test_a_timing_gives_no_permit_after_a_module_was_loaded_from_elsewhere_whene
         return
     a, b, forks, _groups, _whole = loaded.seen
     now = permits(host, "speed-a"), permits(host, "speed-b")
-    let_go = what_was_answered(now, (a, b), host.sim.count("fork") - forks)
+    let_go = what_was_answered(now, (a, b), host.sim.count("fork") - forks, loaded.within)
     assert found.valid is False and found.cost_ms == () or (sum(now[0]), sum(now[1])) == (2, 2), (after, found.reason)
     hands = written(files)
     # A hand let go is charged for, whether or not its call was taken over in the end; none is stored that was not let go.
@@ -666,7 +674,7 @@ def test_a_trial_gives_no_permit_after_a_module_was_loaded_from_elsewhere_whenev
         return
     t, e, forks, _groups, _whole = loaded.seen
     now = permits(host, "run-t"), permits(host, "run-e")
-    what_was_answered(now, (t, e), host.sim.count("fork") - forks)
+    what_was_answered(now, (t, e), host.sim.count("fork") - forks, loaded.within)
     assert (found.valid, found.report) == (False, None), (after, found.reason)
     assert sum(now[1]) == 0 or [row[5] for row in trials] == [4, sum(now[1])], (after, trials)
     if sum(now[1]) == 0:
@@ -680,7 +688,7 @@ def test_with_the_first_receipt_lost_too_what_was_used_before_the_swap_stays_and
     if loaded.swapped:
         t, e, forks, _groups, _whole = loaded.seen
         now = permits(host, "run-t"), permits(host, "run-e")
-        what_was_answered(now, (t, e), host.sim.count("fork") - forks)
+        what_was_answered(now, (t, e), host.sim.count("fork") - forks, loaded.within)
         assert hands <= sum(now[1]) and [row[5] for row in trials][:1] == ([4] if sum(now[0]) else [])
 
 
@@ -762,3 +770,71 @@ def test_after_a_timing_a_group_is_taken_away_once_booked_and_kept_when_it_canno
     else:
         assert said == [{"the usage gone": "usage_missing", "the line not written": "line_not_written"}[amiss_with]] * 2
         assert host.sim.count("rmdir") == 0 and sorted(host.sim.used) == paths
+
+
+# ------------------------------------------------------------- review 8198938959: an answer that is not `it stands`
+
+
+@pytest.mark.parametrize("how", ["swapped at the first", "raises", "a word", "not a word"])
+def test_a_light_asking_that_never_says_it_stands_begins_nothing(tmp_path, loaded, how):
+    """The same `loaded_changed` twice is no steady state: it is twice amiss."""
+    host = OnLinux(cost=S // 4, piece=4096)
+
+    class Amiss:
+        asked = 0
+
+        def __call__(self):
+            return loaded()
+
+        def light(self):
+            self.asked += 1
+            if how == "swapped at the first":
+                if self.asked == 1:
+                    loaded.swap()
+                return loaded.light()
+            if how == "raises":
+                raise ValueError("not said")
+            return "loaded_changed" if how == "a word" else 7
+
+    amiss = Amiss()
+    found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=amiss))
+    assert amiss.asked >= 1 and found.valid is False and found.cost_ms == (), found.reason
+    assert trials == [] and host.sim.log == [] and written(files) == [(0, 0), (0, 0)]
+
+
+@pytest.mark.parametrize("how", ["stopped", "taken over", "stopped and loaded again in place", "loaded again in place", "nothing"])
+def test_a_record_that_no_longer_watches_before_arm_b_is_registered_gives_it_nothing(tmp_path, loaded, how):
+    """After arm b's whole check, as the meter is read for it: the watching ends, or the same module object is run
+    again from other bytes and the disk put back. What is on the disk is right again; what runs is not known to be."""
+    host, done, others = OnLinux(cost=S // 4, piece=4096), [], []
+    core = loaded.made.pk + ".core"
+
+    def reading(_host):
+        if len(loaded.asked) != 2 or done:
+            return
+        done.append(how)
+        if how.startswith("stopped"):
+            vm.unwatch(loaded.made.record)
+        if how == "taken over":
+            others.append(vm.watch(loaded.made.root, (loaded.made.pk,)))
+        if how.endswith("in place"):
+            path = loaded.made.root / loaded.made.pk / "core.py"
+            text, module = path.read_text(), sys.modules[core]
+            path.write_text("VALUE = 7\n")
+            importlib.invalidate_caches()
+            importlib.reload(module)
+            path.write_text(text)
+            assert module is sys.modules[core] and module.VALUE == 7
+
+    try:
+        found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, reading=reading, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
+    finally:
+        for one in others:
+            vm.unwatch(one)
+    assert done == [how]
+    if how == "nothing":
+        assert found.valid is True and permits(host, "speed-b") == [2]
+        return
+    assert found.valid is False and found.cost_ms == (), found.reason
+    assert permits(host, "speed-a") == [2] and permits(host, "speed-b") == [] and (host.sim.count("mkdir"), host.sim.count("fork")) == (1, 1)
+    assert [row[5:7] for row in trials] == [(2, 500)] and written(files) == [(2, 26), (0, 0)]

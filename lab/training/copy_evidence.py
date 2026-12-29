@@ -231,7 +231,8 @@ def _loaded_light(source):
 
 def light(source):
     """What the needed files are without reading them: for each declared path, the file it comes to and its size and
-    times - and, where the source says how to ask what was loaded, what that says now. None when any cannot be asked. The same answer twice is no proof the bytes are the same - they are read
+    times - and, where the source says how to ask what was loaded, that it stands. None when any cannot be asked,
+    or what was loaded does not stand. The same answer twice is no proof the bytes are the same - they are read
     whole before each run - but a file put in another's place, written or touched in between gives another."""
     try:
         base, found = os.path.realpath(source.copy.root, strict=True), []
@@ -246,7 +247,11 @@ def light(source):
             # CASH-09D (review 8197950186): what is loaded is one of the marks. The entries ask for the marks under
             # each registration's lock and before every permit, so a source loaded from elsewhere after the last
             # whole check - the bytes the same - is another mark there, and nothing more is registered or let go.
-            found.append(("loaded", _loaded_light(source)))
+            # Only `None` - it stands - is a mark: a word is no answer to hold a later one to (review 8198938959).
+            # The same word twice is twice amiss, not twice the same.
+            if _loaded_light(source) is not None:
+                return None
+            found.append(("loaded", None))
         return tuple(found)
     except Exception:  # noqa: BLE001
         return None
@@ -281,10 +286,10 @@ def entry(stages, book, history, source, given, made_up, joint=together):
         return found.joint, f"{section}:{item}:{what}", None
     if made_up is not True and found.project is not True:
         return found.joint, "evidence:not_the_project_s", None
-    if found.joint is None or before is None or before != after:
-        return found.joint, "files:copy:changed_while_read", None
     if word is not None:
         return found.joint, f"loaded:{word}", None  # the files are right and what runs is not known to be them
+    if found.joint is None or before is None or before != after:
+        return found.joint, "files:copy:changed_while_read", None
     return found.joint, None, after
 
 
