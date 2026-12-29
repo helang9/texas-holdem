@@ -554,3 +554,40 @@ def test_a_table_copied_whole_goes_on_and_one_copied_flat_does_not():
     assert copy.copy(table)._next(lambda: True) == "inputs_changed"
     table._seeds = (60, 61.0)
     assert cash_flow._LEFT.get(copy.deepcopy(table)) is None
+
+
+# ------------------------------------------------------------- the table as it is made (review 8195947181)
+
+
+def cap_lowered(flow):
+    from dataclasses import replace
+
+    run = flow._run
+    flow._run = (*run[:3], replace(run[3], cap=500) if hasattr(run[3], "cap") else {**run[3], "cap": 500})
+
+
+def as_it_is_made(monkeypatch, arm, change):
+    """`change(flow)` on the arm's table when it has just been made, before the entry reads anything off it."""
+    from training import t0_timing
+
+    real = t0_timing.TableRun
+
+    def made(*args, **more):
+        table = real(*args, **more)
+        if more["trial_id"] == f"speed:t0-{'ab'[arm]}":
+            change(table.flow)
+        return table
+
+    monkeypatch.setattr(t0_timing, "TableRun", made)
+
+
+@pytest.mark.parametrize("change", [button_moved, first_seat_another_s, first_stream_another, cap_lowered, later_seed_another])
+@pytest.mark.parametrize("arm", [0, 1])
+def test_an_arm_s_table_that_is_not_the_case_s_as_it_is_made_is_not_registered(tmp_path, monkeypatch, change, arm):
+    """What the entry holds its table to is the case, said before anything is read off the table: a table whose
+    button, first seat, first stream, rules or schedule are others when it has just been made was what the entry
+    noted, and then went by. The arm is not registered, no permit is given and nothing is written."""
+    as_it_is_made(monkeypatch, arm, change)
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=2)
+    assert found.valid is False and found.cost_ms == () and found.nets == () and found.reason == f"{'ab'[arm]}:inputs_changed", found.reason
+    assert [row[5] for row in trials] == [2][:arm] and hands_in(files) == [2 * arm, 0]

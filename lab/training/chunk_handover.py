@@ -51,8 +51,8 @@ from database.referee_rebuy_ledger import Settled
 from database.referee_session import MATCHED, check_session
 from engine.game_engine import Rules
 
-from .cash_flow import FlowError
-from .cash_scenarios import Receipt, Scenario, ScenarioRun, _file_of
+from .cash_flow import FlowError, opened_as_told, opens_as
+from .cash_scenarios import Receipt, Scenario, ScenarioRun, _file_of, scenario_sources
 from .evaluation_run import EvaluationRun, tables
 from .group_supervisor import Unsupervisable
 from .t0_entry import run_in_progress
@@ -355,13 +355,14 @@ class _Fixed:
     each permit that is its turn, and again at the writing itself, where it writes by what is held here and not by
     what it then holds; a table that holds anything else writes nothing."""
 
-    def __init__(self, run, books, files, api):
+    def __init__(self, run, books, files, api, plans):
         flows = _flows_of(run)
-        if len(flows) != len(books) or len(files) != len(books):
+        if len(flows) != len(books) or len(files) != len(books) or len(plans) != len(books):
             raise FlowError("bad_order")
         self._run, self._flows = run, list(flows)  # the very tables made from the order: no other is gone on with
-        self._held = [(copy.deepcopy(flow._books[0]), pair[0], pair[1], api, tuple(file), tuple(flow._seeds))
-                      for flow, pair, file in zip(flows, books, files, strict=True)]
+        # the plan and the schedule of each as the order says them (review 8195947181), not as the table holds them
+        self._held = [(copy.deepcopy(plan), pair[0], pair[1], api, tuple(file), tuple(seeds))
+                      for pair, file, (plan, seeds) in zip(books, files, plans, strict=True)]
         for at, flow in enumerate(flows):
             if not self._same(at, flow):
                 raise FlowError("books_differ")
@@ -413,9 +414,20 @@ def _run_of(order, opened):
     else:
         run = EvaluationRun(made["manifest"], made["snapshots"], made["rules"], made["plans"], made["roles"], books, api,
                             run_id=order.run_id, trial_id=order.trial_id, live=live)
+    said = _said_of(order.kind, made)
+    if order.kind == "table":  # its table is there before it is prepared: said now, from the order, and held to in the preparing
+        opens_as(run.flow, **said[0])
     if code := run.prepared():
         raise FlowError(code)
-    run._fixed = _Fixed(run, books, order.files, api)  # before any receipt is taken over: the tables gone on with are held too
+    flows = _flows_of(run)
+    if len(flows) != len(said):
+        raise FlowError("order_differs")
+    for flow, one in zip(flows, said, strict=True):
+        opens_as(flow, **one)
+        if not opened_as_told(flow, seated=flow._deal is not None and not flow._hands):
+            raise FlowError("order_differs")
+    plans = [(plan, one["seeds"]) for (plan, _), one in zip(laid_of(order.kind, made), said, strict=True)]
+    run._fixed = _Fixed(run, books, order.files, api, plans)  # before any receipt is taken over: the tables gone on with are held too
     if type(order.resume) is not tuple or len(order.resume) != 2:
         raise FlowError("bad_order")
     if order.resume != (0, ()) and run._resume(*order.resume) is not None:
@@ -483,6 +495,22 @@ def made_of(run):
 
 
 _SENT = weakref.WeakKeyDictionary()  # for each run handed over, its last order as it was read back - kept here, not on the run
+
+
+def _said_of(kind, made):
+    """What each table of a run an order describes opens as, worked out from the order alone."""
+    if kind == "table":
+        return [{"table": made["table"], "funding": made["funding"], "button": made["button"], "rules": made["rules"],
+                 "lineup": made["lineup"], "streams": made["streams"], "hero": made["hero"], "seeds": made["roles"].train_seeds}]
+    if kind == "training":
+        found = []
+        for one in made["scenarios"]:
+            mine = scenario_sources(made["root"], one)
+            found.append({"table": one.table, "funding": one.funding, "button": one.button, "rules": one.rules, "lineup": one.lineup,
+                          "streams": tuple(stream.seed for stream in mine["streams"]), "hero": one.hero, "seeds": (mine["deal"].seed,)})
+        return found
+    return [{name: one[name] for name in ("table", "funding", "button", "rules", "lineup", "streams", "hero", "seeds")}
+            for one in tables(made["manifest"], made["snapshots"], made["rules"], made["plans"])]
 
 
 def laid_of(kind, made):

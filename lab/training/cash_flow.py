@@ -52,6 +52,7 @@ One writer, virtual cents, the stand-in table. Nothing here starts a process.
 import copy
 import dataclasses
 import weakref
+from random import Random
 from types import SimpleNamespace
 
 from agents.seat_policy import SeatAgent, Snapshot
@@ -82,6 +83,44 @@ def _fixed(names, kind):
 
 
 _LEFT = weakref.WeakKeyDictionary()  # for each table: what its last hand left it at, and its schedule as it began
+
+
+_OPENS = weakref.WeakKeyDictionary()  # for each table: what whoever made it says, from inputs of its own, that it opens as
+
+
+def opens_as(flow, table, funding, button, rules, lineup, streams, hero, seeds):
+    """Said of a table by the one that made it, from the inputs it holds itself - the case's, or an order's as it
+    was read - and not from what the table then holds (review 8195947181): what the table is to be when it is
+    begun, and to stay. Held apart from the table; a table that is anything else begins nothing and deals nothing."""
+    _OPENS[flow] = ((type(table), table), tuple(tuple(pair) for pair in funding), (type(button), button), copy.deepcopy(rules),
+                    tuple(lineup), tuple((type(stream), stream) for stream in streams), (type(hero), hero), _exact(seeds))
+
+
+def opened_as_told(flow, seated=False):
+    """Whether the table is what it was said to open as - where anything was said of it. With `seated`, the seats
+    made for it too, of which nothing has been dealt: each one's snapshot, and its stream in the very state the
+    seat's number starts it in."""
+    told = _OPENS.get(flow)
+    if told is None:
+        return True
+    try:
+        table, funding, button, rules = flow._run
+        lineup = tuple(flow._lineup)
+        if ((type(table), table), tuple(tuple(pair) for pair in funding), (type(button), button)) != told[:3] or rules != told[3] \
+                or type(rules) is not type(told[3]) or len(lineup) != len(told[4]) \
+                or any(type(one) is not type(other) or one != other for one, other in zip(lineup, told[4], strict=True)) \
+                or tuple((type(stream), stream) for stream in flow._streams) != told[5] or (type(flow._hero), flow._hero) != told[6] \
+                or _exact(flow._seeds) != told[7]:
+            return False
+        if seated:
+            agents = list(flow._deal.agents)
+            return len(agents) == len(lineup) and all(
+                type(agent._stream) is Random and agent._stream.getstate() == Random(stream).getstate() and agent.snapshot == seat
+                and type(agent.snapshot) is type(seat)
+                for agent, seat, (_, stream) in zip(agents, told[4], told[5], strict=True))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _exact(seeds):
@@ -243,6 +282,8 @@ class FullFlow:
 
     def _start(self):
         """The session's opening, checked whole before the first permit; the code of what is wrong with it, or None."""
+        if not opened_as_told(self):
+            return "inputs_changed"  # not the table it was said to be: nothing is made of it, and nothing noted
         table, funding, button, rules = self._run
         if _funding_error(funding) is not None or self._streams is None or len(self._streams) != len(funding) \
                 or len(self._lineup) != len(funding):
@@ -272,6 +313,9 @@ class FullFlow:
             return "bad_plan"
         plan = self._books[0]
         self._deal = deal
+        if not opened_as_told(self, seated=True):
+            self._deal = None
+            return "inputs_changed"
         self._built = copy.deepcopy({  # what this table and its settling are made with, as they are now (CASH-03A)
             "run_id": self._run_id, "trial_id": self._trial_id, "table": table,
             "funding": tuple(tuple(pair) for pair in funding), "button": button, "rules": rules, "seeds": self._seeds,
@@ -289,7 +333,8 @@ class FullFlow:
         # A table of which nothing was noted - one put in the place of the table that began - is not gone on with
         # (review 8195055113): what is missing is not what agrees, and nothing is noted anew from what stands now.
         left = _LEFT.get(self)
-        if left is None or self._deal is None or left[0] != _playing(self._deal, at) or left[1] != _exact(self._seeds):
+        if left is None or self._deal is None or left[0] != _playing(self._deal, at) or left[1] != _exact(self._seeds) \
+                or not opened_as_told(self):
             return "inputs_changed"  # before the permit: nobody is charged for a hand that would be another
         table, rules, seed = self._run[0], self._run[3], self._seeds[len(self._hands)]
         empty = [seat for seat, chips in enumerate(at["stacks"]) if chips == 0]
