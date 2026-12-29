@@ -215,6 +215,7 @@ class LinuxOps:
         self._made, self._gone, self._meters, self._why = [], set(), {}, None
         self._retired, self._owed, self._surveyed = set(), [], None  # groups taken away; children not known gone; the survey
         self._children = []  # every fork this object made
+        self._asked = {}  # group -> what was last read of it from outside, where that was `said to be empty`
         self._voids = []  # what this object is held to beside itself: see `hold`
         for name in ("exists", "environ", "network", "clock_us"):
             setattr(self, name, self._reading(name))
@@ -290,7 +291,8 @@ class LinuxOps:
         none comes back: once the group was said to be empty, or listed nobody, nobody is listed any more, and once
         said to be empty it is not said to be anything else. That is `exit_evidence_conflict` the first time it is
         read, whatever the next reading says. (Said not to be empty when nobody was listed is no such thing: the
-        list is short first.) From one asking to the next nothing is held: two files that agree somebody is there
+        list is short first.) An asking may be of two readings from outside - the system and the adapter read what is
+        said and then who is listed: `read_file` takes the second for the same asking as the first. From one asking to the next nothing is held: two files that agree somebody is there
         are no gap, whatever an earlier asking found (review 8200492309)."""
         if name == "cgroup.events":
             said = field(text, "populated", 1)
@@ -305,7 +307,7 @@ class LinuxOps:
             seen.add(name)
         return there
 
-    def _member(self, path, name, text):
+    def _member(self, path, name, text, seen=()):
         """Whether a group of this object's has a member, from its two files: `text` is what `name` said just now,
         and the other is read after it. They are never read at one instant, and a member may go between them: that
         is no gap. Where the two disagree both are read again, until one of these:
@@ -315,8 +317,9 @@ class LinuxOps:
             nobody listed, and still said not to be empty: on its way out while a child of the group is not waited
                                     for, or something it left behind goes; past TRIES, `exit_evidence_conflict`
 
-        Every reading is held to those before it (`_observed`). A file missing, or not whole, is `Blocked` as ever."""
-        seen = set()
+        Every reading is held to those before it (`_observed`), and to what `seen` says was read for this same asking
+        before `text` was. A file missing, or not whole, is `Blocked` as ever."""
+        seen = set(seen)
         there = self._observed(seen, name, text)
         other = "cgroup.procs" if name == "cgroup.events" else "cgroup.events"
         if self._observed(seen, other, self._beside(path, other)) == there:
@@ -408,7 +411,11 @@ class LinuxOps:
                 else:
                     # The adapter reads the two and makes of them what it will - no start, and says no more (review
                     # 8200492309): they are held together here, whichever is asked for.
-                    self._member(folder, name, text)
+                    # Said to be empty, and then read who is listed: one asking still, whatever the two say by then.
+                    asked = self._asked.pop(folder, ())
+                    self._member(folder, name, text, asked if name == "cgroup.procs" else ())
+                    if name == "cgroup.events" and field(text, "populated", 1) == 0:
+                        self._asked[folder] = (name,)
             except Blocked as blocked:
                 # Whoever found it, it was found (review 8197950186): the file put right afterwards does not unsay it.
                 self._freeze(blocked.code)
@@ -501,12 +508,21 @@ class LinuxOps:
             for child in self._children:  # empty is not ended: each child made for it, waited for and made out
                 if child.path == path and (why := self._settled(child)) is not None:
                     return why  # not frozen for not having ended yet; the group stays, and may be asked for again
-            used = meter.usage_us()
+            used, before = meter.usage_us(), [child for child in self._children if child.path == path and child.joined]
+            if used and not before:
+                raise Blocked("overlap_unknown")  # somebody used time there, and no child is known to have been in it
             if written(path, used) is not True:
                 raise Blocked("line_not_written")
             if path not in self._made:
                 return "changed_while_retired"  # taken away already, by whoever was told: not a second time
-            if meter.gone() is not True or meter.usage_us() != used:
+            # Seen empty just above, by this same call: somebody listed now is one who came after - but for a child
+            # put there meanwhile, who may have.
+            put = [child for child in self._children if child.path == path and child.joined]
+            try:
+                there = self._member(path, "cgroup.procs", self._beside(path, "cgroup.procs"), ("cgroup.events", "cgroup.procs") if put == before else ())
+            except Blocked as blocked:
+                raise Blocked("changed_while_retired" if blocked.code == "exit_evidence_conflict" else blocked.code) from None
+            if there or meter.usage_us() != used:
                 raise Blocked("changed_while_retired")
             self._owing()
             if self.frozen is not None:
@@ -611,14 +627,15 @@ class LinuxOps:
             if pid == 0:
                 self._child(keep, gate_read, ready_write, self._made[-1].rpartition("/")[2].rpartition("-")[0])
                 return None  # (a made-up child comes back; a real one has ended)
-            calls.close(gate_read)
-            gate_read = None
-            calls.close(ready_write)
-            ready_write = None
+            end, gate_read = gate_read, None  # each is closed once: one whose close fails is not tried again
+            calls.close(end)
+            end, ready_write = ready_write, None
+            calls.close(end)
             # Waited for within the limit, once; then read: closed with nothing said, and it is the gate now.
             if calls.readable(ready_read, READY_US) is not True or calls.read(ready_read, 1) != b"":
                 raise Refused("not_ready")
-            calls.close(ready_read)
+            end, ready_read = ready_read, None
+            calls.close(end)
             return Worker(child, gate_write)
         except BaseException:  # noqa: BLE001 - no worker: what was opened is closed, and a child that is there is ended
             for end in (gate_read, gate_write, ready_read, ready_write):
@@ -643,22 +660,30 @@ class LinuxOps:
         self._held()
         child, made_for = worker.child, worker.child.path
         child.joined, child.path = True, path  # before it is tried: a write that breaks off may have been taken
+        self._gone.discard(path)  # empty until now, perhaps, and seen so: not any more
+        self._asked.pop(path, None)
         try:
             calls.write_text(path + "/cgroup.procs", str(worker.pid))
         except BaseException:
-            taken = not self._never_in(path, worker)
-            if taken:
-                self._freeze("overlap_unknown")  # it was there, or may have been: what of its time is the group's is not known
-            else:
-                child.joined, child.path = False, made_for
+            never = False
+            try:
+                never = self._never_in(path, worker)
+            finally:  # whatever cuts the looking short: not proven is not known
+                if never:
+                    child.joined, child.path = False, made_for
+                else:
+                    self._freeze("overlap_unknown")  # it was there, or may have been: what of its time is the group's is not known
             raise
         # What it had used by now is not the group's. Read from the process's own clock, in nanoseconds - `stat`
         # counts in ticks and loses what does not fill one (review 8197950186) - and after the join, so that it is
         # never less than what went before it; rounded up, so that what is taken off is never too much.
         try:
             used_ns = calls.cpu_ns(worker.pid)
-        except Exception:  # noqa: BLE001
+        except BaseException as failed:
             used_ns = None
+            if not isinstance(failed, Exception):
+                self._freeze("overlap_unknown")
+                raise
         if type(used_ns) is not int or used_ns < 0:
             # Not read: what of its time is the group's cannot be made out later. It is in the group and has used
             # something there already, so this object is frozen now - and it is not released (review 8198421806).
@@ -669,11 +694,11 @@ class LinuxOps:
     def _never_in(self, path, worker):
         """Whether a worker is known not to have been put in the group after all. That the group does not list it is
         not enough: it may have been put there and be gone again (review 8202024399). Its own file says another
-        place, read first; then the group lists it not, and has used nothing at all. Anything unread is no proof."""
+        place, read first; then the group is empty by both its files, and has used nothing at all. Anything unread is no proof."""
         try:
             mine = [line[3:] for line in self._reads.read_file(f"/proc/{worker.pid}/cgroup").split("\n") if line.startswith("0::")]
             return len(mine) == 1 and mine[0].startswith("/") and self._surveyed is True and placed(self._mount_root, self._mount, mine[0]) != path \
-                and str(worker.pid) not in self.read_file(path + "/cgroup.procs").split("\n") and self._meter(path).usage_us() == 0
+                and self._meter(path).gone() is True and self._meter(path).usage_us() == 0
         except Exception:  # noqa: BLE001
             return False
 

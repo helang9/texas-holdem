@@ -1578,3 +1578,144 @@ def test_what_the_operations_are_held_to_is_not_let_go_of_by_holding_them_to_som
     with pytest.raises(NotEnabled):
         ops_on(sim, enabled=False).hold(asking)
     assert ops_on(sim, enabled=False).holds() is False and "mkdir" not in sim.names()
+
+
+# ------------------------------------------------------------- found on the way to answering review 8202024399
+
+
+def nth(sim, path, number, act):
+    """`act` runs right after the `number`-th reading of `path` from here on was given."""
+    real, count = sim.read, [0]
+
+    def read(where, size=None):
+        said = real(where, size)
+        if where == path:
+            count[0] += 1
+            if count[0] == number:
+                act()
+        return said
+
+    sim.read = read
+
+
+@pytest.mark.parametrize("asks", ["gone", "unconfirmed", "missing"])
+def test_the_two_readings_of_one_asker_are_one_asking(asks):
+    """Said to be empty; then somebody is there and both files agree on it, before the asker reads who is listed."""
+    sim = Sim()
+    ops, adapter, system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    group.kill()
+    assert group.waited_us() == 200_000
+    there = {path + "/cgroup.procs": "101\n", path + "/cgroup.events": "populated 1\n"}
+    nth(sim, path + "/cgroup.procs", 1, lambda: sim.files.update(there))
+    try:
+        assert {"gone": group.gone, "unconfirmed": adapter.unconfirmed, "missing": system.missing}[asks]() in (1, ("process_groups", "one_core"))
+    except Exception as failed:  # noqa: BLE001
+        assert not isinstance(failed, AssertionError)
+    assert ops.frozen == "exit_evidence_conflict"
+    sim.files.update({path + "/cgroup.procs": "", path + "/cgroup.events": "populated 0\n"})
+    assert ops.retire(path, lambda *_: True) == "exit_evidence_conflict" and "rmdir" not in sim.names()
+
+
+@pytest.mark.parametrize("what, frozen", [({"cgroup.events": "populated 1\n"}, "overlap_unknown"), ({}, None)])
+def test_a_group_that_says_somebody_is_there_does_not_prove_that_nobody_ever_was(what, frozen):
+    sim = Sim()
+
+    def write_text(where, text):
+        if where.endswith("/cgroup.procs"):
+            sim.files.update({where.rpartition("/")[0] + "/" + name: said for name, said in what.items()})
+            raise OSError("not taken")
+
+    sim.write_text = write_text
+    ops, _adapter, _system, _broke = spawn_fails(sim)
+    assert ops.frozen == frozen
+
+
+def test_time_used_in_a_group_nobody_is_known_to_have_been_in_is_not_booked():
+    sim = Sim()
+    sim.fail.add("fork")
+    ops, _adapter, _system, _broke = spawn_fails(sim)
+    path, booked = ROOT + "/run-t-1", []
+    sim.files[path + "/cpu.stat"] = "usage_usec 7\n"
+    assert ops.retire(path, lambda *_: booked.append(1) or True) == "overlap_unknown" and booked == [] and "rmdir" not in sim.names()
+
+
+@pytest.mark.parametrize("stays", [True, False])
+def test_somebody_who_came_while_the_line_was_written_keeps_the_group_gone_again_or_not(stays):
+    sim = Sim()
+    ops, _adapter, _system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    group.kill()
+    assert group.waited_us() == 200_000
+
+    def written(_path, _used):
+        sim.files.update({path + "/cgroup.procs": "555\n", path + "/cgroup.events": "populated 1\n"})
+        if not stays:
+            nth(sim, path + "/cgroup.procs", 1, lambda: sim.files.update({path + "/cgroup.procs": "", path + "/cgroup.events": "populated 0\n"}))
+        return True
+
+    assert ops.retire(path, written) == ops.frozen == "changed_while_retired" and "rmdir" not in sim.names()
+
+
+@pytest.mark.parametrize("at", ["its own file", "the clock"])
+def test_whatever_cuts_a_join_short_leaves_the_overlap_unknown(at):
+    sim = Sim()
+    real, armed = sim.write_text, []
+    if at == "its own file":
+        def write_text(where, text):
+            real(where, text)
+            if where.endswith("/cgroup.procs"):
+                armed.append(True)
+                raise OSError("close")
+
+        sim.write_text = write_text
+    else:
+        sim.before = KeyboardInterrupt()
+
+        def cpu_ns(_pid):
+            raise KeyboardInterrupt
+
+        sim.cpu_ns = cpu_ns
+    read = sim.read
+
+    def reading(where, size=None):
+        if armed and where == "/proc/101/cgroup":
+            armed.clear()
+            raise KeyboardInterrupt
+        return read(where, size)
+
+    sim.read = reading
+    ops, _adapter, system, _broke = spawn_fails(sim)
+    assert ops.frozen == "overlap_unknown" and ops.holds() is False and system.missing() != ()
+
+
+def test_a_group_seen_empty_before_its_worker_was_put_in_it_is_asked_again_after():
+    sim = Sim()
+    ops = ops_on(sim)
+    ops.mkdir(ROOT + "/run-t-1")
+    ops.mkdir(ROOT + "/run-t-2")
+    ends = ops.pipes()
+    worker = ops.fork((ends[0], ends[3]))
+    ops.join(ROOT + "/run-t-1", worker)
+    sim._gone(101)
+    assert ops.reap(worker) == 200_000
+    sim.files.update({ROOT + "/run-t-1/cgroup.procs": "555\n", ROOT + "/run-t-1/cgroup.events": "populated 1\n"})
+    with pytest.raises(Refused, match="groups_left"):
+        ops.mkdir(ROOT + "/run-t-3")
+
+
+@pytest.mark.parametrize("number", [1, 2, 3])
+def test_a_close_that_fails_as_a_worker_is_made_is_not_tried_again(number):
+    sim = Sim()
+    real, count = sim.close, [0]
+
+    def close(fd):
+        real(fd)  # (it asserts that nothing is closed twice)
+        count[0] += 1
+        if count[0] == number:
+            raise OSError("said so after it was closed")
+
+    sim.close = close
+    ops, _adapter, _system, _broke = spawn_fails(sim)
+    closes = [entry[1] for entry in sim.log if entry[0] == "close"]
+    assert len(closes) == len(set(closes)) == len(sim.end_of) and sim.procs[101]["exited"] is True and ops._owing() == 0
