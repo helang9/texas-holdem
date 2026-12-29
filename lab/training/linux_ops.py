@@ -1,0 +1,443 @@
+"""CASH-09C: the thirteen operations of `host_adapter.OPS` that are not readings. NOT RELEASED, and off by default.
+
+Issue #1, plan 8196768765 (3). With `linux_reads.LinuxReads` for the six that are, this is the whole of what a
+`HostAdapter` asks. Everything that would touch the machine is a call of `calls`, handed in; the tests hand in
+made-up ones and no real ones are made here, by the project or by a test. Without `enabled=True` every operation
+fails with `NotEnabled` and `calls` is not touched. `SystemCalls` is what the calls would be on a real machine,
+each a line; it has never been made or run, on any machine.
+
+What each operation does with the calls, for one worker:
+
+    pipes()            two pipes; the supervisor's two ends told not to wait
+    fork(keep)         a gate and a ready pipe, then the fork. The child closes every descriptor but its two ends,
+                       the gate and the ready pipe, leaves the network for one of its own with nothing in it, and
+                       becomes `worker_gate` by path with an empty environment - which reads the gate and nothing
+                       else. The ready pipe closes by itself as the child becomes the gate: the parent waits for
+                       that once, within a limit, before it says there is a worker. A child that could not get so far
+                       says a byte on it instead and ends; it is ended and waited for here, and there is no worker.
+    join(path, w)      the worker's number written to `cgroup.procs` of a group this object made - no other
+    confine(w)         the worker bound to the one core this process is on
+    state(w)           read back from the worker's own files in /proc: its group, its cores, whether anything but
+                       the loopback is in its network, whether its environment is empty. What cannot be read is
+                       not said to be fine.
+    release(w, step)   the one entry's name said through the gate, and the gate closed. No other step is said.
+    discard(w)         the gate closed with nothing said, that one process ended, and waited for: it ran nothing
+    reap(w)            the processor time of a worker that has exited and been waited for; None before
+    read_fd/write_fd   what can be read or written just now: b"" or 0 when nothing can, None when the other side
+                       has closed; a short write is said as short
+    close_fd(fd)       closed
+    mkdir(path)        a group under the root, of this run's naming - refused while the root holds any group this
+                       object did not make, or one of its own that is not known to be gone
+    write_file         `1` to `cgroup.kill` of a group this object made - nothing else is written anywhere
+
+`retire(path, written)` takes a group's directory away, and only when all of this holds: this object made it; its
+two files say it has no member; its usage can still be read and has not gone back; and `written(path, usage)` -
+the caller's, from its ledger - says the call's line stands with that usage. Anything else and the group stays,
+and the object is frozen: it makes no more groups. A new object - the same run again or another name - finds the
+group there and makes none either.
+"""
+
+from .cgroup_system import _NAME
+from .linux_reads import Blocked, Meter, NotEnabled
+from .worker_gate import WORK
+
+OPS = ("write_file", "mkdir", "pipes", "fork", "join", "confine", "state", "close_fd", "release", "discard", "read_fd", "write_fd", "reap")
+PIECE = 1 << 16
+READY_US = 2_000_000
+TRIES = 64
+
+
+class Refused(Exception):
+    """An operation this object does not do, or not now. Carries a fixed code only."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class Worker:
+    def __init__(self, pid, gate):
+        self.pid, self.gate, self.used, self.released = pid, gate, None, False
+
+
+class SystemCalls:  # pragma: no cover - never made, never run: what the calls would be
+    def pipe(self, cloexec=False):
+        import os
+
+        ends = os.pipe()
+        for end in ends:
+            os.set_inheritable(end, not cloexec)
+        return ends
+
+    def no_wait(self, fd):
+        import os
+
+        os.set_blocking(fd, False)
+
+    def read(self, fd, size):
+        import os
+
+        return os.read(fd, size)
+
+    def write(self, fd, data):
+        import os
+
+        return os.write(fd, data)
+
+    def close(self, fd):
+        import os
+
+        os.close(fd)
+
+    def readable(self, fd, timeout_us):
+        import select
+
+        return bool(select.select([fd], [], [], timeout_us / 1_000_000)[0])
+
+    def fork(self):
+        import os
+
+        return os.fork()
+
+    def close_all_but(self, keep):
+        import os
+
+        for fd in sorted(int(name) for name in os.listdir("/proc/self/fd")):
+            if fd not in keep:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def own_network(self):
+        import os
+
+        os.unshare(os.CLONE_NEWNET)
+
+    def become(self, argv):
+        import os
+
+        os.execve(argv[0], argv, {})
+
+    def end(self, code):
+        import os
+
+        os._exit(code)
+
+    def write_text(self, path, text):
+        import os
+
+        fd = os.open(path, os.O_WRONLY)
+        try:
+            os.write(fd, text.encode("ascii"))
+        finally:
+            os.close(fd)
+
+    def mkdir(self, path):
+        import os
+
+        os.mkdir(path)
+
+    def rmdir(self, path):
+        import os
+
+        os.rmdir(path)
+
+    def groups(self, path):
+        import os
+
+        return tuple(sorted(entry.name for entry in os.scandir(path) if entry.is_dir(follow_symlinks=False)))
+
+    def bind(self, pid, cores):
+        import os
+
+        os.sched_setaffinity(pid, cores)
+
+    def kill(self, pid):
+        import os
+        import signal
+
+        os.kill(pid, signal.SIGKILL)
+
+    def wait(self, pid):
+        import os
+
+        found, _status, used = os.wait4(pid, os.WNOHANG)
+        return None if found == 0 else int((used.ru_utime + used.ru_stime) * 1_000_000)
+
+
+class LinuxOps:
+    def __init__(self, calls, reads, root, mount, python, gate, enabled=False):
+        """`reads` is a `LinuxReads` (the six readings); `root` the project's group, `mount` where the unified
+        hierarchy is mounted, `python` and `gate` the two paths a worker becomes."""
+        said = all(type(text) is str and text.startswith("/") for text in (root, mount, python, gate))
+        self._enabled = enabled is True and calls is not None and reads is not None and said and (root == mount or root.startswith(mount.rstrip("/") + "/"))
+        self._calls, self._reads, self._root, self._mount, self._python, self._gate = calls, reads, root, mount, python, gate
+        self._made, self._gone, self._meters, self.frozen = [], set(), {}, None
+        for name in ("read_file", "exists", "affinity", "environ", "network", "clock_us"):
+            setattr(self, name, self._reading(name))
+
+    def _reading(self, name):
+        def read(*args):
+            self._on()
+            return getattr(self._reads, name)(*args)
+
+        return read
+
+    def _on(self):
+        if self._enabled is not True:
+            raise NotEnabled("off")
+        return self._calls
+
+    # ------------------------------------------------------------- the group's directory
+
+    def _still(self, path):
+        """Whether a group of this object's is not known to be gone. Asked of its two files; once gone, not again."""
+        if path in self._gone:
+            return False
+        try:
+            if self._meter(path).gone() is True:
+                self._gone.add(path)
+                return False
+        except Exception:  # noqa: BLE001, S110 - not known to be gone is still there
+            pass
+        return True
+
+    def _meter(self, path):
+        if path not in self._meters:
+            self._meters[path] = Meter(_Through(self._reads), path)
+        return self._meters[path]
+
+    def mkdir(self, path):
+        calls = self._on()
+        folder, _, name = path.rpartition("/") if type(path) is str else ("", "", "")
+        if folder != self._root or not _NAME.fullmatch(name) or path in self._made:
+            raise Refused("not_our_group")
+        if self.frozen is not None:
+            raise Refused("frozen")
+        there = calls.groups(self._root)
+        if type(there) is not tuple or any(self._root + "/" + one not in self._made for one in there):
+            raise Refused("groups_left")  # one this object did not make - an earlier run's, under whatever name
+        if any(self._still(one) for one in self._made if one.rpartition("/")[2] in there):
+            raise Refused("groups_left")
+        calls.mkdir(path)
+        self._made.append(path)
+
+    def write_file(self, path, text):
+        calls = self._on()
+        folder, _, name = path.rpartition("/") if type(path) is str else ("", "", "")
+        if name != "cgroup.kill" or folder not in self._made or text != "1":
+            raise Refused("not_our_group")  # nothing is written but the kill of a group of this object's own
+        calls.write_text(path, "1")
+
+    def retire(self, path, written):
+        """See the module. True when the directory was taken away; else the reason, and the object is frozen."""
+        calls = self._on()
+        if path not in self._made:
+            raise Refused("not_our_group")
+        try:
+            meter = self._meter(path)
+            if meter.gone() is not True:
+                raise Blocked("members_present")
+            used = meter.usage_us()
+            if written(path, used) is not True:
+                raise Blocked("line_not_written")
+            if meter.gone() is not True or meter.usage_us() != used:
+                raise Blocked("changed_while_retired")
+            calls.rmdir(path)
+        except Blocked as blocked:
+            self.frozen = blocked.code
+            return blocked.code
+        except Exception:  # noqa: BLE001
+            self.frozen = "retire_failed"
+            return self.frozen
+        self._gone.add(path)
+        return True
+
+    # ------------------------------------------------------------- the two ways
+
+    def pipes(self):
+        calls = self._on()
+        opened = []
+        try:
+            for _ in range(2):
+                opened.extend(calls.pipe())
+            down_read, down_write, up_read, up_write = opened
+            calls.no_wait(down_write)
+            calls.no_wait(up_read)
+            return (down_read, down_write, up_read, up_write)
+        except BaseException:
+            for end in opened:  # what was opened before it broke off is closed: nothing is left behind
+                self._close(end)
+            raise
+
+    def _close(self, fd):
+        try:
+            self._calls.close(fd)
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    def close_fd(self, fd):
+        self._on().close(fd)
+
+    def read_fd(self, fd):
+        calls = self._on()
+        try:
+            data = calls.read(fd, PIECE)
+        except BlockingIOError:
+            return b""
+        return data if data else None  # nothing read with nothing to wait for: the other side has closed
+
+    def write_fd(self, fd, data):
+        calls = self._on()
+        try:
+            return calls.write(fd, data)
+        except BlockingIOError:
+            return 0
+
+    # ------------------------------------------------------------- the worker
+
+    def _child(self, keep, gate, ready, run_id):
+        """The child's side of the fork. Whatever happens it does not come back: it becomes the gate or it ends."""
+        calls = self._calls
+        try:
+            calls.close_all_but((*keep, gate, ready))
+            calls.own_network()
+            calls.become((self._python, "-I", self._gate, str(keep[0]), str(keep[1]), str(gate), run_id))
+        except BaseException:  # noqa: BLE001, S110 - said below, on the ready pipe
+            pass
+        try:
+            calls.write(ready, b"!")  # still here: it did not become the gate
+        finally:
+            calls.end(127)
+
+    def fork(self, keep):
+        calls = self._on()
+        if type(keep) is not tuple or len(keep) != 2 or self.frozen is not None or not self._made:
+            return None
+        gate_read = gate_write = ready_read = ready_write = pid = None
+        try:
+            gate_read, gate_write = calls.pipe()
+            ready_read, ready_write = calls.pipe(cloexec=True)
+            pid = calls.fork()
+            if pid == 0:
+                self._child(keep, gate_read, ready_write, self._made[-1].rpartition("/")[2].rpartition("-")[0])
+                return None  # (a made-up child comes back; a real one has ended)
+            calls.close(gate_read)
+            gate_read = None
+            calls.close(ready_write)
+            ready_write = None
+            # Waited for within the limit, once; then read: closed with nothing said, and it is the gate now.
+            if calls.readable(ready_read, READY_US) is not True or calls.read(ready_read, 1) != b"":
+                raise Refused("not_ready")
+            calls.close(ready_read)
+            return Worker(pid, gate_write)
+        except BaseException:  # noqa: BLE001 - no worker: what was opened is closed, and a child that is there is ended
+            for end in (gate_read, gate_write, ready_read, ready_write):
+                if end is not None:
+                    self._close(end)
+            if pid:
+                self._end(pid)
+            return None
+
+    def _end(self, pid):
+        """End one process and wait for it. True when it is known gone."""
+        try:
+            self._calls.kill(pid)
+        except Exception:  # noqa: BLE001, S110 - gone already, perhaps: the wait says
+            pass
+        for _ in range(TRIES):
+            try:
+                if self._calls.wait(pid) is not None:
+                    return True
+            except Exception:  # noqa: BLE001
+                return False
+        return False
+
+    def join(self, path, worker):
+        calls = self._on()
+        if path not in self._made or type(worker) is not Worker or worker.released:
+            raise Refused("not_our_group")
+        calls.write_text(path + "/cgroup.procs", str(worker.pid))
+
+    def confine(self, worker):
+        calls = self._on()
+        cores = self._reads.affinity()
+        if type(cores) is not tuple or len(cores) != 1 or type(worker) is not Worker or worker.released:
+            raise Refused("not_one_core")
+        calls.bind(worker.pid, cores)
+
+    def state(self, worker):
+        """What the worker's own files say. A thing that cannot be read is said as it must not be: no group, no
+        cores, a network, an environment."""
+        self._on()
+        proc, found = f"/proc/{worker.pid}", {"group": None, "cores": None, "network": True, "environ": ("?",)}
+        try:
+            mine = [line[3:] for line in self._reads.read_file(proc + "/cgroup").split("\n") if line.startswith("0::")]
+            if len(mine) == 1 and mine[0].startswith("/"):
+                found["group"] = self._mount.rstrip("/") + mine[0]
+        except Exception:  # noqa: BLE001, S110
+            pass
+        try:
+            listed = [line.partition(":")[2].strip() for line in self._reads.read_file(proc + "/status").split("\n") if line.startswith("Cpus_allowed_list:")]
+            if len(listed) == 1 and listed[0].isdigit():
+                found["cores"] = (int(listed[0]),)
+            elif len(listed) == 1:
+                found["cores"] = tuple(listed[0].split(","))  # more than one, or a range: not one core
+        except Exception:  # noqa: BLE001, S110
+            pass
+        try:
+            lines = self._reads.read_file(proc + "/net/dev").split("\n")[2:]
+            names = [line.partition(":")[0].strip() for line in lines if ":" in line]
+            found["network"] = names != ["lo"]
+        except Exception:  # noqa: BLE001, S110
+            pass
+        try:
+            found["environ"] = () if self._reads.read_file(proc + "/environ") == "" else ("?",)  # never a name, never a value
+        except Exception:  # noqa: BLE001, S110
+            pass
+        return found
+
+    def release(self, worker, step):
+        calls = self._on()
+        if step != WORK or type(worker) is not Worker or worker.released or worker.gate is None:
+            raise Refused("not_the_entry")
+        worker.released, gate, said = True, worker.gate, (WORK + "\n").encode()
+        worker.gate = None
+        try:
+            while said:
+                wrote = calls.write(gate, said)
+                if type(wrote) is not int or wrote < 1:
+                    raise Refused("gate_not_said")
+                said = said[wrote:]
+        finally:
+            self._close(gate)  # closed, said or not: a gate half said is no entry's name, and the worker ends
+
+    def discard(self, worker):
+        self._on()
+        if type(worker) is not Worker or worker.released:
+            raise Refused("released")  # one that may be running is the group's to kill, not this
+        if worker.gate is not None:
+            self._close(worker.gate)
+            worker.gate = None
+        if not self._end(worker.pid):
+            raise Refused("not_gone")
+
+    def reap(self, worker):
+        calls = self._on()
+        if worker.used is None:
+            used = calls.wait(worker.pid)
+            if used is None:
+                return None
+            worker.used = used
+        return worker.used
+
+
+class _Through:
+    """A `LinuxReads` as the readings a `Meter` asks for."""
+
+    def __init__(self, reads):
+        self._reads = reads
+
+    def read(self, path):
+        return self._reads.read_file(path)
