@@ -657,7 +657,10 @@ def standing(record, manifest, versions, wanted, entries, **more):
     disk now, `versions()` now - and gives None when that is clear, else the first thing amiss as one word."""
     def asked():
         found = judged(record, manifest, sys.modules, versions(), wanted, entries, **more)
-        return None if found.clear else f"{found.amiss[0][0]}_{found.amiss[0][2]}"
+        if found.clear:
+            return None
+        section, _, why = found.amiss[0]
+        return why if why.startswith(section) else f"{section}_{why}"
 
     return asked
 

@@ -53,6 +53,15 @@ from .test_version_manifest import Made
 from .test_wired_entries_store import amiss
 
 MOUNT = "/sys/fs/cgroup"
+
+
+@pytest.fixture(autouse=True)
+def _the_made_up_group(monkeypatch):
+    """The fixtures this file shares with #78 name their group `/sys/fs/cgroup/trial`. Here, and only here, that is
+    the name the survey takes for the project's own group; the name itself is 09B's and 09C's to test."""
+    from training import linux_reads
+
+    monkeypatch.setattr(linux_reads, "DEDICATED", "trial")
 JOURNALS = pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 
 
@@ -72,7 +81,10 @@ class Machine:
         self.used, self.members, self.workers, self.failures, self.log = {}, {}, [], [], []
         self.ways, self.writer, self.reader, self.closed, self.fd, self.down = {}, {}, {}, [], 10, {}
         self.files = {ROOT + "/cgroup.subtree_control": "cpu memory\n", ROOT + "/cgroup.procs": "", ROOT + "/cpu.stat": "usage_usec 0\n",
-                      ROOT + "/cgroup.kill": "", ROOT + "/cgroup.events": "populated 0\n"}
+                      ROOT + "/cgroup.kill": "", ROOT + "/cgroup.events": "populated 0\nfrozen 0\n", ROOT: "",
+                      ROOT + "/cgroup.controllers": "cpu memory pids\n", ROOT.rpartition("/")[0] + "/cgroup.procs": "1\n",
+                      "/proc/self/mountinfo": f"31 24 0:27 / {MOUNT} rw,nosuid - cgroup2 cgroup2 rw\n",
+                      "/proc/self/cgroup": "0::/user.slice/session-1.scope\n", "/copy/python": "", "/copy/lab/training/worker_gate.py": ""}
 
     def _op(self, name, *more):
         self.log.append((name, *more))
@@ -97,7 +109,8 @@ class Machine:
         for proc in self.workers:
             if where.startswith(f"/proc/{proc.pid}/"):
                 return {"cgroup": "0::" + (proc.group or "/user.slice/session-1.scope")[len(MOUNT) if proc.group else 0:] + "\n",
-                        "status": f"Name:\tpython\nCpus_allowed_list:\t{proc.cores}\n", "net/dev": "a\nb\n    lo: 0 0\n", "environ": ""}[where.partition(f"/proc/{proc.pid}/")[2]]
+                        "status": f"Name:\tpython\nCpus_allowed_list:\t{proc.cores}\n", "net/dev": "a\nb\n    lo: 0 0\n", "environ": "",
+                        "stat": f"{proc.pid} (python) S " + "0 " * 13 + "\n"}[where.partition(f"/proc/{proc.pid}/")[2]]
         if where not in self.files:
             raise FileNotFoundError(where)
         return self.files[where]
@@ -107,6 +120,21 @@ class Machine:
 
     def affinity(self):
         return (0,)
+
+    def owner(self, path):
+        return 1000
+
+    def uid(self):
+        return 1000
+
+    def writable(self, path):
+        return True
+
+    def empty(self, path):
+        return self.read(path) == ""
+
+    def ticks(self):
+        return 100
 
     def interfaces(self):
         return ("lo",)
@@ -392,7 +420,7 @@ def test_a_module_loaded_from_elsewhere_before_the_timing_s_second_arm_gives_tha
     host = OnLinux(cost=S // 4, piece=4096)
     loaded.when = lambda: len(host.channels) >= 2 // chunk
     found, trials, files, _path, _ = timed(tmp_path, journal, chunk, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
-    assert loaded.swapped is True and loaded.asked == [None, "loaded_outside_copy"]
+    assert loaded.swapped is True and loaded.asked == [None, "loaded_twice"]
     assert found.valid is False and found.cost_ms == () and found.nets == () and found.reason.startswith("b:"), found.reason
     assert [row[5:7] for row in trials] == [(2, 500)] and permits(host, "speed-a") == [chunk] * (2 // chunk) and permits(host, "speed-b") == []
     assert host.sim.count("fork") == 2 // chunk and written(files) == [(2, 26), (0, 0)]
@@ -404,7 +432,7 @@ def test_a_module_loaded_from_elsewhere_before_the_evaluation_gives_it_no_permit
     try:
         loaded.when = lambda: len(made.host.channels) >= 1
         found, trials = made.run(chunk=(4, 180), evidence=replace(source(tmp_path, SHA), loaded=loaded))
-        assert loaded.swapped is True and loaded.asked[-1] == "loaded_outside_copy" and loaded.asked[0] is None
+        assert loaded.swapped is True and loaded.asked[-1] == "loaded_twice" and loaded.asked[0] is None
         assert (found.valid, found.report) == (False, None) and "loaded_differs" in found.reason, found.reason
         assert permits(made.host, "run-t") == [4] and permits(made.host, "run-e") == [] and made.host.sim.count("fork") == 1
         assert [row[5] for row in trials][:1] == [4] and sum(len(hands) for hands, _ in made.booked()[TRAINED:]) == 0
@@ -416,7 +444,7 @@ def test_what_is_loaded_and_not_the_copy_s_from_the_start_registers_nothing(tmp_
     loaded.swap()
     host = OnLinux(cost=S // 4, piece=4096)
     found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
-    assert found.valid is False and "loaded:loaded_outside_copy" in found.reason and trials == [] and host.sim.count("fork") == 0
+    assert found.valid is False and "loaded:loaded_twice" in found.reason and trials == [] and host.sim.count("fork") == 0
     assert host.channels == [] and written(files) == [(0, 0), (0, 0)]
 
 
