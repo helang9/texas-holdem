@@ -247,6 +247,24 @@ def stands(source):
         return False
 
 
+def hold_to(source, supervisors):
+    """Hand the asking `stands` goes by down to what each supervisor's groups and workers are really made with, so that
+    it is asked there too: right before each group, fork and release, and before each piece of an order or a yes
+    (review 8202024399). Between an entry's own last asking and those there are readings of the machine, and a load
+    may be refused at any of them. True when there is nothing to hand down or every host took it. A host that
+    cannot hold to it - a made-up one with no such actions - is False: the entry's own askings are all there is."""
+    void = getattr(getattr(source, "loaded", None), "void", None)
+    if void is None:
+        return True
+    taken = []
+    for supervisor in supervisors:
+        try:
+            taken.append(supervisor.system._host.hold(void) is True)
+        except Exception:  # noqa: BLE001 - not known to be held is not held
+            taken.append(False)
+    return all(taken)
+
+
 def light(source):
     """What the needed files are without reading them: for each declared path, the file it comes to and its size and
     times - and, where the source says how to ask what was loaded, that it stands. None when any cannot be asked,

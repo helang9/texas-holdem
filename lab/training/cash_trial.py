@@ -103,7 +103,7 @@ from .cash_flow import FlowError
 from .cash_scenarios import ScenarioRun, _file_of, scenario_sources
 from .cash_sources import BadSource
 from .copy_evidence import entry as evidence_for
-from .copy_evidence import light, reread, stands
+from .copy_evidence import hold_to, light, reread, stands
 from .evaluation_run import EvaluationRun, evaluated, tables
 from .first_trial_drill import (
     _MEASURES,
@@ -791,6 +791,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         if stage in (0, 1) and item == "share":  # as the run's own entry would have said it, registering
             return Trial(False, f"{('training', 'evaluation')[stage]}:{what}")
         return Trial(False, f"{('training', 'evaluation')[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
+    if not hold_to(evidence, (training_supervisor, evaluation_supervisor)) and made_up is not True:
+        return Trial(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     # The training's seats too (review 8188489259): what each of its tables really plays from - the agents made for
     # it, their streams, the table's state - against what the entry's own copy of the scenarios lays, worked out
     # here from the root and the labels; noted apart from the run before it is registered, asked before every hand.

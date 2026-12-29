@@ -46,7 +46,7 @@ from .cash_flow import FlowError, opened_as_told, opens_as, plan_refused
 from .cash_scenarios import _file_of
 from .chunk_handover import _Fresh, _light, _looked, _path_of, _raw
 from .copy_evidence import entry as evidence_for
-from .copy_evidence import light, reread, stands
+from .copy_evidence import hold_to, light, reread, stands
 from .hand_evidence import BadEvidence
 from .joint_prestart import Stage, together
 from .joint_prestart import loose as apart_from
@@ -583,6 +583,8 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
         return Timing(False, f"{ARMS[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
     if lacking or both is None:
         return Timing(False, f"both:{lacking or 'no_evidence'}")
+    if not hold_to(evidence, supervisors) and made_up is not True:
+        return Timing(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     moved = lambda: held is not None and light(evidence) != held  # the copy's files, by their marks: asked before every hand
     records, wanted, whole, inside, used = [], [], [], [], None
     lights = []  # what each arm's files were, by `_light_mark`, when last read whole
