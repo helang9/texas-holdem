@@ -1321,3 +1321,32 @@ def test_arm_a_s_supervisor_given_another_version_or_task_before_it_is_registere
     # by the fifth reading arm a is registered: it stays so, with nothing begun under it and no hand given leave for
     assert [row[0] for row in trials] == ["speed:t0-a"][: at > 4] and sum(row[5] + row[6] for row in trials) == 0
     assert [one._inner.records for one in host.watch] == [[], []]
+
+
+@JOURNALS
+@pytest.mark.parametrize("at, arm, hands, kept", [(1, 0, 1, (0, 0)), (3, 1, 3, (2, 0))])
+def test_an_arm_that_would_be_sent_with_other_accounts_after_its_first_hand_writes_no_table(tmp_path, journal, at, arm, hands, kept):
+    """Review 8191996874: what an order says the arm's table is made with is read off the run each time. A plan put
+    in its place when the arm's first hand is back - the same but that two seats' accounts are each other's - is
+    not what the first order said: no second order, no second leave, and the table is not written. Arm a's failing
+    starts no arm b; arm b's leaves arm a as it was settled."""
+    from .test_entries_read import other_plan
+
+    host = Working(cost=S // 4)
+
+    def change():
+        run = host.watch[arm]._run
+        run._made = {**run._made, "plan": other_plan(run._made["plan"])}
+
+    at_return(host, at, change)
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    assert found.valid is False and found.cost_ms == () and found.nets == ()
+    assert given(host) == hands and account(path)[0] == 250 * hands
+    had = []
+    for store, _ in files_under(tmp_path):
+        db = sqlite3.connect(store)
+        try:
+            had.append(db.execute("SELECT count(*) FROM hands").fetchone()[0])
+        finally:
+            db.close()
+    assert tuple(had) == kept

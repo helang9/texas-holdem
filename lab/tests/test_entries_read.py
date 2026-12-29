@@ -658,3 +658,89 @@ def test_a_worker_s_tables_as_the_order_made_them_settle_as_before(tmp_path, mon
                              evaluating={**made.measures(7), "history": history}, evidence=one)
     assert found.valid is True and found.report is not None and [row[5] for row in trials] == [4, 180] and len(runs) == 27
     assert all(callable(getattr(flow, "_bound", None)) for run in runs for flow in run.flows)  # the tables gone on with too
+
+
+# ------------------------------------------------------------------ what is sent (review 8191996874)
+
+
+def other_plan(plan):
+    """A plan anew, the same but that the accounts of seats 0 and 1 are each other's; the seats stay."""
+    import dataclasses
+    import types
+
+    seats = list(plan.seats)
+    (first, mine), (second, yours) = seats[0], seats[1]
+    seats[0], seats[1] = type(seats[0])((first, yours)), type(seats[1])((second, mine))
+    seats = type(plan.seats)(seats)
+    if dataclasses.is_dataclass(plan):
+        return dataclasses.replace(plan, seats=seats)
+    return types.SimpleNamespace(**{**vars(plan), "seats": seats})
+
+
+def evaluation_sent_otherwise(run, at=0):
+    given = run._given
+    plans = list(given[3])
+    plans[at] = other_plan(plans[at])
+    run._given = (*given[:3], type(given[3])(plans))
+
+
+def training_sent_otherwise(run, at=1):
+    import dataclasses
+
+    scenarios = list(run._scenarios)
+    scenarios[at] = dataclasses.replace(scenarios[at], plan=other_plan(scenarios[at].plan))
+    run._scenarios = type(run._scenarios)(scenarios)
+
+
+def at_return(watch, nth, change):
+    """`change` is done when the watch's nth call has returned, before its answer is handed back."""
+    real, count = watch.call, []
+
+    def call(*args, **kwargs):
+        answer = real(*args, **kwargs)
+        count.append(1)
+        if len(count) == nth:
+            change()
+        return answer
+
+    watch.call = call
+    return count
+
+
+@pytest.mark.parametrize("end", ["trial", "parent"])
+def test_an_evaluation_that_would_be_sent_with_other_accounts_before_the_entry_begins_nothing(tmp_path, end):
+    from .test_chunk_handover import handed
+
+    made, one = handed(tmp_path), source(tmp_path)
+    assert made.training.prepared() is None and all(run.prepared() is None for run in made.evaluations.values())
+    evaluation_sent_otherwise(made.evaluations[end])
+    history = used()
+    found, trials = made.run(chunk=(4, 2), measures={**made.measures(4), "history": history},
+                             evaluating={**made.measures(2), "history": history}, evidence=one)
+    assert (found.valid, found.report, found.update_text, found.reason) == (False, None, None, "evaluation:inputs_changed") and trials == []
+
+
+@pytest.mark.parametrize("chunk, stage, nth, hands", [((4, 2), 0, 1, [4]), ((2, 2), 0, 2, [4]), ((4, 1), 1, 1, [4, 1])])
+def test_an_evaluation_that_would_be_sent_with_other_accounts_later_gets_no_further_call(tmp_path, chunk, stage, nth, hands):
+    from .test_chunk_handover import handed
+
+    made, one = handed(tmp_path), source(tmp_path)
+    at_return(made.watch[stage], nth, lambda: evaluation_sent_otherwise(made.evaluation))
+    history = used()
+    found, trials = made.run(chunk=chunk, measures={**made.measures(chunk[0]), "history": history},
+                             evaluating={**made.measures(chunk[1]), "history": history}, evidence=one)
+    assert (found.valid, found.report) == (False, None), found.reason
+    assert found.reason.startswith("evaluation:" if stage else ("training:", "evaluation:")), found.reason
+    assert [row[5] for row in trials] == hands
+
+
+def test_a_training_that_would_be_sent_with_other_accounts_gets_no_further_call(tmp_path):
+    from .test_chunk_handover import handed
+
+    made, one = handed(tmp_path), source(tmp_path)
+    at_return(made.watch[0], 1, lambda: training_sent_otherwise(made.training))
+    history = used()
+    found, trials = made.run(chunk=(1, 2), measures={**made.measures(1), "history": history},
+                             evaluating={**made.measures(2), "history": history}, evidence=one)
+    assert (found.valid, found.report, found.update_text) == (False, None, None) and found.reason.startswith("training:"), found.reason
+    assert [row[5] for row in trials] == [1]

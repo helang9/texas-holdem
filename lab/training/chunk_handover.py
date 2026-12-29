@@ -43,6 +43,7 @@ import os
 import sqlite3
 import types
 import urllib.parse
+import weakref
 from fractions import Fraction
 
 from agents.seat_policy import Snapshot
@@ -479,6 +480,18 @@ def made_of(run):
     raise BadWire("not_plain")
 
 
+_SENT = weakref.WeakKeyDictionary()  # for each run handed over, its last order as it was read back - kept here, not on the run
+
+
+def laid_of(kind, made):
+    """The (plan, funding) of each table of what an order says a run is made with."""
+    if kind == "table":
+        return [(made["plan"], made["funding"])]
+    if kind == "training":
+        return [(one.plan, one.funding) for one in made["scenarios"]]
+    return [(one["plan"], one["funding"]) for one in tables(made["manifest"], made["snapshots"], made["rules"], made["plans"])]
+
+
 def _to_the_letter(records):
     """Records as they are held to be compared: every word of each with what kind of value it is (review
     8168972633) - 1 is not True and 250000.0 not 250000, though each equals the other."""
@@ -508,6 +521,7 @@ class Handing:
         # ... and what it is held to from its first call on (review 8164316715): the files its paths were when that
         # call was handed on, and every record its supervisor has made of a call of this run, each as it was made.
         self._pinned, self._seen, self._spare = None, [], None
+        self._made = None  # what the first order said the run is made with, to the letter
         try:
             # ... the files, from here: what the paths are as this supervisor is made, before any check of them
             # and any call (review 8165272768) - a path looked up again later says what is there then.
@@ -616,8 +630,21 @@ class Handing:
             resume, receipts = self._needed(run)
             text = pack(Order(kind, made, run._run_id, run._trial_id, self._book_path, self._books, files,
                               receipts, args[0], tuple(args[1]), tuple(args[2]), resume))
+            # What is sent is read back off the order as it was written (review 8191996874) - not off the run again,
+            # which may hold something else by then - and held to what the entry laid, when the run has an entry's
+            # note, and to the first order of this run's, to the letter: a plan whose accounts are others starts
+            # nothing. What is read back of the books after is read against this, the order's own.
+            sent = unpack(text)
+            word = pack((sent.kind, sent.made))
+            watch = getattr(run, "_watch", None)
+            sends = getattr(watch, "sends", None)
+            agreed = (watch is None or (callable(sends) and sends(sent.kind, sent.made) is True)) and self._made in (None, word)
         except Exception:  # noqa: BLE001 - nothing was started on an order that cannot be written
             raise Unsupervisable("bad_order") from None
+        if not agreed:
+            return Supervised("raised", None, True, 0)  # nothing was started: no group, no time, no permit
+        self._made = word
+        _SENT[run] = sent
         # Every permit is asked with the worker's word for what it read and what it has open, and given only when
         # that is the order as it was written here and the run's own files, table by table (review 8155082574).
         # A worker that stands on anything else, or says nothing, gets none - not the first - and its call is one
@@ -811,7 +838,11 @@ class Handing:
 
     @staticmethod
     def _laid(run):
-        """The (plan, funding) of each table as the parent was given them - not as a worker made them."""
+        """The (plan, funding) of each table as the parent was given them - not as a worker made them: as the last
+        order said them, once one was sent, and not as the run holds them now (review 8191996874)."""
+        sent = _SENT.get(run)
+        if sent is not None:
+            return laid_of(sent.kind, sent.made)
         if type(run) is TableRun:
             return [(run._made["plan"], run._made["funding"])]
         if type(run) is ScenarioRun:
