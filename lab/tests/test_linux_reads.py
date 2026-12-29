@@ -521,3 +521,23 @@ def test_a_last_reading_that_breaks_is_a_change():
     made.read = read
     survey = LinuxReads(made, enabled=True).survey(ROOT)
     assert {name: state for name, state, _ in survey.items}["not_frozen"] == "unknown" and survey.ready is False
+
+
+# ------------------------------------------------------------- review 8198421806
+
+
+@pytest.mark.parametrize("name, text, asks, code", [
+    ("cpu.stat", "usage_usec 3\n", "usage_us", "usage_missing"), ("cgroup.events", "populated 0\nfrozen 0\n", "gone", "exit_evidence_missing"),
+    ("cgroup.procs", "", "gone", "exit_evidence_missing"),
+])
+def test_a_reading_handed_in_longer_than_the_limit_is_no_count_and_no_exit_for_the_meter_either(name, text, asks, code):
+    """At the limit it is read; one more and the survey does not know - and the meter gives no usage and no exit."""
+    pad = "x" if text else "\n"
+    made = Made()
+    made.files[ROOT + "/" + name] = text + pad * (LIMIT - len(text))
+    if text:
+        assert getattr(LinuxReads(made, enabled=True).meter(ROOT), asks)() in (3, True)
+    made.files[ROOT + "/" + name] = text + pad * (LIMIT + 1 - len(text))
+    with pytest.raises(Blocked) as blocked:
+        getattr(LinuxReads(made, enabled=True).meter(ROOT), asks)()
+    assert blocked.value.code == code and LinuxReads(made, enabled=True).survey(ROOT).ready is False

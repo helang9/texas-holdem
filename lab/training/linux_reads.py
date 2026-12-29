@@ -466,8 +466,8 @@ class Meter:
             text = self._reads.read(self._path + "/" + name)
         except Exception:  # noqa: BLE001
             raise Blocked(code) from None
-        if type(text) is not str:
-            raise Blocked(code)
+        if type(text) is not str or len(text) > LIMIT:
+            raise Blocked(code)  # as in the survey: longer than a reading is taken whole, it is not taken (review 8198421806)
         return text
 
     def usage_us(self):
