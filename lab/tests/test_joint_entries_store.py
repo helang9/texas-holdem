@@ -42,8 +42,15 @@ from .test_entries_read import (
 from .test_host_adapter import START, Sim, every_end_closed_once, starts
 from .test_referee_rebuy_ledger import NET
 from .test_t0_timing import SHA as TIMED_AT
+from .test_table_handover_store import (
+    another_button,
+    another_stream,
+    first_order,
+    other_accounts_sent,
+    streams_turned,
+    written,
+)
 from .test_table_handover_store import ran as timed
-from .test_table_handover_store import written
 from .test_trial_chain_store import TRAINED, Stored, cash_left, figures, receipt_lost
 from .test_wired_entries_store import amiss
 
@@ -487,3 +494,31 @@ def test_a_training_that_would_be_sent_with_other_accounts_writes_no_further_tab
         assert [n for n, (was, now) in enumerate(zip(untouched, every_row(made), strict=True)) if was != now] == [0]
     finally:
         made.close()
+
+
+# -------------------------------------------------------------- the timing's first order (review 8192913512)
+
+
+@pytest.mark.parametrize("over, journal, chunk, arm", [("the queue's host", "WAL", 2, 0), ("the adapter over the wire", "DELETE", 1, 1),
+                                                       ("the adapter over the wire", "WAL", 2, 1), ("the queue's host", "DELETE", 1, 0)])
+@pytest.mark.parametrize("change", [another_stream, streams_turned, other_accounts_sent, another_button])
+def test_an_arm_of_the_timing_whose_first_order_would_say_another_table_starts_no_worker(tmp_path, over, journal, chunk, arm, change):
+    """What the arm's run holds to be sent - a seat's stream, the streams' order, two seats' accounts, the button -
+    changed before the arm's first call is handed on, the entry's table, list, permits and receipts as they were.
+    No worker is started for the arm and no leave given; its files hold nothing, account by account; no valid
+    result. Arm a's failing starts no arm b; arm b's leaves arm a's two hands, read to be the case's, and 500 ms."""
+    host = Working(cost=S // 4) if over == "the queue's host" else Hosted(cost=S // 4, piece=4096)
+    found, trials, files, _path, _ = timed(tmp_path, journal, chunk, host=host, evidence=source(tmp_path, TIMED_AT),
+                                           reading=lambda host: first_order(host, arm, change))
+    assert found.valid is False and found.cost_ms == () and found.nets == () and found.reason.startswith("ab"[arm] + ":"), found.reason
+    assert written(files) == [(2, 26), (0, 0)][1 - arm:] + [(0, 0)] * (1 - arm)
+    assert [row[5:7] for row in trials] == [(2, 500), (0, 0)][1 - arm:], trials
+    for number, (store, ledger) in enumerate(files):
+        for path in (store, ledger):
+            db = sqlite3.connect(path)
+            try:
+                rows = sum(db.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+                           for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'") if name in ("hands", "events", "entries"))
+            finally:
+                db.close()
+            assert (rows > 0) == (number < arm), (number, path, rows)
