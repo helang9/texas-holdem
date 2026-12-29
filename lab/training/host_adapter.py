@@ -123,7 +123,8 @@ class HostAdapter:
         still = []
         for worker in self._left:
             try:
-                gone = self._ops.reap(worker) is not None
+                used = self._ops.reap(worker)
+                gone = type(used) is int and used >= 0  # a time it used, as `waited` takes one: anything else says nothing
             except Exception:  # noqa: BLE001
                 gone = False
             if not gone:
@@ -199,9 +200,10 @@ class HostAdapter:
             if type(state) is not dict or state.get("group") != path:
                 raise StartFailed("not_in_group")
             cores, ours = state.get("cores"), ops.affinity()
-            if type(cores) is not tuple or len(cores) != 1 or type(cores[0]) is not int or not 0 <= cores[0] < 4096:
-                raise StartFailed("not_one_core")  # a core there is, as `CgroupSystem.missing` asks of this process's
-            if type(ours) is not tuple or cores != ours:
+            for one in (cores, ours):  # each a core there is, as `CgroupSystem.missing` asks: one whole number, no other kind
+                if type(one) is not tuple or len(one) != 1 or type(one[0]) is not int or not 0 <= one[0] < 4096:
+                    raise StartFailed("not_one_core")
+            if cores != ours:
                 raise StartFailed("not_our_core")  # ... and the very one this process is on: one core for both
             if state.get("network") is not False:
                 raise StartFailed("network")
@@ -218,13 +220,18 @@ class HostAdapter:
             ops.release(worker, step)
         except BaseException as broke:  # noqa: BLE001 - whatever broke it off, the worker and the ends are seen to
             code = broke.code if isinstance(broke, StartFailed) else "start_failed"
-            if worker is not None and not released:
-                try:
-                    ops.discard(worker)  # it has run nothing, and may be in no group: ended by itself
-                except Exception:  # noqa: BLE001
-                    code = "worker_left"
-                    self._left.append(worker)  # kept: nothing is ready, and nothing more is started, until it is known gone
-            self._shut_all(path)  # every end this process still holds: a worker that is there reads its end closed
+            try:
+                if worker is not None and not released:
+                    # Kept before its ending is tried (review 8184986905): whatever cuts the ending short, nothing is
+                    # ready and nothing more is started until the worker is known gone.
+                    self._left.append(worker)
+                    try:
+                        ops.discard(worker)  # it has run nothing, and may be in no group: ended by itself
+                        self._left.remove(worker)
+                    except Exception:  # noqa: BLE001
+                        code = "worker_left"
+            finally:
+                self._shut_all(path)  # every end this process still holds: a worker that is there reads its end closed
             raise StartFailed(code) from None
         self.channels.append(channel)
         return channel

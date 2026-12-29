@@ -563,7 +563,7 @@ def test_parent_and_worker_on_the_same_core_that_is_not_core_0_go(tmp_path):
 
 def test_a_core_is_held_to_this_process_s_at_the_start_itself():
     for cores, ours, code in (((-1,), (-1,), "not_one_core"), ((4096,), (4096,), "not_one_core"), ((True,), (True,), "not_one_core"),
-                              ((1,), (0,), "not_our_core"), ((0,), [0], "not_our_core"), ((0, 1), (0, 1), "not_one_core")):
+                              ((1,), (0,), "not_our_core"), ((0,), [0], "not_one_core"), ((0, 1), (0, 1), "not_one_core")):
         sim = Sim(state=once(unconfined("cores", cores)))
         sim.core = ours
         sim.mkdir(ROOT + "/run-t-1")
@@ -643,3 +643,111 @@ def test_an_end_that_fails_to_close_is_not_tried_again_and_the_others_are_closed
         adapter.start(ROOT + "/run-t-1", WORK, ("text",))
     assert failed.value.code == "start_failed" and "release" not in [name for name, *_ in sim.log]
     every_end_closed_once(sim)
+
+
+# ----------------------------------------------------------------------------------------- review 8184986905
+
+
+def flickering(said):
+    """This process's cores as `said`, once, when they are read back beside the worker's; (0,) before and after."""
+    def how(sim):
+        real, sim.affinity = sim.affinity, lambda: (setattr(sim, "affinity", real), said)[1]
+    return how
+
+
+@trial
+@pytest.mark.parametrize("said", [(False,), (0.0,), [0], (0, 0), None], ids=repr)
+def test_this_process_s_own_core_is_held_to_one_whole_number_too(tmp_path, said):
+    """(1) The worker says core 0; this process's cores, read back once, are something that only compares equal to
+    it. Not released, no permit, no report; the trial stopped as any start that broke off."""
+    sim = Sim(cost=S // 8, state=once(flickering(said)))
+    made, adapter = chain(tmp_path, sim)
+    found, trials = made.run(chunk=(4, 30))
+    assert (found.valid, found.reason, found.report) == (False, "training:supervisor_failed", None) and figures(trials) == UNKNOWN_ROW
+    assert "release" not in [name for name, *_ in sim.log] and adapter.channels == [] and sim.workers[0].ran == []
+    every_end_closed_once(sim)
+    refused_again(tmp_path, "wire", UNKNOWN_ROW)
+
+
+def test_both_cores_are_whole_numbers_before_they_are_compared():
+    for cores, ours, code in (((0,), (False,), "not_one_core"), ((0,), (0.0,), "not_one_core"), ((1,), (True,), "not_one_core"),
+                              ((1,), (1.0,), "not_one_core"), ((False,), (0,), "not_one_core"), ((1.0,), (1,), "not_one_core"),
+                              ((3,), (3,), None), ((0,), (0,), None), ((3,), (0,), "not_our_core")):
+        sim = Sim(state=once(unconfined("cores", cores)), release=boom)
+        sim.mkdir(ROOT + "/run-t-1")
+
+        def state(sim, ours=ours):
+            sim.affinity = lambda: ours
+
+        sim.at["confine"] = state
+        with pytest.raises(StartFailed) as failed:
+            HostAdapter(sim, enabled=True).start(ROOT + "/run-t-1", WORK, ("text",))
+        released = "release" in [name for name, *_ in sim.log]
+        assert (failed.value.code, released) == ((code, False) if code else ("start_failed", True)), (cores, ours)
+
+
+def left_behind(tmp_path, **at):
+    sim = Sim(cost=S // 8, join=once(boom), **at)
+    made, adapter = chain(tmp_path, sim)
+    return sim, made, adapter
+
+
+def unready(sim, made, adapter, tmp_path):
+    """Neither supervisor on the adapter is ready; under another name no group is made and nothing forked - at the
+    adapter and through the layer above."""
+    new = GroupSupervisor(CgroupSystem(adapter, root=ROOT, run_id="run-new", enabled=True), "t", "v", "run-new")
+    assert made.watch[0].ready() is False and new.ready() is False and adapter.left() == 1
+    seen = len(sim.log)
+    with pytest.raises(StartFailed) as failed:
+        adapter.start(ROOT + "/run-new-1", WORK, ("text",))
+    assert failed.value.code == "worker_left"
+    with pytest.raises(Exception) as unstarted:
+        new.system.spawn(WORK, ("text",))
+    assert type(unstarted.value).__name__ == "NotStarted"
+    assert not [name for name, *_ in sim.log[seen:] if name in ("pipes", "fork", "mkdir", "release")]
+    return new
+
+
+@trial
+@pytest.mark.parametrize("said", [None, False, -1, "", 0.0, True, "0", (0,)], ids=repr)
+def test_a_worker_left_is_gone_only_when_its_wait_gives_a_time(tmp_path, said):
+    """(2) The first join fails and the worker cannot be ended. Whatever its wait gives that is no time - nothing,
+    False, a negative, a text, a fraction - it is not known gone: nothing on the adapter is ready, under any name.
+    Exited, and waited for with a whole 0, it is."""
+    sim, made, adapter = left_behind(tmp_path, discard=boom, waits=lambda worker: said)
+    found, trials = made.run(chunk=(4, 30))
+    assert (found.valid, found.reason, found.report) == (False, "training:supervisor_failed", None) and figures(trials) == UNKNOWN_ROW
+    left = sim.workers[0]
+    assert (left.group, left.exited) == (None, False)
+    unready(sim, made, adapter, tmp_path)
+    left.exited = True  # exited, and its wait still gives what is no time
+    new = unready(sim, made, adapter, tmp_path)
+    refused_again(tmp_path, "wire", UNKNOWN_ROW)
+    sim.waits = lambda worker: 0
+    assert adapter.left() == 0 and new.ready() is True and made.watch[0].ready() is True
+
+
+@trial
+def test_a_wait_that_fails_keeps_everything_unready(tmp_path):
+    sim, made, adapter = left_behind(tmp_path, discard=boom, reap=boom)
+    found, trials = made.run(chunk=(4, 30))
+    assert found.valid is False and figures(trials) == UNKNOWN_ROW
+    sim.workers[0].exited = True
+    unready(sim, made, adapter, tmp_path)
+
+
+@trial
+def test_an_ending_cut_short_leaves_the_worker_to_be_waited_for(tmp_path):
+    """(2) The join fails and the ending of the worker is interrupted. The interruption goes up; the worker is
+    kept all the same, this process's ends are closed, and the adapter starts nothing more until it is known gone."""
+    def interrupted(sim, *_):
+        raise KeyboardInterrupt
+
+    sim, made, adapter = left_behind(tmp_path, discard=interrupted, waits=lambda worker: 0)
+    with pytest.raises(KeyboardInterrupt):
+        made.run(chunk=(4, 30))
+    every_end_closed_once(sim)
+    assert sim.workers[0].exited is False
+    new = unready(sim, made, adapter, tmp_path)
+    sim.workers[0].exited = True
+    assert adapter.left() == 0 and new.ready() is True
