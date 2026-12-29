@@ -268,9 +268,11 @@ def _file_of(db, new, held_before):
     - outside the log's mode, the one file a lock to write appears on as this connection begins to - whatever
       was opened, and by whom;
     - in the log's mode a connection's lock on its file is one with every other of this process's on that file,
-      and is not seen to be taken. The index it writes under is: where that index was not this process's before,
-      the connection came by no kept descriptor, and its file is the one new file - when that is one, locked now
-      and not before. Otherwise its file is the only one this process holds such a lock on, or it is not known."""
+      and is not seen to be taken - nor, where this process closed any descriptor of the file since, to be held
+      at all (review 8177017745). The index it writes under is seen: where that index was not this process's
+      before and is now, the connection came by no kept descriptor, and its file is the one new file - when that
+      is one, locked now and not before. In every other case - a kept descriptor, the book open here already -
+      it is not known."""
     try:
         if db.in_transaction:
             return None
@@ -298,10 +300,10 @@ def _file_of(db, new, held_before):
         if len(index) != 1:
             return None
         if held_before is not None and new is not None and len(new) == 1:
-            (file,) = new
-            if (next(iter(index)), _KEPT) not in held_before and (file, _SHARED) not in held_before and file in shared:
+            (file,), mark = new, (next(iter(index)), _KEPT)
+            if mark not in held_before and mark in held and (file, _SHARED) not in held_before and file in shared:
                 return file
-        return next(iter(shared)) if len(shared) == 1 else None
+        return None
     except Exception:  # noqa: BLE001 - a book that cannot be begun in, a table that cannot be read: not known
         return None
 
