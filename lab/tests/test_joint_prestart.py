@@ -250,6 +250,34 @@ def test_a_supervisor_whose_system_becomes_another_run_s_as_it_is_asked_what_it_
     assert where(asked_with(before))[(1, "run_id")] == (CONFLICT, "system_of_another_run")  # turned before it was asked
 
 
+@pytest.mark.parametrize("kind", ["cash", "speed"])
+@pytest.mark.parametrize("item, to, what", [("version", "e" * 40, "supervisor_of_another_version"), ("task", "another task", "supervisor_of_another_task"),
+                                            ("run_id", "run-y", "supervisor_of_another_run")])
+def test_the_first_supervisor_made_another_s_as_the_second_is_asked_is_not_clear(path, kind, item, to, what):
+    """P1 (review 8175893470): the second supervisor, asked what it lacks, gave the first another version - a whole
+    one - and answered as before. The first had been checked: clear. Both are asked whose they are at the end -
+    task, whole version, run and system."""
+    TrialBook(path).close()
+    more = {"kind": kind, "budgets": (Budget(60, 2), Budget(60, 2))} if kind == "speed" else {}
+    stages, _ = pair(path, **more)
+    first = stages[0].supervisor
+
+    class Turning(GroupSupervisor):
+        def missing(self):
+            setattr(first, item, to)
+            return super().missing()
+
+    turning = Turning(CgroupSystem(Host(), root=ROOT, run_id="run-e", enabled=True), TASK, SHA, "run-e")
+    book = TrialBook(path)
+    try:
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setattr(prestart_check, "ON_RECORD", ())
+            found = together((stages[0], replace(stages[1], supervisor=turning)), book, (), made_up=True)
+    finally:
+        book.close()
+    assert found.clear is False and where(found)[(0, item)] == (CONFLICT, what)
+
+
 @pytest.mark.parametrize("then", ["one taken away", "one more", "none in its place", "another's budget"])
 def test_a_list_changed_as_the_records_are_read_to_their_end_raises_nothing_and_changes_nothing(path, then):
     TrialBook(path).close()

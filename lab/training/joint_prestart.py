@@ -52,15 +52,24 @@ class Joint:
     made_up: bool = False
 
 
-def bound(supervisor, plan):
-    """Whether a supervisor is the plan's run's, down to the system its groups are really made by (review
-    8175502618): its own run id and its system's are the plan's. Asked whenever it matters - when the check of
-    both is done, before a run is registered, before a permit, before a result is given - for what a supervisor
-    says once it need not say again."""
+def loose(supervisor, plan):
+    """Where a supervisor is not its plan's run's (reviews 8175502618, 8175893470): its task, its whole version, its
+    run id - and its system's, which really makes the groups. None when it is the plan's in all of them. Asked
+    whenever it matters - when the check of both is done, before a run is registered, before a permit, before a
+    result is given - for what a supervisor says once it need not say again."""
     try:
-        return type(plan.run_id) is str and supervisor.run_id == plan.run_id and supervisor.system.run_id == plan.run_id
+        for item, what in (("task", "supervisor_of_another_task"), ("version", "supervisor_of_another_version"),
+                           ("run_id", "supervisor_of_another_run")):
+            ours, theirs = getattr(plan, item), getattr(supervisor, item)
+            if type(ours) is not str or type(theirs) is not str or ours != theirs:
+                return item, what
+        return None if supervisor.system.run_id == plan.run_id else ("run_id", "system_of_another_run")
     except Exception:  # noqa: BLE001
-        return False
+        return "run_id", "system_of_another_run"
+
+
+def bound(supervisor, plan):
+    return loose(supervisor, plan) is None
 
 
 class _Read:
@@ -165,6 +174,7 @@ def _together(stages, book, history, made_up, items):
     joint = _joint(found, items, made_up)
     # Last (review 8175502618): each stage's supervisor asked once more whose it is, after everything that was
     # asked of either - a supervisor that became another run's while it was asked what it lacks is found here.
-    loose = tuple((number, "run_id", CONFLICT, "system_of_another_run") for number, one in enumerate(stages)
-                  if not bound(one.supervisor, one.plan) and not any(gap[:2] == (number, "run_id") for gap in joint.gaps))
-    return joint if not loose else Joint(False, joint.stages, joint.items, (*loose, *joint.gaps), made_up)
+    apart = tuple((number, where[0], CONFLICT, where[1]) for number, where in
+                  ((number, loose(one.supervisor, one.plan)) for number, one in enumerate(stages))
+                  if where is not None and not any(gap[:2] == (number, where[0]) for gap in joint.gaps))
+    return joint if not apart else Joint(False, joint.stages, joint.items, (*apart, *joint.gaps), made_up)
