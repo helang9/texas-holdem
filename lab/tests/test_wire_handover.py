@@ -1110,3 +1110,104 @@ def test_readings_of_one_moment_go_on_with_a_permit_that_is_one_permit():
 def test_a_bound_that_is_none_makes_no_end(tries):
     with pytest.raises(ValueError):
         SupervisorEnd(lambda: b"", lambda data: None, lambda: None, "run-t", 1, "the order", tries=tries)
+
+
+# ------------------------------------------------------------- review 8202024399: a yes that may no longer be given
+
+
+def asked_with(still, ask=1):
+    """An end with one question open, held to `still`."""
+    slow = Slow()
+    end = slow.end(still=still)
+    slow.coming = b"".join(encode("run-t", 1, "ask", seq=number + 1, word="w") for number in range(ask))
+    while end.poll(1000) == ("idle",):
+        pass
+    return slow, end
+
+
+@pytest.mark.parametrize("says", [False, None, 1, "yes", ValueError("x")], ids=repr)
+def test_a_yes_that_may_no_longer_be_given_as_the_clock_was_read_for_it_is_not_counted_or_written(says):
+    held = [True]
+
+    def still():
+        if isinstance(held[0], Exception):
+            raise held[0]
+        return held[0]
+
+    slow, end = asked_with(still)
+    before, clock = slow.out, end._clock
+
+    def reading():
+        held[0] = says
+        return clock()
+
+    end._clock = reading
+    end.answer(True)
+    assert end.permits == 0 and slow.out == before and end.broken == "not_held" and [end.poll(7) for _ in range(3)] == [("lost",)] * 3
+    end.answer(True)
+    assert end.permits == 0 and slow.out == before
+
+
+@pytest.mark.parametrize("first", [0, 1, 3])
+@pytest.mark.parametrize("falls", [True, False])
+def test_the_rest_of_a_yes_is_not_written_once_it_may_not_be_given(first, falls):
+    """Counted, and none or a few bytes of it taken. Then it falls as the clock is read: the count stays, not one
+    byte more goes out, and no whole line of it is ever there. With nothing amiss it is gone on with, once."""
+    held = [True]
+    slow, end = asked_with(lambda: held[0], ask=2)
+    before, permit = slow.out, encode("run-t", 1, "permit", seq=1, yes=True)
+    slow.takes = [first]
+    end.answer(True)
+    assert end.permits == 1 and slow.out == before + permit[:first] and end.broken is None
+    clock = end._clock
+
+    def reading():
+        held[0] = not falls
+        return clock()
+
+    end._clock = reading
+    events = [end.poll(50)]
+    while events[-1] == ("idle",):
+        events.append(end.poll(50))
+    if falls:
+        assert events == [("lost",)] and end.broken == "not_held" and slow.out == before + permit[:first] and len(slow.offered) == 2
+    else:
+        assert events[-1] == ("ask", "w") and slow.out == before + permit and b"".join(slow.offered[2:]) == permit[first:]
+    assert end.permits == 1
+    end.answer(True)
+    assert end.permits == (1 if falls else 2)
+
+
+def test_an_order_is_held_to_it_from_its_first_piece_to_its_last_and_a_no_and_the_count_are_not():
+    slow = Slow()
+    end = slow.end(still=lambda: False)
+    assert end.broken == "not_held" and slow.offered == []
+    held, slow = [True], Slow(takes=[4])
+    end = slow.end(still=lambda: held[0])
+    held[0] = False
+    assert end.poll(50) == ("lost",) and slow.out == encode("run-t", 1, "order", text="the order")[:4]
+    held[0] = True
+    slow, end = asked_with(lambda: held[0])
+    held[0] = False
+    end.answer(False)
+    assert end.permits == 0 and end.broken is None and slow.out.endswith(encode("run-t", 1, "permit", seq=1, yes=False))
+    slow.coming = encode("run-t", 1, "receipt", text="the receipt")
+    for _ in range(200):
+        end.poll(5)
+    assert slow.out.endswith(encode("run-t", 1, "end", asked=1, yes=0)) and slow.shuts == 1
+    slow.coming, slow.closed = encode("run-t", 1, "ended"), True
+    events = [end.poll(50) for _ in range(5)]
+    assert events[-1] == ("done", "returned", "the receipt")
+
+
+def test_the_clock_and_a_half_closed_end_are_held_to_as_before():
+    slow, end = asked_with(lambda: True)
+    end._last = 10**9
+    end.answer(True)
+    assert end.broken == "bad_clock" and end.permits == 0
+    slow, end = asked_with(lambda: True)
+    slow.closed = True
+    end.answer(True)
+    assert end.permits == 1 and [end.poll(50) for _ in range(2)][-1] == ("lost",) and end.broken == "closed"
+    with pytest.raises(ValueError, match="bad_end"):
+        Slow().end(still="yes")

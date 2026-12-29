@@ -897,3 +897,17 @@ def test_a_group_not_gone_unreadable_or_of_two_minds_is_asked_every_time():
     host.members[path] = 0
     assert system.missing() == () and len(asked) == 3
     assert system.missing() == () and len(asked) == 3  # seen gone: not asked again
+
+
+def test_an_asking_handed_on_reaches_the_operations_and_the_wire_or_is_said_not_to():
+    """Review 8202024399: operations that can hold their actions to one asking more are given it; others say so."""
+    sim = Sim()
+    adapter = HostAdapter(sim, enabled=True)
+    assert adapter.hold(lambda: None) is False  # these have no such thing
+    taken = []
+    sim.hold = lambda void: taken.append(void)
+    assert adapter.hold(len) is False and taken == [len]  # and an answer that is no yes is none
+    sim.hold = lambda void: True
+    assert adapter.hold(len) is True
+    with pytest.raises(NotEnabled):
+        HostAdapter(sim).hold(len)

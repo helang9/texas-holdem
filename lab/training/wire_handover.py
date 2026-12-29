@@ -193,7 +193,7 @@ class _End:
             raise ValueError("bad_end")
         self._lines, self._write, self.broken = _Lines(read, limit), write, None
         self._out, self._sent, self.writes = b"", 0, 0  # what is still to be written, how much of it was, the calls made
-        self._wait = lambda: None
+        self._wait, self._leave, self._still = lambda: None, False, None  # is what waits a leave; may it still be given
 
     def _break(self, code):
         if self.broken is None:
@@ -203,12 +203,15 @@ class _End:
     def _queue(self, run_id, chunk, kind, **more):
         """One more message to be written, after what is still waiting to be. Nothing is written here."""
         self._out = self._out[self._sent:] + encode(run_id, chunk, kind, **more)
+        self._leave = self._leave or kind == "order" or (kind == "permit" and more["yes"] is True)
         self._sent = 0
 
     def _put(self):
         """One call of `write`, with what comes next of what is waiting - a piece of it at the most. How many bytes
         it took: all of the piece (it said nothing), some, or none just now. What it took is not offered again."""
         piece = self._out[self._sent:self._sent + PIECE]
+        if self._leave:
+            self._stands()
         self.writes += 1
         try:
             took = self._write(piece)
@@ -219,8 +222,20 @@ class _End:
             raise WireFault("bad_write")
         self._sent += took
         if self._sent == len(self._out):
-            self._out, self._sent = b"", 0
+            self._out, self._sent, self._leave = b"", 0, False
         return took
+
+    def _stands(self):
+        """Raise unless what is about to be let go - an order, a yes, the rest of one - may be, by `still`: asked
+        last, after every reading of the clock. What was written of it stays half a line, which nobody reads."""
+        if self._still is None:
+            return
+        try:
+            may = self._still() is True
+        except Exception:  # noqa: BLE001
+            may = False
+        if not may:
+            raise WireFault("not_held")
 
     def _flush(self, may):
         """Write what is waiting, while `may()` and while the other end takes any. Whether none is left."""
@@ -266,13 +281,19 @@ class SupervisorEnd(_End):
     before each write, as a message is handed on, as an answer is taken, in this poll or the next - is held against
     the last one, and a reading less than that is a clock that tells no time: `bad_clock`, the call lost, no
     question handed on, no permit, no call returned. Readings that stand still are a clock all the same; then it is
-    `tries` that hands control back: a poll reads and writes no more than that many times together."""
+    `tries` that hands control back: a poll reads and writes no more than that many times together.
 
-    def __init__(self, read, write, shut, run_id, chunk, text, limit=LIMIT, clock=None, tries=TRIES):
+    `still()` - True while an order or a yes may still be let go - is asked before a yes is counted and before every
+    piece of either is written, after the clock was read (review 8202024399). Anything else, and the end is broken
+    (`not_held`): a yes not yet counted is not, one that was counted stays so, and what is left of it is never sent.
+    A no and the closing count let nothing go, and are not held to it."""
+
+    def __init__(self, read, write, shut, run_id, chunk, text, limit=LIMIT, clock=None, tries=TRIES, still=None):
         super().__init__(read, write, limit)
         if type(run_id) is not str or not run_id or type(chunk) is not int or chunk < 1 or type(text) is not str or not callable(shut) \
-                or not (clock is None or callable(clock)) or type(tries) is not int or tries < 1:
+                or not (clock is None or callable(clock)) or not (still is None or callable(still)) or type(tries) is not int or tries < 1:
             raise ValueError("bad_end")
+        self._still = still
         self._shut, self._clock = shut, clock  # `shut` closes what this end writes on, and nothing else: it goes on reading
         self._tries, self._last = tries, None  # the clock's last reading: no reading after it is less
         self._run_id, self._chunk, self._asked, self._open, self._done = run_id, chunk, 0, False, None
@@ -389,6 +410,8 @@ class SupervisorEnd(_End):
         try:
             if self._clock is not None:
                 self._now()  # a clock that went back since the question: no permit, counted or written
+            if yes is True:
+                self._stands()
             self.permits += yes is True
             self._queue(self._run_id, self._chunk, "permit", seq=self._asked, yes=yes is True)
             self._flush(self._bound(None)[1])

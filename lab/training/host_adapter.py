@@ -34,7 +34,8 @@ held when a start breaks off. One that fails to close is not tried again and doe
 
 The channel it hands back is `wire_handover.SupervisorEnd` on the two ends, bounded by `ops.clock_us` (CASH-07A):
 `read_fd` and `write_fd` say what can be done just now, a short write is gone on with, a half-closed end is read
-on. A channel that is done, lost or closed says nothing about the group: only the group's own files do
+on. Where the operations can say whether anything may still be done (`holds()`), the end asks them before a yes is
+counted and before every piece of an order or a yes is written. A channel that is done, lost or closed says nothing about the group: only the group's own files do
 (`cgroup.events`, `cgroup.procs`), read by `CgroupSystem` as before.
 
 `waited(path)` is what the members of the group at `path` that this process waited for had used - `ops.reap(worker)`
@@ -119,6 +120,12 @@ class HostAdapter:
     def _shut_all(self, path):
         for end in tuple(self._ends.get(path, ())):  # each for itself: one that fails does not keep the others open
             self._shut(path, end)
+
+    def hold(self, void):
+        """Hand on to the operations one asking more that every action is held to (`LinuxOps.hold`). True when they
+        took it; False from operations that have no such thing."""
+        hold = getattr(self._on(), "hold", None)
+        return callable(hold) and hold(void) is True
 
     def left(self):
         """How many workers that were never released are not known to be gone: the ending of each failed, and none
@@ -240,7 +247,7 @@ class HostAdapter:
                 self._shut(path, end, strict=True)
             channel = _Channel(SupervisorEnd(lambda: ops.read_fd(up_read), lambda data: ops.write_fd(down_write, data),
                                              lambda: self._shut(path, down_write, strict=True), run_id, int(number), args[0],
-                                             limit=self._limit, clock=ops.clock_us, tries=self._tries), lambda: self._shut_all(path))
+                                             limit=self._limit, clock=ops.clock_us, tries=self._tries, still=getattr(ops, "holds", None)), lambda: self._shut_all(path))
             if channel.end.broken is not None:
                 raise StartFailed("order_not_sent")
             released = True  # from the asking on: a release that failed may have let it run
