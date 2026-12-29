@@ -30,6 +30,7 @@ from training.t0_timing import CASE
 from .test_cash_trial import SHA
 from .test_cgroup_system import S
 from .test_chunk_handover import Working
+from .test_entries_read import other_accounts
 from .test_host_adapter import START, Sim, every_end_closed_once, starts
 from .test_referee_rebuy_ledger import NET
 from .test_t0_timing import SHA as TIMED_AT
@@ -205,3 +206,73 @@ def test_the_first_evaluation_chunk_stored_and_its_receipt_lost_is_not_played_ag
             assert figures(rows_again) == [TRAINING, row] and again.booked() == booked and cash_left(again, ())[1] == left
         finally:
             again.close()
+
+
+# ------------------------------------------------- where a table really writes, and to whose accounts (8189376659)
+
+WRITES = ["two seats settled to each other's accounts", "the books of the table after it", "the books of a table of the other stage"]
+WHEN = ["before the entry", "after the training's first hand", "after the training"]
+
+
+def miswritten(made, when, what):
+    """One table made to write elsewhere, where the table itself holds it: the scenarios, the listing, what each
+    table noted of its making and the runs' own lists of books stay as they were."""
+    run = made.evaluation if when == "after the training" else made.training
+    at = 1 if when == "after the training's first hand" else 0
+    flow = run._flows[at]
+    if what == WRITES[0]:
+        other_accounts(flow)
+    elif what == WRITES[1]:
+        after = run._flows[at + 1]
+        flow._books, after._books = (flow._books[0], *after._books[1:3], flow._books[3]), (after._books[0], *flow._books[1:3], after._books[3])
+    else:
+        flow._books = (flow._books[0], *made.books[0 if when == "after the training" else TRAINED], flow._books[3])
+
+
+@pytest.mark.parametrize("path", ["called here", "through workers"])
+@pytest.mark.parametrize("what", WRITES)
+@pytest.mark.parametrize("when", WHEN)
+def test_a_table_that_would_write_elsewhere_or_to_other_accounts_writes_nothing(tmp_path, when, what, path):
+    """Review 8189376659, on real stores and ledgers: a table of the run's settling to other accounts, or writing
+    into another table's files or the other stage's. Before the entry: nothing registered, nothing written
+    anywhere. After the training's first hand: that hand and its table's files stay, nothing more - no second call,
+    no update, no evaluation. After the training: its four tables stay as they were written and the evaluation
+    gets no permit and writes nothing. Found before a hand is dealt on the table, not when the report is read."""
+    made = Stored(tmp_path, "WAL")
+    if path == "through workers":
+        made.handed()
+    try:
+        assert made.training.prepared() is None and all(run.prepared() is None for run in made.evaluations.values())
+        untouched = made.booked()
+        assert all(len(hands) == 0 for hands, _ in untouched)
+        first = 1 if when == WHEN[1] else 4
+        stage = 0 if when == WHEN[1] else 1  # the call after which it is done
+        call, done = made.watch[0].call, []
+
+        def called(*args):
+            said = call(*args)
+            if not done:
+                done.append(1)
+                miswritten(made, when, what)
+            return said
+
+        if when == WHEN[0]:
+            miswritten(made, when, what)
+        else:
+            made.watch[0].call = called
+        history = used()
+        found, trials = made.run(chunk=(first, 2), measures={**made.measures(first), "history": history},
+                                 evaluating={**made.measures(2), "history": history}, evidence=source(tmp_path, SHA))
+        booked = made.booked()
+        changed = [n for n, (was, now) in enumerate(zip(untouched, booked, strict=True)) if was != now]
+        assert (found.valid, found.report) == (False, None), found.reason
+        if when == WHEN[0]:
+            assert found.reason == "training:inputs_changed" and trials == [] and changed == []
+        elif when == WHEN[1]:
+            assert found.reason.startswith("training:") and found.update_text is None and [row[5] for row in trials] == [1], (found.reason, trials)
+            assert changed == [0] and len(booked[0][0]) == 1 and stage == 0
+        else:
+            assert found.reason == "evaluation:inputs_changed" and [row[5] for row in trials] == [4], (found.reason, trials)
+            assert changed == list(range(TRAINED)) and all(len(hands) == 1 for hands, _ in booked[:TRAINED])
+    finally:
+        made.close()
