@@ -89,17 +89,21 @@ import contextlib
 import copy
 import dataclasses
 import hashlib
+import importlib
 import math
 import os
 from dataclasses import dataclass, replace
+from random import Random
 from types import SimpleNamespace
 
 from agents.seat_policy import Snapshot
 
 from .candidate_update import Refused, load_update
 from .cash_flow import FlowError
-from .cash_scenarios import ScenarioRun, _file_of
+from .cash_scenarios import ScenarioRun, _file_of, scenario_sources
 from .cash_sources import BadSource
+from .copy_evidence import entry as evidence_for
+from .copy_evidence import light, reread
 from .evaluation_run import EvaluationRun, evaluated, tables
 from .first_trial_drill import (
     _MEASURES,
@@ -259,6 +263,169 @@ def _shape(value):
     raise TypeError("not plain")
 
 
+def _plays_one(flow, one):
+    """True when what this table would play from, as it stands now, is what was laid for it: its name, button,
+    accounts and rules, its line-up - the snapshots, seat by seat - its deals, its streams and the seat tested.
+    Read off the flow the hands are really taken from (review 8186328298), not off what was noted of it."""
+    return (tuple(seat.id for seat in flow._lineup), tuple(flow.seeds), tuple(flow._streams), flow._hero) \
+        == (tuple(seat.id for seat in one["lineup"]), tuple(one["seeds"]), tuple(one["streams"]), one["hero"]) \
+        and type(flow._hero) is int \
+        and (flow._run[0], flow._run[2], tuple(tuple(pair) for pair in flow._run[1]), flow._run[3]) \
+        == (one["table"], one["button"], tuple(tuple(pair) for pair in one["funding"]), one["rules"]) \
+        and type(flow._books[0]) is type(one["plan"]) and flow._books[0] == one["plan"]  # the accounts it settles to, seat by seat
+
+
+def _plays(run, laid, first=0):
+    """... and that of every table of the run from `first` on, each in its own place: two tables alike in all the
+    rest are still two tables, in one order."""
+    try:
+        flows = run.flows
+        return len(flows) == len(laid) and all(_plays_one(flows[at], laid[at]) for at in range(first, len(flows)))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _as_laid(run, laid):
+    """... and what each flow noted of its table when it was made, and the run's own tables, are the same too."""
+    try:
+        return _plays(run, laid) and run.tables == laid and all(
+            (flow.built["lineup"], flow.built["seeds"], flow.built["streams"], flow.built["hero"], flow.built["funding"])
+            == (tuple(seat.id for seat in one["lineup"]), tuple(one["seeds"]), tuple(one["streams"]), one["hero"],
+                tuple(tuple(pair) for pair in one["funding"]))
+            for flow, one in zip(run.flows, laid, strict=True))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _seated(flow):
+    """What a table really plays its next hand from (review 8187398016): not what it was made with, but the seats'
+    agents as they are - the snapshot each decides by, the state its stream is in, what it remembers - and the
+    table as it stands: the hands had, the stacks, the bank, the button."""
+    at, agents = flow._at, list(flow._deal.agents)
+    if any(type(agent._stream) is not Random for agent in agents):
+        raise ValueError("stream")
+    return (len(flow._hands),
+            tuple((agent.snapshot.id, agent._stream.getstate(), agent.seat, agent._seen,
+                   tuple(sorted((seat, tuple(pair)) for seat, pair in agent._acts.items())), agent.raise_opportunities, agent.raises)
+                  for agent in agents),
+            (tuple(at["stacks"]), tuple(at["bank"]), at["rake"], tuple(at["rebuys"]), at["button"], at["total"], tuple(at["buyin"])))
+
+
+def _unplayed(one):
+    """... and what that is for a table of which no hand was dealt, worked out from what was laid and from nothing
+    the table says of itself: each seat's own snapshot, its stream as its number starts it, nothing remembered."""
+    funding = tuple(tuple(pair) for pair in one["funding"])
+    buyin = tuple(pair[1] for pair in funding)
+    return (0, tuple((seat.id, Random(stream).getstate(), None, (), (), 0, 0) for seat, stream in zip(one["lineup"], one["streams"], strict=True)),
+            (buyin, tuple(pair[0] - pair[1] for pair in funding), 0, (), one["button"], sum(pair[0] for pair in funding), buyin))
+
+
+class _Seats:
+    """The entry's own note of what each table of a run plays from, kept apart from the run. Made before the run is
+    registered - every table as `_unplayed` - asked before every hand, and moved on only by the hand the run has
+    just dealt, or dealt again from a receipt it takes over (a worker's run, made from an order, is another run)
+    - each asked first whether the table is still as noted, so the note goes on from itself and is never made anew
+    from a table as it happens to stand: a stream that has been drawn from, a snapshot that is another, a button moved, between the hands or
+    between the calls, is not what was noted. A table is looked at whole only when it is its turn or a call begins."""
+
+    def __init__(self, run, laid, books, lays):
+        # `lays`: what an order would say this run is made with -> its tables, laid as `laid` is (review 8191996874):
+        # a run handed over is made again from what the run holds to be sent, which is not the tables it holds
+        # `books`: for each table, in order, its hand store and its ledger, each with the file it writes as the entry
+        # found it when it held the runs' files apart (review 8189376659) - not read off the tables again
+        self._run, self._laid, self._kept, self._swept, self._books = run, laid, None, None, books
+        self._lays, self._word = lays, None
+        self.others = ()  # notes of other runs, gone through with this one's whenever all of its tables are
+
+    def open(self):
+        try:
+            flows = self._run.flows
+            kept = [_seated(flow) for flow in flows]
+            if len(flows) != len(self._laid) or kept != [_unplayed(one) for one in self._laid] or len(self._books) != len(flows) \
+                    or not all(self._written(at) for at in range(len(flows))):
+                return False
+            word = self._said()
+            if word is None:
+                return False
+            for flow in flows:
+                flow._bound = self.bound  # asked again where the table writes
+        except Exception:  # noqa: BLE001
+            return False
+        self._kept, self._word = kept, word
+        return True
+
+    def _said(self):
+        """What the run would be sent as, now, to the letter - when its tables, laid from that, are the entry's."""
+        handover = importlib.import_module("training.chunk_handover")
+        kind, made = handover.made_of(self._run)
+        word = handover.pack((kind, made))
+        sent = handover.unpack(word)
+        return word if self._lays(sent[1]) == self._laid else None
+
+    def sends(self, kind, made):
+        """Asked of an order as it was written, before anything is started on it: it says the run is made with what
+        was noted when the note was made - all of it, to the letter - and its tables are the entry's."""
+        try:
+            handover = importlib.import_module("training.chunk_handover")
+            return self._word is not None and handover.pack((kind, made)) == self._word and self._lays(made) == self._laid
+        except Exception:  # noqa: BLE001
+            return False
+
+    def bound(self, flow):
+        """At the writing: the plan, the store, the ledger and the interface this table is to write by - the note's
+        own, not the table's - when the table still holds the same; raises when it does not, or is none of this run's."""
+        at = next(number for number, one in enumerate(self._run.flows) if one is flow)
+        if not (_plays_one(flow, self._laid[at]) and self._written(at)):
+            raise ValueError("inputs_changed")
+        (store, _), (ledger, _) = self._books[at]
+        return (copy.deepcopy(self._laid[at]["plan"]), store, ledger, self._run._api)
+
+    def _written(self, at):
+        """The table writes where the entry found its run's books to be: this very store and this very ledger, in
+        this table's place, each still on its file - and through the run's own interface."""
+        flow, (store, ledger) = self._run.flows[at], self._books[at]
+        return flow._books[1] is store[0] and flow._books[2] is ledger[0] and flow._books[3] is self._run._api \
+            and all(one is None or _file_of(one) == file for one, file in (store, ledger))
+
+    def _one(self, at):
+        flow = self._run.flows[at]
+        return _plays_one(flow, self._laid[at]) and self._written(at) and _seated(flow) == self._kept[at]
+
+    def still(self):
+        """Every table not yet finished is as it was laid and as it was noted, each in its place."""
+        try:
+            flows = self._run.flows
+            return self._kept is not None and len(flows) == len(self._kept) == len(self._laid) \
+                and all(self._one(at) for at in range(self._run.done, len(flows))) and self._said() == self._word
+        except Exception:  # noqa: BLE001
+            return False
+
+    def held(self):
+        """Asked before every permit (review 8187961024). All the tables still to come are gone through once for
+        each step of the run's confirmed progress - when it is registered, and when a call begins from a receipt
+        taken over; at the permits between, only the table whose turn it is."""
+        try:
+            run = self._run
+            if run._confirmed != self._swept:
+                if not self.still() or not all(other.still() for other in self.others):
+                    return False
+                self._swept = run._confirmed
+                return True
+            return self._kept is not None and (run.done >= len(self._kept) or self._one(run.done))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def before(self, number, flow):
+        try:
+            same = self._kept is not None and self._run.flows[number - 1] is flow and self._one(number - 1)
+        except Exception:  # noqa: BLE001
+            same = False
+        return None if same else "inputs_changed"
+
+    def after(self, number, flow):
+        self._kept[number - 1] = _seated(flow)
+
+
 def training_inputs(root, scenarios, parent, parameter, value):
     """The names of what the training is really given (CASH-06C): by what each is, so the same name is never
     another input. The streams and the deals are derived from the root and the labels. The whole rules of every
@@ -289,7 +456,7 @@ def evaluation_inputs(manifests, lays):
 
 def first_trial(plan, book, name, *, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                 evaluation_expected, evaluation_budget, training_supervisor=None, evaluation_supervisor=None,
-                measures=None, evaluating=None, listed=None) -> Trial:
+                measures=None, evaluating=None, listed=None, evidence=None) -> Trial:
     """The first small trial, whole. `expected` is the training's plan as its caller fixed it - {"root", "groups",
     "scenarios"} and "evaluation_hands". `evaluation` is {"trial": an EvaluationRun, "parent": another} and
     `evaluation_expected` {"trial": ..., "parent": ...}, each the plan of its run - {"manifest", "snapshots",
@@ -305,28 +472,28 @@ def first_trial(plan, book, name, *, training, expected, parent, parameter, valu
     that stands a fixture's in for them (review 8174635870). Fixtures go in by `simulated_first_trial`."""
     return _first_trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                         evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
-                        listed, False)
+                        listed, False, evidence)
 
 
 def simulated_first_trial(plan, book, name, *, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                           evaluation_expected, evaluation_budget, training_supervisor=None, evaluation_supervisor=None,
-                          measures=None, evaluating=None, listed=None) -> Trial:
+                          measures=None, evaluating=None, listed=None, evidence=None) -> Trial:
     """The same on a fixture's records, for tests: every answer it gives says so (`made_up`), valid or not. Not the
     project's entry, and its answers are not the project's."""
     found = _first_trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                          evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
-                         listed, True)
+                         listed, True, evidence)
     return replace(found, made_up=True)
 
 
 def _first_trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                  evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
-                 listed, made_up) -> Trial:
+                 listed, made_up, evidence=None) -> Trial:
     waiting = {}  # once a run is registered: the runs whose account may be waiting, with the meter each is read by
     try:
         found = _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                        evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
-                       waiting, listed, made_up)
+                       waiting, listed, made_up, evidence)
     except BaseException:
         _close(book, waiting, None)
         raise
@@ -367,7 +534,7 @@ def _close(book, waiting, found):
 
 def _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
            evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating, waiting,
-           listed=None, made_up=False) -> Trial:
+           listed=None, made_up=False, evidence=None) -> Trial:
     # The two lines of the list, fixed before anything outside is read or asked (review 8175893470): copies of its
     # own, of exactly two - what a caller does to its list afterwards is not what the runs are held to.
     try:
@@ -523,8 +690,12 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # The hand stores and ledgers of the two partitions are apart (review 8148416051): by the file each really
     # writes, whatever connection or name holds it. The two evaluations, of which one runs, may share theirs.
     try:
-        files = [{_file_of(one) for pair in run._books for one in pair if one is not None}
-                 for run in (training, evaluation["trial"], evaluation["parent"])]
+        # each run's books in order, each with its file, as they are now: what the tables are held to from here on
+        placed = [[tuple((one, None if one is None else _file_of(one)) for one in pair) for pair in run._books]
+                  for run in (training, evaluation["trial"], evaluation["parent"])]
+        if any(len(pair) != 2 for run in placed for pair in run):
+            raise ValueError("books")
+        files = [{file for pair in run for _, file in pair if file is not None} for run in placed]
         shared = "freeze:books_shared" if files[0] & (files[1] | files[2]) else None
     except Exception:  # noqa: BLE001
         shared = "freeze:books_unknown"  # which file one of them writes cannot be told now: not known to be apart
@@ -558,12 +729,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return Trial(False, "training:bad_pairing")
     for end in ENDS:
         try:
-            run = evaluation[end]
-            same = run.tables == lays[end] and len(run.flows) == len(lays[end]) and all(
-                (flow.built["lineup"], flow.built["seeds"], flow.built["streams"], flow.built["hero"], flow.built["funding"])
-                == (tuple(seat.id for seat in one["lineup"]), tuple(one["seeds"]), tuple(one["streams"]), one["hero"],
-                    tuple(tuple(pair) for pair in one["funding"]))
-                for flow, one in zip(run.flows, lays[end], strict=True))
+            same = _as_laid(evaluation[end], lays[end])
         except Exception:  # noqa: BLE001
             same = False
         if not same:
@@ -604,19 +770,74 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
             same_file = type(book._file) is tuple and book._file == (there.st_dev, there.st_ino)
         except Exception:  # noqa: BLE001
             same_file = False
-        return None if same_file else "training:book_mismatch"
+        if not same_file:
+            return "training:book_mismatch"
+        return "training:copy_changed" if held is not None and light(evidence) != held else None
 
-    joint = together(stages, book, history, made_up=made_up)
+    # CASH-08B (plan 8183214286): with `evidence` (`copy_evidence.Source`) both runs' files are read from the frozen
+    # copy here and held to what is expected of them, and each run's inputs named from what it is really given,
+    # in the same list and on the same reading of the records as the joint check. The project's entry does not
+    # begin without it, nor on a list that is not the project's in every line. Afterwards the files are asked for
+    # by their marks wherever `apart` is asked - under each registration's lock, at every permit - and the
+    # evaluation's are read whole once more before it is begun.
+    held = None
+    joint, lacking, held = evidence_for(stages, book, history, evidence, (
+        ("training", ours["root"], scenarios, parent, parameter, value),
+        ("evaluation", {end: both[end]["manifest"] for end in ENDS}, lays)), made_up, together)
+    if joint is None or (joint.clear and lacking):
+        return Trial(False, f"both:{lacking or 'no_evidence'}")
     if not joint.clear:
         stage, item, _, what = joint.gaps[0] if joint.gaps else ("together", "stages", GAP, "not_clear")
         if stage in (0, 1) and item == "share":  # as the run's own entry would have said it, registering
             return Trial(False, f"{('training', 'evaluation')[stage]}:{what}")
         return Trial(False, f"{('training', 'evaluation')[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
+    # The training's seats too (review 8188489259): what each of its tables really plays from - the agents made for
+    # it, their streams, the table's state - against what the entry's own copy of the scenarios lays, worked out
+    # here from the root and the labels; noted apart from the run before it is registered, asked before every hand.
+    try:
+        laid = []
+        for one in scenarios:
+            mine = scenario_sources(ours["root"], one)
+            laid.append({"table": one.table, "funding": one.funding, "button": one.button, "rules": one.rules, "lineup": one.lineup,
+                         "streams": tuple(stream.seed for stream in mine["streams"]), "seeds": (mine["deal"].seed,), "hero": one.hero,
+                         "plan": one.plan})
+        def relaid(made):
+            found = []
+            for one in made["scenarios"]:
+                mine = scenario_sources(made["root"], one)
+                found.append({"table": one.table, "funding": one.funding, "button": one.button, "rules": one.rules, "lineup": one.lineup,
+                              "streams": tuple(stream.seed for stream in mine["streams"]), "seeds": (mine["deal"].seed,),
+                              "hero": one.hero, "plan": one.plan})
+            return found
+
+        sitting = _Seats(training, laid, placed[0], relaid)
+        seated = sitting.open() and _plays(training, laid)
+        if seated:
+            training._watch = sitting
+    except Exception:  # noqa: BLE001
+        seated = False
+    if not seated:
+        return Trial(False, "training:inputs_changed")
+    # ... and both evaluations' tables, now, before the training is registered (review 8190219840): what each really
+    # plays from and where it really writes, noted here and gone through again with the training's own tables under
+    # its registration's lock and when each of its calls begins. One that is amiss uses nothing of the training's.
+    try:
+        watching = {end: _Seats(evaluation[end], lays[end], placed[1 if end == "trial" else 2],
+                                 lambda made: tables(made["manifest"], made["snapshots"], made["rules"], made["plans"])) for end in ENDS}
+        seated = all(_as_laid(evaluation[end], lays[end]) and watching[end].open() for end in ENDS)
+        if seated:
+            for end in ENDS:
+                evaluation[end]._watch = watching[end]
+            sitting.others = tuple(watching.values())
+    except Exception:  # noqa: BLE001
+        seated = False
+    if not seated:
+        return Trial(False, "evaluation:inputs_changed")
     try:
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
                                with_free=((evaluation_plan.run_id, f"cash:{later}"),),
                                with_reserve_ms=budgets[1].cpu_seconds * 1000,
-                               with_held=lambda: None if apart() is None else "not_held", **measures)
+                               with_held=lambda: None if apart() is None and sitting.held() else "not_held", **measures)
     except FlowError as failed:
         return Trial(False, f"training:{failed.code}")
     waiting["training"] = (plan.run_id, meter, training)
@@ -689,6 +910,24 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return replace(kept, reason=f"evaluation:{short}")
     if (why := apart()) is not None:
         return replace(kept, reason=why)
+    # CASH-08B: what the evaluation is given, named once more, and its files read whole once more. What the training
+    # used stays used; no permit is asked for.
+    try:
+        renamed = evaluation_inputs({end: both[end]["manifest"] for end in ENDS}, lays)
+    except Exception:  # noqa: BLE001
+        renamed = None
+    try:
+        # ... and the run that is handed in plays, table for table, what it was listed with: the order of its tables,
+        # each one's snapshots, deals, streams and tested seat - as its flows hold them now (review 8186328298)
+        # ... and each table's seats as they really are (review 8187398016): noted here, apart from the run
+        seats = watching[end]  # the note made before the training, not a new one made from the tables as they are now
+        laid_still = _as_laid(evaluation[end], lays[end]) and evaluation[end]._watch is seats and seats.still()
+    except Exception:  # noqa: BLE001
+        laid_still = False
+    if renamed != evaluation_plan.inputs or not laid_still:
+        return replace(kept, reason="evaluation:inputs_changed")
+    if held is not None and (why := reread(evidence, 1, held)) is not None:
+        return replace(kept, reason=f"evaluation:{why}")
     waiting["over"], waiting["also"] = False, -slack
     waiting["walls"].pop("training")  # booked and judged; what follows is the evaluation's
     opened = wall_later()  # the evaluation's wall clock: its run, its records, the report
@@ -696,8 +935,10 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return replace(kept, reason="freeze:usage_unknown")
     evaluation, theirs = evaluation[end], both[end]
     try:
+        # under the registration's lock and before every permit: the same question of the flows, once more
         judged = evaluation.run(evaluation_plan, book, later, budget, supervisor=evaluation_supervisor,
-                                with_held=lambda: None if apart() is None else "not_held", **evaluating)
+                                with_held=lambda: None if apart() is None and seats.held() else "not_held",
+                                **evaluating)
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")
     waiting["evaluation"] = (evaluation_plan.run_id, meter_later, evaluation)

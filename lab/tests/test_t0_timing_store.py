@@ -339,3 +339,255 @@ def test_a_whole_reading_that_takes_arm_b_past_its_limit_is_no_valid_timing(tmp_
     found, trials, _, path = ran(tmp_path, journal, 2, history=spent(120_000), clock=clock)
     assert len(calls) == every and found.valid is False and found.used_ms is None and len(trials) == 2
     assert left_of(path) in (None, 59_500)  # all of it booked - or the book stopped on it
+
+
+# ------------------------------------------------------------- after the permit, called here (review 8193721090)
+
+
+def stream_drawn(flow):
+    flow._deal.agents[0]._stream.random()
+
+
+def stream_another(flow):
+    from random import Random
+
+    flow._deal.agents[0]._stream = Random(107)
+
+
+def accounts_crossed(flow):
+    from .test_entries_read import other_accounts
+
+    other_accounts(flow)
+
+
+def at_the_arm(monkeypatch, arm, change, when):
+    """`change(flow)` at arm's first call: before it is made ("before"), or when its first permit has been given."""
+    real, seen = Inside.call, []
+
+    def call(self, step, args, *more):
+        if self.run_id != ("speed-a", "speed-b")[arm] or (seen and when != "second") or len(seen) > 1:
+            return real(self, step, args, *more)
+        seen.append(1)
+        if when == "second":
+            if len(seen) == 2:
+                change(step.__self__.flow)
+            return real(self, step, args, *more)
+        flow, permit, given = step.__self__.flow, args[-1], []
+        if when == "before":
+            change(flow)
+            return real(self, step, args, *more)
+
+        def asked(*said):
+            answer = permit(*said)
+            if answer is True:
+                given.append(1)
+                if len(given) == 1:
+                    change(flow)
+            return answer
+
+        return real(self, step, (*args[:-1], asked), *more)
+
+    monkeypatch.setattr(Inside, "call", call)
+
+
+def hands_in(files):
+    had = []
+    for store, _ in files:
+        db = sqlite3.connect(store)
+        try:
+            had.append(db.execute("SELECT count(*) FROM hands").fetchone()[0])
+        finally:
+            db.close()
+    return had
+
+
+@pytest.mark.parametrize("change", [stream_drawn, stream_another, accounts_crossed])
+@pytest.mark.parametrize("arm, chunk", [(0, 2), (1, 1), (0, 1), (1, 2)])
+def test_an_arm_s_table_changed_when_its_first_permit_is_given_deals_and_writes_nothing(tmp_path, monkeypatch, change, arm, chunk):
+    """The permit is for the hand as it stood when it was asked: a seat's stream drawn from once more, or another,
+    or the accounts the table settles to each other's, once the permit is given - the hand is not dealt, no permit
+    follows, the arm's table is not written and there is no valid result. The permit stays used. Arm a's failing
+    starts no arm b; arm b's leaves arm a's two hands."""
+    at_the_arm(monkeypatch, arm, change, "given")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=chunk)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 1][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+@pytest.mark.parametrize("arm, chunk", [(0, 2), (1, 1)])
+def test_an_arm_s_table_set_to_other_accounts_before_its_first_call_gets_no_permit(tmp_path, monkeypatch, arm, chunk):
+    at_the_arm(monkeypatch, arm, accounts_crossed, "before")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=chunk)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 0][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+@pytest.mark.parametrize("arm", [0, 1])
+def test_a_feed_plan_that_cannot_be_written_down_begins_neither_arm(tmp_path, arm):
+    """A number of hands that is 2.0 and not 2: no plan an order can carry. Said so before either arm is begun -
+    by a code, not by raising - and nothing is registered."""
+    from dataclasses import replace
+
+    plans = [plan_of("a"), plan_of("b")]
+    plans[arm] = replace(plans[arm], planned_hands=2.0)
+    found, trials, files, _ = ran(tmp_path, "WAL", plans=tuple(plans))
+    assert (found.valid, found.reason) == (False, f"{'ab'[arm]}:bad_plan") and trials == [] and hands_in(files) == [0, 0]
+
+
+# ------------------------------------------------------------- the hands after the first (review 8194249020)
+
+
+def later_seed_another(flow):
+    flow._seeds = (60, 62)
+
+
+def later_seed_gone(flow):
+    flow._seeds = (60,)
+
+
+def a_seed_more(flow):
+    flow._seeds = (60, 61, 62)
+
+
+@pytest.mark.parametrize("change", [later_seed_another, later_seed_gone, a_seed_more])
+@pytest.mark.parametrize("arm", [0, 1])
+def test_an_arm_whose_later_seeds_are_changed_when_its_first_permit_is_given_deals_and_writes_nothing(tmp_path, monkeypatch, change, arm):
+    """The first hand's seed as it was; the second another, gone, or one more after it - the list and the plan as
+    they were. The table's whole schedule is what it began with or no hand is dealt: one permit stays used, no
+    second, and the arm's table is not written - not, as it was, both hands and then a failure."""
+    at_the_arm(monkeypatch, arm, change, "given")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=2)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 1][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+@pytest.mark.parametrize("change", [stream_drawn, stream_another])
+@pytest.mark.parametrize("arm", [0, 1])
+def test_an_arm_s_seat_changed_between_its_two_calls_gets_no_second_permit(tmp_path, monkeypatch, change, arm):
+    """A hand to a call: the first call done, and before the second is made a seat's stream is drawn from once
+    more, or is another. The second hand goes on from what the first left or is not dealt: no second permit, the
+    arm's table not settled, no valid result - not, as it was, a valid timing with every seat's difference nought."""
+    at_the_arm(monkeypatch, arm, change, "second")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=1)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 1][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+@pytest.mark.parametrize("hands", [True, "2", 0, 1, 3, 2.0])
+@pytest.mark.parametrize("arm", [0, 1])
+def test_a_feed_plan_of_another_number_of_hands_begins_neither_arm(tmp_path, arm, hands):
+    """... and a number of hands that can be written down and is not the case's two - True, "2", 0, 1, 3: what the
+    table would refuse at its first hand is said before either arm is registered."""
+    from dataclasses import replace
+
+    plans = [plan_of("a"), plan_of("b")]
+    plans[arm] = replace(plans[arm], planned_hands=hands)
+    found, trials, files, _ = ran(tmp_path, "WAL", plans=tuple(plans))
+    assert (found.valid, found.reason) == (False, f"{'ab'[arm]}:bad_plan") and trials == [] and hands_in(files) == [0, 0]
+
+
+# ------------------------------------------------------------- the opening, and what is gone on with (8195055113)
+
+
+def button_moved(flow):
+    flow._run = (*flow._run[:2], 4, *flow._run[3:])
+
+
+def first_seat_another_s(flow):
+    flow._lineup = (flow._lineup[1], *tuple(flow._lineup)[1:])
+
+
+def first_stream_another(flow):
+    flow._streams = (107, *tuple(flow._streams)[1:])
+
+
+@pytest.mark.parametrize("change", [button_moved, first_seat_another_s, first_stream_another])
+@pytest.mark.parametrize("arm, chunk", [(0, 2), (1, 1)])
+def test_an_arm_s_table_changed_before_it_is_begun_gets_no_permit(tmp_path, monkeypatch, change, arm, chunk):
+    """Called here, the table is begun at its first call - from what it then holds. Its button, the snapshot of
+    its first seat or that seat's stream, changed before: the table to be begun is not the case's, and no permit is
+    given - not, as it was, two hands settled to other seats and then refused."""
+    at_the_arm(monkeypatch, arm, change, "before")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=chunk)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 0][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+def later_seed_of_another_kind(flow):
+    flow._seeds = (60, 61.0)
+
+
+@pytest.mark.parametrize("arm", [0, 1])
+def test_a_later_seed_that_equals_the_case_s_and_is_not_it_gets_no_second_permit(tmp_path, monkeypatch, arm):
+    at_the_arm(monkeypatch, arm, later_seed_of_another_kind, "given")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=2)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 1][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+def referee_gone(flow):
+    flow._deal = None
+
+
+@pytest.mark.parametrize("arm", [0, 1])
+def test_a_table_that_has_begun_and_has_no_referee_is_not_begun_again(tmp_path, monkeypatch, arm):
+    at_the_arm(monkeypatch, arm, referee_gone, "second")
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=1)
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert [row[5] for row in trials] == [2, 1][1 - arm:] and hands_in(files) == [2 * arm, 0]
+
+
+def test_a_table_copied_whole_goes_on_and_one_copied_flat_does_not():
+    """What is noted of a table is noted of that table: a copy made whole is noted as it is made, when the table
+    stands where its last hand left it; a flat copy is a table of which nothing is noted, and deals no hand."""
+    import copy
+
+    from training import cash_flow
+
+    class Table(cash_flow.FullFlow):
+        def __init__(self):
+            self._deal, self._at, self._seeds, self._hands = SimpleNamespace(agents=[]), {"stacks": [1]}, (60, 61), []
+
+    table = Table()
+    cash_flow._LEFT[table] = (cash_flow._playing(table._deal, table._at), cash_flow._exact(table._seeds))
+    assert cash_flow._LEFT.get(copy.deepcopy(table)) is not None and cash_flow._LEFT.get(copy.copy(table)) is None
+    assert copy.copy(table)._next(lambda: True) == "inputs_changed"
+    table._seeds = (60, 61.0)
+    assert cash_flow._LEFT.get(copy.deepcopy(table)) is None
+
+
+# ------------------------------------------------------------- the table as it is made (review 8195947181)
+
+
+def cap_lowered(flow):
+    from dataclasses import replace
+
+    run = flow._run
+    flow._run = (*run[:3], replace(run[3], cap=500) if hasattr(run[3], "cap") else {**run[3], "cap": 500})
+
+
+def as_it_is_made(monkeypatch, arm, change):
+    """`change(flow)` on the arm's table when it has just been made, before the entry reads anything off it."""
+    from training import t0_timing
+
+    real = t0_timing.TableRun
+
+    def made(*args, **more):
+        table = real(*args, **more)
+        if more["trial_id"] == f"speed:t0-{'ab'[arm]}":
+            change(table.flow)
+        return table
+
+    monkeypatch.setattr(t0_timing, "TableRun", made)
+
+
+@pytest.mark.parametrize("change", [button_moved, first_seat_another_s, first_stream_another, cap_lowered, later_seed_another])
+@pytest.mark.parametrize("arm", [0, 1])
+def test_an_arm_s_table_that_is_not_the_case_s_as_it_is_made_is_not_registered(tmp_path, monkeypatch, change, arm):
+    """What the entry holds its table to is the case, said before anything is read off the table: a table whose
+    button, first seat, first stream, rules or schedule are others when it has just been made was what the entry
+    noted, and then went by. The arm is not registered, no permit is given and nothing is written."""
+    as_it_is_made(monkeypatch, arm, change)
+    found, trials, files, _ = ran(tmp_path, "WAL", chunk=2)
+    assert found.valid is False and found.cost_ms == () and found.nets == () and found.reason == f"{'ab'[arm]}:inputs_changed", found.reason
+    assert [row[5] for row in trials] == [2][:arm] and hands_in(files) == [2 * arm, 0]

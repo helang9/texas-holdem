@@ -1321,3 +1321,89 @@ def test_arm_a_s_supervisor_given_another_version_or_task_before_it_is_registere
     # by the fifth reading arm a is registered: it stays so, with nothing begun under it and no hand given leave for
     assert [row[0] for row in trials] == ["speed:t0-a"][: at > 4] and sum(row[5] + row[6] for row in trials) == 0
     assert [one._inner.records for one in host.watch] == [[], []]
+
+
+@JOURNALS
+@pytest.mark.parametrize("at, arm, hands, kept", [(1, 0, 1, (0, 0)), (3, 1, 3, (2, 0))])
+def test_an_arm_that_would_be_sent_with_other_accounts_after_its_first_hand_writes_no_table(tmp_path, journal, at, arm, hands, kept):
+    """Review 8191996874: what an order says the arm's table is made with is read off the run each time. A plan put
+    in its place when the arm's first hand is back - the same but that two seats' accounts are each other's - is
+    not what the first order said: no second order, no second leave, and the table is not written. Arm a's failing
+    starts no arm b; arm b's leaves arm a as it was settled."""
+    from .test_entries_read import other_plan
+
+    host = Working(cost=S // 4)
+
+    def change():
+        run = host.watch[arm]._run
+        run._made = {**run._made, "plan": other_plan(run._made["plan"])}
+
+    at_return(host, at, change)
+    found, _, _, path, host = ran(tmp_path, journal, host=host)
+    assert found.valid is False and found.cost_ms == () and found.nets == ()
+    assert given(host) == hands and account(path)[0] == 250 * hands
+    had = []
+    for store, _ in files_under(tmp_path):
+        db = sqlite3.connect(store)
+        try:
+            had.append(db.execute("SELECT count(*) FROM hands").fetchone()[0])
+        finally:
+            db.close()
+    assert tuple(had) == kept
+
+
+def first_order(host, arm, change):
+    """`change(run)` when the arm's first call is made, before it is handed on; the call then goes on as it was."""
+    watch = host.watch[arm]
+    if getattr(watch, "wrapped", False):
+        return
+    real, calls, watch.wrapped = watch.call, [], True
+
+    def call(step, *more):
+        calls.append(1)
+        if len(calls) == 1:
+            change(step.__self__)
+        return real(step, *more)
+
+    watch.call = call
+
+
+def another_stream(run):
+    run._made = {**run._made, "streams": (107, *tuple(run._made["streams"])[1:])}
+
+
+def streams_turned(run):
+    run._made = {**run._made, "streams": tuple(reversed(tuple(run._made["streams"])))}
+
+
+def other_accounts_sent(run):
+    from .test_entries_read import other_plan
+
+    run._made = {**run._made, "plan": other_plan(run._made["plan"])}
+
+
+def another_button(run):
+    run._made = {**run._made, "button": 4}
+
+
+@JOURNALS
+@pytest.mark.parametrize("chunk", [1, 2])
+@pytest.mark.parametrize("arm", [0, 1])
+@pytest.mark.parametrize("change", [another_stream, streams_turned, other_accounts_sent, another_button])
+def test_an_arm_whose_first_order_would_say_another_table_is_not_started(tmp_path, journal, chunk, arm, change):
+    """Review 8192913512: the arm's first order was what the later ones were held to, and itself to nothing. A
+    stream, the accounts or the button of what the run holds to be sent, changed before the arm's first call is
+    handed on: nothing is started for the arm, no leave, not a hand in its files, no valid result. Arm a's failing
+    starts no arm b; arm b's leaves arm a's two hands and their 500 ms."""
+    host = Working(cost=S // 4)
+    found, _, _, path, host = ran(tmp_path, journal, chunk=chunk, host=host, reading=lambda host: first_order(host, arm, change))
+    assert found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    assert given(host) == 2 * arm and account(path)[0] == 500 * arm
+    had = []
+    for store, _ in files_under(tmp_path):
+        db = sqlite3.connect(store)
+        try:
+            had.append(db.execute("SELECT count(*) FROM hands").fetchone()[0])
+        finally:
+            db.close()
+    assert tuple(had) == (2 * arm, 0)

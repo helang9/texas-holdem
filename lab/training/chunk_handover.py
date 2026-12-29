@@ -34,6 +34,7 @@ text, and reads the receipt. What it cannot read as a receipt is handed on as no
 run, the permits given stay booked, and no other call is made. Nothing is done again on its own account.
 """
 
+import copy
 import dataclasses
 import hashlib
 import importlib
@@ -42,6 +43,7 @@ import os
 import sqlite3
 import types
 import urllib.parse
+import weakref
 from fractions import Fraction
 
 from agents.seat_policy import Snapshot
@@ -49,8 +51,8 @@ from database.referee_rebuy_ledger import Settled
 from database.referee_session import MATCHED, check_session
 from engine.game_engine import Rules
 
-from .cash_flow import FlowError
-from .cash_scenarios import Receipt, Scenario, ScenarioRun, _file_of
+from .cash_flow import FlowError, opened_as_told, opens_as
+from .cash_scenarios import Receipt, Scenario, ScenarioRun, _file_of, scenario_sources
 from .evaluation_run import EvaluationRun, tables
 from .group_supervisor import Unsupervisable
 from .t0_entry import run_in_progress
@@ -346,6 +348,51 @@ def _flows_of(run):
     return [run._flow] if type(run) is TableRun else run._flows
 
 
+class _Fixed:
+    """Where each table of a worker's run settles, fixed when the run is made from the order (review 8191179345):
+    the plan the order gives it - its accounts, seat by seat - the store and the ledger opened for its place, the
+    files the order says they are, and the interface. Held apart from the tables. A table is asked about before
+    each permit that is its turn, and again at the writing itself, where it writes by what is held here and not by
+    what it then holds; a table that holds anything else writes nothing."""
+
+    def __init__(self, run, books, files, api, plans):
+        flows = _flows_of(run)
+        if len(flows) != len(books) or len(files) != len(books) or len(plans) != len(books):
+            raise FlowError("bad_order")
+        self._run, self._flows = run, list(flows)  # the very tables made from the order: no other is gone on with
+        # the plan and the schedule of each as the order says them (review 8195947181), not as the table holds them
+        self._held = [(copy.deepcopy(plan), pair[0], pair[1], api, tuple(file), tuple(seeds))
+                      for pair, file, (plan, seeds) in zip(books, files, plans, strict=True)]
+        for at, flow in enumerate(flows):
+            if not self._same(at, flow):
+                raise FlowError("books_differ")
+            flow._bound = self.bound
+
+    def _same(self, at, flow):
+        plan, store, ledger, api, files, seeds = self._held[at]
+        if flow is not self._flows[at] or [(type(seed), seed) for seed in flow._seeds] != [(type(seed), seed) for seed in seeds]:
+            return False
+        there = (None, None) if (store, ledger) == (None, None) else (_file_of(store), _file_of(ledger))
+        return type(flow._books[0]) is type(plan) and flow._books[0] == plan and flow._books[1] is store and flow._books[2] is ledger \
+            and flow._books[3] is api and there == files
+
+    def bound(self, flow):
+        at = next(number for number, one in enumerate(_flows_of(self._run)) if one is flow)
+        if not self._same(at, flow):
+            raise ValueError("inputs_changed")
+        plan, store, ledger, api, _, _ = self._held[at]
+        return (copy.deepcopy(plan), store, ledger, api)
+
+    def in_turn(self):
+        """The table whose turn it is settles where it was fixed to: asked before each permit, of that one table."""
+        try:
+            flows = _flows_of(self._run)
+            at = 0 if type(self._run) is TableRun else self._run.done
+            return at >= len(flows) or self._same(at, flows[at])
+        except Exception:  # noqa: BLE001
+            return False
+
+
 def _run_of(order, opened):
     """A run of the worker's own, made from the order and standing where its receipts leave it."""
     if type(order) is not Order or order.kind not in _MADE or type(order.made) is not dict \
@@ -367,8 +414,20 @@ def _run_of(order, opened):
     else:
         run = EvaluationRun(made["manifest"], made["snapshots"], made["rules"], made["plans"], made["roles"], books, api,
                             run_id=order.run_id, trial_id=order.trial_id, live=live)
+    said = _said_of(order.kind, made)
+    if order.kind == "table":  # its table is there before it is prepared: said now, from the order, and held to in the preparing
+        opens_as(run.flow, **said[0])
     if code := run.prepared():
         raise FlowError(code)
+    flows = _flows_of(run)
+    if len(flows) != len(said):
+        raise FlowError("order_differs")
+    for flow, one in zip(flows, said, strict=True):
+        opens_as(flow, **one)
+        if not opened_as_told(flow, seated=flow._deal is not None and not flow._hands):
+            raise FlowError("order_differs")
+    plans = [(plan, one["seeds"]) for (plan, _), one in zip(laid_of(order.kind, made), said, strict=True)]
+    run._fixed = _Fixed(run, books, order.files, api, plans)  # before any receipt is taken over: the tables gone on with are held too
     if type(order.resume) is not tuple or len(order.resume) != 2:
         raise FlowError("bad_order")
     if order.resume != (0, ()) and run._resume(*order.resume) is not None:
@@ -401,7 +460,14 @@ def work(text, permit) -> str:
     try:
         run = _run_of(order, opened)
         word = shown(text, _files_of(run._books))  # what this worker read and what it has open, said with every question
-        done = pack(run._chunk(order.request, order.train_seeds, order.train_opponents, lambda: permit(word)))
+        fixed = run._fixed
+
+        def asked():
+            if not fixed.in_turn():
+                raise FlowError("inputs_changed")  # no permit is asked for a table that would write elsewhere
+            return permit(word)
+
+        done = pack(run._chunk(order.request, order.train_seeds, order.train_opponents, asked))
     except BadWire:
         raise FlowError("bad_receipt") from None
     finally:
@@ -426,6 +492,34 @@ def made_of(run):
     if type(run) is TableRun:
         return "table", dict(run._made)
     raise BadWire("not_plain")
+
+
+_SENT = weakref.WeakKeyDictionary()  # for each run handed over, its last order as it was read back - kept here, not on the run
+
+
+def _said_of(kind, made):
+    """What each table of a run an order describes opens as, worked out from the order alone."""
+    if kind == "table":
+        return [{"table": made["table"], "funding": made["funding"], "button": made["button"], "rules": made["rules"],
+                 "lineup": made["lineup"], "streams": made["streams"], "hero": made["hero"], "seeds": made["roles"].train_seeds}]
+    if kind == "training":
+        found = []
+        for one in made["scenarios"]:
+            mine = scenario_sources(made["root"], one)
+            found.append({"table": one.table, "funding": one.funding, "button": one.button, "rules": one.rules, "lineup": one.lineup,
+                          "streams": tuple(stream.seed for stream in mine["streams"]), "hero": one.hero, "seeds": (mine["deal"].seed,)})
+        return found
+    return [{name: one[name] for name in ("table", "funding", "button", "rules", "lineup", "streams", "hero", "seeds")}
+            for one in tables(made["manifest"], made["snapshots"], made["rules"], made["plans"])]
+
+
+def laid_of(kind, made):
+    """The (plan, funding) of each table of what an order says a run is made with."""
+    if kind == "table":
+        return [(made["plan"], made["funding"])]
+    if kind == "training":
+        return [(one.plan, one.funding) for one in made["scenarios"]]
+    return [(one["plan"], one["funding"]) for one in tables(made["manifest"], made["snapshots"], made["rules"], made["plans"])]
 
 
 def _to_the_letter(records):
@@ -457,6 +551,7 @@ class Handing:
         # ... and what it is held to from its first call on (review 8164316715): the files its paths were when that
         # call was handed on, and every record its supervisor has made of a call of this run, each as it was made.
         self._pinned, self._seen, self._spare = None, [], None
+        self._made = None  # what the first order said the run is made with, to the letter
         try:
             # ... the files, from here: what the paths are as this supervisor is made, before any check of them
             # and any call (review 8165272768) - a path looked up again later says what is there then.
@@ -565,8 +660,21 @@ class Handing:
             resume, receipts = self._needed(run)
             text = pack(Order(kind, made, run._run_id, run._trial_id, self._book_path, self._books, files,
                               receipts, args[0], tuple(args[1]), tuple(args[2]), resume))
+            # What is sent is read back off the order as it was written (review 8191996874) - not off the run again,
+            # which may hold something else by then - and held to what the entry laid, when the run has an entry's
+            # note, and to the first order of this run's, to the letter: a plan whose accounts are others starts
+            # nothing. What is read back of the books after is read against this, the order's own.
+            sent = unpack(text)
+            word = pack((sent.kind, sent.made))
+            watch = getattr(run, "_watch", None)
+            sends = getattr(watch, "sends", None)
+            agreed = (watch is None or (callable(sends) and sends(sent.kind, sent.made) is True)) and self._made in (None, word)
         except Exception:  # noqa: BLE001 - nothing was started on an order that cannot be written
             raise Unsupervisable("bad_order") from None
+        if not agreed:
+            return Supervised("raised", None, True, 0)  # nothing was started: no group, no time, no permit
+        self._made = word
+        _SENT[run] = sent
         # Every permit is asked with the worker's word for what it read and what it has open, and given only when
         # that is the order as it was written here and the run's own files, table by table (review 8155082574).
         # A worker that stands on anything else, or says nothing, gets none - not the first - and its call is one
@@ -760,7 +868,11 @@ class Handing:
 
     @staticmethod
     def _laid(run):
-        """The (plan, funding) of each table as the parent was given them - not as a worker made them."""
+        """The (plan, funding) of each table as the parent was given them - not as a worker made them: as the last
+        order said them, once one was sent, and not as the run holds them now (review 8191996874)."""
+        sent = _SENT.get(run)
+        if sent is not None:
+            return laid_of(sent.kind, sent.made)
         if type(run) is TableRun:
             return [(run._made["plan"], run._made["funding"])]
         if type(run) is ScenarioRun:

@@ -30,6 +30,7 @@ import os
 import stat
 from dataclasses import dataclass
 
+from .joint_prestart import together
 from .prestart_check import GAP, HELD
 from .start_evidence import (
     PROJECT,
@@ -183,3 +184,88 @@ def gathered(stages, book, history, expected, copy, given, host, made_up=False, 
     except Exception:  # noqa: BLE001 - not gathered is not complete
         lines = tuple((section, "listed", GAP, "bad_input", UNKNOWN) for section in SECTIONS)
         return Listing(False, False, lines, lines, None)
+
+
+# ------------------------------------------------------------------------------------- CASH-08B: for the two entries
+
+
+VERIFIED = ()  # sources of the project's own, verified apart from any caller: none exists
+
+
+@dataclass(frozen=True)
+class Source:
+    """What an entry is handed to check its files by: the expectation, the frozen copy, what was seen of the host."""
+
+    expected: Expected
+    copy: Copy
+    host: Seen
+
+
+def light(source):
+    """What the needed files are without reading them: for each declared path, the file it comes to and its size and
+    times. None when any cannot be asked. The same answer twice is no proof the bytes are the same - they are read
+    whole before each run - but a file put in another's place, written or touched in between gives another."""
+    try:
+        base, found = os.path.realpath(source.copy.root, strict=True), []
+        for path in sorted({path for paths in source.expected.needed for path in paths}):
+            if _inside(source.copy.root, path) is None:
+                return None
+            there = os.stat(os.path.join(base, *path.split("/")))
+            if not stat.S_ISREG(there.st_mode):
+                return None
+            found.append((path, there.st_dev, there.st_ino, there.st_size, there.st_mtime_ns, there.st_ctime_ns))
+        return tuple(found)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def entry(stages, book, history, source, given, made_up, joint=together):
+    """For an entry, before its first run is registered: (the joint check, a code or None, the files' light marks).
+
+    With no source there is the joint check alone, and that is enough for a fixture's entry only: the project's
+    gets `no_evidence`. With one, the list is gathered here and now - the same joint check, on the same reading of
+    the records, inside it - and must be complete; for the project's entry it must be the project's too, in every
+    line, and of a source verified apart from the caller - of which there is none: the project's entry begins nothing. Nothing gathered elsewhere or earlier is taken: there is nothing to hand in but the source. The marks
+    are taken before the reading and after it, and must be the same."""
+    if source is None:
+        return joint(stages, book, history, made_up=made_up), None if made_up is True else "no_evidence", None
+    if type(source) is not Source:
+        return None, "no_evidence", None
+    # Review 8186328298: an expectation, a copy and a host seen are all a caller's to make - five marks set True and
+    # nothing marked simulated is no proof of where any of it is from. There is no source of the project's that is
+    # verified apart from its caller, so the project's entry stops here, whatever it is handed, before anything is
+    # read or registered. (`VERIFIED` is where such a source would be named; it is empty.)
+    if made_up is not True and not any(source is one for one in VERIFIED):
+        return joint(stages, book, history, made_up=made_up), "evidence:not_verified", None
+    before = light(source)
+    found = gathered(stages, book, history, source.expected, source.copy, given, source.host, made_up=made_up)
+    after = light(source)
+    if found.joint is not None and not found.joint.clear:
+        return found.joint, None, None  # said as the joint check says it
+    if not found.complete:
+        section, item, _, what, _ = found.gaps[0] if found.gaps else ("files", "listed", GAP, "not_complete", UNKNOWN)
+        return found.joint, f"{section}:{item}:{what}", None
+    if made_up is not True and found.project is not True:
+        return found.joint, "evidence:not_the_project_s", None
+    if found.joint is None or before is None or before != after:
+        return found.joint, "files:copy:changed_while_read", None
+    return found.joint, None, after
+
+
+def reread(source, number, held):
+    """Before a later run is begun: its needed files read whole once more and held to what is expected of them, and
+    all the files' marks to what they were. None when they stand; else a fixed code."""
+    try:
+        if light(source) != held or held is None:
+            return "copy_changed"
+        wanted = {}
+        for _, files in source.expected.held:
+            for path, digest in files:
+                if wanted.setdefault(path, digest) != digest:
+                    return "copy_differs"
+        loaded, faults = read_copy(source.copy, source.expected.needed)
+        if faults[number] or dict(loaded[number]) != {path: wanted.get(path) for path in source.expected.needed[number]}:
+            return "copy_differs"
+        return None if light(source) == held else "copy_changed"
+    except Exception:  # noqa: BLE001
+        return "copy_differs"
