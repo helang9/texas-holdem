@@ -88,6 +88,11 @@ class CgroupSystem:
     def __init__(self, host, root, run_id, enabled=False):
         self._host, self._root, self._run, self._enabled, self._made, self._groups = host, root, run_id, enabled, 0, []
 
+    @property
+    def run_id(self):
+        """The run whose name this system's groups are made under. Read by the check before a start (CASH-05D)."""
+        return self._run
+
     def missing(self):
         if self._enabled is not True or self._host is None or type(self._root) is not str or not self._root.startswith("/"):
             return REQUIRED

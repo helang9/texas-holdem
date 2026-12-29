@@ -84,6 +84,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import time
 from dataclasses import dataclass
 
@@ -220,12 +221,30 @@ def _input_error(trial_id, budget, roles, allowance, chunk):
     return None
 
 
+def _open_files():
+    """{descriptor: (device, inode)} of the regular files this process has open, or None where that cannot be listed."""
+    found = {}
+    try:
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                one = os.stat(f"/proc/self/fd/{name}")
+            except OSError:
+                continue  # closed since it was listed - the listing's own descriptor is one
+            if stat.S_ISREG(one.st_mode):
+                found[name] = (one.st_dev, one.st_ino)
+    except OSError:
+        return None
+    return found
+
+
 class TrialBook:
     """Every trial ever opened, in one SQLite file. One writer."""
 
     def __init__(self, path):
         self._path = path
+        before = _open_files()
         self._db = sqlite3.connect(path, isolation_level=None)
+        opened = _open_files()
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS trial ("
             " trial_id TEXT PRIMARY KEY, state TEXT NOT NULL, code TEXT NOT NULL,"
@@ -238,6 +257,14 @@ class TrialBook:
             " run_id TEXT NOT NULL) STRICT")
         # Trials whose closing was committed and has not yet been found in the file by a second connection.
         self._db.execute("CREATE TABLE IF NOT EXISTS unconfirmed (trial_id TEXT PRIMARY KEY) STRICT")
+        # Which file this connection is on (CASH-05D, reviews 8173122495 and 8173363720): a path may come to name
+        # another file while the connection goes on with the one it opened - also between the opening and any look
+        # at the path afterwards. So it is the file the opening itself brought into this process that is held: the
+        # one regular file on a descriptor that was not open on it before. None when that is not exactly one - told
+        # nowhere, or not to be told apart - and then nothing takes this book for the file of any path.
+        new = None if before is None or opened is None else \
+            {file for name, file in opened.items() if before.get(name) != file}
+        self._file = next(iter(new)) if new is not None and len(new) == 1 else None
 
     def close(self):
         self._db.close()
