@@ -864,6 +864,25 @@ def test_a_path_made_to_name_another_file_while_the_book_is_being_opened_is_not_
         moved.close()
 
 
+def test_a_book_opened_on_a_descriptor_the_library_kept_is_still_known_to_be_its_path_s_file(path):
+    """Found by CASH-06B's full run: a connection closed while another of this process held the file leaves its
+    descriptor with the library, which opens the next connection on it - nothing new is opened, and the book's
+    file was not known: every such book a gap, and no first of two runs registered in it."""
+    first = TrialBook(path)
+    first._db.execute("PRAGMA journal_mode = wal")
+    first._db.execute("SELECT count(*) FROM once").fetchall()
+    passing = sqlite3.connect(path)
+    passing.execute("SELECT count(*) FROM sqlite_master").fetchall()
+    passing.close()  # kept by the library: `first` still holds the file
+    again = TrialBook(path)
+    try:
+        assert again._file == first._file == (os.stat(path).st_dev, os.stat(path).st_ino)
+        assert checked_on(again, path, **FIRST).clear is True
+    finally:
+        again.close()
+        first.close()
+
+
 def test_a_book_made_new_or_opened_again_is_the_file_its_path_names(tmp_path, path):
     made = TrialBook(path)
     try:

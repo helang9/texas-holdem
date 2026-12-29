@@ -44,7 +44,7 @@ from .cash_flow import FlowError
 from .cash_scenarios import _file_of
 from .chunk_handover import _Fresh, _looked, _path_of, _raw
 from .hand_evidence import BadEvidence
-from .joint_prestart import Stage, together
+from .joint_prestart import Stage, bound, together
 from .ledger_audit import ON_RECORD, audit, names_cross
 from .prestart_check import GAP
 from .t0_entry import (
@@ -210,6 +210,14 @@ def _reads_again(pair, flow):
 
 def _all_intact(supervisors):
     return all(_intact(one) for one in supervisors)
+
+
+class _Loose(FlowError):
+    """An arm's supervisor is not its plan's run's: `arm` says whose."""
+
+    def __init__(self, arm):
+        super().__init__("run_id:system_of_another_run")
+        self.arm = arm
 
 
 class _Watching:
@@ -495,8 +503,14 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             # What was confirmed is looked after while an arm runs, before it is entered and before every hand of it
             # is given leave for: the four files the paths were when the supervisors were made (review 8165272768),
             # every record of the calls before, and - while arm b runs - arm a's settled files, untouched.
-            still = lambda marks=tuple(was for _, was in settled): _all_intact(supervisors) and all(
+            # ... and each arm's supervisor is its plan's run's, down to the system that makes its groups (review
+            # 8175502618): asked before an arm is entered and before every hand, of both arms - one that became
+            # another run's after both were checked starts nothing more.
+            loose = lambda: [n for n in (0, 1) if not bound(supervisors[n], plans[n])]
+            still = lambda marks=tuple(was for _, was in settled), loose=loose: _all_intact(supervisors) and not loose() and all(
                 _mark(books[n]) == was for n, was in enumerate(marks))
+            if loose():
+                raise _Loose(ARMS[loose()[0]])
             if not still():
                 raise FlowError("arm_a_differs" if _all_intact(supervisors) else "files_differ")
             watch = supervisor = _Watching(supervisors[number], still)
@@ -511,7 +525,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
         except FlowError as failed:
             if number:
                 counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], order.back)
-            return Timing(False, f"{arm}:{failed.code}", tuple(records))
+            return Timing(False, f"{getattr(failed, 'arm', arm)}:{failed.code}", tuple(records))
         records.append(record)
         outcome = record.outcome
         if outcome.status == "refused":
@@ -525,7 +539,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             # Whole: ended by itself, or stopped at its limit of hands and at nothing else - the budget is the case's hands.
             ended = outcome.status == "completed" or (outcome.status, outcome.code) == ("stopped", "hand_limit")
             if watch is not None and watch.broke:
-                code = "arm_a_differs" if number and _all_intact(supervisors) else "files_differ"
+                code = "run_id:system_of_another_run" if loose() else "arm_a_differs" if number and _all_intact(supervisors) else "files_differ"
             elif not ended or outcome.hands != CASE.hands or flow.state != "settled":
                 code = "not_settled" if ended else outcome.code
             elif record.halted or record.over:
@@ -548,6 +562,8 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
                 else:
                     wanted.append(tuple(totals["net"]))
                     settled.append((flow, mark))
+            if code is None and loose():
+                code = "run_id:system_of_another_run"  # whatever it did, it was not this arm's run's to the end
             if code is None and number == 1:
                 # Before there is a result: both arms' files once more, whole - untouched since each was confirmed,
                 # and read again as the arm that was settled, hand for hand.
@@ -584,6 +600,8 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             code = "usage_unknown"
         if code is None and (booked[1] or tail[1] or late):
             code = "over"
+        if code == "run_id:system_of_another_run" and loose():
+            return Timing(False, f"{ARMS[loose()[0]]}:{code}", tuple(records))  # the arm whose supervisor it is
         if code is not None:
             return Timing(False, f"{arm}:{code}", tuple(records))
         inside.append(outcome.cpu_ms)

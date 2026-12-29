@@ -20,7 +20,7 @@ from training.cgroup_system import CgroupSystem
 from training.chunk_handover import Handing, pack, unpack
 from training.group_supervisor import GroupSupervisor
 from training.ledger_audit import audit
-from training.t0_timing import CASE, timing
+from training.t0_timing import CASE, simulated_timing, timing
 from training.trial_guard import TrialBook
 
 from .test_cgroup_system import ROOT as GROUP_ROOT
@@ -29,14 +29,14 @@ from .test_chunk_handover import Working
 from .test_referee_rebuy_ledger import NET
 from .test_referee_rebuy_ledger_store import fresh
 from .test_referee_submit_store import opened
-from .test_t0_timing import SHA
+from .test_t0_timing import SHA, lines, spent
 from .test_t0_timing_store import plan_of, written
 
 JOURNALS = pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 RUNS = ("speed-a", "speed-b")
 
 
-def ran(tmp_path, journal, chunk=1, host=None, pairs=None, runs=None, **more):
+def ran(tmp_path, journal, chunk=1, host=None, pairs=None, runs=None, reading=None, **more):
     """The case's two arms, each on a pair of files of its own, every call an order to a worker of the one host."""
     files = []
     for arm in "ab":
@@ -49,6 +49,8 @@ def ran(tmp_path, journal, chunk=1, host=None, pairs=None, runs=None, **more):
     host.shown = True  # the meter counts the groups that are gone
 
     def meter():
+        if reading is not None:
+            reading(host)  # what a test has happen as the meter is read
         return 1.0, sum(used for folder, used in host.used.items() if not host.members[folder]) / S
 
     given = {"meter": meter, "outer_meter": meter, "clock": lambda: host.now / S, "cores": lambda: 1, "chunk": chunk}
@@ -59,8 +61,11 @@ def ran(tmp_path, journal, chunk=1, host=None, pairs=None, runs=None, **more):
     host.watch = watch
     book = TrialBook(path)
     try:
-        found = timing(book, SHA, runs, (plan_of("a"), plan_of("b")), books, cl, watch, (dict(given), dict(given)),
-                       **{"enabled": True, "history": (), **more})
+        # CASH-06B (review 8175502618): a fixture's records, by the entry for fixtures, with the two lines of its list
+        feeds = (plan_of("a"), plan_of("b"))
+        found = simulated_timing(book, SHA, runs, feeds, books, cl, watch, (dict(given), dict(given)),
+                                 **{"enabled": True, "history": (), "listed": lines(runs, feeds), **more})
+        assert found.made_up is True
         return found, book.trials(), files, path, host
     finally:
         book.close()
@@ -1134,3 +1139,46 @@ def test_files_that_could_not_be_told_when_the_supervisor_was_made_start_nothing
     assert failed and found.valid is False and found.reason == "a:files_differ" and found.cost_ms == () and found.records == ()
     assert given(host) == 0 and host.channels == [] and written([files[0]]) == [(0, 0)]  # nothing registered, nothing begun
     assert written(files_under(tmp_path)) == [(0, 0), (0, 0)] and path
+
+
+# ------------------------------------------------------- CASH-06B: the supervisor's system, to the end (review 8175502618)
+
+
+def test_the_project_s_entry_is_not_this_fixture_s(tmp_path):
+    """The chain's fixture goes in by `simulated_timing`; the project's entry, handed the same, begins nothing."""
+    book = TrialBook(str(tmp_path / "t0.db"))
+    try:
+        found = timing(book, SHA, RUNS, (plan_of("a"), plan_of("b")), ((None, None), (None, None)), cl, (None, None),
+                       ({"meter": lambda: (1.0, 0.0), "outer_meter": lambda: (1.0, 0.0), "clock": lambda: 1.0},) * 2,
+                       enabled=True, history=(), listed=lines(RUNS, (plan_of("a"), plan_of("b"))))
+        assert found.valid is False and found.made_up is False and book.trials() == []
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("at, reason, permits", [(None, None, 4), (1, "b:run_id:system_of_another_run", 0), (2, "b:run_id:system_of_another_run", 0),
+                                                 ("b's first", "b:run_id:system_of_another_run", 2)],
+                         ids=["not changed", "before the entry's first reading", "at arm a's second reading", "at arm b's first reading"])
+def test_a_supervisor_whose_system_is_made_another_run_s_makes_no_group_for_this_timing(tmp_path, at, reason, permits):
+    """P1 (review 8175502618): 120000 ms left, two hands a call. Arm b's supervisor given a system of `speed-x` on the
+    same host - as arm a's second outer reading is taken, or arm b's first: valid, four permits, groups made as
+    `speed-x-1` and recorded as `speed-b`. Before arm a is registered: nothing is, and no permit is given. After
+    arm a ran: arm b is not begun, what arm a used stays, and there is no valid timing."""
+    read = []
+
+    def reading(host):
+        read.append(len(host.channels))
+        turn = len(read) == at if type(at) is int else at is not None and len(host.channels) == 1 and not turned
+        if turn:
+            turned.append(1)
+            host.watch[1]._inner.system = CgroupSystem(host, root=GROUP_ROOT, run_id="speed-x", enabled=True)
+
+    turned = []
+    found, trials, _, _, host = ran(tmp_path, "DELETE", 2, history=spent(120_000), reading=reading)
+    assert (found.valid, found.reason) == (reason is None, reason)
+    assert not any("speed-x" in folder for folder in host.used)  # no group under another run's name
+    assert sum(row[4] for row in trials) == permits  # hands given leave for
+    if reason:
+        assert host.watch[1]._inner.records == []  # arm b's supervisor was asked for nothing
+        assert [row[0] for row in trials] == ["speed:t0-a"][: permits // 2]
+        assert all(row[6] > 0 for row in trials)  # what arm a used is kept, and not built on

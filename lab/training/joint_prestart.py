@@ -52,6 +52,17 @@ class Joint:
     made_up: bool = False
 
 
+def bound(supervisor, plan):
+    """Whether a supervisor is the plan's run's, down to the system its groups are really made by (review
+    8175502618): its own run id and its system's are the plan's. Asked whenever it matters - when the check of
+    both is done, before a run is registered, before a permit, before a result is given - for what a supervisor
+    says once it need not say again."""
+    try:
+        return type(plan.run_id) is str and supervisor.run_id == plan.run_id and supervisor.system.run_id == plan.run_id
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class _Read:
     """The records as they were read, once: the same to every stage - and broken off where the reading broke off."""
 
@@ -151,4 +162,9 @@ def _together(stages, book, history, made_up, items):
                 items["share"] = (HELD, "") if all(left[kind] >= need for kind, need in wanted.items()) else (CONFLICT, "share_short_for_both")
         except Exception:  # noqa: BLE001
             items["share"] = (GAP, "budget_not_said")
-    return _joint(found, items, made_up)
+    joint = _joint(found, items, made_up)
+    # Last (review 8175502618): each stage's supervisor asked once more whose it is, after everything that was
+    # asked of either - a supervisor that became another run's while it was asked what it lacks is found here.
+    loose = tuple((number, "run_id", CONFLICT, "system_of_another_run") for number, one in enumerate(stages)
+                  if not bound(one.supervisor, one.plan) and not any(gap[:2] == (number, "run_id") for gap in joint.gaps))
+    return joint if not loose else Joint(False, joint.stages, joint.items, (*loose, *joint.gaps), made_up)
