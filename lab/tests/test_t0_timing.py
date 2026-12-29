@@ -28,6 +28,7 @@ from training.t0_timing import (
     SHOVE,
     Timing,
     arm_inputs,
+    simulated_timing,
     timing,
 )
 from training.trial_guard import Budget, Roles, Supervised, TrialBook
@@ -110,8 +111,12 @@ def ran(path, costs=(0.25, 0.25), chunk=1, run_ids=("speed-a", "speed-b"), settl
         before(clock, book)
     try:
         with patch.object(cash_flow, "settle_run", settling), patch.object(cash_flow, "check_session", check):
-            found = timing(book, SHA, run_ids, (FEED, FEED), ((None, None), (None, None)), None, watch, (dict(measures), dict(measures)),
-                           **{"enabled": True, "history": (), "made_up": True, "listed": lines(run_ids), **more})
+            # CASH-06B: a fixture's records go in by the entry for fixtures, and what comes back says so; `made_up=False`
+            # asks the project's own entry, which is bound to the project's records whatever it is handed.
+            entry = simulated_timing if more.pop("made_up", True) else timing
+            found = entry(book, SHA, run_ids, (FEED, FEED), ((None, None), (None, None)), None, watch, (dict(measures), dict(measures)),
+                          **{"enabled": True, "history": (), "listed": lines(run_ids), **more})
+            assert found.made_up is (entry is simulated_timing)
         try:
             trials = book.trials()
         except Exception:  # noqa: BLE001 - a test that closed the book under the timing
@@ -181,7 +186,7 @@ def test_bound_to_the_records_on_file_a_timing_is_refused_for_the_speed_share_is
 
 
 def test_arms_that_are_not_two_runs_of_their_own_start_nothing(path):
-    assert ran(path, run_ids=("speed-a", "speed-a"))[0] == Timing(False, "bad_arms")
+    assert ran(path, run_ids=("speed-a", "speed-a"))[0] == Timing(False, "bad_arms", made_up=True)
     book = TrialBook(path)
     meter = lambda: (1.0, 0.0)
     given = {"meter": meter, "outer_meter": meter, "clock": lambda: 1.0}
@@ -1220,7 +1225,9 @@ def test_the_project_s_speed_share_has_no_balance_whatever_records_are_handed_in
 
 ARM_B = {
     "another commit, as good as any": ({"listed": lines(version=OTHER_SHA)}, "a:version:"),  # the list's, not the checkout's
-    "another commit for arm b": ({"listed": lines(version=OTHER_SHA)[:1] + lines()[1:]}, "a:version:"),
+    "another commit for arm b": ({"listed": (lines()[0], replace(lines()[1], version=OTHER_SHA))}, "b:version:differs"),
+    "another commit for arm a": ({"listed": (replace(lines()[0], version=OTHER_SHA), lines()[1])}, "a:version:differs"),
+    "a third line": ({"listed": (*lines(), lines()[1])}, "a:not_listed"),
     "arm b of another task": ({"listed": lines(task="another")}, "b:task:"),
     "arm b given another feed": ({"listed": lines(inputs=arm_inputs("b", SimpleNamespace(session_id="other")))}, "b:inputs:differs"),
     "arm b given arm a's": ({"listed": lines(inputs=arm_inputs("a", FEED))}, "b:inputs:differs"),
@@ -1267,3 +1274,84 @@ def test_the_check_of_both_arms_comes_after_the_outer_reading_and_before_arm_a_i
     assert found.valid is True and len(seen) == 1
     read, registered, runs = seen[0]
     assert read >= 1 and registered == [] and runs == ["speed-a", "speed-b"]  # the outer meter read; no trial yet
+
+
+def test_the_project_s_entry_has_no_switch_for_a_fixture_s_records_and_a_fixture_s_answer_says_what_it_is(path):
+    """Review 8174635870: the same empty records, and only a flag between refused and valid - and the valid answer
+    not marked. The project's entry takes no such flag; the fixtures' entry marks every answer it gives."""
+    import inspect
+
+    assert "made_up" not in inspect.signature(timing).parameters and "made_up" not in inspect.signature(simulated_timing).parameters
+    project, trials, watch, _ = ran(path, made_up=False)
+    assert (project.valid, project.reason, project.made_up, trials) == (False, "a:records:records_left_out", False, [])
+    assert [one.calls for one in watch] == [[], []]
+    fixture, _, _, _ = ran(path + "2")
+    assert fixture.valid is True and fixture.made_up is True
+    refused, _, _, _ = ran(path + "3", run_ids=("speed-a", "speed-a"))
+    assert refused == Timing(False, "bad_arms", made_up=True)  # refused, and still a fixture's answer
+    with pytest.raises(TypeError):
+        timing(None, SHA, None, None, None, None, None, None, enabled=True, made_up=True)
+
+
+def put_in_between(path, clock, trial, at=2):
+    """As the meter is read for the `at`-th time - after both arms were checked, before arm a is registered - another
+    connection books a run of the speed share, 1 ms, under `trial`: whole, cleared, as the entry would leave it."""
+    from .test_t0_entry import earlier as booked
+
+    def now(clock):
+        del clock.shown[at]
+        other = TrialBook(path)
+        try:
+            booked(other, trial, 1)
+        finally:
+            other.close()
+        return clock.own, clock.kids
+
+    clock.shown[at] = now
+
+
+@pytest.mark.parametrize("left, trial, reason", [
+    (120_000, "speed:prev", "a:later_share_short"), (128_000, "speed:t0-b", "a:later_trial_exists"),
+], ids=["one millisecond used by another", "arm b's trial taken by another"])
+def test_what_changes_after_both_arms_were_checked_is_found_as_arm_a_is_registered_and_neither_is_called(path, left, trial, reason):
+    """P1 (review 8174635870): both arms checked and clear; then, before arm a is registered, another connection
+    books 1 ms of the share - 119999 left for two arms of sixty seconds - or takes arm b's trial name. Arm a was
+    run, 250 ms, and only then was it found. Arm a's registration holds arm b's names and limit under its lock:
+    nothing new is registered, no supervisor is called."""
+    found, trials, watch, clock = ran(path, history=spent(left), before=lambda clock, book: put_in_between(path, clock, trial))
+    assert 2 not in clock.shown  # it was done, in between
+    assert found.valid is False and found.reason == reason
+    assert [one.calls for one in watch] == [[], []]
+    assert [row[0] for row in trials] == [trial]  # the other's, and no trial of either arm
+
+
+def test_exactly_enough_for_both_when_arm_a_is_registered_is_enough(path):
+    found, trials, _, _ = ran(path, history=spent(120_000))
+    assert found.valid is True and len(trials) == 2
+    again, later, watch, _ = ran(path, history=spent(120_000), run_ids=("speed-c", "speed-d"))  # the arms' trial names are taken
+    assert again.valid is False and [one.calls for one in watch] == [[], []] and len(later) == 2
+
+
+def test_a_book_put_in_the_path_s_place_after_both_arms_were_checked_is_not_registered_in(path):
+    """Review 8174635870 (3): the book the timing holds moved away and an empty one made at its path, after the check
+    and before arm a is registered. Arm a's registration holds the file to the path's, under its lock."""
+    import os
+
+    def swap(clock, book):
+        def now(clock):
+            del clock.shown[2]
+            os.rename(path, path + ".moved")
+            TrialBook(path).close()
+            return clock.own, clock.kids
+
+        clock.shown[2] = now
+
+    found, trials, watch, clock = ran(path, history=spent(120_000), before=swap)
+    # found by the entry's own look at its book, before the lock; under the lock it would be `book_mismatch`
+    assert 2 not in clock.shown and (found.valid, trials) == (False, []) and found.reason in ("a:book_unverifiable", "a:book_mismatch")
+    assert [one.calls for one in watch] == [[], []]
+    empty = TrialBook(path)
+    try:
+        assert empty.trials() == [] and audit(empty, ()).names == ()
+    finally:
+        empty.close()

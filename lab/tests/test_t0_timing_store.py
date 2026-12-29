@@ -17,7 +17,7 @@ cl = pytest.importorskip("database.cash_ledger", reason="database/cash_ledger.py
 feed = pytest.importorskip("database.cash_feed", reason="database/cash_feed.py of #20 is not in this branch")
 
 from training.ledger_audit import audit
-from training.t0_timing import CASE, timing
+from training.t0_timing import CASE, simulated_timing
 from training.trial_guard import TrialBook
 
 from .test_referee_rebuy_ledger import NET
@@ -49,9 +49,9 @@ def ran(tmp_path, journal, chunk=1, cost=0.25, paths=None, plans=None, book="t0.
     path = str(tmp_path / book)
     book = TrialBook(path)
     try:
-        found = timing(book, SHA, ("speed-a", "speed-b"), plans or (plan_of("a"), plan_of("b")), books, cl, watch,
-                       (dict(measures), dict(measures)),
-                       **{"enabled": True, "history": (), "made_up": True, "listed": lines(feeds=plans or (plan_of("a"), plan_of("b"))), **more})
+        found = simulated_timing(book, SHA, ("speed-a", "speed-b"), plans or (plan_of("a"), plan_of("b")), books, cl, watch,
+                                 (dict(measures), dict(measures)),
+                                 **{"enabled": True, "history": (), "listed": lines(feeds=plans or (plan_of("a"), plan_of("b"))), **more})
         return found, book.trials(), files, path
     finally:
         book.close()
@@ -136,3 +136,60 @@ def test_asked_again_nothing_is_dealt_stored_or_booked_again(tmp_path, journal):
     again, rows_again, files, _ = ran(tmp_path, journal)
     assert found.valid is True and again.valid is False and again.reason == "a:run_on_record" and rows_again == trials
     assert [len(rows(src)["hands"]) for src, _ in files] == [2, 2]
+
+
+def sessions(files):
+    """Every session id written to either arm's files, whatever table holds it."""
+    found = set()
+    for pair in files:
+        for file in pair:
+            db = sqlite3.connect(file)
+            try:
+                for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+                    if "session_id" in [row[1] for row in db.execute(f"PRAGMA table_info({table})")]:
+                        found |= {row[0] for row in db.execute(f"SELECT DISTINCT session_id FROM {table}")}
+            finally:
+                db.close()
+    return found
+
+
+@JOURNALS
+@pytest.mark.parametrize("then", ["another feed for arm b", "arm b's taken away", "one more", "none for arm b"])
+def test_a_feed_put_in_the_caller_s_list_as_the_records_are_read_is_not_what_is_run(tmp_path, journal, then):
+    """P1 (review 8174635870): the lines made from the two feed plans; as the records were read, arm b's plan in the
+    caller's list was changed for one of another session. Arm b was listed and registered with the first and dealt
+    from the second: valid, and `S-changed` in the books. The pairs are fixed before anything is read."""
+    from dataclasses import replace
+
+    from .test_t0_timing import spent
+
+    plans = [plan_of("a"), plan_of("b")]
+    listed = lines(feeds=tuple(plans))
+
+    def records():
+        yield from spent(120_000)
+        if then == "another feed for arm b":
+            plans[1] = replace(plans[1], session_id="S-changed")
+        elif then == "arm b's taken away":
+            del plans[1]
+        elif then == "one more":
+            plans.append(replace(plans[1], session_id="S-changed"))
+        else:
+            plans[1] = None
+
+    found, trials, files, _ = ran(tmp_path, journal, 2, plans=plans, listed=listed, history=records())
+    assert found.valid is True and found.made_up is True and len(trials) == 2
+    assert sessions(files) == {"S-t0-a", "S-t0-b"}  # dealt from what was listed, and from nothing else
+
+
+@JOURNALS
+def test_a_feed_changed_before_the_call_is_not_the_one_listed(tmp_path, journal):
+    from dataclasses import replace
+
+    from .test_t0_timing import spent
+
+    plans = [plan_of("a"), plan_of("b")]
+    listed = lines(feeds=tuple(plans))
+    plans[1] = replace(plans[1], session_id="S-changed")
+    found, trials, files, _ = ran(tmp_path, journal, 2, plans=plans, listed=listed, history=spent(120_000))
+    assert (found.valid, found.reason, trials) == (False, "b:inputs:differs", []) and sessions(files) == set()

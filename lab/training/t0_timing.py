@@ -118,6 +118,7 @@ class Timing:
     per_hand_ms: tuple = ()  # the whole flow's cost over the hands, exact
     used_ms: int | None = None  # what the speed share shows used more than before: the two arms, and nothing else
     missing: tuple = MISSING
+    made_up: bool = False  # an answer of `simulated_timing`, on a fixture's records: not the project's
 
 
 def expected(plan, feed_plan, arm):
@@ -344,7 +345,22 @@ def arm_inputs(arm, feed_plan):
 
 
 def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, *, enabled=False, history=ON_RECORD,
-           listed=None, depends_on=(), made_up=False) -> Timing:
+           listed=None, depends_on=()) -> Timing:
+    """The project's entry: bound to the project's own records (`ledger_audit.ON_RECORD`), whatever `history` it is
+    handed - records that leave those out are records left out. There is no switch here that stands a fixture's
+    records in for them (review 8174635870). See `_timing`."""
+    return _timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, enabled, history, listed, depends_on, False)
+
+
+def simulated_timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, *, enabled=False, history=(),
+                     listed=None, depends_on=()) -> Timing:
+    """The same on a fixture's records, for tests: every answer it gives says so (`made_up`), valid or not. It is
+    not the project's entry and its answers are not the project's."""
+    found = _timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, enabled, history, listed, depends_on, True)
+    return dataclasses.replace(found, made_up=True)
+
+
+def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, enabled, history, listed, depends_on, made_up) -> Timing:
     """Run the case's two arms in `book` and read their cost off it. See the module.
 
     `run_ids`, `feed_plans`, `books` ((store, ledger) of each arm), `supervisors` and `measures` are pairs, arm a
@@ -361,8 +377,10 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
     `listed` is the two arms' lines of the list the timing was fixed in (`prestart_check.Listed`), `depends_on` the
     full commits added to the checkout; each arm's inputs are named here from what it is really given
     (`arm_inputs`). Both arms are held to their lines together (`joint_prestart.together`) before arm a is
-    registered. `made_up=True` says the records are a fixture's, not the project's: on the project's own the speed
-    share has no balance, and no timing is begun."""
+    registered. On the project's own records the speed share has no balance, and no timing is begun.
+
+    The pairs are fixed as they are handed in (review 8174635870): what a caller's list is made to hold while the
+    records are read is not what is run - each arm is listed, planned, run and read again from the one feed plan."""
     if enabled is not True:
         return Timing(False, "closed")
     pairs = (run_ids, feed_plans, books, supervisors, measures)
@@ -371,6 +389,11 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             or any(not isinstance(given, dict) or "history" in given or "outer_start" in given or "outer_seen" in given
                    or not all(callable(given.get(key)) for key in ("meter", "outer_meter", "clock")) for given in measures):
         return Timing(False, "bad_arms")
+    # Fixed here, before anything outside is read (review 8174635870): the arms' run ids, feed plans, books,
+    # supervisors and measures, and the list's two lines - what the caller's lists hold afterwards is not looked at.
+    run_ids, feed_plans, supervisors, measures = tuple(run_ids), tuple(feed_plans), tuple(supervisors), tuple(measures)
+    books = tuple(tuple(pair) for pair in books)
+    listed = tuple(listed) if type(listed) in (tuple, list) and len(listed) == 2 else None
     # One wall clock for the whole timing, read in one order (review 8157444699): the arms' clocks are that clock,
     # and every reading of it - this entry's, the run's entry's, the guard's - is held to the one before, across the
     # arms too. A reading that is none, or less than the last, is remembered: nothing is begun or given out after it.
@@ -424,10 +447,9 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
     # its groups are made under - both, on the one book and these records, before arm a is registered. After the
     # outer reading: what it costs is arm a's. It reads only, and is no leave: each arm's entry registers under the
     # book's lock on what it reads there then.
-    try:
-        stages = tuple(Stage(listed[number], plans[number], f"t0-{arm}", CASE.budget, supervisors[number]) for number, arm in enumerate(ARMS))
-    except Exception:  # noqa: BLE001 - no list of two lines
-        return Timing(False, "a:not_listed")
+    if listed is None:
+        return Timing(False, "a:not_listed")  # no list of exactly two lines
+    stages = tuple(Stage(listed[number], plans[number], f"t0-{arm}", CASE.budget, supervisors[number]) for number, arm in enumerate(ARMS))
     both = together(stages, book, history, made_up=made_up)
     if not both.clear:
         stage, item, _, what = both.gaps[0] if both.gaps else ("together", "stages", GAP, "not_clear")
@@ -478,6 +500,13 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             if not still():
                 raise FlowError("arm_a_differs" if _all_intact(supervisors) else "files_differ")
             watch = supervisor = _Watching(supervisors[number], still)
+            if arm_inputs(arm, feed_plans[number]) != plan.inputs:
+                raise FlowError("inputs_changed")  # the feed this arm would be dealt from is not the one it was listed with
+            if number == 0:
+                # Under arm a's own registration lock (review 8174635870): arm b's names free, the book the file
+                # its path names, and arm b's frozen limit left of the share beside arm a's.
+                given["with_free"] = ((plans[1].run_id, "speed:t0-b"),)
+                given["with_reserve_ms"] = CASE.budget.cpu_seconds * 1000
             record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given)
         except FlowError as failed:
             if number:
@@ -502,6 +531,8 @@ def timing(book, version, run_ids, feed_plans, books, api, supervisors, measures
             elif record.halted or record.over:
                 code = "halted" if record.halted else "over"
             else:
+                if arm_inputs(arm, feed_plans[number]) != plan.inputs:
+                    raise BadEvidence("inputs_changed")
                 _, totals = flow.verified_evidence(expected(plan, feed_plans[number], arm))
                 hands, _ = flow.evidence
                 again = tuple(seat for seat, chips in enumerate(hands[0]["report"]["stacks"]) if chips == 0)
