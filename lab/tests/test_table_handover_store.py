@@ -514,8 +514,8 @@ def test_arm_a_changed_once_the_last_round_has_read_it_is_no_result(tmp_path, jo
 def test_the_last_round_with_nothing_changed_is_the_result(tmp_path, journal, monkeypatch):
     calls = changed_in_the_last_round(monkeypatch, lambda: None)
     found, _, _, _, host = ran(tmp_path, journal)
-    # four as the round goes, and both arms once more after the last reading (review 8177432439)
-    assert len(calls) == 6 and found.valid is True and found.used_ms == 1000
+    # four, all of them while arm b is counted (review 8177947356): none after the last reading
+    assert len(calls) == 4 and found.valid is True and found.used_ms == 1000
     # two calls an arm, a record each - and two records that say the same are two records
     for watch in host.watch:
         records = watch._inner.records
