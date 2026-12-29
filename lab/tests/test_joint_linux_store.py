@@ -24,6 +24,8 @@ import importlib
 import sys
 from dataclasses import replace
 
+from training.linux_ops import GATE_PATH, GATE_SHA256, PYTHON_PATH
+from training.linux_reads import DEDICATED
 from training.wire_handover import decode, serve
 from training.worker_gate import WORK
 
@@ -31,8 +33,11 @@ from training import version_manifest as vm
 from training.chunk_handover import work as real_work
 from training.t0_timing import CASE
 
+from . import test_table_handover_store as table_handover
+from . import test_trial_chain_store as trial_chain
 from .test_cash_trial import SHA
-from .test_cgroup_system import ROOT, S
+from .test_cgroup_system import ROOT as OLD_ROOT
+from .test_cgroup_system import S
 from .test_entries_read import timed as timed_alone
 from .test_joint_entries_store import (  # noqa: F401 - `reference` is a fixture
     ENDS,
@@ -55,13 +60,17 @@ from .test_wired_entries_store import amiss
 MOUNT = "/sys/fs/cgroup"
 
 
-@pytest.fixture(autouse=True)
-def _the_made_up_group(monkeypatch):
-    """The fixtures this file shares with #78 name their group `/sys/fs/cgroup/trial`. Here, and only here, that is
-    the name the survey takes for the project's own group; the name itself is 09B's and 09C's to test."""
-    from training import linux_reads
+ROOT = MOUNT + "/user.slice/" + DEDICATED  # the project's own group, by the name the survey takes for it
 
-    monkeypatch.setattr(linux_reads, "DEDICATED", "trial")
+
+@pytest.fixture(autouse=True)
+def _the_project_s_group(monkeypatch):
+    """The helpers shared with #78 make their group systems on `/sys/fs/cgroup/trial`, which no survey passes. Here
+    they make them on the project's own group: the fixtures are changed, not what is asked of the machine."""
+    monkeypatch.setattr(table_handover, "GROUP_ROOT", ROOT)
+    monkeypatch.setattr(trial_chain, "GROUP_ROOT", ROOT)
+
+
 JOURNALS = pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 
 
@@ -84,7 +93,7 @@ class Machine:
                       ROOT + "/cgroup.kill": "", ROOT + "/cgroup.events": "populated 0\nfrozen 0\n", ROOT: "",
                       ROOT + "/cgroup.controllers": "cpu memory pids\n", ROOT.rpartition("/")[0] + "/cgroup.procs": "1\n",
                       "/proc/self/mountinfo": f"31 24 0:27 / {MOUNT} rw,nosuid - cgroup2 cgroup2 rw\n",
-                      "/proc/self/cgroup": "0::/user.slice/session-1.scope\n", "/copy/python": "", "/copy/lab/training/worker_gate.py": ""}
+                      "/proc/self/cgroup": "0::/user.slice/session-1.scope\n", PYTHON_PATH: "", GATE_PATH: ""}
 
     def _op(self, name, *more):
         self.log.append((name, *more))
@@ -109,8 +118,7 @@ class Machine:
         for proc in self.workers:
             if where.startswith(f"/proc/{proc.pid}/"):
                 return {"cgroup": "0::" + (proc.group or "/user.slice/session-1.scope")[len(MOUNT) if proc.group else 0:] + "\n",
-                        "status": f"Name:\tpython\nCpus_allowed_list:\t{proc.cores}\n", "net/dev": "a\nb\n    lo: 0 0\n", "environ": "",
-                        "stat": f"{proc.pid} (python) S " + "0 " * 13 + "\n"}[where.partition(f"/proc/{proc.pid}/")[2]]
+                        "status": f"Name:\tpython\nCpus_allowed_list:\t{proc.cores}\n", "net/dev": "a\nb\n    lo: 0 0\n", "environ": ""}[where.partition(f"/proc/{proc.pid}/")[2]]
         if where not in self.files:
             raise FileNotFoundError(where)
         return self.files[where]
@@ -133,8 +141,11 @@ class Machine:
     def empty(self, path):
         return self.read(path) == ""
 
-    def ticks(self):
-        return 100
+    def digest(self, path):
+        return {GATE_PATH: GATE_SHA256}[path]
+
+    def cpu_ns(self, pid):
+        return 0  # put in its group before it has used anything: all of its time is the group's too
 
     def interfaces(self):
         return ("lo",)
@@ -284,7 +295,7 @@ class OnLinux(HostAdapter):
 
     def __init__(self, sim=None, **more):
         self.sim = sim or Machine(**more)
-        self.ops = LinuxOps(self.sim, LinuxReads(self.sim, enabled=True), ROOT, MOUNT, "/copy/python", "/copy/lab/training/worker_gate.py", enabled=True)
+        self.ops = LinuxOps(self.sim, LinuxReads(self.sim, enabled=True), ROOT, MOUNT, PYTHON_PATH, GATE_PATH, enabled=True)
         own = self.ops.pipes
 
         def pipes():
@@ -370,6 +381,13 @@ def test_the_two_rows_of_the_trial_over_the_linux_operations(tmp_path, principal
 # ------------------------------------------------------------------- what is loaded, changed before the second part
 
 
+def reference_on_the_made_up_host(*args):
+    """`never_begun` of #78 plays its own reference arm on #78's made-up host, whose group is `/sys/fs/cgroup/trial`."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(table_handover, "GROUP_ROOT", OLD_ROOT)
+        never_begun(*args)
+
+
 class Loaded:
     """A made-up copy of one package, loaded under the watch, and the asking of it as a source's `loaded`. `swap`
     has the process load one of its modules again from a place outside the copy - the same bytes."""
@@ -379,6 +397,7 @@ class Loaded:
         self.made.watch()
         self.made.load()
         self.asked, self.swapped, self.when = [], False, lambda: False
+        self.lights, self.after, self.at_swap, self.seen = 0, None, lambda: None, None
         self._standing = vm.standing(self.made.record, self.made.manifest, lambda: self.made.versions, self.made.wanted, self.made.entries,
                                      handover=self.made.handover, simulated=True)
         self._other = tmp_path / "elsewhere"
@@ -389,7 +408,17 @@ class Loaded:
         self.asked.append(self._standing())
         return self.asked[-1]
 
+    def light(self):
+        """The light asking. With `after` set, the swap comes right after that many of these have been answered:
+        whoever asked then was told all was well, and whoever asks next is the first that can know."""
+        self.lights += 1
+        said = self._standing.light()
+        if not self.swapped and self.lights == self.after:
+            self.swap()
+        return said
+
     def swap(self):
+        self.seen = self.at_swap()
         pk = self.made.pk
         (self._other / pk).mkdir(parents=True)
         (self._other / pk / "core.py").write_text(self.made.texts[pk + "/core.py"])
@@ -424,7 +453,7 @@ def test_a_module_loaded_from_elsewhere_before_the_timing_s_second_arm_gives_tha
     assert found.valid is False and found.cost_ms == () and found.nets == () and found.reason.startswith("b:"), found.reason
     assert [row[5:7] for row in trials] == [(2, 500)] and permits(host, "speed-a") == [chunk] * (2 // chunk) and permits(host, "speed-b") == []
     assert host.sim.count("fork") == 2 // chunk and written(files) == [(2, 26), (0, 0)]
-    never_begun(tmp_path, journal, chunk, files, 1)
+    reference_on_the_made_up_host(tmp_path, journal, chunk, files, 1)
 
 
 def test_a_module_loaded_from_elsewhere_before_the_evaluation_gives_it_no_permit(tmp_path, loaded):
@@ -533,3 +562,109 @@ def test_the_project_s_entries_on_this_manifest_register_nothing_and_fork_nothin
     (tmp_path / "t").mkdir()
     found, trials, watch, _ = timed_alone(tmp_path / "t", vm.source_of(str(tmp_path / "copy"), seen), made_up=False)
     assert (found.valid, found.made_up) == (False, False) and trials == [] and watch[0].calls == watch[1].calls == [], found.reason
+
+
+# -------------------------------------------- loaded from elsewhere after the last whole check (review 8197950186)
+
+
+def test_between_whole_checks_what_is_loaded_is_one_of_the_marks(tmp_path, loaded):
+    """The light asking reads no file: nothing loaded since the last clear judgment and every module still the
+    object under its name. A reload, a drop, another object, a load from elsewhere - each is another mark."""
+    from training.copy_evidence import light
+
+    src = replace(source(tmp_path, TIMED_AT), loaded=loaded)
+    assert light(src)[-1] == ("loaded", "loaded_not_judged")
+    assert loaded() is None and light(src)[-1] == ("loaded", None) and light(src) == light(src)
+    assert light(source(tmp_path, TIMED_AT)) == light(src)[:-1]  # with nothing asked the marks are #78's
+    core = sys.modules[loaded.made.pk + ".core"]
+    sys.modules[loaded.made.pk + ".core"] = object()
+    assert light(src)[-1] == ("loaded", "loaded_changed")
+    sys.modules[loaded.made.pk + ".core"] = core
+    assert light(src)[-1] == ("loaded", None)
+    loaded.swap()
+    assert light(src)[-1] == ("loaded", "loaded_changed") and loaded() == "loaded_twice" and light(src)[-1] == ("loaded", "loaded_not_judged")
+
+
+def timing_swapped_after(tmp_path, loaded, journal, chunk, after):
+    host = OnLinux(cost=S // 4, piece=4096)
+    loaded.after = after
+    loaded.at_swap = lambda: (permits(host, "speed-a"), permits(host, "speed-b"), host.sim.count("fork"), host.sim.count("mkdir"), len(loaded.asked))
+    found, trials, files, _path, _ = timed(tmp_path, journal, chunk, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
+    return host, found, trials, files
+
+
+def test_the_marks_asked_in_a_timing_that_stands(tmp_path, loaded):
+    host, found, _trials, _files = timing_swapped_after(tmp_path, loaded, "WAL", 2, None)
+    assert found.valid is True and loaded.swapped is False and loaded.asked == [None, None] and loaded.lights >= 12
+    assert permits(host, "speed-a") == [2] and permits(host, "speed-b") == [2]
+    assert loaded.lights <= 40, loaded.lights  # every point of it is tried below
+
+
+@pytest.mark.parametrize("journal, chunk", [("WAL", 2), ("DELETE", 1)])
+@pytest.mark.parametrize("after", range(1, 41))
+def test_a_timing_gives_no_permit_after_a_module_was_loaded_from_elsewhere_whenever_that_was(tmp_path, loaded, journal, chunk, after):
+    """The swap comes right after the `after`-th light asking was answered `all well` - so at every point between
+    two askings, in the first arm and the second, before a registration and after it. From there on: no permit, no
+    group, no worker; what was used before stays as it was; and no valid result. An arm with no permit by then has
+    none at all, and its files are as they were made."""
+    host, found, trials, files = timing_swapped_after(tmp_path, loaded, journal, chunk, after)
+    if not loaded.swapped:
+        assert found.valid is True and loaded.lights < after
+        return
+    a, b, forks, groups, whole = loaded.seen
+    assert (permits(host, "speed-a"), permits(host, "speed-b")) == (a, b), (after, found.reason)
+    assert (host.sim.count("fork"), host.sim.count("mkdir")) == (forks, groups)
+    done = sum(a) == 2 and sum(b) == 2
+    assert found.valid is False or done, (after, found.reason)
+    if not a:
+        assert trials == [] and written(files) == [(0, 0), (0, 0)]
+    elif not b:
+        assert written(files)[1] == (0, 0) and len(trials) <= 1 + (whole >= 2)
+    if sum(a) == 2 and not b:
+        assert [row[5:7] for row in trials][:1] == [(2, 500)] and written(files)[0] == (2, 26)  # arm a's own account stays
+
+
+def cash_swapped_after(tmp_path, loaded, after, crash=False):
+    host = OnLinux(cost=S // 8, piece=4096)
+    if crash:
+        host.sim.crash = lambda proc: proc.group.endswith("/run-e-1")
+    made = Stored(tmp_path, "WAL").handed(host)
+    loaded.after = after
+    loaded.at_swap = lambda: (permits(host, "run-t"), permits(host, "run-e"), host.sim.count("fork"), host.sim.count("mkdir"), len(loaded.asked))
+    try:
+        found, trials = made.run(chunk=(4, 7), evidence=replace(source(tmp_path, SHA), loaded=loaded))
+        return host, found, trials, sum(len(hands) for hands, _ in made.booked()[TRAINED:])
+    finally:
+        made.close()
+
+
+def test_the_marks_asked_in_a_trial_that_stands(tmp_path, loaded):
+    host, found, _trials, _hands = cash_swapped_after(tmp_path, loaded, None)
+    assert found.valid is True and loaded.swapped is False and loaded.asked == [None, None]
+    assert permits(host, "run-t") == [4] and sum(permits(host, "run-e")) == 180 and loaded.lights >= 100, loaded.lights
+
+
+@pytest.mark.parametrize("after", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 40, 60, 100])
+def test_a_trial_gives_no_permit_after_a_module_was_loaded_from_elsewhere_whenever_that_was(tmp_path, loaded, after):
+    host, found, trials, hands = cash_swapped_after(tmp_path, loaded, after)
+    if not loaded.swapped:
+        assert found.valid is True and loaded.lights < after
+        return
+    t, e, forks, groups, _whole = loaded.seen
+    assert (permits(host, "run-t"), permits(host, "run-e")) == (t, e), (after, found.reason)
+    assert (host.sim.count("fork"), host.sim.count("mkdir")) == (forks, groups)
+    assert (found.valid, found.report) == (False, None), (after, found.reason)
+    if not t:
+        assert trials == []
+    if not e:
+        assert hands == 0 and len(trials) <= 1
+
+
+@pytest.mark.parametrize("after", [12, 14, 16, 18, 20, 24, 28])
+def test_with_the_first_receipt_lost_too_what_was_used_before_the_swap_stays_and_nothing_is_added(tmp_path, loaded, after):
+    host, found, trials, hands = cash_swapped_after(tmp_path, loaded, after, crash=True)
+    assert (found.valid, found.report) == (False, None)
+    if loaded.swapped:
+        t, e, forks, groups, _whole = loaded.seen
+        assert (permits(host, "run-t"), permits(host, "run-e")) == (t, e) and (host.sim.count("fork"), host.sim.count("mkdir")) == (forks, groups)
+        assert hands <= sum(e) and [row[5] for row in trials][:1] == ([4] if t else [])

@@ -654,14 +654,32 @@ def _reach(names, listed, sources, packages):
 
 def standing(record, manifest, versions, wanted, entries, **more):
     """For `copy_evidence.Source.loaded`: asked with nothing, it judges anew - what the process holds now, the
-    disk now, `versions()` now - and gives None when that is clear, else the first thing amiss as one word."""
+    disk now, `versions()` now - and gives None when that is clear, else the first thing amiss as one word.
+
+    Its `light()` is for between whole judgments: None while nothing has been loaded since the last one that was
+    clear and every module noted then is still the object under its name - no file is read - else a word."""
+    last = {"marks": None}
+
+    def marks():
+        held = tuple(sorted(name for name in list(sys.modules) if type(name) is str and name.partition(".")[0] in record.packages))
+        return (len(record.history), len(record.odd), held, tuple(id(sys.modules.get(name)) for name in held),
+                all(sys.modules.get(name) is module for name, module in list(record.objects.items())))
+
     def asked():
+        last["marks"] = None
         found = judged(record, manifest, sys.modules, versions(), wanted, entries, **more)
         if found.clear:
+            last["marks"] = marks()
             return None
         section, _, why = found.amiss[0]
         return why if why.startswith(section) else f"{section}_{why}"
 
+    def light():
+        if last["marks"] is None:
+            return "loaded_not_judged"
+        return None if marks() == last["marks"] else "loaded_changed"
+
+    asked.light = light
     return asked
 
 
