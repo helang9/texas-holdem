@@ -46,7 +46,7 @@ from .cash_flow import FlowError, opened_as_told, opens_as, plan_refused
 from .cash_scenarios import _file_of
 from .chunk_handover import _Fresh, _light, _looked, _path_of, _raw
 from .copy_evidence import entry as evidence_for
-from .copy_evidence import hold_to, light, reread, stands
+from .copy_evidence import frozen_among, hold_to, light, makers, reread, stands
 from .hand_evidence import BadEvidence
 from .joint_prestart import Stage, together
 from .joint_prestart import loose as apart_from
@@ -583,6 +583,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
         return Timing(False, f"{ARMS[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
     if lacking or both is None:
         return Timing(False, f"both:{lacking or 'no_evidence'}")
+    made_with = makers(supervisors)
     if not hold_to(evidence, supervisors) and made_up is not True:
         return Timing(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     moved = lambda: held is not None and light(evidence) != held  # the copy's files, by their marks: asked before every hand
@@ -793,5 +794,9 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
     done = tuple(record.outcome.hands for record in records)
     if not stands(evidence):  # CASH-09D: a load refused since, whoever caught it (review 8200492309)
         return Timing(False, "both:copy_changed", tuple(records), tuple(wanted), difference)
+    # ... and what both arms' groups were made with, after everything that reads anything (review 8203185368): an
+    # exit or a usage that could not be read, be it put right since, is no evidence. The accounts stay as they are.
+    if (amiss := frozen_among(made_with, supervisors, made_up)) is not None:
+        return Timing(False, f"{ARMS[amiss[0]]}:host_frozen:{amiss[1]}", tuple(records), tuple(wanted), difference)
     return Timing(True, None, tuple(records), tuple(wanted), difference, done, tuple(whole), tuple(inside),
                   tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole))

@@ -103,7 +103,7 @@ from .cash_flow import FlowError
 from .cash_scenarios import ScenarioRun, _file_of, scenario_sources
 from .cash_sources import BadSource
 from .copy_evidence import entry as evidence_for
-from .copy_evidence import hold_to, light, reread, stands
+from .copy_evidence import frozen_among, hold_to, light, makers, reread, stands
 from .evaluation_run import EvaluationRun, evaluated, tables
 from .first_trial_drill import (
     _MEASURES,
@@ -791,6 +791,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         if stage in (0, 1) and item == "share":  # as the run's own entry would have said it, registering
             return Trial(False, f"{('training', 'evaluation')[stage]}:{what}")
         return Trial(False, f"{('training', 'evaluation')[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
+    made_with = makers((training_supervisor, evaluation_supervisor))
     if not hold_to(evidence, (training_supervisor, evaluation_supervisor)) and made_up is not True:
         return Trial(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     # The training's seats too (review 8188489259): what each of its tables really plays from - the agents made for
@@ -1052,4 +1053,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return replace(kept, reason="report:files_differ", evaluation=judged, pending_ms=booked[0])
     if not stands(evidence):  # CASH-09D, last of all: a load refused since, whoever caught it (review 8200492309)
         return replace(kept, reason="training:copy_changed", evaluation=judged, pending_ms=booked[0])
+    # ... and what both runs' groups were made with, after everything that reads anything (review 8203185368)
+    if (amiss := frozen_among(made_with, (training_supervisor, evaluation_supervisor), made_up)) is not None:
+        return replace(kept, reason=f"{('training', 'evaluation')[amiss[0]]}:host_frozen:{amiss[1]}", evaluation=judged, pending_ms=booked[0])
     return replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])

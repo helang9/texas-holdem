@@ -265,6 +265,32 @@ def hold_to(source, supervisors):
     return all(taken)
 
 
+def makers(supervisors):
+    """What each supervisor's groups and workers are really made with, taken once before anything is registered."""
+    return tuple(getattr(getattr(supervisor, "system", None), "_host", None) for supervisor in supervisors)
+
+
+def frozen_among(taken, supervisors, made_up):
+    """(which, why) of the first of the supervisors whose maker found something amiss that cannot be made out any more,
+    or None. Both are asked, the first too: with one maker each, what the first's found after its last start stops
+    nothing of the second's (review 8203185368). As it was taken before the start, and as it is there now. Asked last,
+    of each maker's memory: no file is read, nobody waited for, no account made again. One that breaks as it is asked
+    is `unknown`; one that keeps no such word is let by on a fixture's records alone."""
+    now = makers(supervisors)
+    for number, both in enumerate(zip(taken, now, strict=True)):
+        for maker in both:
+            ask = getattr(maker, "frozen", None)
+            try:
+                why = ask() if callable(ask) else "unsaid"
+            except Exception:  # noqa: BLE001 - it cannot say that nothing is amiss
+                why = "unknown"
+            if why == "unsaid" and made_up is True:
+                continue
+            if why is not None:
+                return number, why if type(why) is str else "unknown"
+    return None
+
+
 def light(source):
     """What the needed files are without reading them: for each declared path, the file it comes to and its size and
     times - and, where the source says how to ask what was loaded, that it stands. None when any cannot be asked,
