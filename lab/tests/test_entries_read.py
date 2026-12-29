@@ -485,3 +485,54 @@ def test_a_receipt_lost_out_of_order_or_not_what_is_dealt_again_ends_the_trial_w
     again, _ = made.run(chunk=(4, 7), measures={**made.measures(4), "history": history}, evaluating={**made.measures(7), "history": history},
                         evidence=one)
     assert again.valid is False and len([call for call in host.calls if call[0] == "start" and "/run-e-" in call[1]]) == started
+
+
+# ------------------------------------------------------------------------------- the training's seats (8188489259)
+
+
+@pytest.mark.parametrize("what", SWAPS[-3:])
+def test_a_training_table_changed_before_the_entry_begins_nothing(tmp_path, what):
+    """Review 8188489259: the tables are made, and one seat of the training's first really plays from something
+    else - a draw taken, another snapshot, the button elsewhere - with all that was noted of its making as it was.
+    Nothing is registered, no permit asked, no update and no report."""
+    made, one = Made(tmp_path), source(tmp_path)
+    assert made.training.prepared() is None
+    flow = made.training.flows[0]
+    built = flow.built
+    really(flow, what)
+    assert flow.built == built
+    found, trials = went(made, one)
+    assert (found.valid, found.report, found.update_text, found.reason) == (False, None, None, "training:inputs_changed"), found.reason
+    assert trials == [] and made.watch[0].calls == made.watch[1].calls == []
+
+
+@pytest.mark.parametrize("path", ["called here", "through workers"])
+@pytest.mark.parametrize("what", [None, *SWAPS[-3:]])
+def test_a_training_table_changed_after_the_first_hand_gets_no_second_call(tmp_path, what, path):
+    """... and changed when the training's first call has come back - a table not yet dealt on: the one hand and
+    what it used stay; no second call, no update, the evaluation not registered. Nothing changed, it is whole -
+    called here or dealt by workers and taken over from their receipts."""
+    from .test_chunk_handover import handed
+
+    made, one = (Made(tmp_path) if path == "called here" else handed(tmp_path)), source(tmp_path)
+    call, done = made.watch[0].call, []
+
+    def called(*args):
+        said = call(*args)
+        if what is not None and not done:
+            done.append(1)
+            really(made.training._flows[1], what)
+        return said
+
+    made.watch[0].call = called
+    history = used()
+    found, trials = made.run(chunk=(1, 180), measures={**made.measures(1), "history": history},
+                             evaluating={**made.measures(180), "history": history}, evidence=one)
+    started = (lambda run: len(made.watch[0 if run == "run-t" else 1].calls)) if path == "called here" else \
+        (lambda run: len([call for call in made.host.calls if call[0] == "start" and f"/{run}-" in call[1]]))
+    if what is None:
+        assert found.valid is True and found.report is not None and [row[5] for row in trials] == [4, 180], found.reason
+        assert (started("run-t"), started("run-e")) == (4, 1)
+    else:
+        assert (found.valid, found.report, found.update_text) == (False, None, None) and found.reason.startswith("training:"), found.reason
+        assert [row[5] for row in trials] == [1] and (started("run-t"), started("run-e")) == (1, 0), (trials, started("run-t"))
