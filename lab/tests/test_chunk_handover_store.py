@@ -681,7 +681,26 @@ def evaluation_through_the_chain(tmp_path, chunk, host=None, reads_back=None, fi
     plan = direct_evaluation.entry(path)
     asked = {"entry": plan, "run_id": "run-e", "trial_id": "cash:e", "manifest": given_, "snapshots": direct_evaluation.SNAPSHOTS,
              "rules": direct_evaluation.RULES, "plans": feeds}
-    counts = {"taken": 0, "read back": 0, "dealt again by the parent": 0, "dealt again by workers": 0, "dealt": 0, "opened": 0}
+    counts = {"taken": 0, "read back": 0, "dealt again by the parent": 0, "dealt again by workers": 0, "dealt": 0, "opened": 0,
+              "files read before permits": 0, "files read where the books stand": 0, "counts where the books stand": 0}
+    inside = []
+    readings = (handover._raw, handover._looked, Handing._marks)
+
+    def raw(path):
+        counts["files read before permits" if inside else "files read where the books stand"] += 1
+        return readings[0](path)
+
+    def looked(path, query):
+        counts["counts where the books stand"] += 1
+        return readings[1](path, query)
+
+    def marks(self, run, upto):
+        inside.append(1)
+        try:
+            return readings[2](self, run, upto)
+        finally:
+            inside.pop()
+
     parent = threading.get_ident()
     real = (EvaluationRun._take, Handing._reads_back, cash_flow.FullFlow._next, handover._open_pair)
 
@@ -711,6 +730,7 @@ def evaluation_through_the_chain(tmp_path, chunk, host=None, reads_back=None, fi
         first(made, books)
     EvaluationRun._take, Handing._reads_back, cash_flow.FullFlow._next = take, staticmethod(reads_back), deal
     handover._open_pair = open_pair
+    handover._raw, handover._looked, Handing._marks = raw, looked, marks
     book = TrialBook(path)
     try:
         record = made.run(plan, book, "e", Budget(60, 180), supervisor=chain(host, path, files, "CASH-03 evaluation", "run-e"),
@@ -722,6 +742,7 @@ def evaluation_through_the_chain(tmp_path, chunk, host=None, reads_back=None, fi
     finally:
         EvaluationRun._take, Handing._reads_back, cash_flow.FullFlow._next = real[0], staticmethod(real[1]), real[2]
         handover._open_pair = real[3]
+        handover._raw, handover._looked, Handing._marks = readings
         book.close()
         for store, ledger in books:
             store.close()
@@ -758,6 +779,12 @@ def test_a_worker_is_sent_and_deals_again_only_the_hands_of_the_table_not_yet_se
     assert counts["taken"] == 26 and counts["dealt again by the parent"] == 180 and counts["read back"] == 90 + 90
     # What a worker opens is another count, and is as it was: every worker opens the ninety pairs it is held to.
     assert counts["opened"] == 26 * 90
+    # The parent's readings of the files, each on a connection opened for it (review 8168442794; counted, not timed):
+    # before every permit, both files of every table settled before the call - 2 x tables settled x hands of the call,
+    # call by call; and where the books stand, before and after each of 26 calls and twice in the last look, both
+    # files of all ninety tables whole, and a count from each.
+    assert counts["files read before permits"] == 15486 == sum(2 * (first // 2) * min(7, 180 - first) for first in range(0, 180, 7))
+    assert counts["files read where the books stand"] == counts["counts where the books stand"] == 9720 == 2 * 90 * (2 * 26 + 2)
 
 
 @pytest.mark.parametrize("how, at", [("said to stand further on", 2), ("said to stand further on", 3), ("said to stand further back", 2),
@@ -1472,3 +1499,19 @@ def test_reading_where_the_books_stand_lets_go_of_no_lock_the_parent_holds_on_th
     assert seen["held"] == (["READ", "WRITE"] if begin == "BEGIN IMMEDIATE" else ["READ"])
     assert seen["after counts"] == seen["after marks"] == seen["held"] and seen["done"] == []
     assert (record.outcome.status, record.outcome.hands) == ("stopped", 2) and made.state == "settled" and not isinstance(found, str)
+
+
+@JOURNALS
+@pytest.mark.parametrize("times, settled", [(3100, False), (1, True)])
+def test_a_supervisor_s_clock_that_runs_ahead_of_the_guard_s_settles_nothing(tmp_path, journal, times, settled):
+    """Review 8168442794: no record touched - the host's clock, which the supervisor reads, runs 3100 times the
+    guard's. Each call of 10000 us is recorded as 31 s, two of them 62 s of the run's 59, each within what it was
+    given: settled, with its evidence."""
+    host = Working()
+    began = host.now
+    host.clock_us = lambda: began + (host.now - began) * times
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    if settled:
+        assert (record.outcome.status, record.outcome.hands) == ("stopped", 2) and made.state == "settled" and hands_in(files) == [1, 1]
+        return
+    account_stopped(tmp_path, journal, record, made, found, host, 1, done=1)

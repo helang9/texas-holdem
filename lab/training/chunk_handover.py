@@ -637,8 +637,10 @@ class Handing:
                                                               "open", (entry,))),)
 
     def _marks(self, run, upto):
-        """The first `upto` tables' files as they are on disk, byte for byte, and what the run's connections have
-        themselves changed: what `_counts` says of them but the counts - no connection opened for it."""
+        """The first `upto` tables' files as they are and hold now, and what the run's connections have themselves
+        changed: what `_counts` says of them but the counts. Each file is read whole on a connection opened for it
+        (`_raw`) - two a settled table, before every permit: for ninety tables of two hands, seven hands a call,
+        15486 readings, where `_counts` makes 9720 and as many counts (review 8168442794; counted, not timed)."""
         found = []
         for (store, ledger), paths in list(zip(run._books, self._books, strict=True))[:upto]:
             if not hasattr(store, "_db") or not hasattr(ledger, "_db") or paths == (None, None):
