@@ -87,9 +87,12 @@ trial's mark, the run ids and whatever is left unsettled are all in it.
 
 import contextlib
 import copy
+import dataclasses
 import hashlib
 import math
+import os
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
 from agents.seat_policy import Snapshot
 
@@ -107,7 +110,7 @@ from .first_trial_drill import (
     wall_clock,
 )
 from .hand_evidence import BadEvidence
-from .joint_prestart import Stage, together
+from .joint_prestart import Stage, loose, together
 from .ledger_audit import ON_RECORD, audit, names_cross, names_error
 from .paired_update import paired_update
 from .prestart_check import GAP
@@ -238,11 +241,33 @@ def _mark(value):
     return hashlib.sha256(repr(value).encode()).hexdigest()[:16]
 
 
+def _shape(value):
+    """A value as plain data, the same whenever it is told: what a table's rules or a feed plan say, field by field.
+    What is none of these is told by its type alone - and so by nothing that could differ unseen."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return (type(value).__name__, tuple((one.name, _shape(getattr(value, one.name))) for one in dataclasses.fields(value)))
+    if type(value) is SimpleNamespace:  # the rules, as the referee takes them
+        return ("namespace", tuple(sorted((key, _shape(one)) for key, one in vars(value).items())))
+    if type(value) is dict:
+        return ("dict", tuple(sorted((repr(key), _shape(one)) for key, one in value.items())))
+    if type(value) in (tuple, list):
+        return (type(value).__name__, tuple(_shape(one) for one in value))
+    if value is None or type(value) in (str, int, bool, bytes):
+        return value
+    if isinstance(value, (int, str)) or type(value).__name__ == "Fraction":
+        return (type(value).__name__, repr(value))
+    raise TypeError("not plain")
+
+
 def training_inputs(root, scenarios, parent, parameter, value):
     """The names of what the training is really given (CASH-06C): by what each is, so the same name is never
-    another input. The streams and the deals are derived from the root and the labels."""
+    another input. The streams and the deals are derived from the root and the labels. The whole rules of every
+    table and the whole feed plan of its session - the session, the accounts seat by seat, where it starts - are
+    named too (review 8175502618): a rake cap changed, or another session's feed, is another input."""
     scenarios = tuple(scenarios)
     return ("phase:training",
+            f"rules:{_mark(tuple(_shape(one.rules) for one in scenarios))}",
+            f"feed:{_mark(tuple(_shape(one.plan) for one in scenarios))}",
             f"schedule:{_mark(tuple((one.label, one.arm, one.table, one.button, one.hero, tuple(tuple(pair) for pair in one.funding)) for one in scenarios))}",
             f"lineup:{_mark(tuple(tuple(seat.id for seat in one.lineup) for one in scenarios))}",
             f"snapshot:{_mark((parent.id, parameter, value, parent.changed(parameter, value).id))}",
@@ -254,7 +279,9 @@ def evaluation_inputs(manifests, lays):
     `lays` are {"trial": ..., "parent": ...} - each plan's manifest and its tables as `tables()` lays them."""
     laid = tuple(lays[end] for end in ENDS)
     return ("phase:evaluation",
-            f"schedule:{_mark(tuple(tuple((one['key'], one['table'], tuple(one['seeds']), one['hero'], tuple(tuple(pair) for pair in one['funding'])) for one in end) for end in laid))}",
+            f"rules:{_mark(tuple(tuple(_shape(one['rules']) for one in end) for end in laid))}",
+            f"feed:{_mark(tuple(tuple(_shape(one['plan']) for one in end) for end in laid))}",
+            f"schedule:{_mark(tuple(tuple((one['key'], one['table'], one['button'], tuple(one['seeds']), one['hero'], tuple(tuple(pair) for pair in one['funding'])) for one in end) for end in laid))}",
             f"lineup:{_mark(tuple(tuple(tuple(seat.id for seat in one['lineup']) for one in end) for end in laid))}",
             f"snapshot:{_mark(tuple((manifests[end]['root'], tuple(sorted((key, str(value)) for key, value in manifests[end]['snapshots'].items()))) for end in ENDS))}",
             f"streams:{_mark(tuple(tuple(tuple(one['streams']) for one in end) for end in laid))}")
@@ -341,6 +368,12 @@ def _close(book, waiting, found):
 def _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
            evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating, waiting,
            listed=None, made_up=False) -> Trial:
+    # The two lines of the list, fixed before anything outside is read or asked (review 8175893470): copies of its
+    # own, of exactly two - what a caller does to its list afterwards is not what the runs are held to.
+    try:
+        listed = tuple(replace(one) for one in listed) if type(listed) in (tuple, list) and len(listed) == 2 else None
+    except Exception:  # noqa: BLE001 - not lines
+        listed = None
     measures, code = _measures(measures, "training")
     if code:
         return Trial(False, code)
@@ -556,6 +589,23 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
                   Stage(later_line, evaluation_plan, later, budgets[1], evaluation_supervisor))
     except Exception:  # noqa: BLE001 - no list of two lines
         return Trial(False, "training:not_listed")
+
+    def apart():
+        """Where what both runs were checked on no longer stands (reviews 8175502618, 8176299883, 8177017745) - a
+        supervisor not its plan's by task, whole version, run or the system that makes its groups; the book not
+        the file its path names - or None. Asked last before a run is registered, after each reading a permit
+        takes, before the evaluation and before any result."""
+        for phase, supervisor, wanted_plan in (("training", training_supervisor, plan), ("evaluation", evaluation_supervisor, evaluation_plan)):
+            where = loose(supervisor, wanted_plan)
+            if where is not None:
+                return f"{phase}:{where[0]}:{where[1]}"
+        try:
+            there = os.stat(plan.book_path)
+            same_file = type(book._file) is tuple and book._file == (there.st_dev, there.st_ino)
+        except Exception:  # noqa: BLE001
+            same_file = False
+        return None if same_file else "training:book_mismatch"
+
     joint = together(stages, book, history, made_up=made_up)
     if not joint.clear:
         stage, item, _, what = joint.gaps[0] if joint.gaps else ("together", "stages", GAP, "not_clear")
@@ -565,7 +615,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     try:
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
                                with_free=((evaluation_plan.run_id, f"cash:{later}"),),
-                               with_reserve_ms=budgets[1].cpu_seconds * 1000, **measures)
+                               with_reserve_ms=budgets[1].cpu_seconds * 1000,
+                               with_held=lambda: None if apart() is None else "not_held", **measures)
     except FlowError as failed:
         return Trial(False, f"training:{failed.code}")
     waiting["training"] = (plan.run_id, meter, training)
@@ -574,6 +625,10 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     if trained.outcome.code in ("later_run_started_before", "later_trial_exists", "later_run_on_record", "later_trial_on_record",
                                 "later_names_cross", "later_share_short"):
         return Trial(False, "evaluation:" + trained.outcome.code[len("later_"):])
+    if trained.outcome.code == "not_held" and trained.outcome.status == "refused":
+        return Trial(False, apart() or "training:not_held")  # under its registration's lock: nothing registered
+    if (why := apart()) is not None:
+        return Trial(False, why, trained)  # what it used stays used; nothing is built on it
     if not _whole(trained):
         return Trial(False, f"training:{trained.outcome.code}", trained)
     if trained.over is not False:
@@ -632,6 +687,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         short = "isolation_unknown"
     if short:
         return replace(kept, reason=f"evaluation:{short}")
+    if (why := apart()) is not None:
+        return replace(kept, reason=why)
     waiting["over"], waiting["also"] = False, -slack
     waiting["walls"].pop("training")  # booked and judged; what follows is the evaluation's
     opened = wall_later()  # the evaluation's wall clock: its run, its records, the report
@@ -639,7 +696,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return replace(kept, reason="freeze:usage_unknown")
     evaluation, theirs = evaluation[end], both[end]
     try:
-        judged = evaluation.run(evaluation_plan, book, later, budget, supervisor=evaluation_supervisor, **evaluating)
+        judged = evaluation.run(evaluation_plan, book, later, budget, supervisor=evaluation_supervisor,
+                                with_held=lambda: None if apart() is None else "not_held", **evaluating)
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")
     waiting["evaluation"] = (evaluation_plan.run_id, meter_later, evaluation)
@@ -699,4 +757,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return replace(kept, reason="report:usage_unknown", evaluation=judged, pending_ms=booked[0])
     if booked[1] or judged.outcome.cpu_ms + judged.outside_ms + frozen_cost[0] > budgets[1].cpu_seconds * 1000:
         return replace(kept, reason="report:over_limit", evaluation=judged, pending_ms=booked[0])
+    # After the last reading taken of anything, and before there is a result: both supervisors and the book.
+    if (why := apart()) is not None:
+        return replace(kept, reason=why, evaluation=judged, pending_ms=booked[0])
     return replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])
