@@ -461,6 +461,9 @@ def test_a_group_of_another_run_s_under_the_root_stops_the_first_group_being_mad
     with pytest.raises(Refused) as refused:
         ops_on(sim).mkdir(ROOT + "/run-t-1")
     assert refused.value.code == "groups_left" and "mkdir" not in sim.names()
+    with pytest.raises(Refused):
+        ops_on(sim).affinity()  # ... and nothing is ready: asked before a trial is registered
+    assert CgroupSystem(HostAdapter(ops_on(sim), enabled=True), ROOT, "run-t", enabled=True).missing() == ("one_core",)
 
 
 def test_a_second_group_is_made_once_the_first_is_seen_gone_and_not_before():

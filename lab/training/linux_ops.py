@@ -26,6 +26,7 @@ What each operation does with the calls, for one worker:
     read_fd/write_fd   what can be read or written just now: b"" or 0 when nothing can, None when the other side
                        has closed; a short write is said as short
     close_fd(fd)       closed
+    affinity()         the reading - refused while a group this object did not make stands under the root, or it is frozen
     mkdir(path)        a group under the root, of this run's naming - refused while the root holds any group this
                        object did not make, or one of its own that is not known to be gone
     write_file         `1` to `cgroup.kill` of a group this object made - nothing else is written anywhere
@@ -174,8 +175,19 @@ class LinuxOps:
         self._enabled = enabled is True and calls is not None and reads is not None and said and (root == mount or root.startswith(mount.rstrip("/") + "/"))
         self._calls, self._reads, self._root, self._mount, self._python, self._gate = calls, reads, root, mount, python, gate
         self._made, self._gone, self._meters, self.frozen = [], set(), {}, None
-        for name in ("read_file", "exists", "affinity", "environ", "network", "clock_us"):
+        for name in ("read_file", "exists", "environ", "network", "clock_us"):
             setattr(self, name, self._reading(name))
+
+    def affinity(self):
+        """This process's cores - unless a group stands under the root that this object did not make, or this
+        object is frozen: then the machine is not one trial's alone, and nothing is ready. Asked before a trial is
+        registered, so none is. (A group of this object's own is the adapter's and the system's to ask after: the
+        one being started has its worker in it when this is asked.)"""
+        calls = self._on()
+        there = calls.groups(self._root)
+        if self.frozen is not None or type(there) is not tuple or any(self._root + "/" + one not in self._made for one in there):
+            raise Refused("groups_left")
+        return self._reads.affinity()
 
     def _reading(self, name):
         def read(*args):
