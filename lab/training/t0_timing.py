@@ -641,12 +641,12 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
     if not same:
         return Timing(False, "book_mismatch", tuple(records))
     # ... and both arms' own files (review 8177432439): the look at them above came before arm b was closed, and
-    # readings were taken since. Each arm's hands and ledger are still the files that were confirmed, untouched,
-    # and read again as the arm that was settled - or there is no timing. What was used stays used.
+    # readings were taken since. Each arm's hands and ledger are still the files that were confirmed, and untouched,
+    # and its supervisor's records the ones confirmed - or there is no timing. What was used stays used.
+    # No more than that (review 8177947356): reading both arms again, hand for hand, is work, and was done above,
+    # where it is counted to arm b; what is done after the last reading is counted to no one.
     try:
-        changed = len(settled) != 2 or [n for n, (_, was) in enumerate(settled) if _mark(books[n]) != was or not _intact(supervisors[n])] \
-            or [n for n, (one, _) in enumerate(settled) if not _reads_again(books[n], one)] \
-            or [n for n, (_, was) in enumerate(settled) if _mark(books[n]) != was]
+        changed = len(settled) != 2 or [n for n, (_, was) in enumerate(settled) if _mark(books[n]) != was or not _intact(supervisors[n])]
     except Exception:  # noqa: BLE001
         changed = True
     if changed:

@@ -33,7 +33,7 @@ def plan_of(arm):
     return feed.FeedPlan(f"S-t0-{arm}", "T", 2, RULES, tuple((seat, f"T0-{arm}-{seat}") for seat in range(6)), 2)
 
 
-def ran(tmp_path, journal, chunk=1, cost=0.25, paths=None, plans=None, book="t0.db", **more):
+def ran(tmp_path, journal, chunk=1, cost=0.25, paths=None, plans=None, book="t0.db", clock=None, **more):
     files = []
     for arm in "ab":
         (tmp_path / arm).mkdir(exist_ok=True)
@@ -42,7 +42,7 @@ def ran(tmp_path, journal, chunk=1, cost=0.25, paths=None, plans=None, book="t0.
         files.append((str(tmp_path / arm / "hands.db"), str(tmp_path / arm / "ledger.db")))
     files = files if paths is None else paths(files)
     books = [(opened(src), cl.CashLedger(dst)) for src, dst in files]  # every one a connection of its own
-    clock = SimpleNamespace(own=1.0)
+    clock = clock or SimpleNamespace(own=1.0)
     watch = tuple(Inside(clock, run_id, cost) for run_id in ("speed-a", "speed-b"))
     meter = lambda: (clock.own, 0.0)
     measures = {"meter": meter, "outer_meter": meter, "clock": lambda: clock.own, "cores": lambda: 1, "chunk": chunk}
@@ -193,3 +193,85 @@ def test_a_feed_changed_before_the_call_is_not_the_one_listed(tmp_path, journal)
     plans[1] = replace(plans[1], session_id="S-changed")
     found, trials, files, _ = ran(tmp_path, journal, 2, plans=plans, listed=listed, history=spent(120_000))
     assert (found.valid, found.reason, trials) == (False, "b:inputs:differs", []) and sessions(files) == set()
+
+
+# ------------------------------------------------ what reading the arms again costs is counted (review 8177947356)
+
+
+def read_again_at_a_cost(monkeypatch, clock, at, seconds):
+    """The real reading again of an arm, counted; the `at`-th costs `seconds` of the one meter before it answers."""
+    from training import t0_timing
+
+    real, calls = t0_timing._reads_again, []
+
+    def reads_again(pair, flow):
+        calls.append(1)
+        said = real(pair, flow)
+        if len(calls) == at:
+            clock.own += seconds
+        return said
+
+    monkeypatch.setattr(t0_timing, "_reads_again", reads_again)
+    return calls
+
+
+def left_of(path, left=120_000):
+    from training.ledger_audit import audit
+
+    from .test_t0_timing import spent
+
+    book = TrialBook(path)
+    try:
+        return audit(book, spent(left)).left_ms["speed"]
+    finally:
+        book.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [None, 1, 2, 3, 4])
+def test_every_reading_again_of_an_arm_is_counted_to_an_arm(tmp_path, journal, monkeypatch, at):
+    """P1 (review 8177947356): 120000 ms left, two hands a call, 500 ms for both arms. An eighth of a second more at
+    one reading again of an arm: 625 ms, by the result and by the book reopened. The arms were read again twice
+    more after the last reading, and what the fifth or sixth cost was in no one's count - valid at 500 ms, with
+    119500 left. There are four, all counted."""
+    from .test_t0_timing import spent
+
+    clock = SimpleNamespace(own=1.0)
+    calls = read_again_at_a_cost(monkeypatch, clock, at, 0.125)
+    found, trials, _, path = ran(tmp_path, journal, 2, history=spent(120_000), clock=clock)
+    used = 500 if at is None else 625
+    assert len(calls) == 4 and found.valid is True and found.used_ms == used
+    assert [row[0] for row in trials] == ["speed:t0-a", "speed:t0-b"] and left_of(path) == 120_000 - used  # booked once, and all of it
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [3, 4])
+def test_a_reading_again_that_takes_an_arm_past_its_limit_is_no_valid_timing(tmp_path, journal, monkeypatch, at):
+    """... and sixty seconds at one of them: arm b is at 60250 ms, past its sixty seconds - no valid timing, and all
+    of it booked."""
+    from .test_t0_timing import spent
+
+    clock = SimpleNamespace(own=1.0)
+    calls = read_again_at_a_cost(monkeypatch, clock, at, 60.0)
+    found, trials, _, path = ran(tmp_path, journal, 2, history=spent(120_000), clock=clock)
+    assert len(calls) <= 4 and found.valid is False and found.used_ms is None and len(trials) == 2
+    assert left_of(path) is None or left_of(path) <= 120_000 - 60_500  # all of it booked - or the book stopped on it
+
+
+@JOURNALS
+@pytest.mark.parametrize("at", [1, 2, 3, 4])
+def test_a_reading_again_that_fails_is_no_valid_timing_and_is_not_done_twice(tmp_path, journal, monkeypatch, at):
+    from training import t0_timing
+
+    from .test_t0_timing import spent
+
+    real, calls = t0_timing._reads_again, []
+
+    def reads_again(pair, flow):
+        calls.append(1)
+        return real(pair, flow) and len(calls) != at
+
+    monkeypatch.setattr(t0_timing, "_reads_again", reads_again)
+    found, _, _, path = ran(tmp_path, journal, 2, history=spent(120_000))
+    assert at <= len(calls) <= 4 and found.valid is False and found.used_ms is None  # and none after the last reading
+    assert left_of(path) is None or 0 < 120_000 - left_of(path) <= 500  # what was used, once
