@@ -442,23 +442,18 @@ def test_what_was_loaded_before_the_watch_is_not_proven_by_dropping_it(made):
     assert found.clear is False and found.proven is False and {("loaded", name, "before_watch") for name in names} <= set(found.amiss)
 
 
-def test_only_the_watcher_and_its_package_may_be_there_first_and_are_held_to_the_disk(made):
-    """`first` names what cannot but be loaded before a watch. It is held to the file on the disk as listed: with
-    its file changed, or from outside the copy, or dropped from the table, it is not proven."""
+def test_no_name_is_let_off_for_having_been_there_first_though_the_disk_is_right_now(made):
+    """Core is loaded as 7, the disk put right, then the watch begun and the rest loaded: what runs is 7 (review
+    8198421806). The files are the manifest's - checked - and what was loaded is not proven."""
     sys.path[:0] = made.paths
-    core = importlib.import_module(made.pk + ".core")
-    made.record = vm.watch(str(made.root), (made.pk,))
-    first = (made.pk, made.pk + ".core")
-    made.load()
-    assert made.judged(first=first).clear is True and made.judged().proven is False
     made.write("core.py", "VALUE = 7\n")
-    assert ("loaded", "core", "before_watch") in amiss(made.judged(first=first))
+    core = importlib.import_module(made.pk + ".core")
     made.write("core.py", made.texts[made.pk + "/core.py"])
-    kept, core.__file__ = core.__file__, str(made.outside / "core.py")
-    assert ("loaded", "core", "before_watch") in amiss(made.judged(first=first))
-    core.__file__ = kept
-    del sys.modules[made.pk + ".core"]
-    assert ("loaded", "core", "before_watch") in amiss(made.judged(first=first))
+    made.record = vm.watch(str(made.root), (made.pk,))
+    made.load()
+    assert (core.VALUE, sys.modules[made.pk + ".hand"].SEEN) == (7, 7)
+    found = made.judged()
+    assert (found.checked, found.proven, found.clear) == (True, False, False) and ("loaded", "core", "before_watch") in amiss(found)
 
 
 def test_a_digest_fixed_elsewhere_is_taken_only_for_a_path_named_as_outside_and_not_listed(made):
@@ -559,3 +554,136 @@ def test_a_name_taken_from_a_module_is_not_taken_for_a_module(tmp_path, line):
         assert made.judged().clear is True
     finally:
         made.close()
+
+
+# ------------------------------------------------------------------------------------- review 8198421806
+
+
+def changed_and_put_back(made):
+    """Core run again as 7 in the same module, and the disk put right after."""
+    core = sys.modules[made.pk + ".core"]
+    made.write("core.py", "VALUE = 7\n")
+    importlib.reload(core)
+    made.write("core.py", made.texts[made.pk + "/core.py"])
+    assert core.VALUE == 7
+
+
+def test_a_record_that_was_stopped_proves_nothing_more(made):
+    made.watch()
+    made.load()
+    assert made.judged().clear is True
+    vm.unwatch(made.record)
+    assert ("loaded", "record", "stopped") in made.judged().amiss  # stopped, and nothing even changed yet
+    changed_and_put_back(made)
+    found = made.judged()
+    assert found.clear is False and {("loaded", "record", "stopped"), ("loaded", made.pk + ".core", "loaded_elsewhere")} <= set(found.amiss)
+
+
+def test_a_record_another_watch_took_over_from_proves_nothing_more_though_the_other_is_over(made):
+    made.watch()
+    made.load()
+    second = vm.watch(str(made.root), (made.pk,))
+    changed_and_put_back(made)
+    vm.unwatch(second)
+    found = made.judged()
+    assert found.clear is False and {("loaded", "record", "overtaken"), ("loaded", made.pk + ".core", "loaded_elsewhere")} <= set(found.amiss)
+    other = vm.watch(str(made.root), (made.pk + "x",))  # of other packages: takes nothing over
+    vm.unwatch(other)
+    assert second.ended == "stopped" and made.record.ended == "overtaken"
+
+
+def test_a_finder_put_before_the_record_s_or_the_record_s_taken_out_is_seen(made):
+    made.watch()
+    made.load()
+    before = object.__new__(type("Before", (), {"find_spec": lambda self, name, path=None, target=None: None}))
+    sys.meta_path.insert(0, before)
+    try:
+        assert ("loaded", "record", "not_asked_first") in made.judged().amiss
+    finally:
+        sys.meta_path.remove(before)
+    assert made.judged().clear is True
+    sys.meta_path.remove(made.record._finder)
+    assert ("loaded", "record", "not_asked_first") in made.judged().amiss
+
+
+@pytest.mark.parametrize("handover_first", [False, True])
+def test_a_module_met_first_as_a_name_and_then_named_for_certain_is_needed_in_either_order(tmp_path, handover_first):
+    """`from . import lazy` in one module - lazy may be only a name - and `import_module('<pk>.lazy')` in another."""
+    made = Made(tmp_path, {**FILES, "hand.py": FILES["hand.py"] + "\n\ndef maybe():\n    from . import lazy\n\n    return lazy\n"})
+    try:
+        made.watch()
+        entry = made.load(late=False)
+        lazy = made.pk + "/lazy.py"
+        assert made.judged().clear is True
+        made.manifest = tuple(row for row in made.manifest if row[0] != lazy)
+        os.remove(made.root / lazy)
+        if handover_first:
+            made.entries, made.handover = ((made.pk + ".hand",),), (made.pk + ".entry",)
+        assert amiss(made.judged()) == [("needed", "lazy.py", "not_listed")]
+        with pytest.raises(ModuleNotFoundError):
+            entry.late()
+    finally:
+        made.close()
+
+
+def test_a_name_in_a_package_asked_for_by_one_and_no_module_to_any_is_not_needed(tmp_path):
+    made = Made(tmp_path, {**FILES, "__init__.py": "NAME = 1\n", "hand.py": FILES["hand.py"] + "\n\ndef maybe():\n    from . import NAME\n\n    return NAME\n"})
+    try:
+        made.watch()
+        made.load()
+        assert made.judged().clear is True
+    finally:
+        made.close()
+
+
+def test_the_two_entries_and_the_handover_loaded_from_nothing_are_all_under_the_watch():
+    """The manifest's file loaded by its path, under a name of no package: nothing of the project is there yet. Then
+    the watch, then the two entries and the handover as they are imported anywhere - and every module of the
+    project's, `training` itself too, is in the record, once. (In this process: what was loaded is set aside and
+    put back. The files are this tree's; whether they are the manifest's is said by `checked`, not asked here.)"""
+    root = os.path.dirname(os.path.dirname(os.path.realpath(vm.__file__)))
+    names = [name for one in vm.ENTRIES for name in one] + list(vm.HANDOVER)
+    if any(not os.path.exists(os.path.join(root, *name.split(".")) + ".py") for name in (*names, "database.cash_ledger")):
+        pytest.skip("the parts of the joint copy are not all here")
+    aside = {name: sys.modules.pop(name) for name in list(sys.modules) if name.partition(".")[0] in vm.PACKAGES}
+    record = None
+    try:
+        spec = importlib.util.spec_from_file_location("zq_watcher", vm.__file__)
+        watcher = importlib.util.module_from_spec(spec)
+        sys.modules["zq_watcher"] = watcher  # a dataclass looks its module up
+        spec.loader.exec_module(watcher)
+        assert not [name for name in sys.modules if name.partition(".")[0] in vm.PACKAGES]
+        record = watcher.watch(root)
+        for name in names:
+            importlib.import_module(name)
+        found = watcher.judged(record, watcher.MANIFEST, sys.modules, dict(vm.VERSIONS), vm.VERSIONS, vm.ENTRIES, simulated=True)
+        said = [row for row in found.amiss if row[0] == "loaded" and row[2] not in ("bytes_differ", "not_listed")]
+        assert record.before == () and said == [] and len(found.loaded) >= 40 and found.project is False
+        assert {"training", "training.copy_evidence", "training.trial_guard", "training.t0_entry"} <= {name for name, _, _ in found.loaded}
+        ours = {path: digest for path, _, digest in vm.MANIFEST}
+        if all(ours.get(path) == digest for _, path, digest in found.loaded):
+            assert found.proven is True
+        assert watcher.judged(record, watcher.MANIFEST, sys.modules, dict(vm.VERSIONS), vm.VERSIONS, vm.ENTRIES).project is False  # the watcher is vouched for by nobody
+    finally:
+        if record is not None:
+            watcher.unwatch(record)
+        sys.modules.pop("zq_watcher", None)
+        for name in [name for name in sys.modules if name.partition(".")[0] in vm.PACKAGES]:
+            del sys.modules[name]
+        sys.modules.update(aside)
+
+
+def test_the_manifest_s_own_way_into_the_copy_is_copy_evidence_s(tmp_path):
+    from training import copy_evidence
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "b.py").write_text("")
+    (tmp_path / "out").symlink_to("/")
+    for path in ("a/b.py", "a", "", ".", "..", "a/../a/b.py", "/a/b.py", "a//b.py", "a\\b.py", "a\0", "out", "out/etc", "a/none.py", "a/b.py/c", None, 5):
+        said = []
+        for asked in (vm._inside, copy_evidence._inside):
+            try:
+                said.append(asked(str(tmp_path), path))
+            except OSError as broke:
+                said.append(type(broke))
+        assert said[0] == said[1], path
