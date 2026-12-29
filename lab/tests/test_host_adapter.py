@@ -20,6 +20,18 @@ from .test_cgroup_system import ROOT, S
 from .test_chunk_handover import handed
 
 START = ["pipes", "fork", "join", "procs", "confine", "state", "close_fd", "close_fd", "release"]
+# Review 8184309218 (4): the trial's settling and plans here are `handed`'s stand-ins, as in test_chunk_handover.py -
+# asked for by each test that runs the trial, and by no other. The real question is 08D's, on the real books.
+trial = pytest.mark.usefixtures("stand_in_books")
+
+
+def every_end_closed_once(sim):
+    """Every end ever made was closed by this process, and none twice."""
+    counted = {}
+    for name, *more in sim.log:
+        if name == "close_fd":
+            counted[more[0]] = counted.get(more[0], 0) + 1
+    assert set(counted) == set(range(10, sim.fds)) and set(counted.values()) <= {1}, counted
 
 
 class Worker:
@@ -39,6 +51,7 @@ class Sim:
         self.cost, self.piece, self.take, self.at, self.waits = cost, piece, take or len, at, waits or (lambda worker: self.used[worker.group])
         self.now, self.used, self.members, self.log, self.workers, self.ways, self.fds = 5 * S, {}, {}, [], [], {}, 10
         self.own, self.others, self.failures, self.stubborn, self.lingers, self.wait = 1.0, 0.0, [], False, False, S
+        self.core, self.closed, self.crash, self.dead = (0,), set(), None, None  # `crash(worker)`: gone at its first receipt
         self.until, self.silent, self.mute = self.now, False, None  # `mute(worker)`: say nothing after the receipt, and stay
 
     def _op(self, name, *more):
@@ -81,7 +94,7 @@ class Sim:
         self.used[path], self.members[path] = 0, []
 
     def affinity(self):
-        return (0,)
+        return self.core
 
     def environ(self):
         return ("PATH", "HOME", "LANG")
@@ -99,7 +112,7 @@ class Sim:
         self.fds += 4
         self.ways[ends[0]] = self.ways[ends[1]] = queue.Queue()  # down: read, write
         self.ways[ends[2]] = self.ways[ends[3]] = queue.Queue()  # up: read, write
-        self.down, self.closed = {ends[1]: b""}, set()
+        self.down = {ends[1]: b""}
         return ends
 
     def fork(self, keep):
@@ -114,15 +127,15 @@ class Sim:
 
     def confine(self, worker):
         self._op("confine")
-        worker.cores, worker.network, worker.environ = (0,), False, ()
+        worker.cores, worker.network, worker.environ = self.core, False, ()
 
     def state(self, worker):
         self._op("state")
         return {"group": worker.group, "cores": worker.cores, "network": worker.network, "environ": worker.environ}
 
     def close_fd(self, fd):
-        self._op("close_fd", fd)
         self.closed.add(fd)
+        self._op("close_fd", fd)
         if any(fd == worker.ends[0] + 1 for worker in self.workers) or fd in self.down:  # the supervisor's writing end
             self.ways[fd].put(None)
 
@@ -139,6 +152,8 @@ class Sim:
         run_id = worker.group.rpartition("/")[2].rpartition("-")[0]
         down, up = self.ways[worker.ends[0]], self.ways[worker.ends[1]]
         worker.ran.append((worker.group, worker.cores, worker.network, worker.environ))  # what it runs as
+        if worker.group is None or not 0 <= worker.cores[0] < 4096:
+            return  # (made up) nothing can run so
 
         def read():
             try:
@@ -147,7 +162,11 @@ class Sim:
                 return b""
 
         def write(data):
-            if self.silent is worker:
+            if self.silent is worker or self.dead is worker:
+                return
+            if self.crash is not None and self.crash(worker) and b'"kind":"receipt"' in data:
+                self.dead = worker  # its end closes with nothing said: what it did never arrives
+                up.put(None)
                 return
             if self.mute is not None and self.mute(worker) and b'"kind":"receipt"' in data:
                 self.silent = worker  # its hands are written and its receipt said: from here on, nothing
@@ -243,7 +262,7 @@ def starts(sim):
             found.append(one)
         elif name in ("discard", "kill") or (one is not None and len(one) == len(START)):
             one = None
-        if one is not None and name in START and (name != "close_fd" or more[0] % 4 in (2, 1)):
+        if one is not None and name in START and (name != "close_fd" or (more[0] % 4 in (2, 1) and "state" in one)):
             one.append(name)
     return found
 
@@ -267,6 +286,7 @@ def test_off_by_default_nothing_is_asked_of_the_operations():
 # ---------------------------------------------------------------------------------------- the order of a start
 
 
+@trial
 def test_a_worker_is_in_its_group_confined_and_checked_before_it_runs_anything(tmp_path):
     sim = Sim()
     made, _adapter = chain(tmp_path, sim)
@@ -276,8 +296,10 @@ def test_a_worker_is_in_its_group_confined_and_checked_before_it_runs_anything(t
     for worker in sim.workers:
         assert worker.ran == [(worker.group, (0,), False, ())] and worker.group.startswith(ROOT + "/run-")
     assert len({worker.group for worker in sim.workers}) == 7  # a group of its own, each
+    every_end_closed_once(sim)  # 28 ends: the reading ends too, when each channel was done
 
 
+@trial
 @pytest.mark.parametrize("piece, take", [(0, None), (4096, None), (5, lambda data: min(len(data), 3)), (0, lambda data: min(len(data), 227))],
                          ids=["whole", "4096 bytes", "five up, three down", "227 down"])
 def test_the_trial_through_the_adapter_is_the_trial_through_the_queue(tmp_path, piece, take):
@@ -351,6 +373,7 @@ BROKEN = {
 del BROKEN["pipes that are not four ends"]
 
 
+@trial
 @pytest.mark.parametrize("what", sorted(BROKEN))
 def test_a_start_that_breaks_off_runs_nothing_and_the_trial_stays_stopped_under_any_name(tmp_path, what):
     """Plan 8183214286 (3): a start broken off at each of its steps, on the training's first call. The worker is not
@@ -366,9 +389,7 @@ def test_a_start_that_breaks_off_runs_nothing_and_the_trial_stays_stopped_under_
     names = [name for name, *_ in sim.log]
     assert names.count("discard") == (1 if discarded else 0) and "kill" in names and all(worker.ran == [] for worker in sim.workers)
     assert all(worker.exited for worker in sim.workers) or what == "the release fails"
-    if "fork" in made_of:  # this process's two ends are closed, whatever else happened
-        ends = sim.log[names.index("fork")][1]
-        assert {ends[0] + 1, ends[1] - 1} <= sim.closed
+    every_end_closed_once(sim)  # all four of the start that broke off, the worker's two with them - or none was made
     assert sim.members == {ROOT + "/run-t-1": []} or what == "another member in the group"
     refused_again(tmp_path, "wire", UNKNOWN_ROW)
 
@@ -408,6 +429,7 @@ def test_a_group_is_started_in_once():
 # ------------------------------------------------------------------------------------------------- the time
 
 
+@trial
 def test_the_parent_s_100_the_children_s_300_and_the_group_s_500_of_which_200_are_both_are_700(tmp_path):
     """Plan 8183214286 (3). The training's one call: four hands at a made-up 125 ms, 500 ms of its group. Meanwhile
     this process uses 100 ms of its own; its children's count goes up by 300 - 100 of a child that is in no group,
@@ -438,6 +460,7 @@ def test_a_worker_not_yet_waited_for_adds_nothing_to_what_was_waited(tmp_path):
 # ------------------------------------------------------------------- an end that closes is not a group that is gone
 
 
+@trial
 def test_a_worker_whose_channel_ended_and_whose_group_is_not_empty_has_not_returned(tmp_path):
     """Plan 8183214286 (3): the channel is done - receipt, both counts, the close - and a member of the group is
     there still. That is no call returned: the group is killed, and the training failed where it stood."""
@@ -449,8 +472,10 @@ def test_a_worker_whose_channel_ended_and_whose_group_is_not_empty_has_not_retur
     assert (found.valid, found.reason, found.report) == (False, "training:step_failed", None)
     assert figures(trials) == [("cash:a", "failed", "step_failed", 4, 500)] and [name for name, *_ in sim.log].count("kill") == 1
     assert len(adapter.channels) == 1
+    every_end_closed_once(sim)
 
 
+@trial
 def test_a_group_that_a_kill_does_not_empty_leaves_the_trial_unknown(tmp_path):
     sim = Sim(cost=S // 8)
     sim.lingers = sim.stubborn = True
@@ -461,6 +486,7 @@ def test_a_group_that_a_kill_does_not_empty_leaves_the_trial_unknown(tmp_path):
     refused_again(tmp_path, "wire", rows)
 
 
+@trial
 def test_a_group_whose_time_cannot_be_read_stops_the_trial(tmp_path):
     """Plan 8183214286 (3): the meter missing. The group's own count gives nothing at its third reading."""
     seen = []
@@ -476,12 +502,14 @@ def test_a_group_whose_time_cannot_be_read_stops_the_trial(tmp_path):
     assert (found.valid, found.report) == (False, None) and found.reason.startswith("training:")
     assert figures(trials)[0][1] == "unknown" and figures(trials)[0][4] == 1_799_000 and len(trials) == 1
     assert "kill" in [name for name, *_ in sim.log] and len(adapter.channels) == 1
+    every_end_closed_once(sim)  # the meter failing: the call is ended by the kill, and its ends go with it
     refused_again(tmp_path, "wire", figures(trials))
 
 
 # --------------------------------------------------------------------------------- bounded, short or half closed
 
 
+@trial
 @pytest.mark.parametrize("what", ["nothing goes down after the order", "nothing comes up after the receipt"])
 def test_an_end_that_takes_or_says_nothing_more_is_stopped_at_the_clock_and_not_waited_on(tmp_path, what):
     """Plan 8183214286 (3): short writes and a half-closed end stay bounded. The first call's permits cannot be
@@ -501,5 +529,117 @@ def test_an_end_that_takes_or_says_nothing_more_is_stopped_at_the_clock_and_not_
     assert (found.valid, found.report, found.reason) == (False, None, "training:hands_short") and len(adapter.channels) == 1
     assert figures(trials) == [("cash:a", "stopped", "wall_limit", 4, 1_799_000)]  # stopped at its wall-clock limit, all of its time charged
     assert end.broken is None and [name for name, *_ in sim.log].count("kill") == 1 and sim.members[ROOT + "/run-t-1"] == []
+    every_end_closed_once(sim)  # stopped at the clock: the writing end not yet shut, or shut already - once either way
     assert end.permits == (1 if stuck else 4), end.permits  # the one permit counted and never taken; or all four, and the count after them
     refused_again(tmp_path, "wire", figures(trials))
+
+
+# ----------------------------------------------------------------------------------------- review 8184309218
+
+
+@trial
+@pytest.mark.parametrize("cores", [(-1,), (4096,), (1,)], ids=["-1", "4096", "another core"])
+def test_a_worker_on_no_core_or_on_another_than_this_process_s_is_not_released(tmp_path, cores):
+    """(1) This process is on core 0. The worker's state, read back, says a core that is none, or one that is
+    another: not released, no permit, the trial stopped as any start that broke off."""
+    sim = Sim(cost=S // 8, state=once(unconfined("cores", cores)))
+    made, adapter = chain(tmp_path, sim)
+    found, trials = made.run(chunk=(4, 30))
+    assert (found.valid, found.reason, found.report) == (False, "training:supervisor_failed", None) and figures(trials) == UNKNOWN_ROW
+    names = [name for name, *_ in sim.log]
+    assert "release" not in names and names.count("discard") == 1 and adapter.channels == [] and sim.workers[0].ran == []
+    every_end_closed_once(sim)
+    refused_again(tmp_path, "wire", UNKNOWN_ROW)
+
+
+@trial
+def test_parent_and_worker_on_the_same_core_that_is_not_core_0_go(tmp_path):
+    sim = Sim()
+    sim.core = (3,)
+    made, _adapter = chain(tmp_path, sim)
+    found, trials = made.run(chunk=(4, 30))
+    assert found.valid is True and [row[5] for row in trials] == [4, 180] and all(worker.ran[0][1] == (3,) for worker in sim.workers)
+
+
+def test_a_core_is_held_to_this_process_s_at_the_start_itself():
+    for cores, ours, code in (((-1,), (-1,), "not_one_core"), ((4096,), (4096,), "not_one_core"), ((True,), (True,), "not_one_core"),
+                              ((1,), (0,), "not_our_core"), ((0,), [0], "not_our_core"), ((0, 1), (0, 1), "not_one_core")):
+        sim = Sim(state=once(unconfined("cores", cores)))
+        sim.core = ours
+        sim.mkdir(ROOT + "/run-t-1")
+        with pytest.raises(StartFailed) as failed:
+            HostAdapter(sim, enabled=True).start(ROOT + "/run-t-1", WORK, ("text",))
+        assert failed.value.code == code and "release" not in [name for name, *_ in sim.log]
+
+
+@trial
+def test_a_worker_left_outside_every_group_keeps_everything_on_the_adapter_from_being_ready(tmp_path):
+    """(2) The first join fails and the worker cannot be ended: it is in no group and not known to be gone. The
+    trial is unknown, charged whole, and stays stopped under any name - and the empty group says nothing of the
+    worker: no supervisor on this adapter is ready, the one that was there or a new one, and a start makes nothing,
+    until the worker has been waited for."""
+    sim = Sim(cost=S // 8, join=once(boom), discard=boom, waits=lambda worker: 0)
+    made, adapter = chain(tmp_path, sim)
+    found, trials = made.run(chunk=(4, 30))
+    assert (found.valid, found.reason, found.report) == (False, "training:supervisor_failed", None) and figures(trials) == UNKNOWN_ROW
+    left = sim.workers[0]
+    assert (left.group, left.exited, left.ran) == (None, False, []) and sim.members[ROOT + "/run-t-1"] == [] and adapter.left() == 1
+    every_end_closed_once(sim)
+    old = made.watch[0]
+    new = GroupSupervisor(CgroupSystem(adapter, root=ROOT, run_id="run-new", enabled=True), "t", "v", "run-new")
+    assert old.ready() is False and new.ready() is False and "one_core" in new.system.missing()
+    seen = len(sim.log)
+    with pytest.raises(StartFailed) as failed:
+        adapter.start(ROOT + "/run-new-1", WORK, ("text",))
+    assert failed.value.code == "worker_left"
+    assert not [name for name, *_ in sim.log[seen:] if name in ("pipes", "fork", "mkdir", "release")]
+    with pytest.raises(Exception) as unstarted:  # the layer above: nothing spawned, no group made
+        new.system.spawn(WORK, ("text",))
+    assert type(unstarted.value).__name__ == "NotStarted" and not [name for name, *_ in sim.log[seen:] if name in ("pipes", "fork", "mkdir")]
+    refused_again(tmp_path, "wire", UNKNOWN_ROW)
+    left.exited = True  # ... and once it has been waited for, it is known gone
+    assert adapter.left() == 0 and new.ready() is True and left.reaped is True
+
+
+def test_a_wait_that_fails_leaves_the_worker_not_known_gone():
+    sim = Sim(join=boom, discard=boom, reap=boom)
+    adapter = HostAdapter(sim, enabled=True)
+    sim.mkdir(ROOT + "/run-t-1")
+    with pytest.raises(StartFailed):
+        adapter.start(ROOT + "/run-t-1", WORK, ("text",))
+    sim.workers[0].exited = True
+    assert adapter.left() == 1
+    with pytest.raises(StartFailed):
+        adapter.affinity()
+
+
+@trial
+def test_a_channel_lost_lets_go_of_every_end_once(tmp_path):
+    """(3) The worker is gone at its first receipt, its end closed with nothing said."""
+    sim = Sim(cost=S // 8)
+    sim.crash = lambda worker: worker.pid == 100
+    made, adapter = chain(tmp_path, sim)
+    found, trials = made.run(chunk=(4, 30))
+    assert (found.valid, found.report) == (False, None) and found.reason == "training:step_failed" and len(adapter.channels) == 1
+    assert figures(trials)[0][:2] == ("cash:a", "failed")
+    every_end_closed_once(sim)
+
+
+def test_an_end_that_fails_to_close_is_not_tried_again_and_the_others_are_closed():
+    for failing in (10, 11, 12, 13):
+        def at(sim, fd, failing=failing):
+            if fd == failing:
+                raise OSError("no")
+
+        sim = Sim(close_fd=at, join=boom)  # a start broken off with all four held
+        sim.mkdir(ROOT + "/run-t-1")
+        with pytest.raises(StartFailed):
+            HostAdapter(sim, enabled=True).start(ROOT + "/run-t-1", WORK, ("text",))
+        every_end_closed_once(sim)
+    sim = Sim(close_fd=lambda sim, fd: boom(sim) if fd == 13 else None)  # the worker's writing end, before the release
+    adapter = HostAdapter(sim, enabled=True)
+    sim.mkdir(ROOT + "/run-t-1")
+    with pytest.raises(StartFailed) as failed:
+        adapter.start(ROOT + "/run-t-1", WORK, ("text",))
+    assert failed.value.code == "start_failed" and "release" not in [name for name, *_ in sim.log]
+    every_end_closed_once(sim)

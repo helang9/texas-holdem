@@ -21,7 +21,14 @@ process's ends are closed, and the failure goes up to `CgroupSystem.spawn`, whic
 supervisor, which asks whether it is gone and writes the call's line. A worker that was forked and never released
 may not be in the group at all - the join is one of the things that can fail - so the group's kill cannot be relied
 on for it: `discard(worker)` ends that one worker, which has run nothing, and it is asked for on every such
-failure. A discard that fails is `worker_left`. Nothing here tells the supervisor that a group is gone.
+failure. A discard that fails is `worker_left`, and the adapter keeps the worker: until it has been waited for
+(`left()`), `affinity()` fails - so a `CgroupSystem` on this adapter lacks its one core and no supervisor on it is
+ready - and `start` makes nothing. Nothing here tells the supervisor that a group is gone.
+
+The four ends of a start are this process's until it closes them, and each is closed once: the worker's two
+before the release; the writing end when the supervisor's count is written (the half close - reading goes on);
+the reading end when the channel is done or lost, or when the call's group is killed; and all that are still
+held when a start breaks off. One that fails to close is not tried again and does not keep the others open.
 
 The channel it hands back is `wire_handover.SupervisorEnd` on the two ends, bounded by `ops.clock_us` (CASH-07A):
 `read_fd` and `write_fd` say what can be done just now, a short write is gone on with, a half-closed end is read
@@ -56,11 +63,14 @@ class StartFailed(Exception):
 
 
 class _Channel:
-    def __init__(self, end):
-        self.end = end
+    def __init__(self, end, over):
+        self.end, self._over = end, over
 
     def poll(self, timeout_us):
-        return self.end.poll(timeout_us)
+        event = self.end.poll(timeout_us)
+        if type(event) is tuple and event and event[0] in ("done", "lost"):
+            self._over()  # nothing more is read or written: this process lets go of what it still holds of the two ways
+        return event
 
     def answer(self, yes):
         self.end.answer(yes is True)
@@ -70,6 +80,8 @@ class HostAdapter:
     def __init__(self, ops, enabled=False, limit=LIMIT, tries=TRIES):
         self._ops, self._enabled, self._limit, self._tries = ops, enabled is True and all(callable(getattr(ops, name, None)) for name in OPS), limit, tries
         self._workers = {}  # path -> [worker, its time once waited for or None]
+        self._ends = {}  # path -> the ends of its two ways this process still holds: each is closed once, and no more
+        self._left = []  # workers never released whose ending failed: in no group, and not known to be gone
         self.channels = []
 
     def _on(self):
@@ -81,7 +93,43 @@ class HostAdapter:
         return self._on().read_file(path)
 
     def write(self, path, text):
-        return self._on().write_file(path, text)
+        ops = self._on()
+        folder, _, name = path.rpartition("/") if type(path) is str else ("", "", "")
+        try:
+            return ops.write_file(path, text)
+        finally:
+            if name == "cgroup.kill":  # the call is over, however: what is still held of its two ways is let go
+                self._shut_all(folder)
+
+    def _shut(self, path, end, strict=False):
+        """Close one end this process holds - once: an end already closed, or tried, is not closed again."""
+        held = self._ends.get(path)
+        if held is None or end not in held:
+            return
+        held.remove(end)
+        try:
+            self._ops.close_fd(end)
+        except Exception:
+            if strict:
+                raise
+
+    def _shut_all(self, path):
+        for end in tuple(self._ends.get(path, ())):  # each for itself: one that fails does not keep the others open
+            self._shut(path, end)
+
+    def left(self):
+        """How many workers that were never released are not known to be gone: the ending of each failed, and none
+        is in a group whose files could say. One is known gone once it has been waited for."""
+        still = []
+        for worker in self._left:
+            try:
+                gone = self._ops.reap(worker) is not None
+            except Exception:  # noqa: BLE001
+                gone = False
+            if not gone:
+                still.append(worker)
+        self._left = still
+        return len(still)
 
     def exists(self, path):
         return self._on().exists(path)
@@ -90,7 +138,12 @@ class HostAdapter:
         return self._on().mkdir(path)
 
     def affinity(self):
-        return self._on().affinity()
+        ops = self._on()
+        if self.left():
+            # Review 8184309218 (2): a worker of this adapter's is outside every group and not known to be gone. No
+            # empty group says anything of it; the machine is not this trial's one core alone, and nothing is ready.
+            raise StartFailed("worker_left")
+        return ops.affinity()
 
     def environ(self):
         return self._on().environ()
@@ -123,14 +176,16 @@ class HostAdapter:
         run_id, _, number = name.rpartition("-")
         if not run_id or not number.isdigit() or int(number) < 1 or path in self._workers:
             raise StartFailed("bad_group")
-        ends, mine, worker, released = None, [], None, False
+        if self.left():
+            raise StartFailed("worker_left")  # before anything is made: no way, no worker
+        ends, worker, released = None, None, False
         try:
             ends = ops.pipes()
             if type(ends) is not tuple or len(ends) != 4 or len(set(ends)) != 4:
                 ends = None
                 raise StartFailed("bad_pipes")
             down_read, down_write, up_read, up_write = ends
-            mine = [down_write, up_read]
+            self._ends[path] = list(ends)  # all four are this process's until it closes them, the worker's two also
             worker = ops.fork((down_read, up_write))
             if worker is None:
                 raise StartFailed("not_forked")
@@ -143,18 +198,20 @@ class HostAdapter:
             state = ops.state(worker)
             if type(state) is not dict or state.get("group") != path:
                 raise StartFailed("not_in_group")
-            cores = state.get("cores")
-            if type(cores) is not tuple or len(cores) != 1 or type(cores[0]) is not int:
-                raise StartFailed("not_one_core")
+            cores, ours = state.get("cores"), ops.affinity()
+            if type(cores) is not tuple or len(cores) != 1 or type(cores[0]) is not int or not 0 <= cores[0] < 4096:
+                raise StartFailed("not_one_core")  # a core there is, as `CgroupSystem.missing` asks of this process's
+            if type(ours) is not tuple or cores != ours:
+                raise StartFailed("not_our_core")  # ... and the very one this process is on: one core for both
             if state.get("network") is not False:
                 raise StartFailed("network")
             if state.get("environ") != ():
                 raise StartFailed("environment")
             for end in (down_read, up_write):
-                ops.close_fd(end)
+                self._shut(path, end, strict=True)
             channel = _Channel(SupervisorEnd(lambda: ops.read_fd(up_read), lambda data: ops.write_fd(down_write, data),
-                                             lambda: ops.close_fd(down_write), run_id, int(number), args[0], limit=self._limit,
-                                             clock=ops.clock_us, tries=self._tries))
+                                             lambda: self._shut(path, down_write, strict=True), run_id, int(number), args[0],
+                                             limit=self._limit, clock=ops.clock_us, tries=self._tries), lambda: self._shut_all(path))
             if channel.end.broken is not None:
                 raise StartFailed("order_not_sent")
             released = True  # from the asking on: a release that failed may have let it run
@@ -166,11 +223,8 @@ class HostAdapter:
                     ops.discard(worker)  # it has run nothing, and may be in no group: ended by itself
                 except Exception:  # noqa: BLE001
                     code = "worker_left"
-            for end in mine:  # this process's ends: a worker that is there reads its end closed
-                try:
-                    ops.close_fd(end)
-                except Exception:  # noqa: BLE001, S110 - the failure raised is the first one
-                    pass
+                    self._left.append(worker)  # kept: nothing is ready, and nothing more is started, until it is known gone
+            self._shut_all(path)  # every end this process still holds: a worker that is there reads its end closed
             raise StartFailed(code) from None
         self.channels.append(channel)
         return channel
