@@ -330,7 +330,7 @@ def _inside(root, path):
 
 def _path_of(name, listed):
     flat = name.replace(".", "/")
-    for path in (flat + ".py", flat + "/__init__.py"):
+    for path in (flat + "/__init__.py", flat + ".py"):  # a package before a module of its name, as the import system has it
         if path in listed:
             return path
     return None
@@ -341,6 +341,13 @@ def imports_of(source, name, package, packages=PACKAGES):
     that is worked out). Read, not run: every `import` wherever it stands, and `import_module`/`__import__`."""
     sure, maybe, other, loose = _imports(source, name, package, packages)
     return sure | maybe, other, loose
+
+
+_IMPORTERS = ("import_module", "__import__")
+
+
+def _importer(node, names):
+    return node.id in names if isinstance(node, ast.Name) else isinstance(node, ast.Attribute) and node.attr in _IMPORTERS
 
 
 def _imports(source, name, package, packages):
@@ -358,7 +365,12 @@ def _imports(source, name, package, packages):
         elif top and top not in sys.stdlib_module_names:
             other.add(top)
 
-    for node in ast.walk(ast.parse(source)):
+    tree = ast.parse(source)
+    names, called_by = {"import_module", "__import__"}, set()
+    for node in ast.walk(tree):  # `from importlib import import_module as im`: `im` imports too, wherever it stands
+        if isinstance(node, ast.ImportFrom) and not node.level and node.module in ("importlib", "builtins"):
+            names.update(one.asname for one in node.names if one.name in _IMPORTERS and one.asname)
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for one in node.names:
                 note(one.name)
@@ -379,14 +391,18 @@ def _imports(source, name, package, packages):
             for one in node.names:  # each may be a module of its own
                 if one.name != "*" and full.partition(".")[0] in packages:
                     maybe.add(full + "." + one.name)
-        elif isinstance(node, ast.Call):
-            called = node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id if isinstance(node.func, ast.Name) else None
-            if called in ("import_module", "__import__"):
-                first = node.args[0] if node.args else None
-                if isinstance(first, ast.Constant) and type(first.value) is str and not first.value.startswith("."):
-                    note(first.value)
-                else:
-                    loose += 1
+        elif isinstance(node, ast.Call) and _importer(node.func, names):
+            called_by.add(id(node.func))
+            first = node.args[0] if node.args else None
+            if isinstance(first, ast.Constant) and type(first.value) is str and not first.value.startswith("."):
+                note(first.value)
+            else:
+                loose += 1
+    # An importer that is named and not called there - given another name, handed on, asked for by `getattr` - may
+    # import anything by whatever it is called afterwards: not made out here, so said (review 8198938959).
+    loose += sum(1 for node in ast.walk(tree) if (isinstance(node, (ast.Name, ast.Attribute)) and _importer(node, names) and id(node) not in called_by)
+                 or (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+                     and any(isinstance(one, ast.Constant) and one.value in _IMPORTERS for one in node.args)))
     return mine, maybe - mine, other, loose
 
 
@@ -606,6 +622,8 @@ def judged(record, manifest, modules, versions, wanted, entries, handover=HANDOV
                     amiss.add(("loaded", name, "outside_copy"))
                 elif path not in listed:
                     amiss.add(("loaded", name, "not_listed"))
+                elif path != _path_of(name, listed):
+                    amiss.add(("loaded", name, "other_module_s_file"))  # a listed file, and not this name's (review 8198938959)
                 elif listed[path] != digest:
                     amiss.add(("loaded", name, "bytes_differ"))
                 if path is not None:
