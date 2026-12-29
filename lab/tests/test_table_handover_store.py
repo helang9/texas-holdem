@@ -977,7 +977,7 @@ def test_a_receipt_whose_rows_are_no_rows_is_refused_before_it_is_read_as_rows(t
 TOP = {
     "the receipt's permits a dictionary": lambda receipt: replace(receipt, permits=dict.fromkeys(receipt.permits)),
     "the receipt's permits a list": lambda receipt: replace(receipt, permits=list(receipt.permits)),
-    "the receipt's tables a dictionary": lambda receipt: replace(receipt, tables={receipt.tables[0]: None}),
+    "the receipt's tables a dictionary": lambda receipt: replace(receipt, tables={0: receipt.tables[0]}),
     "the receipt's tables a list": lambda receipt: replace(receipt, tables=list(receipt.tables)),
     "the table a list": lambda receipt: replace(receipt, tables=(list(receipt.tables[0]),)),
     "as it is": lambda receipt: receipt,
@@ -989,18 +989,22 @@ TOP = {
 @pytest.mark.parametrize("what", sorted(TOP))
 def test_a_receipt_whose_permits_or_tables_are_not_the_tuples_a_receipt_has_is_refused(tmp_path, journal, at, what):
     """Review 8170814704, on the one table: what a receipt is made of is held to before any of it is gone over."""
-    host = Working(cost=S // 4)
+    host, sent = Working(cost=S // 4), []
 
     def back(event):
         if len(host.receipts) != at:
             return event
-        try:
-            return (*event[:2], pack(TOP[what](unpack(event[2]))))
-        except Exception:  # noqa: BLE001 - what cannot be written at all comes back as no text
-            return (*event[:2], None)
+        text = pack(TOP[what](unpack(event[2])))  # (a receipt that cannot be written is another case: "no text")
+        came = unpack(text)
+        sent.append((type(came.permits), type(came.tables), type(came.tables[0]) if type(came.tables) is not dict else None))
+        return (*event[:2], text)
 
     host.back = back
     found, _, _, path, host = ran(tmp_path, journal, host=host)
+    # what was sent is what came: the wire keeps a dictionary a dictionary and a list a list (review 8171503235)
+    assert sent == [{"the receipt's permits a dictionary": (dict, tuple, tuple), "the receipt's permits a list": (list, tuple, tuple),
+                     "the receipt's tables a dictionary": (tuple, dict, None), "the receipt's tables a list": (tuple, list, tuple),
+                     "the table a list": (tuple, tuple, list), "as it is": (tuple, tuple, tuple)}[what]]
     if what == "as it is":
         assert found.valid is True and given(host) == 4
         return
