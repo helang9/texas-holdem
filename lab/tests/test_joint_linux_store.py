@@ -585,6 +585,15 @@ def test_between_whole_checks_what_is_loaded_is_one_of_the_marks(tmp_path, loade
     assert light(src)[-1] == ("loaded", "loaded_changed") and loaded() == "loaded_twice" and light(src)[-1] == ("loaded", "loaded_not_judged")
 
 
+def what_was_answered(now, then, forks):
+    """The swap comes after an asking was answered `all well`, and what that one answer was for still comes: one
+    permit, or one worker made that is let do nothing - and never both, nor a second of either. Its number of permits."""
+    more = [sum(new) - sum(old) for new, old in zip(now, then, strict=True)]
+    workers = [len(new) - len(old) for new, old in zip(now, then, strict=True)]
+    assert sorted(more) in ([0, 0], [0, 1]) and sorted(workers) in ([0, 0], [0, 1]) and sum(more) + sum(workers) <= 1 and forks == sum(workers), (now, then, forks)
+    return sum(more)
+
+
 def timing_swapped_after(tmp_path, loaded, journal, chunk, after):
     host = OnLinux(cost=S // 4, piece=4096)
     loaded.after = after
@@ -611,17 +620,22 @@ def test_a_timing_gives_no_permit_after_a_module_was_loaded_from_elsewhere_whene
     if not loaded.swapped:
         assert found.valid is True and loaded.lights < after
         return
-    a, b, forks, groups, whole = loaded.seen
-    assert (permits(host, "speed-a"), permits(host, "speed-b")) == (a, b), (after, found.reason)
-    assert (host.sim.count("fork"), host.sim.count("mkdir")) == (forks, groups)
-    done = sum(a) == 2 and sum(b) == 2
-    assert found.valid is False or done, (after, found.reason)
-    if not a:
-        assert trials == [] and written(files) == [(0, 0), (0, 0)]
-    elif not b:
-        assert written(files)[1] == (0, 0) and len(trials) <= 1 + (whole >= 2)
-    if sum(a) == 2 and not b:
-        assert [row[5:7] for row in trials][:1] == [(2, 500)] and written(files)[0] == (2, 26)  # arm a's own account stays
+    a, b, forks, _groups, _whole = loaded.seen
+    now = permits(host, "speed-a"), permits(host, "speed-b")
+    let_go = what_was_answered(now, (a, b), host.sim.count("fork") - forks)
+    assert found.valid is False and found.cost_ms == () or (sum(now[0]), sum(now[1])) == (2, 2), (after, found.reason)
+    hands = written(files)
+    # A hand let go is charged for, whether or not its call was taken over in the end; none is stored that was not let go.
+    assert hands[0][0] <= sum(now[0]) and hands[1][0] <= sum(now[1])
+    charged = [(row[5], row[6]) for row in trials]
+    # (Where a call's end is not clear the guard books all the call asked for: more than was let go, never less.)
+    assert all(sum(one) <= booked <= 2 for one, (booked, _) in zip(now, charged, strict=False)), (after, trials)
+    assert len(charged) == 2 or sum(now[1]) == 0
+    assert all(ms >= 250 * sum(one) for one, (_, ms) in zip(now, charged, strict=False)) and (charged or sum(now[0]) == 0), (after, trials)
+    if not b and not let_go:
+        assert sum(now[1]) == 0 and hands[1] == (0, 0)
+    if sum(a) == 2:
+        assert [row[5:7] for row in trials][:1] == [(2, 500)] and hands[0] == (2, 26)  # arm a's own account stays
 
 
 def cash_swapped_after(tmp_path, loaded, after, crash=False):
@@ -650,14 +664,13 @@ def test_a_trial_gives_no_permit_after_a_module_was_loaded_from_elsewhere_whenev
     if not loaded.swapped:
         assert found.valid is True and loaded.lights < after
         return
-    t, e, forks, groups, _whole = loaded.seen
-    assert (permits(host, "run-t"), permits(host, "run-e")) == (t, e), (after, found.reason)
-    assert (host.sim.count("fork"), host.sim.count("mkdir")) == (forks, groups)
+    t, e, forks, _groups, _whole = loaded.seen
+    now = permits(host, "run-t"), permits(host, "run-e")
+    what_was_answered(now, (t, e), host.sim.count("fork") - forks)
     assert (found.valid, found.report) == (False, None), (after, found.reason)
-    if not t:
-        assert trials == []
-    if not e:
-        assert hands == 0 and len(trials) <= 1
+    assert sum(now[1]) == 0 or [row[5] for row in trials] == [4, sum(now[1])], (after, trials)
+    if sum(now[1]) == 0:
+        assert hands == 0
 
 
 @pytest.mark.parametrize("after", [12, 14, 16, 18, 20, 24, 28])
@@ -665,6 +678,87 @@ def test_with_the_first_receipt_lost_too_what_was_used_before_the_swap_stays_and
     host, found, trials, hands = cash_swapped_after(tmp_path, loaded, after, crash=True)
     assert (found.valid, found.report) == (False, None)
     if loaded.swapped:
-        t, e, forks, groups, _whole = loaded.seen
-        assert (permits(host, "run-t"), permits(host, "run-e")) == (t, e) and (host.sim.count("fork"), host.sim.count("mkdir")) == (forks, groups)
-        assert hands <= sum(e) and [row[5] for row in trials][:1] == ([4] if t else [])
+        t, e, forks, _groups, _whole = loaded.seen
+        now = permits(host, "run-t"), permits(host, "run-e")
+        what_was_answered(now, (t, e), host.sim.count("fork") - forks)
+        assert hands <= sum(now[1]) and [row[5] for row in trials][:1] == ([4] if sum(now[0]) else [])
+
+
+# The two points of review 8197950186: after the second part's last whole check and before it is registered.
+
+
+@pytest.mark.parametrize("journal, chunk", [("WAL", 2), ("DELETE", 1)])
+@pytest.mark.parametrize("arm, whole", [("a", 1), ("b", 2)])
+def test_loaded_from_elsewhere_as_the_meter_is_read_before_an_arm_is_registered_that_arm_has_nothing(tmp_path, loaded, journal, chunk, arm, whole):
+    host = OnLinux(cost=S // 4, piece=4096)
+
+    def reading(_host):
+        if len(loaded.asked) == whole and not loaded.swapped:
+            loaded.at_swap = lambda: (permits(host, "speed-a"), permits(host, "speed-b"), host.sim.count("fork"))
+            loaded.swap()
+
+    found, trials, files, _path, _ = timed(tmp_path, journal, chunk, host=host, reading=reading, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
+    assert loaded.swapped is True and found.valid is False and found.cost_ms == () and found.nets == (), found.reason
+    if arm == "a":
+        assert trials == [] and host.sim.log == [] and written(files) == [(0, 0), (0, 0)]
+        return
+    assert loaded.seen == ([chunk] * (2 // chunk), [], 2 // chunk)
+    assert permits(host, "speed-a") == [chunk] * (2 // chunk) and permits(host, "speed-b") == [] and host.sim.count("fork") == 2 // chunk
+    assert host.sim.count("mkdir") == 2 // chunk and [row[5:7] for row in trials] == [(2, 500)] and written(files) == [(2, 26), (0, 0)]
+    reference_on_the_made_up_host(tmp_path, journal, chunk, files, 1)
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_loaded_from_elsewhere_as_the_evaluation_s_clock_is_read_it_has_nothing(tmp_path, loaded, lost):
+    host = OnLinux(cost=S // 8, piece=4096)
+    if lost:
+        host.sim.crash = lambda proc: proc.group.endswith("/run-e-1")
+    made = Stored(tmp_path, "WAL").handed(host)
+    try:
+        evaluating = made.measures(7)
+        real = evaluating["clock"]
+
+        def clock():
+            if len(loaded.asked) == 2 and not loaded.swapped:
+                loaded.swap()
+            return real()
+
+        found, trials = made.run(chunk=(4, 7), evidence=replace(source(tmp_path, SHA), loaded=loaded), evaluating={**evaluating, "clock": clock})
+        assert loaded.swapped is True and (found.valid, found.report) == (False, None), found.reason
+        assert permits(host, "run-t") == [4] and permits(host, "run-e") == [] and (host.sim.count("fork"), host.sim.count("mkdir")) == (1, 1)
+        assert figures(trials) == [TRAINING] and sum(len(hands) for hands, _ in made.booked()[TRAINED:]) == 0
+    finally:
+        made.close()
+
+
+# ------------------------------------------------------------------- what the operations do not take
+
+
+@pytest.mark.parametrize("python, gate", [("/copy/python", GATE_PATH), (PYTHON_PATH, "/copy/lab/training/worker_gate.py")])
+def test_another_interpreter_or_gate_registers_nothing_through_the_entry(tmp_path, python, gate):
+    host = OnLinux(cost=S // 4, piece=4096)
+    host.sim.files.update({python: "", gate: ""})
+    host.ops._python, host.ops._gate = python, gate
+    found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert found.valid is False and found.reason.startswith("a:isolation:"), found.reason
+    assert trials == [] and host.sim.log == [] and written(files) == [(0, 0), (0, 0)]
+
+
+@pytest.mark.parametrize("amiss_with", ["nothing", "the usage gone", "the line not written"])
+def test_after_a_timing_a_group_is_taken_away_once_booked_and_kept_when_it_cannot_be(tmp_path, amiss_with):
+    """The entries leave their groups standing: taking them away is not joined to the supervisor yet. Asked here
+    of the same operations, after the arms are booked - with the usage the entry booked, or not at all."""
+    host = OnLinux(cost=S // 4, piece=4096)
+    found, _trials, _files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    paths = [ROOT + "/speed-a-1", ROOT + "/speed-b-1"]
+    assert found.valid is True and sorted(host.sim.used) == paths
+    if amiss_with == "the usage gone":
+        real = host.sim.read
+        host.sim.read = lambda where, size=None: (_ for _ in ()).throw(FileNotFoundError(where)) if where == paths[0] + "/cpu.stat" else real(where, size)
+    booked = []
+    said = [host.ops.retire(path, lambda where, used: booked.append((where, used)) or amiss_with != "the line not written") for path in paths]
+    if amiss_with == "nothing":
+        assert said == [True, True] and booked == [(path, S // 2) for path in paths] and host.sim.used == {}
+    else:
+        assert said == [{"the usage gone": "usage_missing", "the line not written": "line_not_written"}[amiss_with]] * 2
+        assert host.sim.count("rmdir") == 0 and sorted(host.sim.used) == paths

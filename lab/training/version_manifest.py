@@ -70,7 +70,7 @@ WIRE = "0e9e07a41faf10989d359afd16b682f8931177c8"  # #72
 BOOKING = "35d3e95135d43a7db3ce63f02cd3afb09a5a3b14"  # #51
 RESUME = "7680f7e6dd01df1d9aee6d28b1c8682e9b6e6891"  # #20
 LEDGER = "57a44494012eadfd4bd75ffcf88b60c695865388"  # #4
-ASKED = "ba31b8e07ed60171e6acc2e4c18763531a9e6200"  # 09D: the entries ask what was loaded (`copy_evidence.Source.loaded`)
+ASKED = "f9263babf976e804ceb7409d4e784a39b8a8f1ad"  # 09D: the entries ask what was loaded (`copy_evidence.Source.loaded`)
 
 # In order. "all": every path of the commit. "missing": those of the commit no rule before it gave. A tuple: those
 # paths, replacing what a rule before gave. (Review 8132134110 for the three of the books; 8196768765 for the rest.)
@@ -145,7 +145,7 @@ MANIFEST = (
     ("training/cash_trial.py", MAIN, "fad3ac03d5c5cd1d8c30fa5ecf367a3d248f2c4ee6575465b8b783b6410cbd8e"),
     ("training/cgroup_system.py", SUPERVISOR, "00f7f8c370830c67fffb0448d4e4b55cc6d3e6daf7c3da18215f8a0a916b718b"),
     ("training/chunk_handover.py", MAIN, "b80c7f0b3dbe4b79526de48fa3d22935d3a5e4693cad166539f83e3563a3803f"),
-    ("training/copy_evidence.py", ASKED, "7a942b4e72acbe28379a2671340a882370fa418e18045a9aa9a406dba60a2fec"),
+    ("training/copy_evidence.py", ASKED, "1e1bb6c0dd478adf43c3f6dd302cd405e04e835499a28e28878a5924cc408c12"),
     ("training/evaluation_report.py", MAIN, "1375b3dc408912da3ec645e19f80895c3d70d5130603499b38bff4f34fed8360"),
     ("training/evaluation_run.py", MAIN, "ce6ed03be91ebd027d0b2bfeefe784dde72baf62c2d82fa717bd9fc72913ea72"),
     ("training/first_trial_drill.py", MAIN, "9778d39b0d3636fc0831ac119ce17abdf00be5a84d6391c1209039ee2b0a74f2"),
@@ -691,7 +691,8 @@ def standing(record, manifest, versions, wanted, entries, **more):
     def marks():
         held = tuple(sorted(name for name in list(sys.modules) if type(name) is str and name.partition(".")[0] in record.packages))
         return (len(record.history), len(record.odd), held, tuple(id(sys.modules.get(name)) for name in held),
-                all(sys.modules.get(name) is module for name, module in list(record.objects.items())))
+                all(sys.modules.get(name) is module and getattr(getattr(module, "__spec__", None), "loader", None) is record.loaders.get(name)
+                    for name, module in list(record.objects.items())))
 
     def asked():
         last["marks"] = None
@@ -705,6 +706,8 @@ def standing(record, manifest, versions, wanted, entries, **more):
     def light():
         if last["marks"] is None:
             return "loaded_not_judged"
+        if (why := _over(record)) is not None:
+            return f"record_{why}"
         return None if marks() == last["marks"] else "loaded_changed"
 
     asked.light = light
