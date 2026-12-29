@@ -786,6 +786,9 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     if releasing is not None and (type(releasing) is not str or not releasing):
         return refused("bad_keyword")
     reserve = more.pop("with_reserve_ms", 0)  # CASH-06: judged below, with `with_free`
+    # CASH-06 (review 8175893470): what the caller holds this run to, asked once more under the registration's own
+    # lock - a callable that gives None, or the code this run is refused with: nothing registered, nothing started.
+    held = more.pop("with_held", None)
     # What is left is the guard's, and only what a caller may set of it: a keyword that is none of these - one
     # misspelt, or one the entry sets itself - is known now, before anything is claimed or registered, and not
     # when the guard is called under a run that is already in the book (review 8141967673).
@@ -830,6 +833,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     # one has its own - their frozen limits, in milliseconds. Held under the lock, with their names.
     if type(reserve) is not int or reserve < 0 or (reserve and not with_free):
         return refused("bad_with_reserve")
+    if held is not None and not callable(held):
+        return refused("bad_with_held")
     if code := precheck(plan, book, name, budget, supervisor):
         return refused(code)
     note = {"seq": None, "held": False}
@@ -1117,6 +1122,13 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         names = [plan.run_id, trial_id, *(one for pair in with_free for one in pair)]
         if len(set(names)) != len(names):
             return back("later_names_cross")
+        if held is not None:
+            try:
+                why = held()
+            except Exception:  # noqa: BLE001 - what cannot be asked is not known to hold
+                why = "held_unknown"
+            if why is not None:
+                return back(why if type(why) is str and why else "held_unknown")
         if with_free:
             # The first of runs that go together (review 8174635870): the book this connection is on is the file the
             # plan's path names now - the one the runs to follow will be registered in.

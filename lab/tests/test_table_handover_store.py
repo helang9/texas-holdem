@@ -1157,13 +1157,14 @@ def test_the_project_s_entry_is_not_this_fixture_s(tmp_path):
 
 
 @pytest.mark.parametrize("at, reason, permits", [(None, None, 4), (1, "b:run_id:system_of_another_run", 0), (2, "b:run_id:system_of_another_run", 0),
-                                                 ("b's first", "b:run_id:system_of_another_run", 2)],
+                                                 ("b's first", "b:run_id:system_of_another_run", 1)],
                          ids=["not changed", "before the entry's first reading", "at arm a's second reading", "at arm b's first reading"])
 def test_a_supervisor_whose_system_is_made_another_run_s_makes_no_group_for_this_timing(tmp_path, at, reason, permits):
     """P1 (review 8175502618): 120000 ms left, two hands a call. Arm b's supervisor given a system of `speed-x` on the
     same host - as arm a's second outer reading is taken, or arm b's first: valid, four permits, groups made as
     `speed-x-1` and recorded as `speed-b`. Before arm a is registered: nothing is, and no permit is given. After
-    arm a ran: arm b is not begun, what arm a used stays, and there is no valid timing."""
+    arm a began: no hand more is given leave for - arm a's second is not - arm b is not begun, what arm a used
+    stays, and there is no valid timing."""
     read = []
 
     def reading(host):
@@ -1177,8 +1178,29 @@ def test_a_supervisor_whose_system_is_made_another_run_s_makes_no_group_for_this
     found, trials, _, _, host = ran(tmp_path, "DELETE", 2, history=spent(120_000), reading=reading)
     assert (found.valid, found.reason) == (reason is None, reason)
     assert not any("speed-x" in folder for folder in host.used)  # no group under another run's name
-    assert sum(row[4] for row in trials) == permits  # hands given leave for
+    assert sum(row[5] for row in trials) == permits  # the hands given leave for
     if reason:
         assert host.watch[1]._inner.records == []  # arm b's supervisor was asked for nothing
-        assert [row[0] for row in trials] == ["speed:t0-a"][: permits // 2]
+        assert [row[0] for row in trials] == ["speed:t0-a"][:permits]
         assert all(row[6] > 0 for row in trials)  # what arm a used is kept, and not built on
+
+
+@pytest.mark.parametrize("at", [1, 2, 3, 4, 5, 6])
+@pytest.mark.parametrize("item, to", [("version", "e" * 40), ("task", "another task")])
+def test_arm_a_s_supervisor_given_another_version_or_task_before_it_is_registered_starts_nothing(tmp_path, item, to, at):
+    """Review 8175893470: at any reading before arm a's first call - while both arms are checked, after, under the
+    registration's lock, or once it is registered - no permit, and no registration where it was not yet made; the
+    reason names arm a and the item."""
+    read = []
+
+    def reading(host):
+        read.append(1)
+        if len(read) == at:
+            setattr(host.watch[0]._inner, item, to)
+
+    found, trials, _, _, host = ran(tmp_path, "DELETE", 2, history=spent(120_000), reading=reading)
+    reasons = (f"a:{item}:differs", f"a:{item}:supervisor_of_another_{item}") if at < 5 else ("a:step_failed",)
+    assert found.valid is False and found.reason in reasons
+    # by the fifth reading arm a is registered: it stays so, with nothing begun under it and no hand given leave for
+    assert [row[0] for row in trials] == ["speed:t0-a"][: at > 4] and sum(row[5] + row[6] for row in trials) == 0
+    assert [one._inner.records for one in host.watch] == [[], []]
