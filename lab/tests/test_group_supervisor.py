@@ -495,11 +495,11 @@ class Collected(Faulty):
     says = None
 
     def waited_us(self):
+        self.asked = getattr(self, "asked", 0) + 1
         if isinstance(self.says, BaseException):
             raise self.says
         if self.says != "not yet" and not self.collected:
             self.collected += 1
-        self.asked = getattr(self, "asked", 0) + 1
         return round(self.cpu * S) if self.collected else 0
 
 
