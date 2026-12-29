@@ -16,7 +16,7 @@ What each operation does with the calls, for one worker:
                        that once, within a limit, before it says there is a worker. A child that could not get so far
                        says a byte on it instead and ends; it is ended and waited for here, and there is no worker.
     join(path, w)      the worker's number written to `cgroup.procs` of a group this object made - no other; then
-                       what the worker has used so far is read from its own `stat`
+                       what the worker has used so far is read from its own processor clock
     confine(w)         the worker bound to the one core this process is on
     state(w)           read back from the worker's own files in /proc: its group, its cores, whether anything but
                        the loopback is in its network, whether its environment is empty. What cannot be read is
@@ -40,6 +40,9 @@ and the object is frozen: it makes no more groups. A new object - the same run a
 group there and makes none either.
 """
 
+import os
+import sys
+
 from .cgroup_system import _NAME
 from .linux_reads import Blocked, Meter, NotEnabled, _members, _usage, placed
 from .worker_gate import WORK
@@ -47,6 +50,11 @@ from .worker_gate import WORK
 OPS = ("write_file", "mkdir", "pipes", "fork", "join", "confine", "state", "close_fd", "release", "discard", "read_fd", "write_fd", "reap")
 PIECE = 1 << 16
 READY_US = 2_000_000
+# What a worker becomes is fixed here and not by whoever makes the operations (review 8197950186): the gate is the
+# file beside this module, with these bytes, and the interpreter is the one this process runs on.
+GATE_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "worker_gate.py")
+GATE_SHA256 = "a6629221cbbb71f49fe326e8f8f407096ca4b51f0900450021165f6362d154a7"
+PYTHON_PATH = os.path.realpath(sys.executable)
 TRIES = 64
 
 
@@ -157,10 +165,10 @@ class SystemCalls:  # pragma: no cover - never made, never run: what the calls w
 
         os.sched_setaffinity(pid, cores)
 
-    def ticks(self):
-        import os
+    def cpu_ns(self, pid):
+        import time
 
-        return os.sysconf("SC_CLK_TCK")
+        return time.clock_gettime_ns((~pid << 3) | 2)  # the process's own processor clock (never run: see the module)
 
     def kill(self, pid):
         import os
@@ -184,39 +192,54 @@ class LinuxOps:
         self._calls, self._reads, self._root, self._mount, self._python, self._gate = calls, reads, root, mount, python, gate
         self._made, self._gone, self._meters, self.frozen = [], set(), {}, None
         self._retired, self._owed, self._surveyed = set(), [], None  # groups taken away; children not known gone; the survey
+        self._results = {}  # pid -> what the one wait that can be had of it gave
         for name in ("exists", "environ", "network", "clock_us"):
             setattr(self, name, self._reading(name))
 
-    def _checked(self):
-        """The one survey of this object's root, taken when it is first asked for anything that is not a reading,
-        and what the worker would become: ready, by the same mount, with the interpreter and the gate there - or
-        nothing is made, forked or released (review 8197417560)."""
-        if self._surveyed is None:
+    def _checked(self, fresh=False):
+        """The survey of this object's root and what the worker would become: ready, by the same mount, the
+        interpreter this process's own and there, the gate the file beside this module with the bytes fixed here
+        - or nothing is made, forked or released. Taken anew before every group is made and every fork
+        (review 8197950186): what was ready once may be frozen now. A reading in between goes by the last."""
+        if fresh or self._surveyed is None:
             try:
                 survey = self._reads.survey(self._root)
                 mount = getattr(self._reads, "_mount", None)
                 self._surveyed = survey.ready is True and mount is not None and mount[0] == self._mount \
-                    and self._gate.endswith("/training/worker_gate.py") and self._reads.exists(self._python) is True and self._reads.exists(self._gate) is True
+                    and self._python == PYTHON_PATH and self._gate == GATE_PATH and self._reads.exists(self._python) is True \
+                    and self._reads.exists(self._gate) is True and self._reads.digest(self._gate) == GATE_SHA256
                 self._mount_root = mount[1] if self._surveyed else None
             except Exception:  # noqa: BLE001
                 self._surveyed = False
         if self._surveyed is not True:
             raise Refused("not_surveyed")
 
+    def _waited(self, pid):
+        """What the wait for a child gave: a whole number, none below nought - kept, for it can be had once. None
+        while it has not ended, and for anything else a wait may say or do: that is no ending (review 8197950186)."""
+        if pid not in self._results:
+            try:
+                used = self._calls.wait(pid)
+            except Exception:  # noqa: BLE001
+                return None
+            if type(used) is not int or used < 0:
+                return None
+            self._results[pid] = used
+        return self._results[pid]
+
+    def _owe(self, pid):
+        """A child there is, and it is not known to be gone: it is this object's to answer for. Nothing is ready,
+        made or taken away until it has been waited for - however it came to be left."""
+        if pid not in self._owed:
+            self._owed.append(pid)
+        self.frozen = self.frozen or "child_left"
+
     def _owing(self):
         """How many children this object forked are not known to be gone. Each is waited for again when asked."""
-        still = []
-        for pid in self._owed:
-            try:
-                gone = self._calls.wait(pid) is not None
-            except Exception:  # noqa: BLE001
-                gone = False
-            if not gone:
-                still.append(pid)
-        self._owed = still
-        if not still and self.frozen == "child_left":
+        self._owed = [pid for pid in self._owed if self._waited(pid) is None]
+        if not self._owed and self.frozen == "child_left":
             self.frozen = None
-        return len(still)
+        return len(self._owed)
 
     def read_file(self, path):
         """The reading - and, of a group this object made, held to what was read of it before: a usage that is not
@@ -226,10 +249,15 @@ class LinuxOps:
         text = self._reads.read_file(path)
         folder, _, name = path.rpartition("/") if type(path) is str else ("", "", "")
         if folder in self._made:
-            if name == "cpu.stat":
-                self._meter(folder).noted(text)
-            elif name == "cgroup.events":
-                _members("" if "populated 0" in text.split("\n") else "1\n", text)  # said once and whole, whatever it says
+            try:
+                if name == "cpu.stat":
+                    self._meter(folder).noted(text)
+                elif name == "cgroup.events":
+                    _members("" if "populated 0" in text.split("\n") else "1\n", text)  # said once and whole, whatever it says
+            except Blocked as blocked:
+                # Whoever found it, it was found (review 8197950186): the file put right afterwards does not unsay it.
+                self.frozen = self.frozen or blocked.code
+                raise
         return text
 
     def affinity(self):
@@ -280,7 +308,7 @@ class LinuxOps:
         folder, _, name = path.rpartition("/") if type(path) is str else ("", "", "")
         if folder != self._root or not _NAME.fullmatch(name) or path in self._made or path in self._retired:
             raise Refused("not_our_group")
-        self._checked()
+        self._checked(fresh=True)
         if self._owing() or self.frozen is not None:
             raise Refused("frozen")
         there = calls.groups(self._root)
@@ -387,7 +415,11 @@ class LinuxOps:
 
     def fork(self, keep):
         calls = self._on()
-        if type(keep) is not tuple or len(keep) != 2 or self._surveyed is not True or self._owing() or self.frozen is not None or not self._made:
+        if type(keep) is not tuple or len(keep) != 2 or self._owing() or self.frozen is not None or not self._made:
+            return None
+        try:
+            self._checked(fresh=True)
+        except Refused:
             return None
         gate_read = gate_write = ready_read = ready_write = pid = None
         try:
@@ -411,10 +443,7 @@ class LinuxOps:
                 if end is not None:
                     self._close(end)
             if pid and not self._end(pid):
-                # A child there is, and it is not known to be gone (review 8197417560): it is this object's to answer
-                # for. Nothing is ready, made or taken away until it has been waited for.
-                self._owed.append(pid)
-                self.frozen = self.frozen or "child_left"
+                self._owe(pid)
             return None
 
     def _end(self, pid):
@@ -423,13 +452,7 @@ class LinuxOps:
             self._calls.kill(pid)
         except Exception:  # noqa: BLE001, S110 - gone already, perhaps: the wait says
             pass
-        for _ in range(TRIES):
-            try:
-                if self._calls.wait(pid) is not None:
-                    return True
-            except Exception:  # noqa: BLE001
-                return False
-        return False
+        return any(self._waited(pid) is not None for _ in range(TRIES))
 
     def join(self, path, worker):
         calls = self._on()
@@ -437,12 +460,13 @@ class LinuxOps:
             raise Refused("not_our_group")
         calls.write_text(path + "/cgroup.procs", str(worker.pid))
         worker.joined = True
-        # What it had used by now is not the group's: read after the join, so never less than what went before it.
+        # What it had used by now is not the group's. Read from the process's own clock, in nanoseconds - `stat`
+        # counts in ticks and loses what does not fill one (review 8197950186) - and after the join, so that it is
+        # never less than what went before it; rounded up, so that what is taken off is never too much.
         try:
-            stat = self._reads.read_file(f"/proc/{worker.pid}/stat").rpartition(")")[2].split()
-            ticks = calls.ticks()
-            if type(ticks) is int and ticks > 0 and len(stat) > 13 and stat[11].isdigit() and stat[12].isdigit():
-                worker.before_us = -(-(int(stat[11]) + int(stat[12])) * 1_000_000 // ticks)
+            used_ns = calls.cpu_ns(worker.pid)
+            if type(used_ns) is int and used_ns >= 0:
+                worker.before_us = -(-used_ns // 1000)
         except Exception:  # noqa: BLE001, S110 - not read: what is the group's of its time is then not known
             pass
 
@@ -507,6 +531,7 @@ class LinuxOps:
             self._close(worker.gate)
             worker.gate = None
         if not self._end(worker.pid):
+            self._owe(worker.pid)  # as with one that never said it was ready: answered for until it is waited for
             raise Refused("not_gone")
 
     def reap(self, worker):
@@ -514,21 +539,19 @@ class LinuxOps:
         The wait gives its whole life (once: it is kept); what it had used when it was put in the group is taken
         off, and a worker that was never put in one has nothing of any group's. Where what it had used by then was
         not read, how much is the group's is not known: `Refused`, and this object is frozen (review 8197417560)."""
-        calls = self._on()
+        self._on()
         if worker.used is None:
-            used = calls.wait(worker.pid)
+            used = self._waited(worker.pid)  # the one wait, whoever made it: a start that failed has it too
             if used is None:
                 return None
-            if type(used) is not int or used < 0:
-                self.frozen = self.frozen or "overlap_unknown"
-                raise Refused("overlap_unknown")
             worker.used = used
         if not worker.joined:
             return 0
-        if worker.before_us is None:
+        if worker.before_us is None or worker.before_us > worker.used:
+            # Not read - or more by then than in its whole life: the two do not agree, and nothing is taken off.
             self.frozen = self.frozen or "overlap_unknown"
             raise Refused("overlap_unknown")
-        return max(0, worker.used - worker.before_us)
+        return worker.used - worker.before_us
 
 
 class _Noting(Meter):

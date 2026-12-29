@@ -6,13 +6,20 @@ import pytest
 from training import worker_gate
 from training.cgroup_system import CgroupSystem, NotStarted
 from training.host_adapter import OPS, HostAdapter, StartFailed
-from training.linux_ops import READY_US, LinuxOps, Refused
+from training.linux_ops import (
+    GATE_PATH,
+    GATE_SHA256,
+    PYTHON_PATH,
+    READY_US,
+    LinuxOps,
+    Refused,
+)
 from training.linux_reads import DEDICATED, LinuxReads, NotEnabled
 from training.worker_gate import WORK
 
 MOUNT = "/sys/fs/cgroup"
 ROOT = MOUNT + "/user.slice/" + DEDICATED
-PYTHON, GATE = "/copy/venv/bin/python", "/copy/lab/training/worker_gate.py"
+PYTHON, GATE = PYTHON_PATH, GATE_PATH  # as the operations fix them: names only here, nothing of either is run
 HEAD = "Inter-|   Receive\n face |bytes\n"
 
 
@@ -33,7 +40,9 @@ class Sim:
         self.files[ROOT + "/cpu.stat"] = "usage_usec 0\n"
         self.files.update({"/proc/self/mountinfo": f"31 24 0:27 / {MOUNT} rw,nosuid - cgroup2 cgroup2 rw\n", "/proc/self/cgroup": "0::/user.slice/session-1.scope\n",
                            ROOT: "", ROOT + "/cgroup.controllers": "cpu memory pids\n", MOUNT + "/user.slice/cgroup.procs": "1\n", PYTHON: "", GATE: ""})
-        self.before = (0, 0)  # the ticks, user and system, a worker has used when it is put in its group
+        self.before = 0  # the nanoseconds of processor a worker has used when it is put in its group
+        self.wait_once, self.waits = False, {}  # a wait that gives its answer once, as a real one does
+        self.digests = {GATE: GATE_SHA256}
 
     def _op(self, name, *args):
         self.log.append((name, *args))
@@ -68,8 +77,14 @@ class Sim:
         self._op("empty", path)
         return self.files[path] == ""
 
-    def ticks(self):
-        return 100
+    def digest(self, path):
+        return self.digests[path]
+
+    def cpu_ns(self, pid):
+        self._op("cpu_ns", pid)
+        if isinstance(self.before, Exception):
+            raise self.before
+        return self.before
 
     def interfaces(self):
         return ("lo",)
@@ -149,8 +164,6 @@ class Sim:
             self.files[folder + "/cgroup.events"] = "populated 1\n"
             self.procs[int(text)]["group"] = folder
             self.files[f"/proc/{text}/cgroup"] = "0::" + folder[len(MOUNT):] + "\n"
-            if self.before is not None:
-                self.files[f"/proc/{text}/stat"] = f"{text} (py) thon) S " + "0 " * 10 + f"{self.before[0]} {self.before[1]} 0 0\n"
         elif name == "cgroup.kill" and not self.lingers:
             for pid, proc in self.procs.items():
                 if proc["group"] == folder:
@@ -188,7 +201,12 @@ class Sim:
     def wait(self, pid):
         self._op("wait", pid)
         proc = self.procs[pid]
-        return proc["used"] if proc["exited"] and not self.unwaited else None
+        if not proc["exited"] or self.unwaited:
+            return None
+        if self.wait_once and self.waits.setdefault(pid, 0):
+            raise ChildProcessError(pid)
+        self.waits[pid] = self.waits.get(pid, 0) + 1
+        return self.said_by_wait(proc) if callable(getattr(self, "said_by_wait", None)) else proc["used"]
 
     # ---- the child's side
     def close_all_but(self, keep):
@@ -604,25 +622,24 @@ def test_a_child_that_went_when_it_was_ended_is_not_owed():
     assert broke is not None and ops._owed == [] and ops.frozen is None and sim.procs[101]["exited"] is True
 
 
-@pytest.mark.parametrize("before, group_us, charged", [((0, 0), 500_000, 700_000), ((3, 2), 500_000, 750_000), ((20, 0), 500_000, 900_000),
-                                                       ((30, 0), 500_000, 900_000)])
-def test_only_what_the_worker_used_after_it_was_put_in_the_group_is_taken_off(before, group_us, charged):
+@pytest.mark.parametrize("before_ns, charged", [(0, 700_000), (50_000_000, 750_000), (59_000_000, 759_000), (59_400_000, 759_400), (59_400_001, 759_401),
+                                                 (999, 700_001), (200_000_000, 900_000)])
+def test_only_what_the_worker_used_after_it_was_put_in_the_group_is_taken_off(before_ns, charged):
     """Parent 100, children waited for 300 of which 200 are this worker's, group 500. What the worker had used
-    when it was put in the group is not the group's: with 50 of its 200 before, 100 + 300 + 500 - 150 = 750."""
+    when it was put in the group is not the group's: none before, 700; 50 before, 750; 59 before, 759 - read off
+    its own clock to the nanosecond and rounded up, so that a part of a tick is not lost."""
     sim = Sim()
-    sim.before = before
+    sim.before = before_ns
     _ops, _adapter, _system, group = started(sim)
-    sim.files[ROOT + "/run-t-1/cpu.stat"] = f"usage_usec {group_us}\n"
+    sim.files[ROOT + "/run-t-1/cpu.stat"] = "usage_usec 500000\n"
     group.kill()
     assert 100_000 + 300_000 + group.cpu_us() - group.waited_us() == charged
 
 
-@pytest.mark.parametrize("stat", [None, "101 (py) S 0 0\n", "101 (py) S " + "0 " * 10 + "x 1 0\n"])
-def test_where_what_it_had_used_by_then_was_not_read_the_overlap_is_not_known(stat):
+@pytest.mark.parametrize("before", [None, -1, True, 1.5, "0", OSError("clock"), 200_000_001, 300_000_000])
+def test_where_what_it_had_used_by_then_is_not_read_or_is_more_than_its_whole_life_nothing_is_taken_off(before):
     sim = Sim()
-    sim.before = None
-    if stat is not None:
-        sim.files["/proc/101/stat"] = stat
+    sim.before = before
     ops, _adapter, _system, group = started(sim)
     group.kill()
     with pytest.raises(Exception) as refused:
@@ -630,6 +647,7 @@ def test_where_what_it_had_used_by_then_was_not_read_the_overlap_is_not_known(st
     assert refused.type is not AssertionError and ops.frozen == "overlap_unknown"
     with pytest.raises(Refused):
         ops.mkdir(ROOT + "/run-u-1")
+    assert ops.retire(ROOT + "/run-t-1", lambda where, used: True) == "overlap_unknown" and "rmdir" not in sim.names()
 
 
 def test_a_worker_that_failed_before_it_was_in_a_group_has_nothing_of_a_group_s():
@@ -779,3 +797,147 @@ def test_a_gate_that_breaks_off_or_never_ends_serves_nothing():
         assert worker_gate.gate(read, lambda calls=calls: calls.append(1) or 7) == 2 and calls == []
     endless, calls = iter(lambda: b"x" * 64, None), []
     assert worker_gate.gate(lambda: next(endless), lambda: calls.append(1) or 7) == 2 and calls == []
+
+
+# ------------------------------------------------------------- review 8197950186
+
+
+def test_a_worker_forked_and_not_put_in_its_group_and_not_gone_is_answered_for_like_any_other():
+    """The fork is good and the write that would put it in its group fails; the discard does not see it go. The
+    group is empty and reads nought - and is not taken away, and nothing is started beside it, by this object
+    or by another, though the write works again."""
+    sim = Sim()
+    sim.lingers = True
+    sim.fail.add("write_text")
+    ops, adapter, _system, broke = spawn_fails(sim)
+    assert broke is not None and adapter.left() == 1 and ops._owed == [101] and ops.frozen == "child_left"
+    sim.fail.clear()
+    assert ops.retire(ROOT + "/run-t-1", lambda where, used: True) == "child_left" and "rmdir" not in sim.names()
+    forks = sim.names().count("fork")
+    for again in (spawn_fails(sim, ops, "run-u"), spawn_fails(sim, run="other")):
+        assert again[3] is not None and sim.names().count("fork") == forks and sim.names().count("mkdir") == 1
+    sim.lingers = False
+    sim._gone(101)
+    assert ops.affinity() == (3,) and ops.frozen is None and ops.retire(ROOT + "/run-t-1", lambda where, used: True) is True
+
+
+@pytest.mark.parametrize("said", [False, True, -1, 1.5, "0", (), b""])
+def test_a_wait_that_gives_no_whole_number_from_nought_up_is_no_ending(said):
+    sim = Sim()
+    sim.ready = None
+    sim.said_by_wait = lambda proc: said
+    ops, _adapter, _system, broke = spawn_fails(sim)
+    assert broke is not None and ops._owed == [101] and ops.frozen == "child_left"
+    assert ops.retire(ROOT + "/run-t-1", lambda where, used: True) == "child_left"
+    del sim.said_by_wait
+    assert ops.affinity() == (3,) and ops._owed == []
+
+
+def test_a_wait_that_breaks_is_no_ending():
+    sim = Sim()
+    sim.ready = None
+    sim.fail.add("wait")
+    ops, _adapter, _system, broke = spawn_fails(sim)
+    assert broke is not None and ops._owed == [101] and ops.frozen == "child_left"
+
+
+def frozen_now(sim):
+    sim.files[ROOT + "/cgroup.events"] = "populated 0\nfrozen 1\n"
+
+
+@pytest.mark.parametrize("amiss", [frozen_now, lambda sim: sim.files.pop(ROOT + "/cgroup.kill"), lambda sim: sim.digests.__setitem__(GATE, "0" * 64),
+                                   lambda sim: sim.files.pop(PYTHON), lambda sim: sim.files.__setitem__(ROOT + "/cgroup.procs", "7\n")])
+def test_what_was_ready_when_first_asked_is_asked_again_before_a_group_is_made(amiss):
+    sim = Sim()
+    ops = ops_on(sim)
+    assert ops.affinity() == (3,)
+    amiss(sim)
+    _, _, system, broke = spawn_fails(sim, ops)
+    assert broke is not None and not {"mkdir", "fork", "write"} & set(sim.names())
+    with pytest.raises(Refused):
+        ops.mkdir(ROOT + "/run-t-1")
+    assert system.missing() != () and ops.fork((1, 2)) is None and not {"mkdir", "fork", "write"} & set(sim.names())
+
+
+def test_what_was_ready_when_the_group_was_made_is_asked_again_before_the_fork():
+    sim = Sim()
+    ops = ops_on(sim)
+    ops.mkdir(ROOT + "/run-t-1")
+    frozen_now(sim)
+    assert ops.fork((1, 2)) is None and "fork" not in sim.names() and "pipe" not in sim.names()
+
+
+def test_ready_and_unchanged_it_starts_as_before():
+    sim = Sim()
+    ops = ops_on(sim)
+    assert ops.affinity() == (3,)
+    assert spawn_fails(sim, ops)[3] is None and (sim.names().count("mkdir"), sim.names().count("fork")) == (1, 1)
+
+
+@pytest.mark.parametrize("python, gate", [("/else/python", GATE), (PYTHON, "/else/training/worker_gate.py"), ("/else/python", "/else/training/worker_gate.py")])
+def test_an_interpreter_or_a_gate_other_than_the_ones_fixed_here_starts_nothing_though_it_is_there(python, gate):
+    sim = Sim()
+    sim.files.update({python: "", gate: ""})
+    sim.digests[gate] = GATE_SHA256
+    ops = LinuxOps(sim, LinuxReads(sim, enabled=True), ROOT, MOUNT, python, gate, enabled=True)
+    _, _, system, broke = spawn_fails(sim, ops)
+    assert broke is not None and system.missing() != () and not {"mkdir", "fork", "write"} & set(sim.names())
+
+
+def test_the_gate_fixed_here_is_the_file_beside_the_operations_with_these_bytes():
+    import hashlib
+    import os
+    import sys
+
+    from training import linux_ops
+
+    assert GATE_PATH == os.path.join(os.path.dirname(os.path.realpath(linux_ops.__file__)), "worker_gate.py")
+    with open(GATE_PATH, "rb") as file:
+        assert hashlib.sha256(file.read()).hexdigest() == GATE_SHA256
+    assert PYTHON_PATH == os.path.realpath(sys.executable)
+
+
+def test_the_one_wait_a_failed_start_took_is_kept_for_whoever_asks_after():
+    """The bind fails; the discard ends the worker and waits for it - the only wait there is. Asked afterwards what
+    that worker used, the adapter is told from what was kept, not by a second wait."""
+    sim = Sim()
+    sim.wait_once = True
+    sim.fail.add("bind")
+    ops, adapter, _system, broke = spawn_fails(sim)
+    path = ROOT + "/run-t-1"
+    assert broke is not None and sim.waits == {101: 1} and ops._results == {101: 200_000}
+    first = adapter.waited(path)
+    assert adapter.waited(path) == first and sim.waits == {101: 1} and first in (0, 200_000)
+
+
+def test_the_one_wait_of_a_worker_that_ran_is_kept_too():
+    sim = Sim()
+    sim.wait_once = True
+    _ops, _adapter, _system, group = started(sim)
+    group.kill()
+    assert group.waited_us() == 200_000 and group.waited_us() == 200_000 and sim.waits == {101: 1}
+
+
+@pytest.mark.parametrize("name, bad, good, code", [
+    ("cpu.stat", "usage_usec 500\nusage_usec -1\n", "usage_usec 500\n", "usage_missing"),
+    ("cgroup.events", "populated 0\npopulated 2\n", "populated 0\n", "exit_evidence_conflict"),
+])
+@pytest.mark.parametrize("found_by", ["the supervisor", "the retiring"])
+def test_a_bad_reading_freezes_whoever_found_it_and_the_file_put_right_does_not_unfreeze(name, bad, good, code, found_by):
+    sim = Sim()
+    ops, _adapter, _system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    group.kill()
+    sim.files[path + "/" + name] = bad
+    if found_by == "the supervisor":
+        with pytest.raises(Exception) as blocked:
+            assert (group.cpu_us() if name == "cpu.stat" else group.gone()) is None
+        assert blocked.type is not AssertionError
+    else:
+        assert ops.retire(path, lambda where, used: True) == code
+    assert ops.frozen == code
+    sim.files[path + "/" + name] = good
+    asked = []
+    assert ops.retire(path, lambda where, used: asked.append(1) or True) == code and asked == [] and "rmdir" not in sim.names()
+    with pytest.raises(Refused):
+        ops.mkdir(ROOT + "/run-u-1")
