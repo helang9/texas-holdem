@@ -260,13 +260,14 @@ def test_the_rules_take_all_of_the_first_replace_what_is_named_and_add_only_what
         vm.BOOKING: {"database/x.py": b"booking x", "database/y.py": b"booking y"},
         vm.RESUME: {"database/y.py": b"resume y", "database/z.py": b"resume z"},
         vm.LEDGER: {"database/cash_ledger.py": b"ledger", "database/z.py": b"ledger z"},
-        vm.ASKED: {"training/copy_evidence.py": b"asked", "training/a.py": b"asked a"},
+        vm.ASKED: {"training/copy_evidence.py": b"asked", "training/t0_timing.py": b"asked t", "training/cash_trial.py": b"asked c", "training/a.py": b"asked a"},
     }
     said = {path: (commit, digest) for path, commit, digest in vm.rebuilt(trees.__getitem__)}
     want = {"training/a.py": (vm.MAIN, b"main a"), "training/cgroup_system.py": (vm.SUPERVISOR, b"sup group"), "training/host_adapter.py": (vm.SUPERVISOR, b"sup host"),
             "training/wire_handover.py": (vm.WIRE, b"wire"), "database/x.py": (vm.MAIN, b"main x"), "database/y.py": (vm.BOOKING, b"booking y"),
             "database/z.py": (vm.RESUME, b"resume z"), "database/cash_ledger.py": (vm.LEDGER, b"ledger"),
-            "training/copy_evidence.py": (vm.ASKED, b"asked")}
+            "training/copy_evidence.py": (vm.ASKED, b"asked"), "training/t0_timing.py": (vm.ASKED, b"asked t"),
+            "training/cash_trial.py": (vm.ASKED, b"asked c")}
     assert said == {path: (commit, hashlib.sha256(data).hexdigest()) for path, (commit, data) in want.items()}
     with pytest.raises(KeyError):
         vm.rebuilt(lambda commit: {} if commit == vm.WIRE else trees[commit])
@@ -278,14 +279,15 @@ def test_the_manifest_written_out_is_whole_and_of_full_commits():
     assert all(len(commit) == 40 and len(digest) == 64 and set(commit + digest) <= set("0123456789abcdef") for _, commit, digest in vm.MANIFEST)
     by = {path: commit for path, commit, _ in vm.MANIFEST}
     assert by["training/cgroup_system.py"] == by["training/host_adapter.py"] == vm.SUPERVISOR and by["training/wire_handover.py"] == vm.WIRE
-    assert by["database/cash_ledger.py"] == vm.LEDGER and by["database/hand_store.py"] == vm.BOOKING and by["training/t0_timing.py"] == vm.MAIN
+    assert by["database/cash_ledger.py"] == vm.LEDGER and by["database/hand_store.py"] == vm.BOOKING and by["training/start_evidence.py"] == vm.MAIN
+    assert by["training/copy_evidence.py"] == by["training/t0_timing.py"] == by["training/cash_trial.py"] == vm.ASKED
     assert {path: digest for path, _, digest in vm.MANIFEST}["engine/game_engine.py"] == dict(vm.D01[1])["engine/game_engine.py"]
     assert len(vm.NEEDED) == 2 and all(set(one) <= set(paths) and len(one) == 60 for one in vm.NEEDED)
     assert "training/version_manifest.py" not in paths and not any("test" in path.rpartition("/")[2] for path in paths)
 
 
 def test_the_files_here_that_the_manifest_takes_from_this_branch_s_base_are_those():
-    """The working tree is #78's for every path the manifest takes from it, and 09D's for the one it takes from that -
+    """The working tree is #78's for every path the manifest takes from it, and 09D's for the three it takes from that -
     or the manifest is not this version's."""
     lab = os.path.dirname(os.path.dirname(os.path.abspath(vm.__file__)))
     for path, commit, digest in vm.MANIFEST:

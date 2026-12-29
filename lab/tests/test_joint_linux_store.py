@@ -399,9 +399,9 @@ class Loaded:
         self.asked, self.swapped, self.when = [], False, lambda: False
         self.lights, self.after, self.at_swap, self.seen = 0, None, lambda: None, None
         self.refused, self.quiet = False, False  # whether the seal stopped the swap; whether whoever tried it says nothing
-        self.void, self.reloads = self._standing.void, False  # what a release is held to last; swap by a plain reload
         self._standing = vm.standing(self.made.record, self.made.manifest, lambda: self.made.versions, self.made.wanted, self.made.entries,
                                      handover=self.made.handover, simulated=True)
+        self.void, self.reloads = self._standing.void, False  # what a release is held to last; swap by a plain reload
         self._other = tmp_path / "elsewhere"
 
     def __call__(self):
@@ -761,6 +761,8 @@ def test_a_reload_refused_at_the_trial_s_last_asking_leaves_no_report(tmp_path, 
     from training import cash_trial
 
     real, at = cash_trial.light, []
+    for name in ("stands", "swapped", "again"):
+        (tmp_path / name).mkdir()
 
     def light(evidence):
         said = real(evidence)
