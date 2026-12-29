@@ -1,0 +1,332 @@
+"""CASH-09A: the manifest, the record of what is loaded and the judgment - on made-up copies in temporary folders.
+
+Every copy here is a fixture and is judged as simulated. Nothing of the project's own modules is loaded anew.
+"""
+
+import hashlib
+import importlib
+import itertools
+import os
+import py_compile
+import subprocess
+import sys
+
+import pytest
+
+from training import version_manifest as vm
+from training.copy_evidence import VERIFIED, Expected, Source
+from training.start_evidence import Seen
+
+COMMIT = "c" * 40
+_numbers = itertools.count()
+
+FILES = {
+    "__init__.py": "",
+    "entry.py": "from . import core\nimport {dep}\n\n\ndef late():\n    import importlib\n\n    return importlib.import_module('{pk}.lazy')\n",
+    "core.py": "VALUE = 1\n",
+    "lazy.py": "VALUE = 2\n",
+    "hand.py": "from .core import VALUE\n\nSEEN = VALUE\n",
+}
+
+
+class Made:
+    """A copy with one package, and a dependency outside it. Each has names no other test has."""
+
+    def __init__(self, tmp_path, files=FILES):
+        number = next(_numbers)
+        self.pk, self.dep = f"zq{number}pk", f"zq{number}dep"
+        self.root, self.outside = tmp_path / "copy", tmp_path / "site"
+        (self.root / self.pk).mkdir(parents=True)
+        self.outside.mkdir()
+        (self.outside / (self.dep + ".py")).write_text("VERSION = '1.0'\n")
+        self.texts = {f"{self.pk}/{name}": text.format(pk=self.pk, dep=self.dep) for name, text in files.items()}
+        for path, text in self.texts.items():
+            (self.root / path).write_text(text)
+        self.manifest = tuple((path, COMMIT, hashlib.sha256(text.encode()).hexdigest()) for path, text in sorted(self.texts.items()))
+        self.entries, self.handover = ((self.pk + ".entry",),), (self.pk + ".hand",)
+        self.wanted, self.versions = ((self.dep, "1.0"),), {self.dep: "1.0.3"}
+        self.paths, self.record = [str(self.root), str(self.outside)], None
+
+    def write(self, name, text):
+        (self.root / self.pk / name).write_text(text)
+
+    def watch(self):
+        sys.path[:0] = self.paths
+        self.record = vm.watch(str(self.root), (self.pk,))
+        return self.record
+
+    def load(self, late=True):
+        entry = importlib.import_module(self.pk + ".entry")
+        importlib.import_module(self.pk + ".hand")
+        if late:
+            entry.late()
+        return entry
+
+    def judged(self, **more):
+        given = {"versions": self.versions, "wanted": self.wanted, "handover": self.handover, "simulated": True, **more}
+        return vm.judged(self.record, self.manifest, sys.modules, given.pop("versions"), given.pop("wanted"), self.entries, **given)
+
+    def close(self):
+        if self.record is not None:
+            vm.unwatch(self.record)
+        for path in self.paths:
+            while path in sys.path:
+                sys.path.remove(path)
+        for name in [name for name in sys.modules if name.partition(".")[0] in (self.pk, self.dep)]:
+            del sys.modules[name]
+        importlib.invalidate_caches()
+
+
+@pytest.fixture
+def made(tmp_path):
+    one = Made(tmp_path)
+    yield one
+    one.close()
+
+
+def amiss(found, section=None):
+    return [(part, item.rpartition("/")[2].rpartition(".")[2] if part == "loaded" else item.rpartition("/")[2], why)
+            for part, item, why in found.amiss if section in (None, part)]
+
+
+def test_a_copy_loaded_whole_under_the_watch_is_clear_and_says_nothing_of_the_project(made):
+    made.watch()
+    made.load()
+    found = made.judged()
+    assert found.clear is True and found.amiss == () and found.project is False
+    assert sorted(path for _, path, _ in found.loaded) == sorted(made.texts)
+    assert {path: digest for _, path, digest in found.loaded} == {path: digest for path, _, digest in made.manifest}
+
+
+def test_a_module_that_is_only_imported_inside_a_function_is_needed_before_it_is_loaded(made):
+    made.watch()
+    made.load(late=False)
+    assert made.pk + ".lazy" not in sys.modules and made.judged().clear is True
+    os.remove(made.root / made.pk / "lazy.py")
+    assert amiss(made.judged()) == [("needed", "lazy.py", "not_there")]
+
+
+def test_the_same_names_loaded_from_outside_the_copy_are_not_the_copy_s_though_the_bytes_are_the_same(made, tmp_path):
+    other = tmp_path / "elsewhere"
+    (other / made.pk).mkdir(parents=True)
+    for path, text in made.texts.items():
+        (other / path).write_text(text)
+    made.paths.insert(0, str(other))
+    made.watch()
+    made.load()
+    found = made.judged()
+    assert found.clear is False and {why for _, _, why in amiss(found, "loaded")} == {"outside_copy"}
+    assert len(amiss(found, "loaded")) == 5 and all(path is None for _, path, _ in found.loaded)
+
+
+def test_one_byte_changed_in_the_copy_is_said_of_what_was_loaded_and_of_what_is_needed(made):
+    made.write("core.py", "VALUE = 7\n")
+    made.watch()
+    made.load()
+    assert amiss(made.judged()) == [("loaded", "core", "bytes_differ"), ("needed", "core.py", "bytes_differ")]
+
+
+def test_a_file_the_manifest_does_not_have_is_not_listed(made):
+    made.write("extra.py", "X = 1\n")
+    made.watch()
+    made.load()
+    importlib.import_module(made.pk + ".extra")
+    assert amiss(made.judged()) == [("loaded", "extra", "not_listed")]
+
+
+@pytest.mark.parametrize("versions, wanted, why", [
+    ({"dep": "1.1"}, (("dep", "1.0"),), "differs"),
+    ({"dep": "1.01"}, (("dep", "1.0"),), "differs"),
+    ({"dep": "1"}, (("dep", "1.0"),), "differs"),
+    ({}, (("dep", "1.0"),), "unknown"),
+    ({"dep": None}, (("dep", "1.0"),), "unknown"),
+    ({"dep": 1.0}, (("dep", "1.0"),), "differs"),
+    ({"dep": "1.0"}, (), "not_fixed"),
+    ({"dep": "1.0"}, (("dep", None),), "not_fixed"),
+])
+def test_a_dependency_outside_the_copy_whose_version_is_another_unknown_or_fixed_nowhere(made, versions, wanted, why):
+    made.watch()
+    made.load()
+    found = made.judged(versions={made.dep if name == "dep" else name: have for name, have in versions.items()},
+                        wanted=tuple((made.dep, want) for _, want in wanted))
+    assert found.amiss == (("versions", made.dep, why),)
+
+
+def test_a_version_given_with_fewer_parts_holds_for_those_that_begin_with_them(made):
+    made.watch()
+    made.load()
+    for have in ("1.0", "1.0.0", "1.0.14"):
+        assert made.judged(versions={made.dep: have}).clear is True
+
+
+def test_an_old_file_loaded_and_the_right_one_put_on_the_disk_after_is_not_clear(made):
+    """What ran is the old bytes. The disk, read afterwards, is the manifest's to the letter - and says nothing
+    for the module that was loaded before: it is judged by what was noted when it was read."""
+    made.write("core.py", "VALUE = 7\n")
+    made.watch()
+    entry = made.load()
+    assert sys.modules[made.pk + ".core"].VALUE == 7 and entry is not None
+    made.write("core.py", made.texts[made.pk + "/core.py"])
+    found = made.judged()
+    assert amiss(found) == [("disk", "core.py", "changed_since_load"), ("loaded", "core", "bytes_differ")]
+    assert {path: digest for _, path, digest in found.loaded}[made.pk + "/core.py"] == hashlib.sha256(b"VALUE = 7\n").hexdigest()
+
+
+def test_the_right_file_loaded_and_another_put_on_the_disk_after_is_not_clear(made):
+    made.watch()
+    made.load()
+    assert made.judged().clear is True
+    made.write("core.py", "VALUE = 7\n")
+    assert amiss(made.judged()) == [("disk", "core.py", "changed_since_load"), ("needed", "core.py", "bytes_differ")]
+
+
+def test_modules_loaded_before_the_watch_have_no_note(made):
+    sys.path[:0] = made.paths
+    made.load()
+    made.record = vm.watch(str(made.root), (made.pk,))
+    found = made.judged()
+    assert found.clear is False and found.loaded == ()
+    assert set(found.amiss) == {("loaded", name, "not_recorded") for name in (made.pk, *(f"{made.pk}.{one}" for one in ("core", "entry", "hand", "lazy")))}
+
+
+def test_stale_cached_bytecode_does_not_stand_in_for_the_bytes_read(made):
+    """A cache made from another source, with the source's size and time set to match: the ordinary loader would
+    run the cache. The watch's loader compiles what it read, and that is what is noted."""
+    core = made.root / made.pk / "core.py"
+    core.write_text("VALUE = 7\n")
+    py_compile.compile(str(core), cfile=importlib.util.cache_from_source(str(core)), doraise=True)
+    times = os.stat(core)
+    core.write_text("VALUE = 1\n")
+    os.utime(core, ns=(times.st_atime_ns, times.st_mtime_ns))
+    made.watch()
+    made.load()
+    assert sys.modules[made.pk + ".core"].VALUE == 1 and made.judged().clear is True
+
+
+def test_an_import_by_a_name_that_is_worked_out_is_said(tmp_path):
+    files = dict(FILES, **{"entry.py": FILES["entry.py"] + "\n\ndef other(name):\n    import importlib\n\n    return importlib.import_module(name)\n"})
+    made = Made(tmp_path, files)
+    try:
+        made.watch()
+        made.load()
+        assert amiss(made.judged()) == [("imports", "entry.py", "not_literal")]
+    finally:
+        made.close()
+
+
+def test_an_entry_the_manifest_does_not_have_and_input_that_is_none_are_not_clear(made):
+    made.watch()
+    made.load()
+    made.entries = ((made.pk + ".nowhere",),)
+    assert amiss(made.judged()) == [("needed", "nowhere.py", "not_listed")]
+    assert vm.judged(None, made.manifest, sys.modules, {}, (), made.entries).amiss == (("judgment", "", "bad_input"),)
+
+
+# ------------------------------------------------------------------------------------- reading imports
+
+
+def test_imports_are_read_wherever_they_stand_and_none_is_run():
+    source = (
+        "import os, json\nimport training.cash_flow as flow\nfrom . import table_run\nfrom .cash_trial import run\nfrom .. import engine\n"
+        "from database.hand_store import HandStore\nimport pokerkit\n\n\ndef late():\n    import importlib\n"
+        "    from agents import seat_policy\n    importlib.import_module('database.cash_feed')\n    __import__('solvers')\n"
+        "    importlib.import_module('.sibling', __package__)\n    raise SystemExit('never run')\n"
+    )
+    mine, other, loose = vm.imports_of(source, "training.t0_timing", False)
+    assert {"training", "training.cash_flow", "training.table_run", "training.cash_trial", "training.cash_trial.run",
+            "database", "database.hand_store", "database.hand_store.HandStore", "agents", "agents.seat_policy", "database.cash_feed",
+            "solvers"} == mine
+    assert other == {"pokerkit"} and loose == 2  # the import above the top package, and the relative one by name
+
+
+def test_what_an_entry_needs_is_followed_through_the_sources_given_and_no_further():
+    sources = {"training/__init__.py": b"", "training/a.py": b"from .b import thing\nimport numpy\n", "training/b.py": b"def f():\n    from database import c\n",
+               "database/__init__.py": b"", "database/c.py": b"import sqlite3\n", "training/unused.py": b"import training.a\n"}
+    assert vm.needs(("training.a",), sources) == (("database/__init__.py", "database/c.py", "training/__init__.py", "training/a.py", "training/b.py"), ("numpy",), ())
+    assert vm.needs(("training.zz",), sources)[2] == (("training/zz.py", "not_listed"),)
+    assert vm.needs(("training.a",), dict(sources, **{"training/b.py": b"def f(:\n"}))[2] == (("training/b.py", "not_read"),)
+
+
+# ------------------------------------------------------------------------------------- the manifest itself
+
+
+def test_the_rules_take_all_of_the_first_replace_what_is_named_and_add_only_what_is_missing():
+    trees = {
+        vm.MAIN: {"training/a.py": b"main a", "training/cgroup_system.py": b"main group", "database/x.py": b"main x", "tests/test_a.py": b"t",
+                  "training/tests/test_b.py": b"t", "docs/a.md": b"d", "training/data.json": b"{}"},
+        vm.SUPERVISOR: {"training/cgroup_system.py": b"sup group", "training/host_adapter.py": b"sup host", "training/a.py": b"sup a"},
+        vm.WIRE: {"training/wire_handover.py": b"wire", "training/a.py": b"wire a"},
+        vm.BOOKING: {"database/x.py": b"booking x", "database/y.py": b"booking y"},
+        vm.RESUME: {"database/y.py": b"resume y", "database/z.py": b"resume z"},
+        vm.LEDGER: {"database/cash_ledger.py": b"ledger", "database/z.py": b"ledger z"},
+    }
+    said = {path: (commit, digest) for path, commit, digest in vm.rebuilt(trees.__getitem__)}
+    want = {"training/a.py": (vm.MAIN, b"main a"), "training/cgroup_system.py": (vm.SUPERVISOR, b"sup group"), "training/host_adapter.py": (vm.SUPERVISOR, b"sup host"),
+            "training/wire_handover.py": (vm.WIRE, b"wire"), "database/x.py": (vm.MAIN, b"main x"), "database/y.py": (vm.BOOKING, b"booking y"),
+            "database/z.py": (vm.RESUME, b"resume z"), "database/cash_ledger.py": (vm.LEDGER, b"ledger")}
+    assert said == {path: (commit, hashlib.sha256(data).hexdigest()) for path, (commit, data) in want.items()}
+    with pytest.raises(KeyError):
+        vm.rebuilt(lambda commit: {} if commit == vm.WIRE else trees[commit])
+
+
+def test_the_manifest_written_out_is_whole_and_of_full_commits():
+    paths = [path for path, _, _ in vm.MANIFEST]
+    assert paths == sorted(set(paths)) and len(paths) == 66 and all(vm._ours(path) for path in paths)
+    assert all(len(commit) == 40 and len(digest) == 64 and set(commit + digest) <= set("0123456789abcdef") for _, commit, digest in vm.MANIFEST)
+    by = {path: commit for path, commit, _ in vm.MANIFEST}
+    assert by["training/cgroup_system.py"] == by["training/host_adapter.py"] == vm.SUPERVISOR and by["training/wire_handover.py"] == vm.WIRE
+    assert by["database/cash_ledger.py"] == vm.LEDGER and by["database/hand_store.py"] == vm.BOOKING and by["training/t0_timing.py"] == vm.MAIN
+    assert {path: digest for path, _, digest in vm.MANIFEST}["engine/game_engine.py"] == dict(vm.D01[1])["engine/game_engine.py"]
+    assert len(vm.NEEDED) == 2 and all(set(one) <= set(paths) and len(one) == 60 for one in vm.NEEDED)
+    assert "training/version_manifest.py" not in paths and not any("test" in path.rpartition("/")[2] for path in paths)
+
+
+def test_the_files_here_that_the_manifest_takes_from_this_branch_s_base_are_those():
+    """The working tree is #78's for every path the manifest takes from it - or the manifest is not this version's."""
+    lab = os.path.dirname(os.path.dirname(os.path.abspath(vm.__file__)))
+    for path, commit, digest in vm.MANIFEST:
+        if commit == vm.MAIN:
+            with open(os.path.join(lab, *path.split("/")), "rb") as file:
+                assert hashlib.sha256(file.read()).hexdigest() == digest, path
+
+
+def test_the_manifest_made_again_from_the_commits_is_the_one_written_out():
+    """Where the six commits can be read (a full clone with the branches fetched); skipped where they cannot."""
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(vm.__file__))))
+    cache = {}
+
+    def tree(commit):
+        if commit not in cache:
+            listed = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "--name-only", commit, "--", "lab"], capture_output=True, check=False)
+            if listed.returncode != 0:
+                pytest.skip("the commits are not here to be read")
+            names = [name for name in listed.stdout.decode().split("\n") if name.endswith(".py")]
+            cache[commit] = {name[4:]: subprocess.run(["git", "-C", repo, "show", f"{commit}:{name}"], capture_output=True, check=True).stdout
+                             for name in names}
+        return cache[commit]
+
+    assert vm.rebuilt(tree) == vm.MANIFEST
+    sources = {path: cache[commit][path] for path, commit, _ in vm.MANIFEST}
+    for one, written in zip(vm.ENTRIES, vm.NEEDED, strict=True):
+        paths, other, wrong = vm.needs((*one, *vm.HANDOVER), sources)
+        assert paths == written and other == ("pokerkit",) and wrong == ()
+    assert {name for name, _ in vm.VERSIONS} >= {"pokerkit"}
+
+
+def test_the_project_s_own_judgment_cannot_be_clear_while_a_version_is_fixed_nowhere(made):
+    assert dict(vm.VERSIONS)["sqlite"] is None
+    made.watch()
+    made.load()
+    found = made.judged(wanted=(*made.wanted, *vm.VERSIONS), versions={**made.versions, "python": "3.12.3", "pokerkit": "0.7.8", "sqlite": "3.45.1"}, simulated=False)
+    assert found.amiss == (("versions", "sqlite", "not_fixed"),) and found.project is False
+    assert made.judged(simulated=False).clear is True and made.judged(simulated=False).project is False  # not the project's manifest
+
+
+def test_the_manifest_as_an_expectation_and_a_source_nobody_verified(tmp_path):
+    want = vm.expected()
+    assert type(want) is Expected and want.simulated is False and want.needed == vm.NEEDED
+    assert [commit for commit, _ in want.held] == [vm.MAIN, vm.SUPERVISOR, vm.BOOKING, vm.LEDGER, vm.WIRE] or {commit for commit, _ in want.held} == {
+        vm.MAIN, vm.SUPERVISOR, vm.WIRE, vm.BOOKING, vm.LEDGER}
+    assert sorted((path, digest) for _, files in want.held for path, digest in files) == sorted((path, digest) for path, _, digest in vm.MANIFEST)
+    source = vm.source_of(str(tmp_path), Seen(*[None] * len(Seen.__dataclass_fields__)), simulated=True)
+    assert type(source) is Source and source.copy.simulated is True and source.expected.simulated is True and VERIFIED == ()
