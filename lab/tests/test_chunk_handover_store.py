@@ -1620,3 +1620,35 @@ def test_a_first_receipt_that_is_the_hand_dealt_here_but_for_a_kind_of_value_is_
     assert given(host) == 1 and made.state == "failed" and made.result is None and isinstance(found, str) and hands_in(files) == [1, 0]
     again, _, _, host, _ = ran(tmp_path, journal, host=host)
     assert again.outcome.status == "refused" and given(host) == 1
+
+
+# ------------------------------------------------------------------------------------------------- review 8170047163
+
+
+def first_hand_s_first_action(text, kind):
+    """The receipt of `text` with the first row of its first hand's history made a `kind`."""
+    receipt = unpack(text)
+    table = list(receipt.tables[0])
+    hand = dict(table[1][0])
+    history = hand["report"]["history"]
+    assert type(history) is tuple and type(history[0]) is tuple
+    hand["report"] = {**hand["report"], "history": (kind(history[0]), *history[1:])}
+    table[1] = (hand, *table[1][1:])
+    return pack(replace(receipt, tables=(tuple(table), *receipt.tables[1:])))
+
+
+@JOURNALS
+@pytest.mark.parametrize("kind, hands", [(list, 1), (tuple, 2)])
+def test_a_first_receipt_with_an_action_that_is_a_list_is_not_taken(tmp_path, journal, kind, hands):
+    """Review 8170047163, on the two tables: the first hand's first action come back a list - `record_differs` to
+    the evidence."""
+    host = Working()
+    host.back = lambda event: (*event[:2], first_hand_s_first_action(event[2], kind)) if len(host.receipts) == 1 else event
+    record, made, found, host, files = ran(tmp_path, journal, host=host)
+    if hands == 2:
+        assert (record.outcome.status, record.outcome.hands) == ("stopped", 2) and made.state == "settled" and not isinstance(found, str)
+        return
+    assert (record.outcome.status, record.outcome.code, record.outcome.cpu_ms) == ("failed", "step_failed", 10)
+    assert given(host) == 1 and made.state == "failed" and isinstance(found, str) and hands_in(files) == [1, 0]
+    again, _, _, host, _ = ran(tmp_path, journal, host=host)
+    assert again.outcome.status == "refused" and given(host) == 1
