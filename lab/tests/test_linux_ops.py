@@ -1428,3 +1428,153 @@ def test_the_same_system_goes_on_after_its_group_was_taken_away_and_another_s_of
     assert ops.read_file(path + "/cgroup.procs") == "9\n"
     with pytest.raises(Refused):
         ops.affinity()
+
+
+# ------------------------------------------------------------- review 8202024399
+
+
+@pytest.mark.parametrize("lasts", [False, True])
+@pytest.mark.parametrize("asks", ["gone", "unconfirmed", "missing"])
+def test_said_empty_and_then_somebody_listed_is_kept_the_first_time_it_is_read(asks, lasts):
+    """The worker was waited for. Said to be empty, then one listed: no exit gives that - put right at once or not."""
+    sim = Sim()
+    ops, adapter, system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    sim.files[path + "/cpu.stat"] = "usage_usec 200000\n"
+    group.kill()
+    assert group.waited_us() == 200_000
+    sim.files[path + "/cgroup.procs"] = "101\n"
+    if not lasts:
+        after(sim, path + "/cgroup.procs", lambda: sim.files.update({path + "/cgroup.procs": ""}))
+    try:
+        said = {"gone": group.gone, "unconfirmed": adapter.unconfirmed, "missing": system.missing}[asks]()
+        assert said == {"gone": False, "unconfirmed": 1, "missing": ("process_groups", "one_core")}[asks]
+    except Exception as failed:  # noqa: BLE001
+        assert not isinstance(failed, AssertionError)
+    assert ops.frozen == "exit_evidence_conflict"
+    sim.files[path + "/cgroup.procs"] = ""
+    with pytest.raises(Exception):  # noqa: B017
+        CgroupSystem(adapter, ROOT, "run-u", enabled=True).spawn(WORK, ("the order",))
+    assert ops.retire(path, lambda *_: True) == "exit_evidence_conflict" and sim.names().count("fork") == 1 and "rmdir" not in sim.names()
+
+
+@pytest.mark.parametrize("how", ["not done", "still listed", "gone again", "gone again, its own file too", "gone again, nothing used yet"])
+def test_a_join_that_broke_off_is_no_overlap_only_where_that_is_proven(how):
+    """The write was taken, the worker used 200 ms in the group and ended before anybody looked: not listed is not
+    `never there`. Only its own file saying another place, and a group that used nothing, is."""
+    sim = Sim()
+    real, path = sim.write_text, ROOT + "/run-t-1"
+
+    def write_text(where, text):
+        if not where.endswith("/cgroup.procs"):
+            return real(where, text)
+        if how != "not done":
+            real(where, text)
+            if how != "gone again, nothing used yet":
+                sim.files[path + "/cpu.stat"] = "usage_usec 200000\n"
+        if how.startswith("gone again"):
+            sim._gone(101)
+        if how == "gone again, its own file too":
+            del sim.files["/proc/101/cgroup"]
+        raise OSError("close")
+
+    sim.write_text = write_text
+    ops, adapter, _system, broke = spawn_fails(sim)
+    booked = []
+    if how == "not done":
+        assert broke.group.waited_us() == 0 and ops.frozen is None
+        assert ops.retire(path, lambda _path, used: booked.append(used) or True) is True and booked == [0]
+        return
+    with pytest.raises(Refused):
+        broke.group.waited_us()
+    assert ops.frozen == "overlap_unknown" and ops.retire(path, lambda *_: booked.append(1) or True) == "overlap_unknown" and booked == []
+    with pytest.raises(Exception):  # noqa: B017
+        CgroupSystem(adapter, ROOT, "run-u", enabled=True).spawn(WORK, ("the order",))
+    assert sim.names().count("fork") == 1 and "rmdir" not in sim.names() and sim.procs[101]["exited"] is True
+
+
+def done(sim):
+    """Groups made, workers forked, what the last one's gate was told."""
+    return sim.names().count("mkdir"), sim.names().count("fork"), sim.pipes[sim.gate_pipe]
+
+
+@pytest.mark.parametrize("what", ["evidence", "a load", "an asking that breaks"])
+@pytest.mark.parametrize("at", ["groups", "ready pipe", "cpu_ns", "bind", "order", "release", "never"])
+def test_nothing_more_is_done_from_the_moment_something_is_found_amiss(at, what):
+    """Found inside a call of the machine's, caught there, and the file put right. The call it was found in is done;
+    nothing after it is: no group, no fork, no join, no bind, not one more byte of the gate - and who was forked
+    is ended and waited for, with every descriptor closed once."""
+    sim = Sim()
+    ops = ops_on(sim)
+    adapter = HostAdapter(ops, enabled=True)
+    void = []
+    assert adapter.hold(lambda: 1 // (0 if void == ["breaks"] else 1) and None if not void or void == ["breaks"] else void[0]) is True
+    first = CgroupSystem(adapter, ROOT, "run-s", enabled=True).spawn(WORK, ("the order",))
+    first.kill()
+    assert first.gone() is True and first.waited_us() == 200_000
+    before = done(sim)
+    seen = []
+
+    def amiss():
+        seen.append(True)
+        if what == "evidence":
+            path = ROOT + "/run-s-1/cgroup.events"
+            text = sim.files.pop(path)
+            with pytest.raises(FileNotFoundError):
+                ops.read_file(path)
+            sim.files[path] = text
+        else:
+            void.append("refused_sealed" if what == "a load" else "breaks")
+
+    name = {"groups": "groups", "ready pipe": "pipe", "cpu_ns": "cpu_ns", "bind": "bind", "order": "write", "release": "write"}.get(at)
+    if name:
+        real = getattr(sim, name)
+
+        def call(*given, **more):
+            if at == "release" and given[1] == (WORK + "\n").encode():
+                sim.take = 1
+            said = real(*given, **more)
+            now = {"groups": lambda: sim.names().count("exists") == 0 and len(sim.dirs) == 1, "ready pipe": lambda: more.get("cloexec") is True,
+                   "order": lambda: b'"order"' in given[1], "release": lambda: sim.take == 1}.get(at, lambda: True)
+            if not seen and now():
+                amiss()
+            return said
+
+        setattr(sim, name, call)
+    system = CgroupSystem(adapter, ROOT, "run-t", enabled=True)
+    if at == "never":
+        assert system.spawn(WORK, ("the order",)) is not None and done(sim)[:2] == (2, 2)
+        return
+    with pytest.raises(Exception):  # noqa: B017
+        system.spawn(WORK, ("the order",))
+    assert seen == [True]
+    made, forked, said = done(sim)
+    assert (made - before[0], forked - before[1]) == {"groups": (0, 0), "ready pipe": (1, 0)}.get(at, (1, 1))
+    assert said == (before[2] if forked == before[1] else b"t" if at == "release" else b"")
+    assert ("bind" in sim.names()[len(sim.names()) - sim.names()[::-1].index("fork"):]) is (at in ("bind", "order", "release")) or forked == before[1]
+    assert all(proc["exited"] for proc in sim.procs.values()) and ops._owing() == 0
+    assert sorted(sim.closed) == sorted(fd for fd in sim.end_of), (sim.closed, sim.end_of)
+    assert ops.holds() is False and ops.frozen == ("exit_evidence_missing" if what == "evidence" else None)
+    again = done(sim)
+    with pytest.raises(Exception):  # noqa: B017
+        CgroupSystem(adapter, ROOT, "run-u", enabled=True).spawn(WORK, ("the order",))
+    assert done(sim) == again
+
+
+def test_what_the_operations_are_held_to_is_not_let_go_of_by_holding_them_to_something_else():
+    sim = Sim()
+    ops = ops_on(sim)
+    first = []
+    asking = lambda: first[0] if first else None
+    assert ops.holds() is True and ops.hold(asking) is ops.hold(asking) is True and len(ops._voids) == 1
+    assert ops.hold(lambda: None) is True and ops.holds() is True
+    first.append("refused_sealed")
+    assert ops.holds() is False
+    with pytest.raises(Refused, match="not_held"):
+        ops.mkdir(ROOT + "/run-t-1")
+    for bad in (None, 5, "void"):
+        with pytest.raises(Refused, match="not_an_asking"):
+            ops.hold(bad)
+    with pytest.raises(NotEnabled):
+        ops_on(sim, enabled=False).hold(asking)
+    assert ops_on(sim, enabled=False).holds() is False and "mkdir" not in sim.names()
