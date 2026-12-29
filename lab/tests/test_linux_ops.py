@@ -409,7 +409,7 @@ def test_a_worker_s_time_is_given_once_it_has_been_waited_for_and_asked_of_the_s
     ops, worker = a_worker(sim)
     assert ops.reap(worker) is None and ops.reap(worker) is None
     sim._gone(worker.pid)
-    assert ops.reap(worker) == 0 and ops.reap(worker) == 0 and worker.used == 200_000  # never in a group: none of it a group's
+    assert ops.reap(worker) == 0 and ops.reap(worker) == 0 and worker.child.used == 200_000  # never in a group: none of it a group's
     assert sim.names().count("wait") == 3
 
 
@@ -592,7 +592,7 @@ def test_a_child_that_was_forked_and_is_not_known_gone_is_answered_for(amiss):
     sim.lingers = True
     ops, _adapter, system, broke = spawn_fails(sim)
     forks, made = sim.names().count("fork"), sim.names().count("mkdir")
-    assert broke is not None and forks == 1 and ops._owed == [101] and ops.frozen == "child_left" and "release" not in sim.names()
+    assert broke is not None and forks == 1 and [child.pid for child in ops._owed] == [101] and ops.frozen == "child_left" and "release" not in sim.names()
     assert system.missing() != () and ("write", 11, WORK.encode() + b"\n") not in sim.log
     sim.ready, sim.fail = b"", set()
     for run in ("run-t", "run-u"):
@@ -636,8 +636,22 @@ def test_only_what_the_worker_used_after_it_was_put_in_the_group_is_taken_off(be
     assert 100_000 + 300_000 + group.cpu_us() - group.waited_us() == charged
 
 
-@pytest.mark.parametrize("before", [None, -1, True, 1.5, "0", OSError("clock"), 200_000_001, 300_000_000])
-def test_where_what_it_had_used_by_then_is_not_read_or_is_more_than_its_whole_life_nothing_is_taken_off(before):
+@pytest.mark.parametrize("before", [None, False, -1, True, 1.5, "0", OSError("clock")])
+def test_a_worker_whose_time_so_far_cannot_be_read_when_it_is_put_in_its_group_is_not_released(before):
+    """Known before the gate is said (review 8198421806): the start fails there, nothing is said through the gate,
+    the worker is ended, and - it was in the group and may have used something there - the object is frozen."""
+    sim = Sim()
+    sim.before = before
+    ops, _adapter, _system, broke = spawn_fails(sim)
+    assert broke is not None and ops.frozen == "overlap_unknown" and not any(entry[0] == "write" for entry in sim.log)
+    assert sim.procs[101]["exited"] is True
+    with pytest.raises(Refused):
+        ops.mkdir(ROOT + "/run-u-1")
+    assert ops.retire(ROOT + "/run-t-1", lambda where, used: True) == "overlap_unknown" and "rmdir" not in sim.names()
+
+
+@pytest.mark.parametrize("before", [200_000_001, 300_000_000])
+def test_more_used_by_then_than_in_its_whole_life_is_found_when_it_has_ended_and_nothing_is_taken_off(before):
     sim = Sim()
     sim.before = before
     ops, _adapter, _system, group = started(sim)
@@ -810,7 +824,7 @@ def test_a_worker_forked_and_not_put_in_its_group_and_not_gone_is_answered_for_l
     sim.lingers = True
     sim.fail.add("write_text")
     ops, adapter, _system, broke = spawn_fails(sim)
-    assert broke is not None and adapter.left() == 1 and ops._owed == [101] and ops.frozen == "child_left"
+    assert broke is not None and adapter.left() == 1 and [child.pid for child in ops._owed] == [101] and ops.frozen == "child_left"
     sim.fail.clear()
     assert ops.retire(ROOT + "/run-t-1", lambda where, used: True) == "child_left" and "rmdir" not in sim.names()
     forks = sim.names().count("fork")
@@ -827,10 +841,12 @@ def test_a_wait_that_gives_no_whole_number_from_nought_up_is_no_ending(said):
     sim.ready = None
     sim.said_by_wait = lambda proc: said
     ops, _adapter, _system, broke = spawn_fails(sim)
-    assert broke is not None and ops._owed == [101] and ops.frozen == "child_left"
-    assert ops.retire(ROOT + "/run-t-1", lambda where, used: True) == "child_left"
-    del sim.said_by_wait
-    assert ops.affinity() == (3,) and ops._owed == []
+    assert broke is not None and [child.pid for child in ops._owed] == [101] and ops.frozen == "wait_unknown"
+    assert ops.retire(ROOT + "/run-t-1", lambda where, used: True) == "wait_unknown"
+    del sim.said_by_wait  # the one wait was had, and gave that: a good answer afterwards is to another question
+    with pytest.raises(Refused):
+        ops.affinity()
+    assert [child.pid for child in ops._owed] == [101] and ops.frozen == "wait_unknown"
 
 
 def test_a_wait_that_breaks_is_no_ending():
@@ -838,7 +854,7 @@ def test_a_wait_that_breaks_is_no_ending():
     sim.ready = None
     sim.fail.add("wait")
     ops, _adapter, _system, broke = spawn_fails(sim)
-    assert broke is not None and ops._owed == [101] and ops.frozen == "child_left"
+    assert broke is not None and [child.pid for child in ops._owed] == [101] and ops.frozen == "wait_unknown"
 
 
 def frozen_now(sim):
@@ -905,7 +921,7 @@ def test_the_one_wait_a_failed_start_took_is_kept_for_whoever_asks_after():
     sim.fail.add("bind")
     ops, adapter, _system, broke = spawn_fails(sim)
     path = ROOT + "/run-t-1"
-    assert broke is not None and sim.waits == {101: 1} and ops._results == {101: 200_000}
+    assert broke is not None and sim.waits == {101: 1} and [(child.pid, child.used) for child in ops._children] == [(101, 200_000)]
     first = adapter.waited(path)
     assert adapter.waited(path) == first and sim.waits == {101: 1} and first in (0, 200_000)
 
@@ -941,3 +957,106 @@ def test_a_bad_reading_freezes_whoever_found_it_and_the_file_put_right_does_not_
     assert ops.retire(path, lambda where, used: asked.append(1) or True) == code and asked == [] and "rmdir" not in sim.names()
     with pytest.raises(Refused):
         ops.mkdir(ROOT + "/run-u-1")
+
+
+# ------------------------------------------------------------- review 8198421806
+
+
+def second_start(sim, system, reuse):
+    if reuse:
+        sim.pid = 100  # the system gives the number again: the child before was waited for
+    return system.spawn(WORK, ("the order",))
+
+
+@pytest.mark.parametrize("reuse", [True, False])
+def test_what_a_wait_gave_is_the_fork_s_and_not_the_number_s(reuse):
+    """One worker runs, is waited for (200 ms) and its group taken away. The next has the same number, or the next
+    one. While it runs nothing is known of what it used; ended, it used 80 ms - not what the one before did. And
+    whoever still holds the first is told what the first used."""
+    sim = Sim()
+    ops, _adapter, system, first = started(sim)
+    first.kill()
+    assert first.waited_us() == 200_000 and ops.retire(ROOT + "/run-t-1", lambda where, used: True) is True
+    second = second_start(sim, system, reuse)
+    pid = 101 if reuse else 102
+    assert sim.procs[pid]["exited"] is False and second.waited_us() == 0
+    sim.procs[pid]["used"] = 80_000
+    second.kill()
+    assert second.waited_us() == 80_000 and second.waited_us() == 80_000
+    assert [(child.pid, child.used) for child in ops._children] == [(101, 200_000), (pid, 80_000)]
+    assert first.waited_us() == 200_000  # the first, asked again after the second took its number
+
+
+@pytest.mark.parametrize("reuse", [True, False])
+def test_a_second_child_of_the_same_number_that_is_not_gone_is_answered_for(reuse):
+    sim = Sim()
+    ops, _adapter, system, first = started(sim)
+    first.kill()
+    assert first.waited_us() == 200_000 and ops.retire(ROOT + "/run-t-1", lambda where, used: True) is True
+    sim.ready, sim.lingers = None, True
+    with pytest.raises(Exception):  # noqa: B017
+        second_start(sim, system, reuse)
+    pid = 101 if reuse else 102
+    assert [child.pid for child in ops._owed] == [pid] and ops.frozen == "child_left" and system.missing() != ()
+    assert ops.retire(ROOT + "/run-t-2", lambda where, used: True) == "child_left" and sim.names().count("rmdir") == 1
+    with pytest.raises(Refused):
+        ops.mkdir(ROOT + "/run-u-1")
+
+
+@pytest.mark.parametrize("name, asks, code", [("cpu.stat", "cpu_us", "usage_missing"), ("cgroup.events", "gone", "exit_evidence_missing"),
+                                             ("cgroup.procs", "gone", "exit_evidence_missing")])
+@pytest.mark.parametrize("how", ["not there", "not to be read"])
+def test_a_last_reading_that_is_not_there_freezes_as_a_bad_one_does(name, asks, code, how):
+    sim = Sim()
+    ops, _adapter, _system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    group.kill()
+    kept = sim.files[path + "/" + name]
+    if how == "not there":
+        del sim.files[path + "/" + name]
+    else:
+        sim.files[path + "/" + name] = None  # no text
+    with pytest.raises(Exception) as broke:
+        assert getattr(group, asks)() is None
+    assert broke.type is not AssertionError and ops.frozen == code
+    sim.files[path + "/" + name] = kept
+    asked = []
+    assert ops.retire(path, lambda where, used: asked.append(1) or True) == code and asked == [] and "rmdir" not in sim.names()
+    for other in (ROOT + "/run-t-2", ROOT + "/run-u-1"):
+        with pytest.raises(Refused):
+            ops.mkdir(other)
+
+
+def wait_raises(proc):
+    raise ChildProcessError
+
+
+@pytest.mark.parametrize("said", [lambda proc: False, lambda proc: -1, lambda proc: 1.0, lambda proc: True, wait_raises])
+def test_a_released_worker_that_ended_with_a_wait_that_shows_nothing_is_not_still_running(said):
+    """It ran, its group used 200 ms and is empty; the one wait gave no time. That is not `not ended yet`: what it
+    used is lost, the object is frozen, and the group is not taken away nor another made."""
+    sim = Sim()
+    sim.wait_once = True
+    ops, _adapter, system, group = started(sim)
+    path = ROOT + "/run-t-1"
+    sim.files[path + "/cpu.stat"] = "usage_usec 200000\n"
+    sim.said_by_wait = said
+    group.kill()
+    for _ in range(2):
+        with pytest.raises(Exception) as broke:
+            assert group.waited_us() is None
+        assert broke.type is not AssertionError
+    assert ops.frozen == "wait_unknown" and system.missing() != () and group.cpu_us() == 200_000  # what is known stays known
+    assert ops.retire(path, lambda where, used: True) == "wait_unknown" and "rmdir" not in sim.names()
+    with pytest.raises(Refused):
+        ops.mkdir(ROOT + "/run-u-1")
+
+
+def test_a_released_worker_not_ended_yet_and_then_waited_for_is_as_before():
+    sim = Sim()
+    sim.wait_once = True
+    ops, _adapter, system, group = started(sim)
+    assert group.waited_us() == 0 and group.waited_us() == 0 and ops.frozen is None
+    group.kill()
+    assert group.waited_us() == 200_000 and group.waited_us() == 200_000 and ops.frozen is None and system.missing() == ()
+    assert ops.retire(ROOT + "/run-t-1", lambda where, used: True) is True

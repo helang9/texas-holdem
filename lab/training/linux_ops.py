@@ -66,9 +66,17 @@ class Refused(Exception):
         self.code = code
 
 
+class _Child:
+    """One fork. What its one wait gave is kept here and nowhere by its number: a number is given again once its
+    child has been waited for, and the next child of that number is another (review 8198421806)."""
+
+    def __init__(self, pid):
+        self.pid, self.used, self.bad = pid, None, False  # `bad`: its wait broke or gave no time - what it used is lost
+
+
 class Worker:
-    def __init__(self, pid, gate):
-        self.pid, self.gate, self.used, self.released = pid, gate, None, False
+    def __init__(self, child, gate):
+        self.child, self.pid, self.gate, self.released = child, child.pid, gate, False
         self.joined, self.before_us = False, None  # whether it was put in a group, and what it had used by then
 
 
@@ -192,7 +200,7 @@ class LinuxOps:
         self._calls, self._reads, self._root, self._mount, self._python, self._gate = calls, reads, root, mount, python, gate
         self._made, self._gone, self._meters, self.frozen = [], set(), {}, None
         self._retired, self._owed, self._surveyed = set(), [], None  # groups taken away; children not known gone; the survey
-        self._results = {}  # pid -> what the one wait that can be had of it gave
+        self._children = []  # every fork this object made
         for name in ("exists", "environ", "network", "clock_us"):
             setattr(self, name, self._reading(name))
 
@@ -214,29 +222,35 @@ class LinuxOps:
         if self._surveyed is not True:
             raise Refused("not_surveyed")
 
-    def _waited(self, pid):
-        """What the wait for a child gave: a whole number, none below nought - kept, for it can be had once. None
-        while it has not ended, and for anything else a wait may say or do: that is no ending (review 8197950186)."""
-        if pid not in self._results:
+    def _waited(self, child):
+        """What the one wait for a child gave: a whole number, none below nought - kept with the child, for it can
+        be had once. None while the wait says it has not ended. A wait that breaks, or gives anything else, is the
+        one wait gone with nothing to show for it: the child is `bad`, never known gone, and this object frozen
+        for good - what it used cannot be made out any more (review 8198421806)."""
+        if child.used is None and not child.bad:
             try:
-                used = self._calls.wait(pid)
+                used = self._calls.wait(child.pid)
             except Exception:  # noqa: BLE001
+                used = False
+            if used is None:
                 return None
             if type(used) is not int or used < 0:
+                child.bad = True
+                self.frozen = "wait_unknown" if self.frozen in (None, "child_left") else self.frozen
                 return None
-            self._results[pid] = used
-        return self._results[pid]
+            child.used = used
+        return child.used
 
-    def _owe(self, pid):
+    def _owe(self, child):
         """A child there is, and it is not known to be gone: it is this object's to answer for. Nothing is ready,
         made or taken away until it has been waited for - however it came to be left."""
-        if pid not in self._owed:
-            self._owed.append(pid)
+        if child not in self._owed:
+            self._owed.append(child)
         self.frozen = self.frozen or "child_left"
 
     def _owing(self):
         """How many children this object forked are not known to be gone. Each is waited for again when asked."""
-        self._owed = [pid for pid in self._owed if self._waited(pid) is None]
+        self._owed = [child for child in self._owed if self._waited(child) is None]
         if not self._owed and self.frozen == "child_left":
             self.frozen = None
         return len(self._owed)
@@ -246,8 +260,18 @@ class LinuxOps:
         one whole line, or less than one read earlier, and an exit said twice or not whole, are `Blocked` for
         whoever asks, the supervisor too (review 8197417560)."""
         self._on()
-        text = self._reads.read_file(path)
         folder, _, name = path.rpartition("/") if type(path) is str else ("", "", "")
+        ours = folder in self._made and name in ("cpu.stat", "cgroup.events", "cgroup.procs")
+        try:
+            text = self._reads.read_file(path)
+        except Exception:
+            if ours:
+                # Not there, or not to be read, is found too (review 8198421806): as a bad field is.
+                self.frozen = self.frozen or ("usage_missing" if name == "cpu.stat" else "exit_evidence_missing")
+            raise
+        if ours and type(text) is not str:
+            self.frozen = self.frozen or ("usage_missing" if name == "cpu.stat" else "exit_evidence_missing")
+            raise Blocked("usage_missing" if name == "cpu.stat" else "exit_evidence_missing")
         if folder in self._made:
             try:
                 if name == "cpu.stat":
@@ -421,11 +445,14 @@ class LinuxOps:
             self._checked(fresh=True)
         except Refused:
             return None
-        gate_read = gate_write = ready_read = ready_write = pid = None
+        gate_read = gate_write = ready_read = ready_write = pid = child = None
         try:
             gate_read, gate_write = calls.pipe()
             ready_read, ready_write = calls.pipe(cloexec=True)
             pid = calls.fork()
+            if pid:
+                child = _Child(pid)
+                self._children.append(child)
             if pid == 0:
                 self._child(keep, gate_read, ready_write, self._made[-1].rpartition("/")[2].rpartition("-")[0])
                 return None  # (a made-up child comes back; a real one has ended)
@@ -437,22 +464,22 @@ class LinuxOps:
             if calls.readable(ready_read, READY_US) is not True or calls.read(ready_read, 1) != b"":
                 raise Refused("not_ready")
             calls.close(ready_read)
-            return Worker(pid, gate_write)
+            return Worker(child, gate_write)
         except BaseException:  # noqa: BLE001 - no worker: what was opened is closed, and a child that is there is ended
             for end in (gate_read, gate_write, ready_read, ready_write):
                 if end is not None:
                     self._close(end)
-            if pid and not self._end(pid):
-                self._owe(pid)
+            if child is not None and not self._end(child):
+                self._owe(child)
             return None
 
-    def _end(self, pid):
-        """End one process and wait for it. True when it is known gone."""
+    def _end(self, child):
+        """End one child and wait for it. True when it is known gone."""
         try:
-            self._calls.kill(pid)
+            self._calls.kill(child.pid)
         except Exception:  # noqa: BLE001, S110 - gone already, perhaps: the wait says
             pass
-        return any(self._waited(pid) is not None for _ in range(TRIES))
+        return any(self._waited(child) is not None for _ in range(TRIES))
 
     def join(self, path, worker):
         calls = self._on()
@@ -465,10 +492,14 @@ class LinuxOps:
         # never less than what went before it; rounded up, so that what is taken off is never too much.
         try:
             used_ns = calls.cpu_ns(worker.pid)
-            if type(used_ns) is int and used_ns >= 0:
-                worker.before_us = -(-used_ns // 1000)
-        except Exception:  # noqa: BLE001, S110 - not read: what is the group's of its time is then not known
-            pass
+        except Exception:  # noqa: BLE001
+            used_ns = None
+        if type(used_ns) is not int or used_ns < 0:
+            # Not read: what of its time is the group's cannot be made out later. It is in the group and has used
+            # something there already, so this object is frozen now - and it is not released (review 8198421806).
+            self.frozen = self.frozen or "overlap_unknown"
+            raise Refused("overlap_unknown")
+        worker.before_us = -(-used_ns // 1000)
 
     def confine(self, worker):
         calls = self._on()
@@ -530,8 +561,8 @@ class LinuxOps:
         if worker.gate is not None:
             self._close(worker.gate)
             worker.gate = None
-        if not self._end(worker.pid):
-            self._owe(worker.pid)  # as with one that never said it was ready: answered for until it is waited for
+        if not self._end(worker.child):
+            self._owe(worker.child)  # as with one that never said it was ready: answered for until it is waited for
             raise Refused("not_gone")
 
     def reap(self, worker):
@@ -540,18 +571,18 @@ class LinuxOps:
         off, and a worker that was never put in one has nothing of any group's. Where what it had used by then was
         not read, how much is the group's is not known: `Refused`, and this object is frozen (review 8197417560)."""
         self._on()
-        if worker.used is None:
-            used = self._waited(worker.pid)  # the one wait, whoever made it: a start that failed has it too
-            if used is None:
-                return None
-            worker.used = used
+        used = self._waited(worker.child)  # the one wait, whoever made it: a start that failed has it too
+        if worker.child.bad:
+            raise Refused("wait_unknown")  # ended, and what it used is lost: not the same as not ended yet
+        if used is None:
+            return None
         if not worker.joined:
             return 0
-        if worker.before_us is None or worker.before_us > worker.used:
+        if worker.before_us is None or worker.before_us > used:
             # Not read - or more by then than in its whole life: the two do not agree, and nothing is taken off.
             self.frozen = self.frozen or "overlap_unknown"
             raise Refused("overlap_unknown")
-        return worker.used - worker.before_us
+        return used - worker.before_us
 
 
 class _Noting(Meter):
