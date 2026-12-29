@@ -687,3 +687,69 @@ def test_the_manifest_s_own_way_into_the_copy_is_copy_evidence_s(tmp_path):
             except OSError as broke:
                 said.append(type(broke))
         assert said[0] == said[1], path
+
+
+# ------------------------------------------------------------------------------------- review 8198938959
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+def test_a_name_loaded_from_another_listed_file_is_not_that_module(tmp_path, swapped):
+    """`<pk>/core.py` is 1 and `<pk>/old/core.py` is 7, both listed and both right on the disk. With `old` put first
+    on the package's own path, `<pk>.core` is loaded from the other: a listed file, and not that name's."""
+    made = Made(tmp_path)
+    try:
+        old = made.root / made.pk / "old"
+        old.mkdir()
+        (old / "core.py").write_text("VALUE = 7\n")
+        made.manifest = (*made.manifest, (made.pk + "/old/core.py", COMMIT, hashlib.sha256(b"VALUE = 7\n").hexdigest()))
+        made.watch()
+        if swapped:
+            importlib.import_module(made.pk).__path__.insert(0, str(old))
+        made.load()
+        assert sys.modules[made.pk + ".hand"].SEEN == (7 if swapped else 1)
+        found = made.judged()
+        assert (found.clear, found.proven, found.checked) == (not swapped, not swapped, True)
+        assert amiss(found) == ([("loaded", "core", "other_module_s_file")] if swapped else [])
+    finally:
+        made.close()
+
+
+LATE = "from . import core\nimport {dep}\n\n\ndef late():\n    "
+
+
+@pytest.mark.parametrize("body", [
+    "from importlib import import_module as im\n\n    return im('{pk}.lazy')\n",
+    "from importlib import import_module\n\n    return import_module('{pk}.lazy')\n",
+    "import importlib as il\n\n    return il.import_module('{pk}.lazy')\n",
+])
+def test_a_late_import_under_another_name_is_read_as_one(tmp_path, body):
+    made = Made(tmp_path, {**FILES, "entry.py": LATE + body})
+    try:
+        made.watch()
+        entry = made.load(late=False)
+        assert made.judged().clear is True
+        lazy = made.pk + "/lazy.py"
+        made.manifest = tuple(row for row in made.manifest if row[0] != lazy)
+        os.remove(made.root / lazy)
+        assert amiss(made.judged()) == [("needed", "lazy.py", "not_listed")]
+        with pytest.raises(ModuleNotFoundError):
+            entry.late()
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("body", [
+    "import importlib\n\n    im = importlib.import_module\n    return im('{pk}.lazy')\n",
+    "import importlib\n\n    return getattr(importlib, 'import_module')('{pk}.lazy')\n",
+    "import importlib\n\n    return list(map(importlib.import_module, ['{pk}.lazy']))[0]\n",
+    "from importlib import import_module as im\n\n    other = im\n    return other('{pk}.lazy')\n",
+    "from importlib import import_module as im\n\n    return im('{pk}.' + 'lazy')\n",
+])
+def test_an_importer_handed_on_or_given_a_name_worked_out_is_said_and_not_passed_over(tmp_path, body):
+    made = Made(tmp_path, {**FILES, "entry.py": LATE + body})
+    try:
+        made.watch()
+        made.load()
+        assert amiss(made.judged()) == [("imports", "entry.py", "not_literal")]
+    finally:
+        made.close()
