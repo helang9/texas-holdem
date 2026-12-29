@@ -611,3 +611,50 @@ def test_accounts_changed_at_the_evaluation_s_second_permit_leave_its_table_unse
     assert (found.valid, found.report) == (False, None) and found.reason.startswith("evaluation:"), found.reason
     assert len(given) == 2 and [row[5] for row in trials] == [4, 2]
     assert made.evaluation.flows[0].state != "settled" and made.evaluation.flows[0].result is None
+
+
+# ------------------------------------------------------------------ the worker's own tables (review 8191179345)
+
+
+def workers_runs(monkeypatch):
+    """Every run a worker makes from its order, as it is made: the newest last. Nothing of it is changed here."""
+    from training import chunk_handover
+
+    seen, own = [], chunk_handover._run_of
+
+    def made(order, opened):
+        seen.append(own(order, opened))
+        return seen[-1]
+
+    monkeypatch.setattr(chunk_handover, "_run_of", made)
+    return seen
+
+
+@pytest.mark.parametrize("stage, nth, hands", [(0, 1, [1]), (1, 1, [4, 1]), (1, 2, [4, 2])])
+def test_a_worker_s_table_changed_when_its_permit_is_given_settles_nothing_and_gets_no_further_permit(tmp_path, monkeypatch, stage, nth, hands):
+    """The table that really writes when a call is handed over is the worker's, made from the order. Its accounts
+    changed when a permit has been given - the order, the receipt and this end's tables as they were: the permit
+    stays used, the table is not settled, no permit follows; no update or no report."""
+    from .test_chunk_handover import handed
+
+    made, one = handed(tmp_path), source(tmp_path)
+    runs = workers_runs(monkeypatch)
+    given = under_permit(made.watch[stage], nth, lambda: other_accounts(runs[-1].flows[0]))
+    history = used()
+    found, trials = made.run(chunk=(4, 2), measures={**made.measures(4), "history": history},
+                             evaluating={**made.measures(2), "history": history}, evidence=one)
+    assert (found.valid, found.report) == (False, None) and found.reason.startswith(("training:", "evaluation:")[stage]), found.reason
+    assert len(given) == nth and [row[5] for row in trials] == hands and (stage == 1 or found.update_text is None)
+    assert runs[-1].flows[0].state != "settled" and runs[-1].flows[0].result is None
+
+
+def test_a_worker_s_tables_as_the_order_made_them_settle_as_before(tmp_path, monkeypatch):
+    from .test_chunk_handover import handed
+
+    made, one = handed(tmp_path), source(tmp_path)
+    runs = workers_runs(monkeypatch)
+    history = used()
+    found, trials = made.run(chunk=(4, 7), measures={**made.measures(4), "history": history},
+                             evaluating={**made.measures(7), "history": history}, evidence=one)
+    assert found.valid is True and found.report is not None and [row[5] for row in trials] == [4, 180] and len(runs) == 27
+    assert all(callable(getattr(flow, "_bound", None)) for run in runs for flow in run.flows)  # the tables gone on with too
