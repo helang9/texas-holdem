@@ -396,6 +396,12 @@ def made_of(run):
     raise BadWire("not_plain")
 
 
+def _to_the_letter(records):
+    """Records as they are held to be compared: every word of each with what kind of value it is (review
+    8168972633) - 1 is not True and 250000.0 not 250000, though each equals the other."""
+    return [tuple(sorted((repr(name), type(value).__qualname__, repr(value)) for name, value in dict(one).items())) for one in records]
+
+
 class Handing:
     """The supervisor a run is given: each call of its step is an order to a worker started by name.
 
@@ -435,7 +441,7 @@ class Handing:
             if self._pinned is False or self._on_disk() != self._pinned:
                 return False
             records = self._inner.records
-            return len(records) == len(self._seen) and [dict(one) for one in records] == self._seen
+            return len(records) == len(self._seen) and _to_the_letter(records) == self._seen
         except Exception:  # noqa: BLE001
             return False
 
@@ -475,12 +481,13 @@ class Handing:
         except Exception:  # noqa: BLE001 - records that cannot be read at all
             return "unmeasured"
         try:
-            if tuple(one[name] for name in ("task", "version", "run_id")) != self._named or records[:len(self._seen)] != self._seen \
+            letters = _to_the_letter(records)
+            if tuple(one[name] for name in ("task", "version", "run_id")) != self._named or letters[:len(self._seen)] != self._seen \
                     or self._pinned is False or self._on_disk() != self._pinned:
                 return False
         except Exception:  # noqa: BLE001 - files that cannot be told
             return False
-        self._seen = records
+        self._seen = letters
         if type(said) is Supervised:
             # What the next call can at most be given to last (review 8167931720): the calls of a run come one
             # after another, and the time one lasted is gone from what the run has.
