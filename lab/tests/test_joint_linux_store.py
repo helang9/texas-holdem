@@ -1672,8 +1672,8 @@ def test_a_first_trial_whose_asking_one_maker_did_not_take_begins_nothing(tmp_pa
 def test_what_was_loaded_that_one_maker_did_not_take_begins_nothing_on_a_fixture_either(tmp_path, loaded, monkeypatch, which):
     Two.handed_out(monkeypatch, table_handover)
     host = Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096)
-    real = host.of[which].hold
-    host.of[which].hold = lambda void: False if void == loaded.void else real(void)
+    real, asked = host.of[which].hold, []
+    host.of[which].hold = lambda void: asked.append(void) or (real(void) if len(asked) == 1 else False)
     found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
     assert (found.valid, found.reason) == (False, "both:evidence:not_held_to") and trials == [] and written(files) == [(0, 0)] * 2
     assert all(one.sim.log == [] for one in host.of.values())
@@ -1697,3 +1697,68 @@ def test_the_two_hands_stand_without_the_asking_of_one_lock_and_a_system_that_ca
         assert (found.valid, found.reason) == (False, "a:book:book_file_untold") and trials == [] and host.sim.log == [] and written(files) == [(0, 0)] * 2
     else:
         assert (found.valid, found.cost_ms) == (True, (500, 500)) and written(files) == [(2, 26)] * 2
+
+
+@pytest.mark.parametrize("arm", ["a", "b"])
+@pytest.mark.parametrize("what", ["another maker for a moment", "another maker from then on"])
+def test_what_was_loaded_is_handed_to_the_makers_that_were_taken_and_to_no_other(tmp_path, loaded, monkeypatch, arm, what):
+    """The eighth adversarial review's own: another stood in a maker's place as the asking was handed out, and took it."""
+    from training import t0_timing
+
+    Two.handed_out(monkeypatch, table_handover)
+    host = Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096)
+    real, other, seen = t0_timing.hold_to, OnLinux(), []
+
+    def handed(source_, supervisors, *more):
+        system = supervisors["ab".index(arm)].system
+        mine, system._host = system._host, other
+        found = real(source_, supervisors, *more)
+        if what.endswith("a moment"):
+            system._host = mine
+        seen.append(found)
+        return found
+
+    monkeypatch.setattr(t0_timing, "hold_to", handed)
+    found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
+    assert seen == [False] and (found.valid, found.reason) == (False, "both:evidence:not_held_to") and other.ops._voids == []
+    assert trials == [] and written(files) == [(0, 0)] * 2 and all(one.sim.log == [] for one in host.of.values())
+
+
+@pytest.mark.parametrize("arm", ["a", "b"])
+def test_operations_put_under_an_adapter_since_have_taken_nothing(tmp_path, monkeypatch, arm):
+    from training import t0_timing
+
+    Two.handed_out(monkeypatch, table_handover)
+    host = Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096)
+    real, mine = t0_timing.hold_to, host.of[f"speed-{arm}"]
+
+    def handed(*more):
+        found = real(*more)
+        mine._ops = OnLinux().ops
+        return found
+
+    monkeypatch.setattr(t0_timing, "hold_to", handed)
+    found, _trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert found.valid is False and "group_back" in found.reason, found.reason
+    assert written(files) == [(0, 0)] * 2 and all(one.sim.count("fork") == 0 == len(one.channels) for one in host.of.values())
+
+
+def test_what_one_maker_took_of_a_source_that_was_refused_is_not_held_against_the_next(tmp_path, loaded, monkeypatch):
+    Two.handed_out(monkeypatch, table_handover)
+    host = Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096)
+    b, real, asked = host.of["speed-b"], host.of["speed-b"].hold, []
+
+    def hold(void):
+        asked.append(void)
+        return real(void) if len(asked) == 1 else False
+
+    b.hold = hold
+    found, trials, _files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
+    assert (found.valid, found.reason, trials) == (False, "both:evidence:not_held_to", []) and len(asked) == 2
+    b.hold = real
+    loaded.reloads = True
+    loaded.swap()
+    assert loaded.refused is True and loaded.void() is not None and host.of["speed-a"].ops.holds() is True
+    (tmp_path / "later").mkdir()
+    found, _trials, files, _path, _ = timed(tmp_path / "later", "WAL", 2, host=host, evidence=source(tmp_path / "later", TIMED_AT))
+    assert (found.valid, found.reason, found.cost_ms) == (True, None, (500, 500)) and written(files) == [(2, 26)] * 2

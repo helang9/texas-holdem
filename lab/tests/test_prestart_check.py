@@ -1774,7 +1774,7 @@ def test_a_kept_descriptor_and_others_writing_at_the_right_moments_do_not_make_i
 
 @pytest.mark.parametrize("journal", ["delete", "wal"])
 def test_asking_which_file_it_is_writes_nothing_and_makes_no_file(tmp_path, path, monkeypatch, journal):
-    from training.trial_guard import _file_of, _Untold
+    from training.trial_guard import _file_of
 
     book = TrialBook(path)
     book._db.execute(f"PRAGMA journal_mode = {journal}")
@@ -1787,8 +1787,7 @@ def test_asking_which_file_it_is_writes_nothing_and_makes_no_file(tmp_path, path
         assert _file_of(book._db) == id_of(path)
         assert kept() == before and book._db.total_changes == changes and book._db.in_transaction is False
         memory = sqlite3.connect(":memory:", isolation_level=None)
-        with pytest.raises(_Untold):  # it is on no file
-            _file_of(memory)
+        assert _file_of(memory) is None  # it is on no file
         memory.close()
     finally:
         book.close()
@@ -2239,14 +2238,14 @@ def test_a_book_is_given_back_whenever_the_asking_is_broken_off(tmp_path, path, 
     book = None
     try:
         book = TrialBook(path)
-        assert book._file == (None if len(seen) >= turn else id_of(path))
+        assert book._file == id_of(path)
         assert book._db.execute("PRAGMA locking_mode").fetchone() == ("normal",) and book._db.in_transaction is False
-    except KeyboardInterrupt:
-        assert what is KeyboardInterrupt
+    except what:
+        assert len(seen) >= turn  # whatever it was, it is passed on
     second = real(path, isolation_level=None, timeout=0)
     try:
         assert len(seen) >= turn or statement == "ROLLBACK"  # (there is nothing to take back in the ninth)
-        assert (book is None) is (what is KeyboardInterrupt and len(seen) >= turn)
+        assert (book is None) is (len(seen) >= turn)
         second.execute("INSERT INTO unconfirmed VALUES ('by another')")
     finally:
         second.close()
@@ -2426,4 +2425,107 @@ def test_one_who_maps_as_much_as_suits_it_is_told_from_the_one_who_was_told_how_
         trial_guard._maps = real
         db.close()
         for one in (*theirs, *maps, *files):
+            one.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("what", [TimeoutError, KeyboardInterrupt])
+@pytest.mark.parametrize("reads", [True, False], ids=["by its reading", "by its lock"])
+def test_what_breaks_in_as_a_book_is_opened_is_passed_on_and_leaves_nothing_held(path, monkeypatch, journal, what, reads):
+    """The eighth adversarial review's own: a caller's time was up between a statement and what undoes it. It was taken
+    for an answer of the library's, and the book was handed out with a transaction begun, or waiting for nobody."""
+    import sys
+
+    from training import trial_guard
+
+    made = TrialBook(path)
+    made._db.execute(f"PRAGMA journal_mode = {journal}")
+    made.close()
+    if not reads:
+        monkeypatch.setattr(trial_guard, "_mapped", lambda _db: None)
+    tables = 4  # what is executed before it is asked which file it is on: that is not caught by anything
+    at, broken = tables, 0
+    while True:
+        count = [0]
+
+        def after(_frame, event, called, at=at, count=count):
+            if event == "c_return" and getattr(called, "__name__", "") == "execute":
+                count[0] += 1
+                if count[0] == at:
+                    raise what
+
+        sys.setprofile(after)
+        try:
+            book = TrialBook(path)
+        except what:
+            broken += 1
+        else:
+            assert count[0] < at, at  # it had all been done before
+            book.close()
+            break
+        finally:
+            sys.setprofile(None)
+        other = sqlite3.connect(path, isolation_level=None, timeout=0)  # (not open meanwhile: it is asked alone)
+        for one in ("BEGIN IMMEDIATE", "ROLLBACK"):
+            other.execute(one)
+        other.close()
+        at += 1
+    assert broken > (40 if reads else 20)
+
+
+def test_what_the_caller_is_dealing_with_already_is_not_what_broke_in(path):
+    TrialBook(path).close()
+    writing = sqlite3.connect(path, isolation_level=None)
+    writing.execute("BEGIN IMMEDIATE")
+    try:
+        raise ValueError
+    except ValueError:
+        book = TrialBook(path)
+    assert (book._file, book._gap) == (None, None)
+    book.close()
+    writing.close()
+
+
+def test_a_book_opened_in_the_midst_of_another_s_opening_waits_for_nobody(tmp_path, path, monkeypatch):
+    from training import trial_guard
+
+    real, inner = trial_guard._maps, []
+
+    def maps():
+        if not inner:
+            inner.append(None)
+            inner[0] = TrialBook(str(tmp_path / "inner.db"))  # as a signal's handler would
+        return real()
+
+    monkeypatch.setattr(trial_guard, "_maps", maps)
+    book = TrialBook(path)
+    try:
+        assert inner[0]._file is None and book._file == id_of(path)
+        assert inner[0]._db.execute("PRAGMA busy_timeout").fetchone() == (5000,)
+    finally:
+        for one in (book, *inner):
+            one.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("name", [b"q\xff.db", b"a\rb.db", b"two  words.db"])
+@pytest.mark.parametrize("whose", ["its own", "another's"])
+def test_whatever_bytes_a_name_is_of_the_book_is_known(tmp_path, path, journal, name, whose):
+    odd = os.fsdecode(os.path.join(os.fsencode(str(tmp_path)), name))
+    beside = path if whose == "its own" else odd
+    path = odd if whose == "its own" else path
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    book.close()
+    other = sqlite3.connect(beside, isolation_level=None)
+    other.execute("PRAGMA journal_mode = wal")
+    other.execute("CREATE TABLE t (x)")
+    more = sqlite3.connect(path, isolation_level=None)
+    more.execute("SELECT count(*) FROM once").fetchall()
+    book = TrialBook(path)
+    try:
+        assert book._file == id_of(path)
+        assert checked_on(book, path, **FIRST).clear is path.isprintable()  # (no plan names another kind of path)
+    finally:
+        for one in (book, other, more):
             one.close()
