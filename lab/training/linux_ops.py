@@ -15,6 +15,8 @@ What each operation does with the calls, for one worker:
                        else. The ready pipe closes by itself as the child becomes the gate: the parent waits for
                        that once, within a limit, before it says there is a worker. A child that could not get so far
                        says a byte on it instead and ends; it is ended and waited for here, and there is no worker.
+                       A fork that fails is not known to have made nobody, whatever it fails with, unless the calls
+                       say so by `NotMade`; else this object is frozen. `SystemCalls` never says it.
     join(path, w)      the worker's number written to `cgroup.procs` of a group this object made - no other; then
                        what the worker has used so far is read from its own processor clock
     confine(w)         the worker bound to the one core this process is on
@@ -44,7 +46,6 @@ and the object is frozen: it makes no more groups. A new object - the same run a
 group there and makes none either.
 """
 
-import errno
 import os
 import sys
 
@@ -80,7 +81,10 @@ class Refused(Exception):
         self.code = code
 
 
-NOT_MADE = (errno.EAGAIN, errno.ENOMEM, errno.ENOSYS)  # what a fork that made no child fails with: no room, or no such call
+class NotMade(Exception):
+    """What the calls' `fork` raises where it knows that there is no child: at the refusal itself, before anything is
+    made, and nowhere else. The one no to a fork that is taken for one (review 8219816628): an error of the system's,
+    whatever its number and its text, may come from before the child or from after it."""
 
 
 class _Child:
@@ -714,10 +718,10 @@ class LinuxOps:
             calls.close(end)
             return Worker(child, gate_write)
         except BaseException as failed:  # noqa: BLE001 - no worker: what was opened is closed, and a child that is there is ended
-            if asked and child is None and not (isinstance(failed, OSError) and failed.errno in NOT_MADE):
-                # Only a no the system has a number for is one: nothing was made. Broken off any other way - an error
-                # of the system's that says no such thing too (review 8219135004) - there may be a child whose number
-                # nobody has: to be ended by nobody, and never waited for (CASH-10B).
+            if asked and child is None and type(failed) is not NotMade:
+                # Broken off in any other way than by that word - an error of the system's too (reviews 8219135004,
+                # 8219816628) - there may be a child whose number nobody has: to be ended by nobody, and never waited
+                # for (CASH-10B).
                 self._unknown.add(self._made[-1])
                 self._freeze("child_unknown")
             if child is not None:

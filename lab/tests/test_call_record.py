@@ -12,7 +12,7 @@ from training.call_record import CallRecord, Handed, Unsettled, issuing
 from training.cgroup_system import CgroupSystem, NotStarted
 from training.group_supervisor import WAITS, GroupSupervisor, Unsupervisable
 from training.host_adapter import HostAdapter, StartFailed
-from training.linux_ops import Refused
+from training.linux_ops import NotMade, Refused
 from training.trial_guard import Budget, TrialBook, _Watch, run_trial
 from training.worker_gate import WORK
 
@@ -817,7 +817,7 @@ def test_a_child_that_may_have_been_made_and_has_no_number_is_not_no_child(on, h
 
 def test_a_fork_the_system_refused_made_no_child(on):
     def fork():
-        raise BlockingIOError(errno.EAGAIN, "no")
+        raise NotMade
 
     real, on.sim.fork = on.sim.fork, fork
     record = on.fails()
@@ -1605,19 +1605,53 @@ def test_a_child_that_was_made_and_whose_number_was_lost_stops_everything_under_
     assert on.sim.dirs == [ONE] and list(on.sim.procs) == [101] and on.sim.names().count("fork") == 1
 
 
-@pytest.mark.parametrize("number", [errno.EAGAIN, errno.ENOMEM, errno.ENOSYS])
-def test_a_fork_the_system_says_no_to_made_nobody_and_the_next_call_is_made(on, number):
-    fork = on.sim.fork
-
-    def refused():
-        raise OSError(number, "no")
-
-    on.sim.fork = refused
+def test_a_fork_that_says_it_made_nobody_did_not_and_the_next_call_is_made(on):
+    on.sim.fail.add("fork")
     record = on.fails()
-    on.sim.fork = fork
-    assert (record.chunk, record.cpu_us, record.overlap_us, record.amiss) == (1, 0, 0, None) and on.sim.procs == {}
+    on.sim.fail.clear()
+    assert (record.chunk, record.cpu_us, record.overlap_us, record.amiss) == (1, 0, 0, None) and on.sim.procs == {} and on.ops.frozen is None
     assert on.ops.retire(ONE, on.watcher.handed.written(record, ledger(record))) is True
     assert on.watcher.ready() is True and on.record().amiss is None and list(on.sim.procs) == [101]
+
+
+# ------------------------------------------------------------- review 8219816628
+
+
+class Told(NotMade):
+    """Something more than the word: not the word."""
+
+
+@pytest.mark.parametrize("made", [False, True])
+@pytest.mark.parametrize("breaks", [*(OSError(number, "fork") for number in (errno.EAGAIN, errno.ENOMEM, errno.ENOSYS, errno.ETIMEDOUT, errno.EINTR, errno.EIO)),
+                                    Told("fork")], ids=repr)
+def test_an_error_says_nothing_of_whether_the_child_was_made_before_it_or_not(on, breaks, made):
+    """The same error from before there is a child, and from between the child and the giving back of its number."""
+    class Files(dict):
+        def __setitem__(self, name, text):
+            if name == "/proc/101/cgroup":
+                raise breaks
+            super().__setitem__(name, text)
+
+    usual, fork = on.sim.files, on.sim.fork
+    if made:
+        on.sim.files = Files(usual)
+    else:
+        def refused():
+            raise breaks
+
+        on.sim.fork = refused
+    record = on.fails()
+    on.sim.files, on.sim.fork = dict(on.sim.files), fork
+    assert list(on.sim.procs) == ([101] if made else []) and len(on.watcher.records) == len(on.watcher.handed.records) == 1
+    assert (record.chunk, record.group, record.overlap_us) == (1, ONE, None) and record.amiss is not None and on.ops.frozen == "child_unknown"
+    with pytest.raises(Unsettled):
+        on.watcher.handed.charged_us(record, 100_000, 0)
+    assert on.ops.retire(ONE, on.watcher.handed.written(record, ledger(record))) is not True and "rmdir" not in on.sim.names()
+    for watcher in (on.watcher, another_run(on)):
+        assert watcher.ready() is False
+        with pytest.raises(NotStarted):
+            watcher.call(WORK, ("the order", lambda: True), LONG, LONG)
+    assert on.sim.dirs == [ONE] and list(on.sim.procs) == ([101] if made else [])
 
 
 @pytest.mark.parametrize("breaks", [OSError, TimeoutError, FileNotFoundError, KeyboardInterrupt])
