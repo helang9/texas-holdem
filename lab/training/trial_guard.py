@@ -378,8 +378,8 @@ def _mapped(db):
             db.execute("PRAGMA shrink_memory").fetchall()  # what it has in memory it would not read again
             on = db.execute(f"SELECT x.rowid FROM main.sqlite_master LEFT JOIN main.{table} AS x NOT INDEXED")
             try:
-                if limited(much + unit):
-                    continue  # it could be changed: it has no such page
+                if db.execute(f"PRAGMA mmap_size = {much + unit}").fetchone() != (much,):
+                    continue  # it could be changed, or there was no answer: it is not known to have such a page
                 looks = [_maps(much) for _ in range(_LOOKS)]
                 if db.execute(f"PRAGMA mmap_size = {much + unit}").fetchone() != (much,):
                     return None
@@ -424,7 +424,7 @@ def _maps(much):
     return found
 
 
-def _follows(byte, begin, end):
+def _follows(byte, begin, begun, end):
     """The one file on which this process holds the lock to write at `byte` while this connection has begun, and not
     after it has ended, in every one of `_TURNS` turns - or None. It has such a lock while it has begun: where one file
     alone is so locked, in all the looks together, it is that one. A second, whenever and whosever, and it is not known
@@ -433,14 +433,18 @@ def _follows(byte, begin, end):
     for _ in range(_TURNS):
         try:
             begin()
-            begun = [_writes(byte) for _ in range(_LOOKS)]
+            if not begun():
+                return None
+            held = [_writes(byte) for _ in range(_LOOKS)]
+            if not begun():
+                return None
         finally:
             end()
         ended = [_writes(byte) for _ in range(_LOOKS)]
-        if not any(begun) or sum(look is not None for look in ended) < _LOOKS - 1:
+        if not any(held) or sum(look is not None for look in ended) < _LOOKS - 1:
             raise _Untold  # it has begun: there is such a lock, and the system does not show it
-        now = set().union(*(look for look in begun if look))
-        if len(now) != 1 or sum(look == now for look in begun) < _LOOKS - 1 or any(look and now & look for look in ended) or follow not in (None, now):
+        now = set().union(*(look for look in held if look))
+        if len(now) != 1 or sum(look == now for look in held) < _LOOKS - 1 or any(look and now & look for look in ended) or follow not in (None, now):
             return None
         follow = now
     return next(iter(follow))
@@ -456,6 +460,26 @@ def _held_alone(db):
     8208344982): it is no leave for a machine others use, and no part of a check that only reads."""
     if db.execute("PRAGMA main.locking_mode").fetchone()[0].lower() != "normal":
         return None
+
+    def begun():
+        """That this connection has its file to itself and has begun: by what it does now, not by what it was told (review
+        8212551610). A lock that is seen where it has none is another's. A file it may only read it "begins" on as well,
+        and locks nothing: so it must be able to write - the number of the file's version, to another and back, seen to
+        be each time what it was made. That is in its memory alone: nothing of it is kept when it ends."""
+        mode = db.execute("PRAGMA main.locking_mode").fetchone()
+        if not db.in_transaction or mode is None or str(mode[0]).lower() != "exclusive":
+            return False
+        was = db.execute("PRAGMA main.user_version").fetchone()
+        if was is None:
+            return False
+        for number in (was[0] ^ 1, was[0]):
+            try:
+                db.execute(f"PRAGMA main.user_version = {number}")
+            except sqlite3.OperationalError:
+                return False
+            if db.execute("PRAGMA main.user_version").fetchone() != (number,):
+                return False
+        return db.in_transaction
 
     def begin():
         db.execute("PRAGMA main.locking_mode = exclusive").fetchall()
@@ -477,7 +501,7 @@ def _held_alone(db):
 
     outside = sys.exception()
     try:
-        return _follows(_SHARED, begin, end)
+        return _follows(_SHARED, begin, begun, end)
     except sqlite3.OperationalError as why:  # somebody else has it open
         _passed_on(why, outside)
         return None

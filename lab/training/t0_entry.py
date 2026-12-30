@@ -1159,8 +1159,13 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
 
             if found := registration_error(plan, book, name, budget, history, with_free, reserve):
                 return back(*found)
-        # Last before the row is written (review 8176299883): after every reading taken and every record read
-        # under this lock - what the caller holds this run to may have changed at any of them.
+        row = (plan.run_id, plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on),
+               json.dumps(plan.inputs), trial_id, _PENDING, "")
+        if db.execute("INSERT INTO run VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row).rowcount != 1 or row not in (_runs(db) or []):
+            return back("run_unregistered", True)
+        # Last before the row stands (reviews 8176299883, 8212551610): after every reading taken and every record
+        # read under this lock, the row's own too - what the caller holds this run to may have changed at any of
+        # them. The run is registered by the next line, and by nothing before it: refused here, no row was there.
         if held is not None:
             try:
                 why = held()
@@ -1168,10 +1173,6 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
                 why = "held_unknown"
             if why is not None:
                 return back(why if type(why) is str and why else "held_unknown")
-        row = (plan.run_id, plan.task, plan.version, plan.kind, int(plan.first), json.dumps(plan.depends_on),
-               json.dumps(plan.inputs), trial_id, _PENDING, "")
-        if db.execute("INSERT INTO run VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row).rowcount != 1 or row not in (_runs(db) or []):
-            return back("run_unregistered", True)
         db.execute("COMMIT")
     except sqlite3.Error:
         return back("run_unregistered", True)  # nothing starts; if the row is there after all, it stops what follows

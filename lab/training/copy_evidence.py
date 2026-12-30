@@ -28,6 +28,7 @@ complete, such an answer says nothing about the project.
 import hashlib
 import os
 import stat
+import sys
 from dataclasses import dataclass
 
 from .joint_prestart import together
@@ -269,6 +270,28 @@ def _under(maker):
     return getattr(maker, "_ops", maker)
 
 
+class _Silent:
+    """In the place of one that keeps no words of its own: a stand-in on a fixture's records."""
+    _why, _owed, _turned = None, (), 0
+
+
+_SILENT = (_Silent(), 0)
+
+
+def _words(under, count):
+    """Where a maker's operations have noted what they found amiss, to be looked at without asking them, and how often
+    they had read somebody in a group seen gone. Plain fields only: a look at one runs nothing."""
+    names = ("_why", "_owed", "_turned")
+    if type(count) is not int or any(hasattr(type(under), name) for name in names) or not all(name in getattr(under, "__dict__", ()) for name in names):
+        return _SILENT
+    return under, count
+
+
+def _record(void):
+    """The record a version's asking goes by (`version_manifest.standing`), or None: then there is its word alone."""
+    return getattr(void, "record", None)
+
+
 def hold_to(source, supervisors, made_up=False, beside=None):
     """Hand the asking `stands` goes by down to what each supervisor's groups and workers are really made with, so that
     it is asked there too: right before each group, fork and release, and before each piece of an order or a yes
@@ -355,6 +378,9 @@ class Beside:
         self._before = turns(self._taken)
         ending.append(self)
         self._took = [_took(maker, self.void, made_up) for maker in self._taken]
+        self._words = tuple(_words(under, count) for under, count in zip(self._under, self._before, strict=True))
+        if made_up is not True:  # what keeps none of its words where they are read at one moment is not gone by
+            self._took = [took and words is not _SILENT for took, words in zip(self._took, self._words, strict=True)]
 
     def back(self):
         for number, (maker, under) in enumerate(zip(self._taken, self._under, strict=True)):
@@ -364,21 +390,40 @@ class Beside:
 
     def takes(self, void):
         """Whether each of the makers took one asking more, for the length of the entry, and is where it was."""
-        took = [_took(maker, lambda: None if self._over else self._both(void), self._made_up) for maker in self._taken]
+        took = [_took(maker, lambda: None if self._over else self._both(void, _record(void)), self._made_up) for maker in self._taken]
         return all(took) and all(one is now for one, now in zip(self._taken, makers(self._supervisors), strict=True)) and self.amiss() is None
 
-    def _both(self, void):
-        """What was loaded, and the two makers - and again: the one may come to nothing while the other is asked (review
-        8211730934). From memory: neither reads anything, or calls anybody."""
-        for asking in (void, self.void) * 2:
+    def _both(self, void, record):
+        """None while nothing is amiss with what was loaded and with either maker, or why not: judged as of one moment,
+        the last before this is answered (review 8212551610).
+
+        They are asked first, one after the other, in their own words. But whatever is asked first may have come to
+        something else by the time the last has answered, however often they are gone round. So what each of them has
+        noted is then looked at once more all together, in one expression that calls nothing: a refused load, a watch
+        that is over, a freeze, a child left, somebody back in a group are each noted by whoever finds them as they are
+        found, and there is no moment between the first and the last of these looks at which anything else is run. What
+        is found later comes after this answer: what the answer is asked for is done at once upon it."""
+        for asking in (void, self.void):
             if (why := asking()) is not None:
                 return why
-        return None
+        (one, had), (other, had_too) = self._words
+        if one._why is None and other._why is None and not one._owed and not other._owed and one._turned == had and other._turned == had_too \
+                and (record is None or (not record.odd and record.ended is None and sys.meta_path and sys.meta_path[0] is record._finder)):
+            return None
+        return void() or self.void() or "not_held"
 
     def last(self, source):
-        """What an entry asks last of all, after every reading: before a run is registered, before a permit is counted.
-        The same as the makers do before each thing they do. None, or why not."""
-        return self._both(lambda: None if stands(source) else "copy_changed")
+        """What an entry asks last of all, after every reading: before a run's registration is committed, before a
+        permit is counted, before a result is given. The same as the makers do before each thing they do."""
+        return self._both(lambda: None if stands(source) else "copy_changed", _record(getattr(getattr(source, "loaded", None), "void", None)))
+
+    def unfit(self, source, names, loaded):
+        """Why a result that is made is not given, in an entry's words - `loaded`: what it says of the version - or None."""
+        if self.last(source) is None:
+            return None
+        if not stands(source):
+            return loaded
+        return f"{loaded.partition(':')[0]}:not_held" if (amiss := self.amiss()) is None else f"{names[amiss[0]]}:{amiss[1]}"
 
     def untaken(self):
         """The number of the first supervisor whose maker did not take the asking, or None. Then nothing is begun: the

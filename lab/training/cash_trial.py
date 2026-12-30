@@ -107,7 +107,6 @@ from .copy_evidence import (
     hold_to,
     light,
     reread,
-    stands,
 )
 from .copy_evidence import entry as evidence_for
 from .evaluation_run import EvaluationRun, evaluated, tables
@@ -590,8 +589,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # The training's start: its own meter and clock as they read now, before anything else is done - read by the
     # readers that are read ever after, not reckoned back from other readings later (review 8150191362).
     outer_wall = measures.get("outer_clock", wall)
+    # what is found amiss of either since now, somebody in a group seen gone too (review 8204409884)
     beside_both = Beside((training_supervisor, evaluation_supervisor), made_up, waiting["ending"])
-    back = beside_both.back  # somebody in a group seen gone, since now (review 8204409884)
     start = _first(measures["outer_meter"]), _first(outer_wall)
     # The wall clock of the whole first trial - training, update, freeze - from the one start the training's own
     # entry times it from (review 8151154716): not from a reading after it.
@@ -1071,11 +1070,10 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # again would be work no one is charged for. What was used stays used.
     if stand() != (marks, True):
         return replace(kept, reason="report:files_differ", evaluation=judged, pending_ms=booked[0])
-    if not stands(evidence):  # CASH-09D, last of all: a load refused since, whoever caught it (review 8200492309)
-        return replace(kept, reason="training:copy_changed", evaluation=judged, pending_ms=booked[0])
-    # ... and what both runs' groups were made with, after everything that reads anything (review 8203185368)
-    if (amiss := beside_both.frozen()) is not None:
-        return replace(kept, reason=f"{_SIDES[amiss[0]]}:host_frozen:{amiss[1]}", evaluation=judged, pending_ms=booked[0])
-    if (whose := back()) is not None:  # ... nor beside a group seen gone that had somebody in it again (review 8204409884)
-        return replace(kept, reason=f"{_SIDES[whose]}:group_back", evaluation=judged, pending_ms=booked[0])
-    return replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])
+    # Last of all, with the result made and nothing left to be done but to give it (review 8212551610): that no load was
+    # refused since, whoever caught it, and nothing found amiss with what either run's groups were made with. As of one
+    # moment. What was used stays used.
+    trial = replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])
+    if (why := beside_both.unfit(evidence, _SIDES, "training:copy_changed")) is not None:
+        return replace(kept, reason=why, evaluation=judged, pending_ms=booked[0])
+    return trial

@@ -818,6 +818,7 @@ def standing(record, manifest, versions, wanted, entries, **more):
         return None if marks() == last["marks"] else "loaded_changed"
 
     asked.light, asked.void = light, lambda: void(record)
+    asked.void.record = record  # for whoever must know at one moment what this and others have come to
     return asked
 
 

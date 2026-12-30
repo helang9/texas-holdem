@@ -50,7 +50,6 @@ from .copy_evidence import (
     hold_to,
     light,
     reread,
-    stands,
 )
 from .copy_evidence import entry as evidence_for
 from .hand_evidence import BadEvidence
@@ -553,7 +552,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
     # and children's each for itself. One that shows less than it showed, though it shows more again at the next
     # reading, has been back.
     measures = [{**given, "meter": counts.of(given["meter"]), "outer_meter": counts.of(given["outer_meter"])} for given in measures]
-    back = (beside := Beside(supervisors, made_up, ending)).back  # somebody in a group seen gone, since now (review 8204409884)
+    beside = Beside(supervisors, made_up, ending)  # somebody in a group seen gone, since now (review 8204409884)
     start = _reading(measures[0]["outer_meter"]), walls[0]()  # arm a's start: before anything else is done
     if None in start or order.back or counts.back:
         return Timing(False, "a:quota_unknown")
@@ -813,13 +812,12 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
     if moved():  # CASH-08B: the copy's files, last of all - a timing of files that were replaced on the way is no timing
         return Timing(False, "both:copy_changed", tuple(records), tuple(wanted), difference)
     done = tuple(record.outcome.hands for record in records)
-    if not stands(evidence):  # CASH-09D: a load refused since, whoever caught it (review 8200492309)
-        return Timing(False, "both:copy_changed", tuple(records), tuple(wanted), difference)
-    # ... and what both arms' groups were made with, after everything that reads anything (review 8203185368): an
-    # exit or a usage that could not be read, be it put right since, is no evidence. The accounts stay as they are.
-    if (amiss := beside.frozen()) is not None:
-        return Timing(False, f"{ARMS[amiss[0]]}:host_frozen:{amiss[1]}", tuple(records), tuple(wanted), difference)
-    if (whose := back()) is not None:  # ... nor beside a group seen gone that had somebody in it again (review 8204409884)
-        return Timing(False, f"{ARMS[whose]}:group_back", tuple(records), tuple(wanted), difference)
-    return Timing(True, None, tuple(records), tuple(wanted), difference, done, tuple(whole), tuple(inside),
-                  tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole))
+    timing = Timing(True, None, tuple(records), tuple(wanted), difference, done, tuple(whole), tuple(inside),
+                    tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole))
+    # Last of all, with the result made and nothing left to be done but to give it (review 8212551610): that no load was
+    # refused since, whoever caught it, and nothing found amiss with what either arm's groups were made with - an exit
+    # or a usage that could not be read, be it put right since, somebody in a group seen gone. As of one moment. The
+    # accounts stay as they are.
+    if (why := beside.unfit(evidence, ARMS, "both:copy_changed")) is not None:
+        return Timing(False, why, tuple(records), tuple(wanted), difference)
+    return timing
