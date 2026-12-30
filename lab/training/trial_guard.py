@@ -282,18 +282,7 @@ def _locks(kind):
     return None if spans is None else {(file, byte) for file, _, _ in spans for byte in (_SHARED, _RESERVED, _WRITER, _KEPT) if _covers(spans, file, byte)}
 
 
-def _called(files):
-    """What each of these descriptors is called now, wherever its file was moved: {descriptor: name}."""
-    found = {}
-    for number in files:
-        try:
-            found[number] = os.readlink(f"/proc/self/fd/{number}")
-        except OSError:
-            pass
-    return found
-
-
-_GONE = " (deleted)"  # what the system adds to the name of a file that has none any more
+_MAPS = 4  # how often it is let to read through a map, and not
 _TURNS = 8  # how often a connection begins to write and lets go of it again, to be told by
 
 
@@ -312,8 +301,9 @@ def _file_of(db):
     lock to write on it (`_writes`): while it has begun, `_LOOKS` times, and after it has let go, as often. The one
     file - or the one index of a log - that is locked in all of the first, but for one look in each turn at the most,
     and in none of the second is the connection's. Whoever else writes here meanwhile does it in its own time. Two
-    such files, or none, and it is not known. In the log's mode the index must besides be shown to go with its file in
-    one look (`_file_with`). The path is not asked at all; a book somebody is writing in is not waited for."""
+    such files, or none, and it is not known. In the log's mode that is the index, and which file it reads with it is
+    told by its own reading (`_mapped`); or, where that says nothing, because there is no other in that mode here, all
+    of it in one look (`_only_one`). The path is not asked at all; a book somebody is writing in is not waited for."""
     try:
         if db.in_transaction:
             return None
@@ -329,9 +319,7 @@ def _file_of(db):
                     seen = {one for one in set().union(*begun) if sum(one in look for look in begun) >= _LOOKS - 1}
                     follow = seen if follow is None else follow & seen
                     if log and file is None and len(follow) == 1:
-                        file = next(filter(None, (_file_with(*follow, _locks("READ")) for _ in range(_LOOKS))), None)
-                        if file is None:
-                            return None
+                        file = next(filter(None, (_only_one(*follow, _locks("READ")) for _ in range(_LOOKS))), None)
                 finally:
                     db.execute("ROLLBACK")
                 follow -= set().union(*(_writes(_WRITER if log else _RESERVED) for _ in range(_LOOKS)))
@@ -339,7 +327,7 @@ def _file_of(db):
                     return None
             if len(follow) != 1:
                 return None
-            return file if log else next(iter(follow))
+            return next(iter(follow)) if not log else _mapped(db) or file
         finally:
             db.execute(f"PRAGMA busy_timeout = {int(waits)}")
     except Exception:  # noqa: BLE001 - a book that cannot be begun in, a system that cannot be asked: not known
@@ -368,32 +356,67 @@ def _writes(byte):
 _FLOCK = "hhqqi4x"  # `struct flock`: kind, whence, first byte, how many, whose
 
 
-def _file_with(index, held):
-    """The file kept open here whose log an index is of, by the names both have now - or None. A name alone is no proof:
-    a file may be moved and its index left at the path, for the next file there to seem its own. So all the files kept
-    open here in the log's mode and all the indexes must go together, one to one: where one has lost its own, any may
-    have another's."""
-    if held is None:
+def _mapped(db):
+    """The file a connection reads its pages from, by its own reading: let to, it reads them through a map of the file,
+    which the system lists by the file itself (`/proc/self/maps`), whatever that is called by now; not let to, it takes
+    the map away. The one file that is mapped and not mapped in turn, `_MAPS` times over - or None: it read nothing
+    from the file (all may be in its log), or it is not the only one. Nothing is opened, locked for long or written."""
+    allowed = db.execute("PRAGMA mmap_size").fetchone()
+    if allowed is None:
+        return None  # this library makes no maps
+    follow = None
+    try:
+        for _ in range(_MAPS):
+            db.execute("PRAGMA mmap_size = 0")
+            before = _maps()
+            db.execute("PRAGMA mmap_size = 1048576")
+            db.execute("PRAGMA shrink_memory")  # what it has in memory it would not read again
+            db.execute("BEGIN")
+            try:
+                for table in ("trial", "once", "unconfirmed"):
+                    db.execute(f"SELECT count(*) FROM {table}").fetchall()
+                found = _maps()
+            finally:
+                db.execute("ROLLBACK")
+            db.execute("PRAGMA mmap_size = 0")
+            follow = (found if follow is None else follow & found) - before - _maps()
+    finally:
+        db.execute(f"PRAGMA mmap_size = {int(allowed[0])}")
+    return next(iter(follow)) if len(follow) == 1 else None
+
+
+def _maps():
+    """The files this process has mapped: {(device, inode)}."""
+    found = set()
+    with open("/proc/self/maps") as said:
+        for line in said:
+            _, _, _, device, inode, *_ = line.split()
+            if inode != "0":
+                major, minor = device.split(":")
+                found.add((os.makedev(int(major, 16), int(minor, 16)), int(inode)))
+    return found
+
+
+def _only_one(index, held):
+    """The one file kept open here in the log's mode, if one look shows no other, and no index but this - or None. By
+    their names alone two files and two indexes are not told apart: names are exchanged (review 8204409884)."""
+    if held is None or {one for one, byte in held if byte == _KEPT} != {index}:
         return None
     now = _open_files() or {}
-    names, indexes = {}, {one for one, byte in held if byte == _KEPT}
-    for number, name in _called(now).items():
-        names.setdefault(now[number], set()).add(name)
-    of = {}
-    for one in {one for one, byte in held if byte == _SHARED}:
-        number = next((int(number) for number, there in now.items() if there == one), None)
-        if number is None:
-            return None
-        if os.pread(number, 2, 18) == b"\2\2":  # (on what is open: a file opened and closed takes the locks on it away)
-            called = {f"{name.removesuffix(_GONE)}-shm{_GONE}" if name.endswith(_GONE) else f"{name}-shm" for name in names.get(one, ())}
-            called |= {f"{name}-shm" for name in names.get(one, ())}  # (a name may end so by itself)
-            mine = [index for index in indexes if names.get(index, set()) & called]
-            if len(mine) != 1:
-                return None
-            of[one] = mine[0]
-    if not len(set(of.values())) == len(of) == len(indexes):
-        return None
-    return next((one for one, its in of.items() if its == index), None)
+    kept = [one for one in {one for one, byte in held if byte == _SHARED} if _in_the_log_s_mode(one, now) is not False]
+    return kept[0] if len(kept) == 1 else None
+
+
+def _in_the_log_s_mode(file, now):
+    """Whether a file open here says so in its header - None: it cannot be read by any descriptor there is. (On what is
+    open: a file opened and closed takes the locks on it away.)"""
+    for number, there in now.items():
+        if there == file:
+            try:
+                return os.pread(int(number), 2, 18) == b"\2\2"
+            except OSError:
+                continue
+    return None
 
 
 class TrialBook:
