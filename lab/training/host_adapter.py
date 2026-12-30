@@ -227,11 +227,11 @@ class HostAdapter:
     def shared(self, path):
         """The time of every child the operations made for this path, not of the one worker `waited` answers for alone:
         one that never became a worker, or that somebody else put in the group, is the operations' to know of
-        (CASH-10B). `NOT_YET` while one of them has not been waited for; "unsaid" from operations that keep no such
-        count - which is not that there is no other."""
+        (CASH-10B). `NOT_YET` while one of them has not been waited for; None, which is `not said`, from operations
+        that keep no such count - which is not that there is no other."""
         ask = getattr(self._on(), "shared", None)
         if not callable(ask):
-            return "unsaid"
+            return None
         said = ask(path)
         return NOT_YET if said is None else said
 

@@ -111,23 +111,34 @@ class CallRecord:
 
 
 class _Kept:
-    def __init__(self, record):
-        self.record, self.text, self.spent = record, record.text(), False
+    def __init__(self, record, again):
+        self.record, self.text, self.again, self.spent = record, record.text(), again, False
+
+
+def issuing():
+    """(what a supervisor's records are asked of, the way it adds one). They are apart (review 8215869520): whoever is
+    given the first to ask cannot have a record of their own taken for one of the supervisor's - a copy of one that
+    is spent among them. And one more of a group, or of a number, that was handed out before is kept, but never
+    speaks for it: `handed_before`."""
+    kept = []
+
+    def issue(record):
+        kept.append(_Kept(record, any(one.record.group == record.group or one.record.chunk == record.chunk for one in kept)
+                          if record.group is not None else False))
+
+    return Handed(kept), issue
 
 
 class Handed:
-    """The records one supervisor handed out, each as it was then."""
+    """The records one supervisor handed out, each as it was then. Made by `issuing`; it takes none itself."""
 
-    def __init__(self):
-        self._kept = []
+    def __init__(self, kept=()):
+        self._kept = kept
 
     @property
     def records(self):
         """All of them, in the order of the calls."""
         return tuple(kept.record for kept in self._kept)
-
-    def take(self, record):
-        self._kept.append(_Kept(record))
 
     def _own(self, record):
         """What is kept of this very record while it is as it was handed out, else None."""
@@ -139,8 +150,9 @@ class Handed:
 
     def amiss(self, record):
         """Why nothing can be made of this record, or None: `not_handed_out` when it is none of these, or no longer
-        as it was; else what the record says of itself."""
-        return "not_handed_out" if self._own(record) is None else record.amiss
+        as it was; else what the record says of itself; `handed_before` when its group or number had one already."""
+        kept = self._own(record)
+        return "not_handed_out" if kept is None else record.amiss or ("handed_before" if kept.again else None)
 
     def charged_us(self, record, own_us, children_us):
         """What the call cost, each time counted once: this process's own, its children's and the group's, less what
@@ -173,7 +185,7 @@ class Handed:
 
         def told(path, used):
             kept = self._own(record)
-            if kept is None or kept.spent or record.amiss is not None or type(used) is not int:
+            if kept is None or kept.spent or self.amiss(record) is not None or type(used) is not int:
                 return False
             if (path, used) != (record.group, record.cpu_us):
                 return False

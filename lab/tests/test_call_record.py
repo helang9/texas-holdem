@@ -7,7 +7,7 @@ from dataclasses import FrozenInstanceError, asdict, replace
 
 import pytest
 
-from training.call_record import CallRecord, Handed, Unsettled
+from training.call_record import CallRecord, Handed, Unsettled, issuing
 from training.cgroup_system import CgroupSystem
 from training.group_supervisor import WAITS, GroupSupervisor, Unsupervisable
 from training.host_adapter import HostAdapter
@@ -313,7 +313,7 @@ def test_a_second_child_of_the_group_that_was_waited_for_is_in_the_overlap_too(o
     said = on.call()
     record = on.watcher.handed.records[0]
     assert (record.exit, record.overlap_us, record.amiss) == ("waited", 300_000, None)
-    assert said.waited_us == 200_000  # the answer to the guard is of the one worker, as before
+    assert said.waited_us == 300_000  # the guard is answered the same
     assert on.watcher.handed.charged_us(record, 100_000, 300_000) == 600_000
     assert on.ops.retire(ONE, on.watcher.handed.written(record, ledger(record))) is True
 
@@ -821,3 +821,81 @@ def test_a_fork_the_system_refused_made_no_child(on):
     assert (record.exit, record.cpu_us, record.overlap_us, record.amiss) == ("waited", 0, 0, None) and on.ops.frozen is None
     on.sim.fork = real
     assert on.call() is not None and on.watcher.handed.records[-1].amiss is None
+
+
+# ------------------------------------------------------------- review 8215869520
+
+
+@pytest.mark.parametrize("inside", [300_000, 800_000, 500_000])
+@pytest.mark.parametrize("where", ["waited", "shared"])
+def test_a_call_made_while_another_is_settled_leaves_each_its_own_figures(on, monkeypatch, where, inside):
+    real, asked = getattr(on.adapter, where), []
+
+    def asking(path):
+        said = real(path)
+        if path == ONE and not asked:
+            asked.append(path)
+            on.used = inside
+            on.call()
+        return said
+
+    monkeypatch.setattr(on.adapter, where, asking)
+    said, handed = on.call(), on.watcher.handed
+    by = {record.chunk: record for record in handed.records}
+    assert asked == [ONE] and [line["cpu_us"] for line in on.watcher.records] == [500_000, inside] and said.cpu_us == 500_000
+    assert {chunk: (record.group, record.cpu_us, record.overlap_us, handed.amiss(record)) for chunk, record in by.items()} == {
+        1: (ONE, 500_000, 200_000, None), 2: (TWO, inside, 200_000, None)}
+    assert handed.charged_us(by[1], 100_000, 300_000) == 700_000 and handed.charged_us(by[2], 100_000, 300_000) == 200_000 + inside
+    held = ledger(*by.values())
+    assert handed.written(by[1], held)(TWO, inside) is False and held.asked == []
+    assert [on.ops.retire(record.group, handed.written(record, held)) for record in by.values()] == [True, True]
+
+
+@pytest.mark.parametrize("other, late, kids, amiss, charged", [
+    (100_000, False, 0.3, None, 600_000),
+    (100_000, True, 0.2, "not_waited", 600_000),  # (the least it can have used: 100 and the larger of 200 and 500)
+    (300_001, False, 0.500001, "overlap_unknown", 600_001),  # more than the group used is no part of it
+    (300_000, False, 0.5, None, 600_000),
+])
+def test_the_guard_and_the_record_come_to_the_same_of_all_the_children(on, other, late, kids, amiss, charged):
+    """It went on with 700, 600 and 900.001 where the record said 600, not waited for, and not known."""
+    second(on, other)
+    real = on.sim.wait
+    on.sim.wait = lambda pid: None if late and pid == getattr(on, "other", None) else real(pid)
+    counts, now = [0.0, 0.0], [0.0]
+    watch = _Watch(lambda: tuple(counts), lambda: now[0])
+    watch.enter()
+    said = on.call()
+    counts[:], now[0] = [0.1, kids], 1.0
+    record, handed = on.watcher.handed.records[0], on.watcher.handed
+    assert record.amiss == amiss and watch.read(said.cpu_us, True, said.waited_us, True) is (amiss is None) is watch.known
+    assert watch.cpu == charged
+    if amiss is None:
+        assert handed.charged_us(record, 100_000, round(kids * 1_000_000)) == charged
+    else:
+        with pytest.raises(Unsettled, match=amiss):
+            handed.charged_us(record, 100_000, round(kids * 1_000_000))
+        assert watch.read() is False  # and it is not known later either: nothing more is let go
+
+
+def test_a_copy_cannot_be_made_one_of_the_supervisor_s_and_a_line_is_confirmed_once(on):
+    record, handed = on.record(), on.watcher.handed
+    held = ledger(record)
+    assert [name for name in dir(handed) if not name.startswith("_")] == ["amiss", "charged_us", "records", "written"]
+    assert [handed.written(record, held)(ONE, 500_000) for _ in range(2)] == [True, False] and len(held.asked) == 1
+    stays(on, ONE, replace(record), held)
+    assert len(held.asked) == 1
+
+
+@pytest.mark.parametrize("change", [{}, {"group": TWO}, {"chunk": 2}, {"cpu_us": 400_000}])
+def test_a_second_record_of_a_group_or_of_a_number_never_speaks_for_it(on, change):
+    record, (handed, issue) = on.record(), issuing()
+    issue(record)
+    again = replace(record, **change)
+    issue(again)
+    held = ledger(again)
+    assert handed.amiss(record) is None and handed.amiss(again) == (again.amiss or "handed_before")
+    assert handed.written(again, held)(again.group, again.cpu_us) is False and held.asked == []
+    with pytest.raises(Unsettled):
+        handed.charged_us(again, 100_000, 300_000)
+    assert handed.written(record, ledger(record))(ONE, 500_000) is True
