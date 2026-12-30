@@ -585,6 +585,13 @@ def somebody(host, path):
     host.sim.members[path] = [555]
 
 
+def somebody_for_a_moment(host, path):
+    """Seen in it by whoever read it, gone again by now, and nothing used: the figures are those of the line."""
+    host.sim.members[path] = [555]
+    assert "555" in host.ops.read_file(path + "/cgroup.procs")
+    host.sim.members[path] = []
+
+
 def more_used(host, path):
     host.sim.used[path] += 1
 
@@ -623,8 +630,9 @@ def disowned(host, path):
 
 
 # what is done, when the line has been looked up already or before, and what is said of it
-GROUPS = [(somebody, False, "members_present"), (somebody, True, "changed_while_retired"), (more_used, False, "line_not_written"),
-          (more_used, True, "changed_while_retired"), (less_used, False, "usage_went_back"), (unread, False, "usage_missing"),
+GROUPS = [(somebody, False, "members_present"), (somebody, True, "changed_while_retired"),
+          (somebody_for_a_moment, False, "changed_while_retired"), (somebody_for_a_moment, True, "changed_while_retired"),
+          (more_used, False, "line_not_written"), (more_used, True, "changed_while_retired"), (less_used, False, "usage_went_back"), (unread, False, "usage_missing"),
           (unread, True, "usage_missing"), (no_rmdir, False, "retire_failed"), (a_child, False, "child_not_settled"),
           (disowned, False, "not_our_group")]
 STAYS_OPEN = (a_child, disowned)  # these freeze nothing by themselves
@@ -894,6 +902,7 @@ def no_trial_more(tmp_path, path, sim):
 
 
 @pytest.mark.parametrize("what, told, number, why", [(somebody, True, 1, "changed_while_retired"), (somebody, False, 2, "members_present"),
+                                                     (somebody_for_a_moment, False, 1, "changed_while_retired"), (somebody_for_a_moment, True, 2, "changed_while_retired"),
                                                      (more_used, False, 2, "line_not_written"), (no_rmdir, False, 2, "retire_failed")])
 def test_a_group_of_the_first_trial_that_is_not_as_it_was_booked_leaves_no_report(tmp_path, what, told, number, why):
     host = OnLinux(piece=4096)
