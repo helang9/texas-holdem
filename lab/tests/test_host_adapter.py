@@ -48,7 +48,7 @@ class Sim:
     def __init__(self, cost=S // 100, piece=0, take=None, waits=None, **at):
         self.files = {ROOT + "/cgroup.subtree_control": "cpu memory\n", ROOT + "/cgroup.procs": "", ROOT + "/cpu.stat":
                       "usage_usec 0\nuser_usec 0\n", ROOT + "/cgroup.kill": "", ROOT + "/cgroup.events": "populated 0\n"}
-        self.cost, self.piece, self.take, self.at, self.waits = cost, piece, take or len, at, waits or (lambda worker: self.used[worker.group])
+        self.cost, self.piece, self.take, self.at, self.waits = cost, piece, take or len, at, waits or (lambda worker: self.used.get(worker.group, 0))
         self.now, self.used, self.members, self.log, self.workers, self.ways, self.fds = 5 * S, {}, {}, [], [], {}, 10
         self.own, self.others, self.failures, self.stubborn, self.lingers, self.wait = 1.0, 0.0, [], False, False, S
         self.core, self.closed, self.crash, self.dead = (0,), set(), None, None  # `crash(worker)`: gone at its first receipt
@@ -897,3 +897,17 @@ def test_a_group_not_gone_unreadable_or_of_two_minds_is_asked_every_time():
     host.members[path] = 0
     assert system.missing() == () and len(asked) == 3
     assert system.missing() == () and len(asked) == 3  # seen gone: not asked again
+
+
+def test_an_asking_handed_on_reaches_the_operations_and_the_wire_or_is_said_not_to():
+    """Review 8202024399: operations that can hold their actions to one asking more are given it; others say so."""
+    sim = Sim()
+    adapter = HostAdapter(sim, enabled=True)
+    assert adapter.hold(lambda: None) is False  # these have no such thing
+    taken = []
+    sim.hold = lambda void: taken.append(void)
+    assert adapter.hold(len) is False and taken == [len]  # and an answer that is no yes is none
+    sim.hold = lambda void: True
+    assert adapter.hold(len) is True
+    with pytest.raises(NotEnabled):
+        HostAdapter(sim).hold(len)

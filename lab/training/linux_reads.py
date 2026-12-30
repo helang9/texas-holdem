@@ -102,6 +102,16 @@ class SystemReads:
 
         return os.path.exists(path)
 
+    def empty(self, path):
+        with open(path, "rb") as file:
+            return file.read(1) == b""  # whether there is anything, and none of it
+
+    def digest(self, path):
+        import hashlib
+
+        with open(path, "rb") as file:
+            return hashlib.sha256(file.read(LIMIT + 1)).hexdigest()
+
     def owner(self, path):
         import os
 
@@ -231,6 +241,14 @@ class LinuxReads:
 
     def clock_us(self):
         return self._on().clock_us()
+
+    def digest(self, path):
+        """The SHA-256 of a file's bytes, as text."""
+        return self._on().digest(path)
+
+    def is_empty(self, path):
+        """Whether a file has nothing in it - asked without taking what it has."""
+        return self._on().empty(path) is True
 
     # ------------------------------------------------------------- the survey
 

@@ -34,11 +34,13 @@ held when a start breaks off. One that fails to close is not tried again and doe
 
 The channel it hands back is `wire_handover.SupervisorEnd` on the two ends, bounded by `ops.clock_us` (CASH-07A):
 `read_fd` and `write_fd` say what can be done just now, a short write is gone on with, a half-closed end is read
-on. A channel that is done, lost or closed says nothing about the group: only the group's own files do
+on. Where the operations can say whether anything may still be done (`holds()`), the end asks them before a yes is
+counted and before every piece of an order or a yes is written. A channel that is done, lost or closed says nothing about the group: only the group's own files do
 (`cgroup.events`, `cgroup.procs`), read by `CgroupSystem` as before.
 
 `waited(path)` is what the members of the group at `path` that this process waited for had used - `ops.reap(worker)`
-gives a worker's processor time once it has exited and been waited for, None before - summed as it comes. That
+gives a worker's processor time once it has exited and been waited for, None before, and that is `NOT_YET` here and
+not nought: a worker that is still to be waited for is no worker that used nothing (review 8204409884). That
 much of the group's time is in this process's children's count too, and the trial's guard takes it out once: a
 parent's own 100 ms, children's 300 of which 200 are such a worker's, and a group's 500 are 700.
 
@@ -46,6 +48,7 @@ What a real `ops` would still have to be, none of it here: the operations themse
 them; removal of a group's directory once its line is written; limits measured rather than taken from constants.
 """
 
+from .group_supervisor import NOT_YET
 from .wire_handover import LIMIT, TRIES, SupervisorEnd
 
 OPS = ("read_file", "write_file", "exists", "mkdir", "affinity", "environ", "network", "clock_us", "pipes", "fork", "join", "confine",
@@ -120,6 +123,32 @@ class HostAdapter:
         for end in tuple(self._ends.get(path, ())):  # each for itself: one that fails does not keep the others open
             self._shut(path, end)
 
+    def hold(self, void):
+        """Hand on to the operations one asking more that every action is held to (`LinuxOps.hold`). True when they
+        took it; False from operations that have no such thing."""
+        hold = getattr(self._on(), "hold", None)
+        return callable(hold) and hold(void) is True
+
+    def frozen(self):
+        """Why the operations do nothing more, as they keep it - None while nothing is amiss; asked from memory, no
+        file is read and nobody waited for (review 8203185368). "unsaid" from operations that keep no such word."""
+        return getattr(self._on(), "frozen", "unsaid")
+
+    def turned(self):
+        """How many times somebody was read in a group seen gone, as the operations count it, from memory (review
+        8204409884). "unsaid" from operations that keep no such count."""
+        return getattr(self._on(), "turned", "unsaid")
+
+    def _still(self, turned):
+        """What a call's end asks before a yes is counted, and before each piece of an order or a yes: that anything
+        may be done at all, and that no group seen gone was read with somebody in it since the call's start began -
+        also when it is empty again by now. None from operations that say neither."""
+        ops = self._on()
+        holds = getattr(ops, "holds", None)
+        if holds is None and turned == "unsaid":
+            return None
+        return lambda: (holds is None or holds() is True) and getattr(ops, "turned", "unsaid") == turned
+
     def left(self):
         """How many workers that were never released are not known to be gone: the ending of each failed, and none
         is in a group whose files could say. One is known gone once it has been waited for."""
@@ -180,17 +209,19 @@ class HostAdapter:
         return self._on().clock_us()
 
     def waited(self, path):
-        """The time of this path's worker that this process waited for; 0 while it has not been."""
+        """The time of this path's worker that this process waited for; `NOT_YET` while it has not been; 0 where no
+        worker was made."""
         ops, total = self._on(), 0
         held = self._workers.get(path)
         if held is not None:
             if held[1] is None:
                 used = ops.reap(held[0])
-                if used is not None:
-                    if type(used) is not int or used < 0:
-                        raise StartFailed("bad_reap")
-                    held[1] = used
-            total = held[1] or 0
+                if used is None:
+                    return NOT_YET
+                if type(used) is not int or used < 0:
+                    raise StartFailed("bad_reap")
+                held[1] = used
+            total = held[1]
         return total
 
     def start(self, path, step, args):
@@ -205,7 +236,7 @@ class HostAdapter:
             raise StartFailed("group_left")  # before anything is made: no way, no worker
         if self.left():
             raise StartFailed("worker_left")
-        ends, worker, released = None, None, False
+        ends, worker, released, turned = None, None, False, self.turned()
         try:
             ends = ops.pipes()
             if type(ends) is not tuple or len(ends) != 4 or len(set(ends)) != 4:
@@ -240,7 +271,7 @@ class HostAdapter:
                 self._shut(path, end, strict=True)
             channel = _Channel(SupervisorEnd(lambda: ops.read_fd(up_read), lambda data: ops.write_fd(down_write, data),
                                              lambda: self._shut(path, down_write, strict=True), run_id, int(number), args[0],
-                                             limit=self._limit, clock=ops.clock_us, tries=self._tries), lambda: self._shut_all(path))
+                                             limit=self._limit, clock=ops.clock_us, tries=self._tries, still=self._still(turned)), lambda: self._shut_all(path))
             if channel.end.broken is not None:
                 raise StartFailed("order_not_sent")
             released = True  # from the asking on: a release that failed may have let it run
