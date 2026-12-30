@@ -832,8 +832,8 @@ def test_a_book_kept_open_in_the_log_s_mode_keeps_its_log_as_it_is(path):
 def test_a_path_made_to_name_another_file_while_the_book_is_being_opened_is_not_that_book_s_file(tmp_path, path, monkeypatch):
     """P1 (review 8173363720): the used book opened - and, before the opening had returned, moved away and an empty
     book put at the path. The connection is on the used book; the path's file, looked at afterwards, is the empty
-    one - and was taken for the book's: clear, the first start free. What is held is the file the opening itself
-    brought into the process."""
+    one - and was taken for the book's: clear, the first start free. What another connection to the path is let write
+    in is not what this one is on: not known."""
     from training import trial_guard
 
     first_run_by_another(path, "delete")
@@ -852,7 +852,7 @@ def test_a_path_made_to_name_another_file_while_the_book_is_being_opened_is_not_
     monkeypatch.setattr(trial_guard.sqlite3, "connect", connect)
     book = TrialBook(path)
     try:
-        assert book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)] and book._file == used
+        assert book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)] and book._file is None and id_of(path) != used
         found = checked_on(book, path, **FIRST)
         assert found.clear is False and states(found)["book"] == (GAP, "book_mismatch")
     finally:
@@ -1025,9 +1025,9 @@ def test_a_book_opened_while_other_databases_are_kept_open_here_is_its_path_s_fi
 @pytest.mark.parametrize("journal", ["delete", "wal"])
 def test_a_book_opened_on_a_descriptor_the_library_kept(path, journal):
     """Found by CASH-06B's full run: a connection closed while another of this process held the file leaves its
-    descriptor with the library, which opens the next connection on it - nothing new is opened. Outside the log's
-    mode the book is still known, by the lock it takes to write. In the log's mode it is not (review 8177017745):
-    a gap, and no run registered on it - a book is opened once in a process."""
+    descriptor with the library, which opens the next connection on it - nothing new is opened. The book is known all
+    the same, by what the library lets another connection to the path do while it begins to write - in the log's mode
+    too, where by locks and descriptors alone it was not (reviews 8177017745, 8204409884)."""
     import gc
 
     gc.collect()  # connections other tests let go of without closing
@@ -1039,13 +1039,8 @@ def test_a_book_opened_on_a_descriptor_the_library_kept(path, journal):
     passing.close()  # kept by the library: `first` still holds the file
     again = TrialBook(path)
     try:
-        if journal == "delete":
-            assert again._file == first._file == (os.stat(path).st_dev, os.stat(path).st_ino)
-            assert checked_on(again, path, **FIRST).clear is True
-        else:
-            assert again._file is None
-            found = checked_on(again, path, **FIRST)
-            assert found.clear is False and states(found)["book"] == (GAP, "book_mismatch")
+        assert again._file == first._file == (os.stat(path).st_dev, os.stat(path).st_ino)
+        assert checked_on(again, path, **FIRST).clear is True
     finally:
         again.close()
         first.close()
@@ -1113,10 +1108,10 @@ def test_a_lock_this_process_no_longer_holds_is_not_taken_for_none(tmp_path, pat
         alone.close()
 
 
-def test_a_book_on_a_kept_descriptor_is_not_known_where_this_process_keeps_another_file_in_the_log_s_mode(tmp_path, path):
-    """The limit of it, stated (review 8175893470): in the log's mode a connection's lock on its file is one with
-    every other of this process's on that file, and is not seen to be taken. With another database kept open here
-    in that mode there are two files it could be: not known, and the book is no path's - a gap, not a guess."""
+def test_a_book_on_a_kept_descriptor_is_known_where_this_process_keeps_another_file_in_the_log_s_mode(tmp_path, path):
+    """What was the limit of it (review 8175893470): in the log's mode a connection's lock on its file is one with
+    every other of this process's on that file, and is not seen to be taken; with another database kept open here in
+    that mode there were two files it could be. The library knows which connections are on one file, and is asked."""
     import gc
 
     gc.collect()
@@ -1132,9 +1127,7 @@ def test_a_book_on_a_kept_descriptor_is_not_known_where_this_process_keeps_anoth
     passing.close()
     again = TrialBook(path)
     try:
-        assert again._file is None
-        found = checked_on(again, path, **FIRST)
-        assert found.clear is False and states(found)["book"] == (GAP, "book_mismatch")
+        assert again._file == id_of(path) and checked_on(again, path, **FIRST).clear is True
     finally:
         again.close()
         first.close()
@@ -1548,15 +1541,13 @@ def test_a_book_someone_is_writing_in_is_not_waited_for_and_not_known(path, jour
     book._db.execute(f"PRAGMA journal_mode = {journal}")
     book.close()
     writing = sqlite3.connect(path, isolation_level=None)
-    from training.trial_guard import _file_of, _locks, _Openings
+    from training.trial_guard import _file_of
 
     try:
-        openings, held = _Openings(), _locks("READ")
         ours = sqlite3.connect(path, isolation_level=None)
-        openings.made()
-        assert openings.brought() == id_of(path)
+        assert _file_of(ours, path) == id_of(path)
         writing.execute("BEGIN IMMEDIATE")
-        assert _file_of(ours, openings, held) is None and ours.in_transaction is False
+        assert _file_of(ours, path) is None and ours.in_transaction is False
         writing.execute("ROLLBACK")
         ours.close()
     finally:
@@ -1708,35 +1699,107 @@ def test_locks_that_the_system_gives_as_one_are_each_seen(path, readers):
 
 
 @pytest.mark.parametrize("journal", ["delete", "wal"])
-def test_a_log_that_two_descriptors_share_is_no_database_and_no_mark_is_left(tmp_path, path, journal):
-    """Standard output and errors in one file, one a copy of the other or each opened: the book is known all the same,
-    and nothing that was open is left marked."""
-    import fcntl
-
+@pytest.mark.parametrize("what", ["a log opened twice to write", "an empty log opened twice", "a log copied", "a database twice", "one in the log's mode twice"])
+def test_what_else_is_open_here_more_than_once_does_not_hide_which_file_the_book_is(tmp_path, path, journal, what):
+    """Output and errors each sent to one file, a second connection to some other database: the book is known."""
     book = TrialBook(path)
     book._db.execute(f"PRAGMA journal_mode = {journal}")
     book.close()
-    with open(tmp_path / "log", "w+") as log, open(tmp_path / "log", "a+") as again:
-        copied = os.dup(log.fileno())
-        log.write("something said\n")
-        log.flush()
-        book = TrialBook(path)
-        try:
-            assert book._file == id_of(path)
-            assert [fcntl.fcntl(one, fcntl.F_GETSIG) for one in (log.fileno(), again.fileno(), copied)] == [0, 0, 0]
-        finally:
-            book.close()
-            os.close(copied)
+    other = str(tmp_path / "other")
+    if "log " in what:
+        mode = "a" if "write" in what else "a+"
+        kept = [open(other, mode), open(other, mode)]  # noqa: SIM115
+        if "empty" not in what:
+            kept[0].write("said\n")
+            kept[0].flush()
+        if "copied" in what:
+            kept[1].close()
+            kept[1] = os.fdopen(os.dup(kept[0].fileno()), "a")
+    else:
+        kept = [sqlite3.connect(other), sqlite3.connect(other)]
+        kept[0].execute(f"PRAGMA journal_mode = {'wal' if 'mode' in what else 'delete'}")
+        kept[0].execute("CREATE TABLE t (x)")
+        kept[0].commit()
+        for one in kept:
+            one.execute("SELECT * FROM t").fetchall()
+    book = TrialBook(path)
+    try:
+        assert book._file == id_of(path) and checked_on(book, path, **FIRST).clear is True
+    finally:
+        for one in (book, *kept):
+            one.close()
 
 
-def test_a_descriptor_that_cannot_be_marked_leaves_the_book_s_file_not_known(path, monkeypatch):
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("how", ["another wrote as it was looked", "and its own lock was dropped"])
+def test_a_kept_descriptor_and_others_writing_at_the_right_moments_do_not_make_it_the_path_s(tmp_path, path, monkeypatch, journal, how):
+    """The second adversarial review's own: the used book is opened on a descriptor kept here, and moved away; the
+    lock it takes is hidden by one that was held as this was first looked, or is dropped; and another connection
+    begins to write in the empty book at the path as it is looked again. No line is missed in any look - and the one
+    lock that seemed taken was the other's, on the file at the path: clear, the first start free."""
     from training import trial_guard
 
-    def fcntl_(number, asked, *more):
-        raise OSError("no such asking here")
-
-    monkeypatch.setattr(trial_guard.fcntl, "fcntl", fcntl_)
-    with open(__file__):
-        book = TrialBook(path)
-    assert book._file is None
+    spare, moved = str(tmp_path / "spare.db"), str(tmp_path / "moved.db")
+    book = TrialBook(spare)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
     book.close()
+    first_run_by_another(path, journal)
+    first = sqlite3.connect(path, isolation_level=None)
+    first.execute("SELECT count(*) FROM once").fetchall()
+    if journal == "delete":
+        first.execute("BEGIN")  # so that the library keeps the next one's descriptor
+        first.execute("SELECT count(*) FROM once").fetchall()
+    passing = sqlite3.connect(path)
+    passing.execute("SELECT count(*) FROM once").fetchall()
+    passing.close()
+    if journal == "delete":
+        first.execute("ROLLBACK")
+    if how == "another wrote as it was looked":
+        first.execute("BEGIN IMMEDIATE")
+    beside, asked, real_locks = [], [], trial_guard._locks
+    swapped(monkeypatch, path, spare, moved, lambda: None, lambda real: beside.append(real(path, isolation_level=None)))
+
+    def locks(kind):
+        if kind == "WRITE":
+            asked.append(kind)
+            if len(asked) == 2:
+                if how != "another wrote as it was looked":
+                    open(moved + ("-shm" if journal == "wal" else ""), "rb").close()
+                beside[0].execute("BEGIN IMMEDIATE")
+            elif len(asked) > 2:
+                beside[0].rollback()
+        found = real_locks(kind)
+        if first.in_transaction:
+            first.execute("ROLLBACK")
+        return found
+
+    monkeypatch.setattr(trial_guard, "_locks", locks)
+    book = TrialBook(path)
+    monkeypatch.setattr(trial_guard, "_locks", real_locks)
+    try:
+        beside[0].rollback()
+        assert book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)]
+        assert book._file is None and checked_on(book, path, **FIRST).clear is False
+    finally:
+        for one in (book, first, *beside):
+            one.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_asking_which_file_it_is_writes_nothing_and_makes_no_file(tmp_path, path, monkeypatch, journal):
+    from training.trial_guard import _file_of
+
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    book._db.execute("SELECT count(*) FROM once").fetchall()
+    # (by their marks: a file opened here and closed again would take this process's locks on it away)
+    kept = lambda: {one: (tmp_path / one).stat().st_mtime_ns for one in os.listdir(tmp_path)
+                    if not one.endswith("-shm")}
+    before, changes = kept(), book._db.total_changes
+    try:
+        assert _file_of(book._db, path) == id_of(path)
+        assert kept() == before and book._db.total_changes == changes and book._db.in_transaction is False
+        gone = str(tmp_path / "not there.db")
+        assert _file_of(book._db, gone) is None and not os.path.exists(gone) and _file_of(book._db, ":memory:") is None
+    finally:
+        book.close()

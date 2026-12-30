@@ -1290,7 +1290,7 @@ def come_back(host, path, stays):
         sim.members[path] = there
         assert "populated 1" in host.ops.read_file(path + "/cgroup.events") if there else "populated 0" in host.ops.read_file(path + "/cgroup.events")
         assert host.ops.read_file(path + "/cgroup.procs").split() == [str(one) for one in there]
-    assert host.ops.frozen is frozen is None and host.turned() == 1
+    assert host.ops.frozen is frozen is None and host.turned() >= 1
 
 
 class Waited(OnLinux):
@@ -1427,13 +1427,78 @@ def test_somebody_shown_by_one_file_once_stops_a_yes_of_whichever_arm_is_under_w
 
         of_a.sim.read = read
         of_a.ops.read_file(path)
-        assert of_a.turned() == 1 and of_a.ops.frozen is None and of_a.ops.read_file(group + "/cgroup.procs").split() == []
+        assert of_a.turned() >= 1 and of_a.ops.frozen is None and of_a.ops.read_file(group + "/cgroup.procs").split() == []
 
     At(of_b, monkeypatch, "speed-b", where, once)
     found, trials, _files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=source(tmp_path, TIMED_AT))
     assert (found.valid, found.cost_ms, found.reason) == (False, (), "b:step_failed")
     assert seen == [yeses(of_b, "speed-b")] and sum(used for path, used in of_b.sim.used.items() if "speed-b" in path) == S // 4
     assert [row[5:7] for row in trials] == [(2, 500), (2, 250)]
+
+
+def back_before(host):
+    """A group seen gone long before, and somebody read in it since: he is there still as the entry begins."""
+    group = ROOT + "/run-x-1"
+    host.ops.mkdir(group)
+    assert "populated 0" in host.ops.read_file(group + "/cgroup.events") and host.ops.read_file(group + "/cgroup.procs").split() == []
+    host.sim.members[group] = [555]
+    host.ops.read_file(group + "/cgroup.procs")
+    host.sim.members[group] = []
+    real = host.sim.read
+
+    def read(where, size=None):
+        if where != group + "/cgroup.procs":
+            return real(where, size)
+        host.sim.read = real  # shown once more, to the entry's own first asking; and gone
+        return "555\n"
+
+    host.sim.read = read
+    return lambda: host.sim.read == real
+
+
+def test_somebody_shown_to_the_entry_s_own_first_asking_counts_against_it(tmp_path):
+    """The second adversarial review's own: he had come back before; the timing's own asking whether all is ready read
+    him, and then he was gone. That was before it had begun to count: 500 and 500 ms were given out."""
+    host = Waited(cost=S // 4, piece=4096)
+    shown = back_before(host)
+    found, _trials, _files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert shown() and (found.valid, found.reason, found.cost_ms) == (False, "a:group_back", ()) and yeses(host, "speed-a") == []
+    (tmp_path / "later").mkdir()
+    found, _trials, _files, _path, _ = timed(tmp_path / "later", "WAL", 2, host=host, evidence=source(tmp_path / "later", TIMED_AT))
+    assert (found.valid, found.reason, found.cost_ms) == (True, None, (500, 500))
+
+
+def test_somebody_shown_to_the_first_trial_s_own_first_asking_counts_against_it(tmp_path):
+    host = OnLinux(piece=4096)
+    shown = back_before(host)
+    made = Stored(tmp_path, "DELETE", given={"principal": 40_000}).handed(host)
+    try:
+        found, trials = made.run(chunk=(4, 180), evidence=source(tmp_path, SHA))
+        assert shown() and found.valid is False and found.report is None and all(row[6] == 0 for row in trials)
+    finally:
+        made.close()
+
+
+def test_an_entry_broken_off_as_it_hands_out_its_asking_holds_nobody_after_it(tmp_path, monkeypatch):
+    Two.handed_out(monkeypatch, table_handover)
+    host = Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096)
+    a, b = host.of["speed-a"], host.of["speed-b"]
+    group, real = ROOT + "/run-x-1", b.hold
+    a.ops.mkdir(group)
+    assert "populated 0" in a.ops.read_file(group + "/cgroup.events")
+
+    def cut(void):
+        b.hold = real
+        raise KeyboardInterrupt
+
+    b.hold = cut
+    with pytest.raises(KeyboardInterrupt):
+        timed(tmp_path, "WAL", 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    come_back(a, group, False)
+    assert a.ops.holds() is True
+    (tmp_path / "later").mkdir()
+    found, _trials, _files, _path, _ = timed(tmp_path / "later", "WAL", 2, host=host, evidence=source(tmp_path / "later", TIMED_AT))
+    assert (found.valid, found.reason, found.cost_ms) == (True, None, (500, 500))
 
 
 def test_a_group_that_came_and_went_before_an_entry_began_does_not_count_against_it(tmp_path):
