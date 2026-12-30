@@ -1190,7 +1190,7 @@ def test_a_timing_on_a_host_each_with_nothing_amiss_stands(tmp_path, loaded, mon
     host = Two("speed-a", "speed-b", cost=S // 4, piece=4096)
     found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
     assert (found.valid, found.reason, found.cost_ms) == (True, None, (500, 500)) and written(files) == [(2, 26)] * 2
-    assert all(len(one.ops._voids) == 1 for one in host.of.values()) and [row[5:7] for row in trials] == [(2, 500)] * 2
+    assert all(len(one.ops._voids) == 2 for one in host.of.values()) and [row[5:7] for row in trials] == [(2, 500)] * 2
 
 
 @pytest.mark.parametrize("made_with, part", [("one host", "run-t"), ("one host", "run-e"), ("a host each", "run-t"), ("a host each", "run-e"),
@@ -1338,7 +1338,7 @@ def test_no_yes_more_is_given_once_an_earlier_group_was_read_with_somebody_in_it
     assert trials[0][5:7] == (2, 500) and written(files)[0] == (2, 26) and written(files)[1][0] <= (1 if given else 0)
     if given:
         assert trials[1][5:7] == (2, 250) and host.given == [(100, S // 2), (101, S // 4)]
-    elif stays:
+    else:
         assert what_was_done(host, "speed-a", "speed-b")[:3] == seen[0][:3]
 
 
@@ -1375,18 +1375,18 @@ def test_a_timing_beside_a_group_that_had_somebody_in_it_again_is_no_timing(tmp_
 
 @pytest.mark.parametrize("made_with, part", [("one host", "run-t"), ("one host", "run-e"), ("a host each", "run-t"), ("a host each", "run-e")])
 def test_a_trial_beside_a_group_that_had_somebody_in_it_again_has_no_report(tmp_path, monkeypatch, made_with, part):
-    from training import cash_trial
+    from training.copy_evidence import Beside
 
     Two.handed_out(monkeypatch, trial_chain)
     host = OnLinux(piece=4096) if made_with == "one host" else Two("run-t", "run-e", piece=4096)
-    history, real, asked = used(), cash_trial.frozen_among, []
+    history, real, asked = used(), Beside.frozen, []
 
     def last(*given):  # the last thing asked but one: whatever is found from here on, nothing before it knew
         asked.append(part)
         come_back(for_run(host, part), ROOT + f"/{part}-1", False)
         return real(*given)
 
-    monkeypatch.setattr(cash_trial, "frozen_among", last)
+    monkeypatch.setattr(Beside, "frozen", last)
     made = Stored(tmp_path, "DELETE", given={"principal": 40_000}).handed(host)
     try:
         more = {"measures": {**made.measures(4), "history": history}, "evaluating": {**made.measures(180), "history": history}}
@@ -1396,6 +1396,44 @@ def test_a_trial_beside_a_group_that_had_somebody_in_it_again_has_no_report(tmp_
         assert [row[5:7] for row in trials] == [(4, 40), (180, 1800)] and cash_left(made, history) == (True, 1_858_160)
     finally:
         made.close()
+
+
+@pytest.mark.parametrize("shown", ["cgroup.procs", "cgroup.events"])
+@pytest.mark.parametrize("where", ANSWERING)
+@pytest.mark.parametrize("made_with", ["one host", "a host each"])
+def test_somebody_shown_by_one_file_once_stops_a_yes_of_whichever_arm_is_under_way(tmp_path, monkeypatch, made_with, where, shown):
+    """The adversarial review's own: arm a's group is read with somebody in it by one of its files, and the other,
+    read at once after, has nobody - or it is made with another host than arm b. No second hand of arm b's; and an
+    entry begun after it on the same host is measured as if nothing had been."""
+    if made_with == "one host":
+        host = Waited(cost=S // 4, piece=4096)
+        of_a = of_b = host
+    else:
+        Two.handed_out(monkeypatch, table_handover)
+        host = Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096)
+        of_a, of_b = host.of["speed-a"], host.of["speed-b"]
+    group, seen = ROOT + "/speed-a-1", []
+
+    def once():
+        seen.append(yeses(of_b, "speed-b"))
+        real = of_a.sim.read
+        path = f"{group}/{shown}"
+
+        def read(where, size=None):
+            if where != path:
+                return real(where, size)
+            of_a.sim.read = real
+            return "555\n" if shown == "cgroup.procs" else "populated 1\nfrozen 0\n"
+
+        of_a.sim.read = read
+        of_a.ops.read_file(path)
+        assert of_a.turned() == 1 and of_a.ops.frozen is None and of_a.ops.read_file(group + "/cgroup.procs").split() == []
+
+    At(of_b, monkeypatch, "speed-b", where, once)
+    found, trials, _files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert (found.valid, found.cost_ms, found.reason) == (False, (), "b:step_failed")
+    assert seen == [yeses(of_b, "speed-b")] and sum(used for path, used in of_b.sim.used.items() if "speed-b" in path) == S // 4
+    assert [row[5:7] for row in trials] == [(2, 500), (2, 250)]
 
 
 def test_a_group_that_came_and_went_before_an_entry_began_does_not_count_against_it(tmp_path):

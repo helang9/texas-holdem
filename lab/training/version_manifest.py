@@ -68,11 +68,11 @@ HANDOVER = ("training.chunk_handover", "training.wire_handover", "training.host_
 
 MAIN = "2bb148ee8ec052c4513b1eda0213584f628c606f"  # #78
 SUPERVISOR = "62c3e36cc494739af53b1c31b174f5733cac4125"  # #76
-WIRE = "97a980bc863db4cf877be3337b6acb1550798712"  # #81: a yes asked after last, a call's worker waited for or said not to be, what was found amiss told
+WIRE = "3a71357657c0b24918ad557ef96e324f05026a43"  # #81: a yes asked after last, a call\'s worker waited for or said not to be, what was found amiss told
 BOOKING = "35d3e95135d43a7db3ce63f02cd3afb09a5a3b14"  # #51
 RESUME = "7680f7e6dd01df1d9aee6d28b1c8682e9b6e6891"  # #20
 LEDGER = "57a44494012eadfd4bd75ffcf88b60c695865388"  # #4
-ASKED = "a34dabdc0686122a10f6b6b062f173ecd1469a27"  # 09D: the entries ask what was loaded (`copy_evidence.Source.loaded`)
+ASKED = "9b827c58ec18903b538f68b129d7a1db73a42f62"  # 09D: the entries ask what was loaded (`copy_evidence.Source.loaded`)
 
 # In order. "all": every path of the commit. "missing": those of the commit no rule before it gave. A tuple: those
 # paths, replacing what a rule before gave. (Review 8132134110 for the three of the books; 8196768765 for the rest.)
@@ -144,10 +144,10 @@ MANIFEST = (
     ("training/cash_flow.py", MAIN, "bea1836a3fadef6d6e91d480a05e7497c6239b07e26e75f9614aa1edd9b8fb49"),
     ("training/cash_scenarios.py", MAIN, "400decaf4860f6e71a19fb9eef185ce255ca6039c0a67cd02bfd755e57cccef1"),
     ("training/cash_sources.py", MAIN, "4e7d1f810f21f1699a803abb5e793f77fcb647addae91dbdf2b00f246697de31"),
-    ("training/cash_trial.py", ASKED, "625857cee0263d8ae7529a2c66b610a787b7cea736f16affbca30ea28267b14c"),
+    ("training/cash_trial.py", ASKED, "32cad24e7052da2f254aece115958781644a3a3a9563c35f0f6c448594560712"),
     ("training/cgroup_system.py", SUPERVISOR, "00f7f8c370830c67fffb0448d4e4b55cc6d3e6daf7c3da18215f8a0a916b718b"),
     ("training/chunk_handover.py", MAIN, "b80c7f0b3dbe4b79526de48fa3d22935d3a5e4693cad166539f83e3563a3803f"),
-    ("training/copy_evidence.py", ASKED, "ef79a6193a995a0a76493e634aded25d33b419264378923cf487f98c908813a9"),
+    ("training/copy_evidence.py", ASKED, "23ba78eacd2991a196ceb2d650d10e6a9c38e94e4d9c02d8ff10c1da271a735e"),
     ("training/evaluation_report.py", MAIN, "1375b3dc408912da3ec645e19f80895c3d70d5130603499b38bff4f34fed8360"),
     ("training/evaluation_run.py", MAIN, "ce6ed03be91ebd027d0b2bfeefe784dde72baf62c2d82fa717bd9fc72913ea72"),
     ("training/first_trial_drill.py", MAIN, "9778d39b0d3636fc0831ac119ce17abdf00be5a84d6391c1209039ee2b0a74f2"),
@@ -157,12 +157,12 @@ MANIFEST = (
     ("training/joint_prestart.py", MAIN, "b7cdc6dd4f7a0396c8b52555f8e6e3ccd460b260355a81b30d45f7e4716b4ad9"),
     ("training/ledger_audit.py", MAIN, "c7d961531d678692bfe56c1a3076dc937cd24af0016dae42622219a3520a76e8"),
     ("training/paired_update.py", MAIN, "9b32465314df6ace7f485d8b565fdfd47cd810a3509d07d7c8a6bbdbda4d9585"),
-    ("training/prestart_check.py", ASKED, "bc39633eff69e7755b76f4b7de3aa403f1c38fb84ce402b9a602581b4aa549ef"),
+    ("training/prestart_check.py", ASKED, "ea3474486cd80f91779de87d4d041c6cf9c7151eca9b0ae299f3175aedeefa9d"),
     ("training/start_evidence.py", MAIN, "b5006d5dbe3b3d95486a8a552cd03aae808a9091991b9f76295894bbc449052f"),
     ("training/t0_entry.py", MAIN, "7c12c2062ab771ff35f5f314a5a509e45fbf566a5ab8cbe1b8a14ee2065f1591"),
-    ("training/t0_timing.py", ASKED, "46803186f4f4c0fd7ec63dcad35d86d9cdb3c023a8d327150b8db8c8bea68e0a"),
+    ("training/t0_timing.py", ASKED, "0a56e7b4268e24a85a4726c7884d5ff9c889fe91f8f2489e767d7b612c2ac0a7"),
     ("training/table_run.py", MAIN, "09bc1bcf5cfadbb0d5544d5ec35009f3fd86006e175d419377e7689c15a5c9f0"),
-    ("training/trial_guard.py", ASKED, "fc8d303a9113de3c2252683cf4d7351abffffb915f1f4363e6d2b5949b8afdb7"),
+    ("training/trial_guard.py", ASKED, "c1cfa3acaec23d20b5ac2beb29667c9d62e4de009020885d56f7d618a9e7dff5"),
     ("training/wire_handover.py", WIRE, "23625ff1ddc38c1341444904a925ae91d72ba1c4786eae96e590c338db6bf521"),
 )
 # Per entry: the paths it and the handover end need - `needs` over the manifest's own sources.

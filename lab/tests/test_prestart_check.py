@@ -911,7 +911,7 @@ def test_a_book_opened_on_a_kept_descriptor_of_another_file_is_not_its_path_s(tm
     holder.execute("ROLLBACK")
     try:
         assert book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)]  # the used book, at the empty one's path
-        assert book._file != empty and (journal == "wal" or book._file == used)  # never the path's
+        assert book._file is None and used != empty  # its descriptor was the library's: nothing opened says which file it is
         assert (os.stat(path).st_dev, os.stat(path).st_ino) == empty
         found = checked_on(book, path, **FIRST)
         assert found.clear is False and states(found)["book"] == (GAP, "book_mismatch")
@@ -1548,12 +1548,15 @@ def test_a_book_someone_is_writing_in_is_not_waited_for_and_not_known(path, jour
     book._db.execute(f"PRAGMA journal_mode = {journal}")
     book.close()
     writing = sqlite3.connect(path, isolation_level=None)
-    from training.trial_guard import _file_of, _locks, _open_files
+    from training.trial_guard import _file_of, _locks, _Openings
 
     try:
+        openings, held = _Openings(), _locks("READ")
         ours = sqlite3.connect(path, isolation_level=None)
+        openings.made()
+        assert openings.brought() == id_of(path)
         writing.execute("BEGIN IMMEDIATE")
-        assert _file_of(ours, {id_of(path)}, _locks("READ"), _open_files()) is None and ours.in_transaction is False
+        assert _file_of(ours, openings, held) is None and ours.in_transaction is False
         writing.execute("ROLLBACK")
         ours.close()
     finally:
@@ -1577,3 +1580,163 @@ def test_this_process_s_locks_are_read_off_its_own_descriptors_as_the_whole_tabl
         book._db.execute("ROLLBACK")
     finally:
         book.close()
+
+
+def swapped(monkeypatch, path, spare, moved, at_the_connect, then):
+    """As the book is opened: `at_the_connect` is run, the library opens what is at the path, and that is moved away
+    and the spare one put there; `then` is given the library's own `connect`."""
+    from training import trial_guard
+
+    real = sqlite3.connect
+
+    def connect(*args, **more):
+        monkeypatch.setattr(trial_guard.sqlite3, "connect", real)  # once
+        at_the_connect()
+        made = real(*args, **more)
+        for side in ("", "-wal", "-shm"):
+            if os.path.exists(path + side):
+                os.rename(path + side, moved + side)
+        os.rename(spare, path)
+        then(real)
+        return made
+
+    monkeypatch.setattr(trial_guard.sqlite3, "connect", connect)
+
+
+@pytest.mark.parametrize("holder", ["a plain handle", "a connection that read nothing"])
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_a_descriptor_s_number_and_file_do_not_say_that_it_is_the_one_from_before(tmp_path, path, monkeypatch, journal, holder):
+    """The adversarial review's own: the used book was open here and is closed as the book is opened, and the library
+    opens it again under the same number. Nothing seemed new but the empty book put at the path - not one lock line
+    missed - and the used book was called by the empty one's file: clear, the first start free."""
+    spare, moved = str(tmp_path / "spare.db"), str(tmp_path / "moved.db")
+    TrialBook(spare).close()
+    first_run_by_another(path, journal)
+    empty, used = id_of(spare), id_of(path)
+    held = open(path, "rb") if holder == "a plain handle" else sqlite3.connect(path)  # noqa: SIM115
+    beside = []
+
+    def then(real):
+        beside.append(real(path, isolation_level=None))
+        beside[0].execute("BEGIN")
+        beside[0].execute("SELECT count(*) FROM once").fetchall()
+
+    swapped(monkeypatch, path, spare, moved, held.close, then)
+    book = TrialBook(path)
+    try:
+        assert book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)] and id_of(path) == empty != used
+        assert book._file is None and checked_on(book, path, **FIRST).clear is False
+    finally:
+        book.close()
+        beside[0].close()
+
+
+@pytest.mark.parametrize("missed", ["its own line", "its own and the other's", "none: its lock was dropped"])
+def test_another_s_lock_to_write_is_not_this_connection_s(tmp_path, path, monkeypatch, missed):
+    """The empty book at the path is begun to be written in by another connection here while this one's lock is looked
+    for, and this one's line is not seen: the one lock seen is the other's, on the file at the path."""
+    from training import trial_guard
+
+    spare, moved, beside, asked, real_locks = str(tmp_path / "spare.db"), str(tmp_path / "moved.db"), [], [], trial_guard._locks
+    TrialBook(spare).close()
+    first_run_by_another(path, "delete")
+    empty, used = id_of(spare), id_of(path)
+    swapped(monkeypatch, path, spare, moved, lambda: None, lambda real: beside.append(real(path, isolation_level=None)))
+
+    def locks(kind):
+        if kind != "WRITE":
+            return real_locks(kind)
+        asked.append(kind)
+        looks = len(asked) == 2  # the first look after this connection began to write; before it and after it, one each
+        if looks and missed.startswith("none"):
+            open(moved, "rb").close()
+        if not beside[0].in_transaction and (looks or missed == "its own and the other's"):
+            beside[0].execute("BEGIN IMMEDIATE")
+        found = real_locks(kind)
+        if missed != "its own and the other's":
+            beside[0].rollback()
+        if missed.startswith("none"):
+            return found
+        return {one for one in found if one[0] != (used if looks else empty)}
+
+    monkeypatch.setattr(trial_guard, "_locks", locks)
+    book = TrialBook(path)
+    monkeypatch.setattr(trial_guard, "_locks", real_locks)
+    try:
+        beside[0].rollback()
+        assert book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)] and id_of(path) == empty
+        assert book._file is None and checked_on(book, path, **FIRST).clear is False
+    finally:
+        book.close()
+        beside[0].close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("other", ["delete", "wal"])
+def test_another_database_of_this_process_being_written_does_not_hide_which_file_the_book_is(tmp_path, path, journal, other):
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    book.close()
+    writing = sqlite3.connect(str(tmp_path / "other.db"), isolation_level=None)
+    writing.execute(f"PRAGMA journal_mode = {other}")
+    writing.execute("BEGIN IMMEDIATE")
+    book = TrialBook(path)
+    try:
+        assert book._file == id_of(path) and checked_on(book, path, **FIRST).clear is True
+    finally:
+        book.close()
+        writing.close()
+
+
+@pytest.mark.parametrize("readers", [1, 3, 4, 5])
+def test_locks_that_the_system_gives_as_one_are_each_seen(path, readers):
+    """Readers at as many places of the log: their bytes and the one that says the index is in use are neighbours."""
+    book = TrialBook(path)
+    book._db.execute("PRAGMA journal_mode = wal")
+    beside, more = [], sqlite3.connect(path, isolation_level=None)
+    more.execute("CREATE TABLE IF NOT EXISTS beside (x)")
+    for number in range(readers):
+        more.execute("INSERT INTO beside VALUES (?)", (number,))
+        beside.append(sqlite3.connect(path, isolation_level=None))
+        beside[-1].execute("BEGIN")
+        beside[-1].execute("SELECT count(*) FROM beside").fetchall()
+    try:
+        assert checked_on(book, path, **FIRST).clear is True
+    finally:
+        for one in (*beside, more, book):
+            one.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_a_log_that_two_descriptors_share_is_no_database_and_no_mark_is_left(tmp_path, path, journal):
+    """Standard output and errors in one file, one a copy of the other or each opened: the book is known all the same,
+    and nothing that was open is left marked."""
+    import fcntl
+
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    book.close()
+    with open(tmp_path / "log", "w+") as log, open(tmp_path / "log", "a+") as again:
+        copied = os.dup(log.fileno())
+        log.write("something said\n")
+        log.flush()
+        book = TrialBook(path)
+        try:
+            assert book._file == id_of(path)
+            assert [fcntl.fcntl(one, fcntl.F_GETSIG) for one in (log.fileno(), again.fileno(), copied)] == [0, 0, 0]
+        finally:
+            book.close()
+            os.close(copied)
+
+
+def test_a_descriptor_that_cannot_be_marked_leaves_the_book_s_file_not_known(path, monkeypatch):
+    from training import trial_guard
+
+    def fcntl_(number, asked, *more):
+        raise OSError("no such asking here")
+
+    monkeypatch.setattr(trial_guard.fcntl, "fcntl", fcntl_)
+    with open(__file__):
+        book = TrialBook(path)
+    assert book._file is None
+    book.close()
