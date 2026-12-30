@@ -251,22 +251,38 @@ def _took(maker, void, made_up):
     """Whether what a supervisor's groups are made with took `void` to ask it before each thing it does. No, broken off
     or no clear yes: it did not (review 8208344982) - and then a yes it is asked for goes out on what an entry saw
     before. A stand-in on a fixture's records that has nothing to hold to anything, and says nothing of groups that
-    came back either, makes no group and lets nobody go: the entry's own askings are all there is."""
+    came back either, makes no group and lets nobody go: the entry's own askings are all there is. So it is where an
+    adapter is put before such a stand-in, and says itself that there is nothing under it to hand this on to."""
     try:
-        if made_up is True and not hasattr(maker, "hold") and not hasattr(maker, "turned"):
+        under = _under(maker)
+        bare = made_up is True and not hasattr(under, "hold") and not hasattr(under, "turned")
+        if bare and not hasattr(maker, "hold"):
             return True
-        return maker.hold(void) is True
+        said = maker.hold(void)
+        return said is True or (bare and under is not maker and said is False)
     except Exception:  # noqa: BLE001 - not known to be held is not held
         return False
 
 
-def hold_to(source, supervisors, made_up=False):
+def _under(maker):
+    """What does what a maker is told: the operations an adapter stands before, or the maker itself."""
+    return getattr(maker, "_ops", maker)
+
+
+def hold_to(source, supervisors, made_up=False, beside=None):
     """Hand the asking `stands` goes by down to what each supervisor's groups and workers are really made with, so that
     it is asked there too: right before each group, fork and release, and before each piece of an order or a yes
     (review 8202024399). Between an entry's own last asking and those there are readings of the machine, and a load
-    may be refused at any of them. True when there is nothing to hand down or every one took it (`_took`)."""
+    may be refused at any of them. True when there is nothing to hand down or every one took it (`_took`).
+
+    With an entry's `beside`: to the very makers it took, and still in their places afterwards, for as long as the
+    entry lasts. The next is held to what it is handed itself (review 8208344982)."""
     void = getattr(getattr(source, "loaded", None), "void", None)
-    return void is None or all(_took(maker, void, made_up) for maker in makers(supervisors))
+    if void is None:
+        return True
+    if beside is None:
+        return all(_took(maker, void, made_up) for maker in makers(supervisors))
+    return beside.takes(void)
 
 
 def makers(supervisors):
@@ -334,12 +350,21 @@ class Beside:
     def __init__(self, supervisors, made_up, ending):
         self._supervisors, self._made_up, self._over = supervisors, made_up, False
         self._taken = makers(supervisors)
+        self._under = tuple(_under(maker) for maker in self._taken)
         self._before = turns(self._taken)
         ending.append(self)
         self._took = [_took(maker, self.void, made_up) for maker in self._taken]
 
     def back(self):
+        for number, (maker, under) in enumerate(zip(self._taken, self._under, strict=True)):
+            if _under(maker) is not under:
+                return number  # others were put under it, and took nothing: as a maker put in another's place
         return turned_among(self._taken, self._before, self._supervisors, self._made_up)
+
+    def takes(self, void):
+        """Whether each of the makers took one asking more, for the length of the entry, and is where it was."""
+        took = [_took(maker, lambda: None if self._over else void(), self._made_up) for maker in self._taken]
+        return all(took) and all(one is now for one, now in zip(self._taken, makers(self._supervisors), strict=True)) and self.back() is None
 
     def untaken(self):
         """The number of the first supervisor whose maker did not take the asking, or None. Then nothing is begun: the

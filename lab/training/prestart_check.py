@@ -204,7 +204,7 @@ def _opened(plan, book):
     if not live and (index is not None or (log is not None and log.st_size > 0)):
         return None, "book_being_written"
     view = object.__new__(TrialBook)  # no table is made: nothing is written by looking
-    view._path, view._file, view._gap, name = path, None, None, f"file:{quote(real)}"
+    view._path, view._file, view._gap, name = path, None, None, f"file:{quote(os.fsencode(real))}"
     try:
         # With nobody keeping it open: read as a file that does not change - no lock taken, no log or index made -
         # and held, below, not to have changed meanwhile.

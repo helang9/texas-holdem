@@ -602,7 +602,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
         return Timing(False, f"both:{lacking or 'no_evidence'}")
     if (number := beside.untaken()) is not None:
         return Timing(False, f"{ARMS[number]}:not_held_to")  # its yes would go out unasked beside the other's group
-    if not hold_to(evidence, supervisors, made_up):
+    if not hold_to(evidence, supervisors, made_up, beside):
         return Timing(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     moved = lambda: held is not None and light(evidence) != held  # the copy's files, by their marks: asked before every hand
     records, wanted, whole, inside, used = [], [], [], [], None

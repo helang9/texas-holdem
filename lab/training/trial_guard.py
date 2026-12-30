@@ -84,6 +84,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from collections import Counter
@@ -260,7 +261,7 @@ def _covers(spans, file, *asked):
 
 _LENGTHS = (1, 2, 2, 1, 2, 1, 1, 2)  # how much of its file a connection is let to map, turn by turn, in pages of 4096
 _TURNS = 8  # how often a connection takes a lock and lets go of it again, to be told by
-_TELLING = threading.Lock()  # one connection of this process at a time is asked which file it is on
+_TELLING = threading.RLock()  # one connection of this process at a time is asked which file it is on
 
 
 class _Untold(Exception):
@@ -285,15 +286,20 @@ def _file_of(db):
     other file is read, and the path is not asked at all.
 
     This is for a connection that is opened to write, as it is opened. It is not for a check that only reads."""
-    if db.in_transaction:
-        return None
+    if db.in_transaction or _TELLING._is_owned():
+        return None  # (or it is asked in the midst of another's being asked, by a signal's handler: neither waits)
+    outside = sys.exception()
     with _TELLING:
         try:
+            if db.execute("SELECT file <> '' FROM pragma_database_list WHERE name = 'main'").fetchone() != (1,):
+                return None  # on no file at all
             waits = db.execute("PRAGMA busy_timeout").fetchone()[0]
-            db.execute("PRAGMA busy_timeout = 0")
             try:
-                db.execute("BEGIN IMMEDIATE")  # one somebody is writing in is not waited for, and not known
-                db.execute("ROLLBACK")
+                db.execute("PRAGMA busy_timeout = 0")
+                try:
+                    db.execute("BEGIN IMMEDIATE")  # one somebody is writing in is not waited for, and not known
+                finally:
+                    _over(db)
                 file = _mapped(db)
                 if file is None:
                     log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
@@ -301,10 +307,23 @@ def _file_of(db):
                 return file
             finally:
                 db.execute(f"PRAGMA busy_timeout = {int(waits)}")
-        except (_KeptAlone, _Untold):
-            raise
-        except Exception:  # noqa: BLE001 - a book that cannot be read or begun in now: not known
+        except sqlite3.Error as why:  # a book that cannot be read or begun in now: not known
+            _passed_on(why, outside)
             return None
+
+
+def _over(db):
+    if db.in_transaction:
+        db.execute("ROLLBACK")
+
+
+def _passed_on(why, outside):
+    """What the library says is an answer. What broke in from elsewhere - an interrupt, a caller's own time being up -
+    is not, though the library said something more as things were put back: it goes on to whom it is for."""
+    while why is not None and why is not outside:
+        if not isinstance(why, sqlite3.Error):
+            raise why
+        why = why.__context__
 
 
 def _mapped(db):
@@ -324,13 +343,13 @@ def _mapped(db):
             without = [_maps(), _maps()]
             db.execute(f"PRAGMA mmap_size = {pages * 4096}")
             db.execute("PRAGMA shrink_memory")  # what it has in memory it would not read again
-            db.execute("BEGIN")
             try:
+                db.execute("BEGIN")
                 for table in ("trial", "once", "unconfirmed"):
                     db.execute(f"SELECT count(*) FROM main.{table}").fetchall()
                 found = [_maps() for _ in range(_LOOKS)]
             finally:
-                db.execute("ROLLBACK")
+                _over(db)
             db.execute("PRAGMA mmap_size = 0")
             without += [_maps(), _maps()]
             if None in without:
@@ -351,11 +370,11 @@ def _maps():
     cannot be read."""
     found = Counter()
     try:
-        with open("/proc/self/maps") as said:
+        with open("/proc/self/maps", "rb") as said:  # (names are any bytes at all, and are not looked at)
             for line in said:
-                there, _, _, device, inode, *_ = line.split()
-                if inode != "0":
-                    (first, last), (major, minor) = there.split("-"), device.split(":")
+                there, _, _, device, inode, *_ = line.split(None, 5)
+                if inode != b"0":
+                    (first, last), (major, minor) = there.split(b"-"), device.split(b":")
                     found[(os.makedev(int(major, 16), int(minor, 16)), int(inode)), int(last, 16) - int(first, 16)] += 1
     except (OSError, ValueError):
         return None
@@ -388,7 +407,7 @@ def _follows(byte, begin, end):
 def _held(db):
     """The file of a connection that keeps no log, by its lock on it: it begins to write and lets go of it. Nothing is
     written, and one somebody else is writing in is not waited for."""
-    return _follows(_RESERVED, lambda: db.execute("BEGIN IMMEDIATE"), lambda: db.in_transaction and db.execute("ROLLBACK"))
+    return _follows(_RESERVED, lambda: db.execute("BEGIN IMMEDIATE"), lambda: _over(db))
 
 
 def _held_alone(db):
@@ -407,14 +426,15 @@ def _held_alone(db):
         db.execute("BEGIN IMMEDIATE")
 
     def end():
-        if db.in_transaction:
-            db.execute("ROLLBACK")
+        _over(db)
         db.execute("PRAGMA main.locking_mode = normal").fetchall()
         db.execute("SELECT count(*) FROM main.sqlite_master").fetchall()
 
+    outside = sys.exception()
     try:
         return _follows(_SHARED, begin, end)
-    except sqlite3.OperationalError:  # somebody else has it open
+    except sqlite3.OperationalError as why:  # somebody else has it open
+        _passed_on(why, outside)
         return None
     finally:
         _given_back(end)

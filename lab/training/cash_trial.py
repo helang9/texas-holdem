@@ -804,7 +804,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return Trial(False, f"{('training', 'evaluation')[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
     if (number := beside_both.untaken()) is not None:
         return Trial(False, f"{('training', 'evaluation')[number]}:not_held_to")  # its yes would go out unasked beside the other's group
-    if not hold_to(evidence, (training_supervisor, evaluation_supervisor), made_up):
+    if not hold_to(evidence, (training_supervisor, evaluation_supervisor), made_up, beside_both):
         return Trial(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     # The training's seats too (review 8188489259): what each of its tables really plays from - the agents made for
     # it, their streams, the table's state - against what the entry's own copy of the scenarios lays, worked out
