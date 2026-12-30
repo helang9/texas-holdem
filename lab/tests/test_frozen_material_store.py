@@ -531,6 +531,142 @@ def test_the_lines_both_entries_really_write_are_the_text_of_a_record(frozen, tm
     assert found.valid is True and calls == [("call:speed-a:1", "held", "gone"), ("call:speed-b:1", "held", "gone")]
 
 
+def the_next(frozen, path, host):
+    """The two undertakings that would come after a timing: under names that nobody has had."""
+    asked = planned(frozen, path, host, runs={"timing": ("speed-x", "speed-y")})
+    fresh = tuple(replace(stage, name=f"{stage.name}-fresh", listed=replace(stage.listed, trial=f"speed:{stage.name}-fresh")) for stage in asked["timing"].stages)
+    return replace(asked["timing"], stages=fresh), asked["trial"]
+
+
+def committed(path, *statements):
+    db = sqlite3.connect(path, isolation_level=None)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        for sql, args in statements:
+            assert db.execute(sql, args).rowcount == 1, sql
+        db.execute("COMMIT")
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+def test_a_line_of_the_timing_that_is_over_is_held_to_its_own_run_and_all_of_it_to_one_state(frozen, tmp_path, monkeypatch, journal):
+    """The book a timing really leaves, two calls an arm - as it is, with one thing of it another, and with two states
+    of it, neither of which would do, in turn under the hands of who reads it."""
+    joint = frozen.joint_linux_store
+    host = joint.OnLinux(cost=joint.S // 4, piece=4096)
+    ran, _, _, path = timing(frozen, tmp_path, host, journal, 1)
+    settled_down(path)
+    lines = {(run, number): said for run, number, _, said in frozen.retired_store.lines(path)}
+    settled_down(path)
+    timed, tried = the_next(frozen, path, joint.OnLinux(host.sim))
+
+    def asked():
+        was = untouched(path, host.sim)
+        found = frozen.material.material(timed, tried, (), frozen.source, clear(frozen), made_up=True)
+        assert untouched(path, host.sim) == was and (found.registered, found.permits, found.project) == (0, 0, False)
+        return found
+
+    def says(run, number, **change):
+        text = frozen.material.json.dumps({**lines[run, number], **change}, sort_keys=True, separators=(",", ":"))
+        return "UPDATE call SET line = ? WHERE run_id = ? AND chunk = ?", (text, run, number)
+
+    found = asked()
+    assert ran.valid is True and (found.complete, found.gaps) == (True, ()) and ("timing", "taking_away", "book", "held", "runs:2:lines:4", "simulated") in found.lines
+    first = frozen.material.json.dumps(lines["speed-a", 1], sort_keys=True, separators=(",", ":"))
+    back = ("INSERT INTO call VALUES ('speed-a', 1, 'speed:t0-a', ?)", (first,))
+    cases = {
+        "another task": ([says("speed-a", 1, task="other")], [says("speed-a", 1)], ("call:speed-a:1", "another_task")),
+        "another version": ([says("speed-a", 1, version="e" * 40)], [says("speed-a", 1)], ("call:speed-a:1", "another_version")),
+        "the first line gone": ([("DELETE FROM call WHERE run_id = 'speed-a' AND chunk = 1", ())], [back], ("call:speed-a:1", "no_line")),
+        "an exit not said": ([says("speed-a", 1, exit="unsaid")], [says("speed-a", 1)], ("call:speed-a:1:exit", "exit_unsaid")),
+    }
+    came = {}
+    for name, (do, undo, gap) in cases.items():
+        committed(path, *do)
+        found = asked()
+        came[name] = found.missing("trial")["taking_away"]
+        assert found.complete is False and gap in came[name] and gap in found.missing("timing")["taking_away"]
+        committed(path, *undo)
+        assert asked().gaps == ()
+    # to and fro: an exit not said, and - with that right again - a closing not confirmed
+    to_b = says("speed-a", 1), ("INSERT INTO unconfirmed VALUES ('speed:t0-a')", ())
+    to_a = says("speed-a", 1, exit="unsaid"), ("DELETE FROM unconfirmed", ())
+    real, whole = frozen.material.gathered, []
+    committed(path, *to_b)
+    assert asked().complete is False
+
+    def gathered(*given, **more):
+        committed(path, *to_a)
+        try:
+            whole.append(real(*given, **more))
+        finally:
+            committed(path, *to_b)
+        return whole[-1]
+
+    monkeypatch.setattr(frozen.material, "gathered", gathered)
+    found = frozen.material.material(timed, tried, (), frozen.source, clear(frozen), made_up=True)
+    shown(f"a line that is not its run's, {journal}", **came, to_and_fro=found.missing("timing"))
+    assert [one.complete for one in whole] == [True, True] and found.complete is False and not [one for one in found.lines if "left:" in one[4]]
+    for which in ("timing", "trial"):
+        assert ("book", "book_changed_between") in found.missing(which)["taking_away"] and ("both:state", "book_changed_between") in found.missing(which)["run_ids"]
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("what", ["one is lost", "one is altered", "another's line stands"])
+def test_a_timing_whose_records_were_not_its_calls_leaves_a_book_that_says_so(frozen, tmp_path, monkeypatch, journal, what):
+    """As the second arm is settled one of its records is not there, or not as it was, or its name is taken: the guard
+    closes the trial by that. All its groups are gone afterwards, and that is no account of the call without a line."""
+    from training import trial_guard
+
+    joint, code, trials = frozen.joint_linux_store, "call_on_record" if what.startswith("another") else "call_unrecorded", []
+    host = joint.OnLinux(cost=joint.S // 4, piece=4096)
+    real = trial_guard._Calls.lines
+
+    def lines(calls):
+        trials.append(calls)
+        if len(trials) == 2 and what == "one is lost":
+            calls._handed._kept.pop()
+        elif len(trials) == 2 and what == "one is altered":
+            object.__setattr__(calls._handed.records[-1], "cpu_us", 1)
+        return real(calls)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(trial_guard._Calls, "lines", lines)
+        undo = frozen.retired_store.named_before_it_is_settled(patched, host, 2) if code == "call_on_record" else lambda: None
+        ran, rows, _, path = timing(frozen, tmp_path, host, journal, 1)
+        undo()
+    settled_down(path)
+    there = [(run, number) for run, number, *_ in frozen.retired_store.lines(path)]
+    settled_down(path)
+    assert (ran.valid, ran.reason, len(trials)) == (False, f"b:{code}", 2) and [row[1:3] for row in rows] == [("stopped", "hand_limit"), ("failed", code)]
+    assert there == [("speed-a", 1), ("speed-a", 2), ("speed-b", 1)]
+    timed, tried = the_next(frozen, path, joint.OnLinux())  # a machine on which none of the groups stands
+    was = untouched(path, host.sim)
+    found = frozen.material.material(timed, tried, (), frozen.source, clear(frozen), made_up=True)
+    shown(f"records that were not the calls, {what}, {journal}", lines=there, missing=found.missing("timing"))
+    assert untouched(path, host.sim) == was
+    assert (found.complete, found.registered, found.permits) == (False, 0, 0)
+    for which in ("timing", "trial"):
+        assert found.missing(which) == {"taking_away": (("call:speed-b:1", code), ("call:speed-b", code))}
+        assert [one[2:5] for one in found.lines if one[0] == which and one[2].startswith("call:speed-a")] == [("call:speed-a:1", "held", "gone"), ("call:speed-a:2", "held", "gone")]
+
+
+def test_the_lines_of_a_trial_that_is_over_are_all_of_its_two_runs(frozen, tmp_path):
+    """What a line is held to, on all the calls of a trial: one of the training, and those of the evaluation."""
+    joint = frozen.joint_linux_store
+    host = joint.OnLinux(piece=4096)
+    ran, _, _, made = trial(frozen, tmp_path, host)
+    settled_down(made.path)
+    timed, _ = the_next(frozen, made.path, joint.OnLinux(host.sim))
+    tried = planned(frozen, made.path, joint.OnLinux(host.sim), runs={"trial": ("run-t2", "run-e2")})["trial"]
+    found = frozen.material.material(timed, tried, joint.used(), frozen.source, clear(frozen), made_up=True)
+    calls = [one for one in found.lines if one[0] == "trial" and one[2].startswith("call:")]
+    shown("the calls of a trial that is over", calls=len(calls), missing=found.missing("trial"))
+    assert ran.valid is True and len(calls) > 2 and {one[3:5] for one in calls} == {("held", "gone")} and "taking_away" not in found.missing("trial")
+    assert found.complete is False and ("0:book", "started_before") in found.missing("trial")["run_ids"]  # it is started once
+
+
 def copied(frozen, tmp_path):
     """The files both entries need, on a copy of their own."""
     root = tmp_path / "copy"
