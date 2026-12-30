@@ -60,6 +60,10 @@ def _note(failed, least):
         pass
 
 
+NOT_YET = "not_yet"  # what a host says of a worker's time while its one wait has not been answered yet
+WAITS = 64  # how many times it is asked again, without waiting, at the end of a call
+
+
 class Unsupervisable(Exception):
     """The group could not be measured or understood; it was killed. Carries a fixed code only."""
 
@@ -163,7 +167,7 @@ class GroupSupervisor:
                 _, least = self._end(group, "unknown", used, began, kill=True, failing=True)
             finally:
                 # The worker is this process's to wait for here too (review 8203185368), as after a call that did
-                # not fail: asked once, without waiting, after the kill. What it says is in no account - the failure
+                # not fail: asked without waiting, after the kill. What it says is in no account - the failure
                 # is, and the least above - and one that has not ended stays the system's to answer for.
                 self._waited(group, used)
             _note(failed, least)  # the least the group is known to have used goes with the failure, for the trial's account
@@ -175,21 +179,33 @@ class GroupSupervisor:
         except BaseException:
             self._waited(group, used)  # the last reading was none: the call fails, and its worker is waited for all the same
             raise
-        return Supervised(ended, value, gone, used, self._waited(group, used))
+        waited = self._waited(group, used)
+        # (of a group that is not gone, which is said by itself, nothing has been waited for)
+        return Supervised(ended, value, gone, used, waited if gone or waited != NOT_YET else 0)
 
     @staticmethod
     def _waited(group, used):
         """How much of the group's time this process waited for, as the group says it. None only when the group
         does not say: has no such count, or gives none. What it does say is passed on as it was said (review
         8154846407) - more than the group used, or no count at all (-1 here, for an answer that failed): the
-        guard holds it against the counts it is a part of."""
+        guard holds it against the counts it is a part of.
+
+        A worker whose group is empty may not have been waited for yet (review 8204409884): that is `NOT_YET`, and no
+        count - not a time of nought. It is asked again here, WAITS times at the most and without waiting, before the
+        call is settled: waited for later, its time would come into the children's count when some other call, or
+        nobody's, is measured. Still not then, `NOT_YET` is what is passed on, and the guard ends the trial on it."""
         ask = getattr(group, "waited_us", None)
         if ask is None:
             return None
-        try:
-            waited = ask()
-        except Exception:  # noqa: BLE001 - asked, and no answer: not the same as not said
-            return -1
+        for _ in range(WAITS):
+            try:
+                waited = ask()
+            except Exception:  # noqa: BLE001 - asked, and no answer: not the same as not said
+                return -1
+            if waited != NOT_YET:
+                break
+        else:
+            return NOT_YET
         return waited if waited is None or (type(waited) is int and waited >= 0) else -1
 
     def _clock(self):

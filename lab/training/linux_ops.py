@@ -216,6 +216,7 @@ class LinuxOps:
         self._retired, self._owed, self._surveyed = set(), [], None  # groups taken away; children not known gone; the survey
         self._children = []  # every fork this object made
         self._emptied, self._again = set(), set()  # groups read as empty since a worker was last put in them; of those, with somebody in now
+        self._turned = 0  # how many times somebody was read in a group seen gone
         self._asked = {}  # group -> what was last read of it from outside, where that was `said to be empty`
         self._voids = []  # what this object is held to beside itself: see `hold`
         for name in ("exists", "environ", "network", "clock_us"):
@@ -226,6 +227,14 @@ class LinuxOps:
         """Why nothing more is made or taken away, or None. What could not be read or made out is for good; a child
         not known gone is so until it is - and its going lifts that alone, never the other (review 8198938959)."""
         return self._why or ("child_left" if self._owed else None)
+
+    @property
+    def turned(self):
+        """How many times somebody was read in a group that had been seen gone (review 8204409884). It only rises: a
+        group that is empty again is one that may be started beside, and not one that never had anybody in it. Whoever
+        took this number before something was begun, and finds another, began it beside a group it is not known of
+        who used the machine from there."""
+        return self._turned
 
     def hold(self, void):
         """Hold every action from here on to `void()` as well: None while what it speaks for stands, else a word - the
@@ -264,7 +273,9 @@ class LinuxOps:
         if there:
             if path in self._gone or path in self._emptied:
                 self._again.add(path)
+                self._turned += 1
             self._gone.discard(path)
+            self._emptied.discard(path)  # (told once each time: seen gone again, it may come back again)
         else:
             self._again.discard(path)
             self._emptied.add(path)  # (a group whose own worker is put in it later is taken out again as that is done)

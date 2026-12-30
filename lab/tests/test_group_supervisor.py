@@ -517,7 +517,7 @@ class CollectedSim(FaultySim):
 
 @pytest.mark.parametrize("says", [None, "not yet", OSError("MARK-9")])
 @pytest.mark.parametrize("cpu_at", [2, 3, 4])
-def test_a_call_that_failed_waits_for_its_worker_once_and_is_charged_no_more_for_it(book, cpu_at, says):
+def test_a_call_that_failed_waits_for_its_worker_and_is_charged_no_more_for_it(book, cpu_at, says):
     sim = CollectedSim(hand(), cpu_at=cpu_at, cpu_says=OSError("MARK-8"))
     sim.says = says
     found, watcher = trial(book, sim)
@@ -531,3 +531,57 @@ def test_the_first_failure_is_the_one_given_on_whatever_the_wait_says():
     sim.says = OSError("MARK-9")
     with pytest.raises(OSError, match="MARK-8"):
         call(sim)
+
+
+# ------------------------------------------ review 8204409884: not waited for yet, nothing in common, no answer
+
+
+class Late(CollectedSim):
+    """The wait has its answer at the `late`-th asking; what a worker used `before` it was in its group is not the
+    group's, and only that is known to be in both counts."""
+
+    late, shared = 1, None
+
+    def spawn(self, step, args):
+        group = super().spawn(step, args)
+
+        def waited_us():
+            group.asked = getattr(group, "asked", 0) + 1
+            if group.asked < self.late:
+                return "not_yet"
+            if isinstance(self.says, BaseException):
+                raise self.says
+            group.collected = 1
+            return round(group.cpu * S) if self.shared is None else self.shared
+
+        group.waited_us = waited_us
+        return group
+
+
+def after(late, **more):
+    sim = Late(hand())
+    sim.late = late
+    for name, value in more.items():
+        setattr(sim, name, value)
+    return sim, call(sim)[0]
+
+
+def test_a_wait_not_answered_yet_is_asked_again_before_the_call_is_settled_and_so_often_at_the_most():
+    from training.group_supervisor import NOT_YET, WAITS
+
+    for late in (1, 2, WAITS):
+        sim, found = after(late)
+        assert found.waited_us == found.cpu_us > 0 and sim.groups[0].asked == late and sim.groups[0].collected == 1
+    sim, found = after(WAITS + 1)
+    assert found.waited_us == NOT_YET and found.group_gone is True and sim.groups[0].asked == WAITS and not sim.groups[0].collected
+    sim, found = after(2, shared=0)
+    assert found.waited_us == 0 and type(found.waited_us) is int and sim.groups[0].asked == 2  # waited for: nothing in common
+    sim, found = after(2, says=OSError("MARK-9"))
+    assert found.waited_us == -1 and sim.groups[0].asked == 2  # no answer is no "not yet", and is not asked again
+
+
+def test_a_worker_never_waited_for_leaves_the_trial_and_the_book_unknown(book):
+    sim = Late(hand())
+    sim.late = 10**9
+    found, watcher = trial(book, sim)
+    assert found == Outcome("failed", "usage_unknown", 0, 1_800_000) and book.charged() is None and len(watcher.records) == 1

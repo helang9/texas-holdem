@@ -423,7 +423,7 @@ def test_what_a_trial_is_charged_with_such_a_worker():
     _ops, adapter, _system, group = started(sim)
     path = ROOT + "/run-t-1"
     sim.files[path + "/cpu.stat"] = "usage_usec 500000\nuser_usec 1\n"
-    assert group.waited_us() == 0  # still running
+    assert group.waited_us() == "not_yet"  # still running
     group.kill()
     assert group.gone() is True and group.cpu_us() == 500_000 and group.waited_us() == 200_000
     assert 100_000 + 300_000 + group.cpu_us() - group.waited_us() == 700_000 and adapter.unconfirmed() == 0
@@ -982,7 +982,7 @@ def test_what_a_wait_gave_is_the_fork_s_and_not_the_number_s(reuse):
     assert first.waited_us() == 200_000 and ops.retire(ROOT + "/run-t-1", lambda where, used: True) is True
     second = second_start(sim, system, reuse)
     pid = 101 if reuse else 102
-    assert sim.procs[pid]["exited"] is False and second.waited_us() == 0
+    assert sim.procs[pid]["exited"] is False and second.waited_us() == "not_yet"
     sim.procs[pid]["used"] = 80_000
     second.kill()
     assert second.waited_us() == 80_000 and second.waited_us() == 80_000
@@ -1059,7 +1059,7 @@ def test_a_released_worker_not_ended_yet_and_then_waited_for_is_as_before():
     sim = Sim()
     sim.wait_once = True
     ops, _adapter, system, group = started(sim)
-    assert group.waited_us() == 0 and group.waited_us() == 0 and ops.frozen is None
+    assert group.waited_us() == group.waited_us() == "not_yet" and ops.frozen is None
     group.kill()
     assert group.waited_us() == 200_000 and group.waited_us() == 200_000 and ops.frozen is None and system.missing() == ()
     assert ops.retire(ROOT + "/run-t-1", lambda where, used: True) is True
@@ -1108,7 +1108,7 @@ def test_a_child_that_goes_at_last_with_nothing_else_amiss_lifts_the_freeze():
 @pytest.mark.parametrize("ends", ["late", "never", "at nought"])
 def test_an_empty_group_whose_child_was_not_waited_for_is_not_taken_away_nor_another_made(ends):
     """The group says nobody is there and used 200 ms; the wait says the child has not ended. While a call goes on
-    that is a passing nought - it is no last account: the group stays, its line is not written, nothing is started."""
+    that is not nought used, and no last account: the group stays, its line is not written, nothing is started."""
     sim = Sim()
     ops, _adapter, system, group = started(sim)
     path = ROOT + "/run-t-1"
@@ -1118,7 +1118,7 @@ def test_an_empty_group_whose_child_was_not_waited_for_is_not_taken_away_nor_ano
     group.kill()
     sim.unwaited = True
     asked = []
-    assert group.gone() is True and group.waited_us() == 0
+    assert group.gone() is True and group.waited_us() == "not_yet"
     for _ in range(2):
         assert ops.retire(path, lambda where, used: asked.append(used) or used == 200_000) == "child_not_settled"
     assert asked == [] and "rmdir" not in sim.names() and system.missing() != () and ops.frozen is None
@@ -1921,3 +1921,60 @@ def test_somebody_read_in_a_group_whose_start_failed_before_a_worker_was_in_it_s
     assert sim.names().count("fork") == forks
     occupied(sim, ROOT + "/run-t-1", "")
     assert system.missing() == () and system.spawn(WORK, ("the order",)) is not None
+
+
+# ------------------------------------------------------------- review 8204409884
+
+
+def test_how_often_a_group_seen_gone_had_somebody_in_it_is_counted_once_each_time_and_never_taken_back():
+    sim = Sim()
+    ops, adapter, system, groups = two_gone(sim)
+    path = ROOT + "/run-t-1"
+    assert ops.turned == adapter.turned() == 0
+    for times in (1, 2):
+        occupied(sim, path)
+        for _ in range(3):  # read again and again while somebody is there: once
+            assert groups[0].gone() is False and ops.turned == adapter.turned() == times
+        occupied(sim, path, "")
+        assert groups[0].gone() is True and system.missing() == () and ops.turned == times and ops.frozen is None
+    asked = len(sim.log)
+    assert adapter.turned() == 2 and len(sim.log) == asked  # from memory
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["still there", "empty again at once"])
+def test_a_worker_let_go_before_has_no_further_yes_once_an_earlier_group_had_somebody_in_it(again):
+    """The channel of a running worker: a yes stands; then the first group is read with somebody in it. No yes more
+    is counted or written, also when the group is empty again. A call started after that has its own."""
+    sim = Sim()
+    ops, _adapter, system, groups = two_gone(sim)
+    running = system.spawn(WORK, ("the order",))
+    still = running._channel.end._still
+    assert still() is True and ops.holds() is True
+    occupied(sim, ROOT + "/run-t-1")
+    ops.read_file(ROOT + "/run-t-1/cgroup.events")
+    if again:
+        occupied(sim, ROOT + "/run-t-1", "")
+        assert groups[0].gone() is True
+    assert still() is False and ops.holds() is True and ops.frozen is None  # nothing is frozen: this call's yes is gone
+    end = running._channel.end
+    end._open, end._asked = True, 1
+    wrote = sim.names().count("write")
+    end.answer(True)
+    assert (end.permits, end.broken) == (0, "not_held") and sim.names().count("write") == wrote
+    running.kill()
+    occupied(sim, ROOT + "/run-t-1", "")
+    assert groups[0].gone() is running.gone() is True and running.waited_us() == 200_000 and system.missing() == ()
+    later = system.spawn(WORK, ("the order",))
+    assert later._channel.end._still() is True and still() is False
+
+
+def test_operations_that_keep_no_count_are_held_to_what_they_do_say():
+    from types import SimpleNamespace
+
+    adapter = HostAdapter(ops_on(Sim()), enabled=True)
+    adapter._ops = SimpleNamespace()
+    assert adapter.turned() == "unsaid" and adapter._still("unsaid") is None
+    adapter._ops = SimpleNamespace(holds=lambda: True)
+    assert adapter._still("unsaid")() is True
+    adapter._ops = SimpleNamespace(holds=lambda: 1)
+    assert adapter._still("unsaid")() is False
