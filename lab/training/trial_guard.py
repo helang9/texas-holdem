@@ -80,14 +80,15 @@ The answer is a status, a fixed code and what was used. An error of the
 callback is not passed on: its text may quote hands.
 """
 
+import fcntl
 import math
 import os
 import re
 import sqlite3
 import stat
+import struct
 import time
 from dataclasses import dataclass
-from urllib.parse import quote
 
 CPU_LIMIT_SECONDS = 1800
 HAND_LIMIT = 1000
@@ -293,104 +294,87 @@ def _called(files):
 
 
 _GONE = " (deleted)"  # what the system adds to the name of a file that has none any more
-_TURNS = 8  # how often two connections are each held against what the other is let do
+_TURNS = 8  # how often a connection begins to write and lets go of it again, to be told by
 
 
-def _file_of(db, path):
+def _file_of(db):
     """The file a connection is on - or None: not known, and then no path's.
 
-    The library does not say, and no sign read off this process's descriptors or locks does by itself: a connection may
-    be made on a descriptor kept from before, a file or a descriptor that is new here may be another opening's, the
-    same number may be another opening of it (reviews 8175893470, 8176299883, 8177017745), and a lock that is not seen
-    is not one that is not held (review 8204409884): one line left out, once, had a used book taken for the empty one
-    at its path.
+    The library does not say, and no one sign does: a connection may be made on a descriptor kept from before, a file
+    or a descriptor that is new here may be another opening's (reviews 8175893470, 8176299883, 8177017745), and a lock
+    that is not seen is not one that is not held (review 8204409884): one line left out of the machine's table, once,
+    had a used book taken for the empty one at its path. Nor may a second connection be made to the path to try them
+    against each other: what lies beside the path may be another file's log or journal, and is written into the file
+    there, or deleted, as it is opened.
 
-    So the library is asked what it does know: which connections are on one file. A second connection is opened to
-    what is at the path now, and each can begin to write exactly when the other has not - let, and the other refused,
-    in turn, `_TURNS` times over, at once each time and nothing written. It is refused by the library's own count for
-    the file, whatever is read of any lock; with each refused by the other, somebody who writes in one file only is
-    not taken for either. And while it is refused, in that one state, this process must be seen to hold a lock to write
-    that it did not hold before, on that very file or on the index that goes with it (`_begun`) - the path may have
-    been another file's as the second was opened: what must be there is looked for `_LOOKS` times at the most, all of
-    it in one look. A book somebody else is writing in is not waited for: not known. Whatever does not agree is not
-    known either, and is not asked again.
-
-    The second connection changes nothing. It is opened only to a file this process has open already, and as it is
-    closed it does not carry a log over into the file, or take one away: a log at the path may be another file's."""
-    beside = None
+    So it is told by what it does. It begins to write, and lets go of it, `_TURNS` times over; nothing is written. Of
+    every file open here the system is asked, on the descriptor that is open already, whether this process holds the
+    lock to write on it (`_writes`): while it has begun, `_LOOKS` times, and after it has let go, as often. The one
+    file - or the one index of a log - that is locked in all of the first, but for one look in each turn at the most,
+    and in none of the second is the connection's. Whoever else writes here meanwhile does it in its own time. Two
+    such files, or none, and it is not known. In the log's mode the index must besides be shown to go with its file in
+    one look (`_file_with`). The path is not asked at all; a book somebody is writing in is not waited for."""
     try:
         if db.in_transaction:
             return None
-        log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         waits = db.execute("PRAGMA busy_timeout").fetchone()[0]
-        there = _at(path)
-        if there not in (_open_files() or {}).values():
-            return None
-        name = os.fsencode(path)
-        beside = sqlite3.connect(f"{'file://' if name.startswith(b'/') else 'file:'}{quote(name)}?mode=rw", uri=True,
-                                 isolation_level=None, timeout=0)
-        beside.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         db.execute("PRAGMA busy_timeout = 0")
         try:
-            agreed = all(_let(beside, db) is True and _refused_while_begun(db, beside, there, log) for _ in range(_TURNS))
-            return there if agreed and _let(beside) is True and _at(path) == there else None
+            log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+            follow, file = None, None
+            for _ in range(_TURNS):
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    begun = [_writes(_WRITER if log else _RESERVED) for _ in range(_LOOKS)]
+                    seen = {one for one in set().union(*begun) if sum(one in look for look in begun) >= _LOOKS - 1}
+                    follow = seen if follow is None else follow & seen
+                    if log and file is None and len(follow) == 1:
+                        file = next(filter(None, (_file_with(*follow, _locks("READ")) for _ in range(_LOOKS))), None)
+                        if file is None:
+                            return None
+                finally:
+                    db.execute("ROLLBACK")
+                follow -= set().union(*(_writes(_WRITER if log else _RESERVED) for _ in range(_LOOKS)))
+                if not follow:
+                    return None
+            if len(follow) != 1:
+                return None
+            return file if log else next(iter(follow))
         finally:
             db.execute(f"PRAGMA busy_timeout = {int(waits)}")
-    except Exception:  # noqa: BLE001 - a book that cannot be begun in, a path or a table that cannot be read: not known
+    except Exception:  # noqa: BLE001 - a book that cannot be begun in, a system that cannot be asked: not known
         return None
-    finally:
-        if beside is not None:
-            beside.close()
 
 
-def _at(path):
-    there = os.stat(path)
-    return there.st_dev, there.st_ino
+def _writes(byte):
+    """The files open here on which this process holds the lock to write at `byte`. Each is asked of the system itself,
+    through a descriptor that is open, as one who is not this process would ask (`F_OFD_GETLK`): nothing is opened or
+    closed - which would take this process's locks away - or locked, and there is no table to miss a line of."""
+    found = set()
+    for number, file in (_open_files() or {}).items():
+        if file in found:
+            continue
+        try:
+            said = fcntl.fcntl(int(number), fcntl.F_OFD_GETLK, struct.pack(_FLOCK, fcntl.F_WRLCK, os.SEEK_SET, byte, 1, 0))
+            there = os.fstat(int(number))
+        except OSError:
+            continue  # closed since it was listed, or not one that can be asked
+        kind, _, _, _, who = struct.unpack(_FLOCK, said)
+        if kind == fcntl.F_WRLCK and who == os.getpid() and (there.st_dev, there.st_ino) == file:
+            found.add(file)
+    return found
 
 
-def _let(db, other=None):
-    """Whether a connection may begin to write just now: True, or False when another has - and, if `other` is given,
-    None when that one is let to as well while this one has. Nothing is written."""
-    try:
-        db.execute("BEGIN IMMEDIATE")
-    except sqlite3.OperationalError as failed:
-        if failed.sqlite_errorcode == sqlite3.SQLITE_BUSY:
-            return False
-        raise
-    try:
-        return True if other is None or _let(other) is False else None
-    finally:
-        db.execute("ROLLBACK")
+_FLOCK = "hhqqi4x"  # `struct flock`: kind, whence, first byte, how many, whose
 
 
-def _refused_while_begun(db, beside, file, log):
-    before = _locks("WRITE")
-    if before is None:
-        return False
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        return any(_begun(file, log, before) for _ in range(_LOOKS)) and _let(beside) is False
-    finally:
-        db.execute("ROLLBACK")
-
-
-def _begun(file, log, before):
-    """Whether one look shows a lock to write that was not there before where a connection on `file` has it: outside
-    the log's mode on the file; in it on the file's own index, the file and that index both kept open."""
-    after, held = _locks("WRITE"), _locks("READ")
-    if after is None or held is None:
-        return False
-    if not log:
-        return (file, _RESERVED) in after - before
-    index = _index_of(file, held)
-    return index is not None and (index, _WRITER) in after - before
-
-
-def _index_of(file, held):
-    """The index of the log of a file kept open here, by the names both have now - or None. A name alone is no proof:
+def _file_with(index, held):
+    """The file kept open here whose log an index is of, by the names both have now - or None. A name alone is no proof:
     a file may be moved and its index left at the path, for the next file there to seem its own. So all the files kept
     open here in the log's mode and all the indexes must go together, one to one: where one has lost its own, any may
     have another's."""
+    if held is None:
+        return None
     now = _open_files() or {}
     names, indexes = {}, {one for one, byte in held if byte == _KEPT}
     for number, name in _called(now).items():
@@ -407,7 +391,9 @@ def _index_of(file, held):
             if len(mine) != 1:
                 return None
             of[one] = mine[0]
-    return of.get(file) if len(set(of.values())) == len(of) == len(indexes) else None
+    if not len(set(of.values())) == len(of) == len(indexes):
+        return None
+    return next((one for one, its in of.items() if its == index), None)
 
 
 class TrialBook:
@@ -432,7 +418,7 @@ class TrialBook:
         # path may come to name another file while the connection goes on with the one it opened - also between
         # the opening and any look at the path afterwards. None when it is not known, and then nothing takes this
         # book for the file of any path.
-        self._file = _file_of(self._db, path)
+        self._file = _file_of(self._db)
 
     def close(self):
         self._db.close()
