@@ -79,7 +79,7 @@ from urllib.parse import quote
 from .group_supervisor import REQUIRED
 from .ledger_audit import ON_RECORD, _bad, audit, entry_error
 from .t0_entry import _SHA, SHARES, Plan, _runs, _tails
-from .trial_guard import Budget, TrialBook
+from .trial_guard import _KEPT, _LOOKS, _SHARED, Budget, TrialBook, _covers, _spans
 
 ITEMS = ("task", "run_id", "version", "depends_on", "inputs", "budget", "isolation", "records", "share", "book", "reclaimed",
          "entry")
@@ -150,16 +150,12 @@ def _line_error(line, labels):
 
 def _kept_open(file, index):
     """Whether a connection of this process keeps the book open in the log's mode: it holds, for as long as it
-    does, a shared lock on the file's shared bytes and one on byte 128 of the index. Read from the table of locks;
-    False where that cannot be read - not shown is not known."""
-    def lock(of, first, last):
-        return f"{os.getpid()} {os.major(of.st_dev):02x}:{os.minor(of.st_dev):02x}:{of.st_ino} {first} {last}"
-    try:
-        with open("/proc/locks") as table:
-            locks = {" ".join(line.split()[4:]) for line in table if line.split()[1:4] == ["POSIX", "ADVISORY", "READ"]}
-    except (OSError, ValueError):
-        return False
-    return lock(index, 128, 128) in locks and lock(file, 0x40000002, 0x40000002 + 509) in locks
+    does, a shared lock on the file's shared bytes and one on byte 128 of the index. Both must be seen in one look;
+    a look that shows fewer is taken again, a few times (review 8204409884), and what no look shows is not known:
+    False."""
+    def shown(spans):
+        return _covers(spans, (index.st_dev, index.st_ino), _KEPT) and _covers(spans, (file.st_dev, file.st_ino), _SHARED, _SHARED + 509)
+    return any(shown(_spans("READ") or ()) for _ in range(_LOOKS))
 
 
 def _opened(plan, book):
@@ -174,7 +170,9 @@ def _opened(plan, book):
     except OSError:
         return None, "book_unverifiable"  # which file the path names is not known (review 8173914163)
     try:
-        if os.path.realpath(getattr(book, "_path", "")) != os.path.realpath(path) or type(book._file) is not tuple \
+        if os.path.realpath(getattr(book, "_path", "")) == os.path.realpath(path) and book._file is None and book._gap:
+            doubt = book._gap  # this system cannot say which file it is: known of no other, and of none (review 8208344982)
+        elif os.path.realpath(getattr(book, "_path", "")) != os.path.realpath(path) or type(book._file) is not tuple \
                 or book._file != (there.st_dev, there.st_ino):
             doubt = "book_mismatch"  # another path, or the path's file is not the one the caller opened
         elif book._db.in_transaction is not False:
@@ -206,7 +204,7 @@ def _opened(plan, book):
     if not live and (index is not None or (log is not None and log.st_size > 0)):
         return None, "book_being_written"
     view = object.__new__(TrialBook)  # no table is made: nothing is written by looking
-    view._path, view._file, name = path, None, f"file:{quote(real)}"
+    view._path, view._file, view._gap, name = path, None, None, f"file:{quote(os.fsencode(real))}"
     try:
         # With nobody keeping it open: read as a file that does not change - no lock taken, no log or index made -
         # and held, below, not to have changed meanwhile.

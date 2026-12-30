@@ -80,12 +80,15 @@ The answer is a status, a fixed code and what was used. An error of the
 callback is not passed on: its text may quote hands.
 """
 
+import contextlib
 import math
 import os
 import re
 import sqlite3
-import stat
+import sys
+import threading
 import time
+from collections import Counter
 from dataclasses import dataclass
 
 CPU_LIMIT_SECONDS = 1800
@@ -221,91 +224,314 @@ def _input_error(trial_id, budget, roles, allowance, chunk):
     return None
 
 
-def _open_files():
-    """{descriptor: (device, inode)} of the regular files this process has open, or None where that cannot be listed."""
-    found = {}
-    try:
-        for name in os.listdir("/proc/self/fd"):
-            try:
-                one = os.stat(f"/proc/self/fd/{name}")
-            except OSError:
-                continue  # closed since it was listed - the listing's own descriptor is one
-            if stat.S_ISREG(one.st_mode):
-                found[name] = (one.st_dev, one.st_ino)
-    except OSError:
-        return None
-    return found
-
-
-_SHARED, _RESERVED = 0x40000002, 0x40000001  # where the library locks a database file
+_SHARED = 0x40000002  # where the library locks a database file
 _WRITER, _KEPT = 120, 128  # ... and the index of its log: the one writer, and every process that has it open
 
 
-def _locks(kind):
-    """The files this process holds a lock of `kind` on, by the byte it starts at: {(file, first byte)} - or None
-    where the table of locks cannot be read."""
+_LOOKS = 8  # how many times the same state is read again before what is not seen in it is not known
+
+
+def _spans(kind):
+    """The locks of `kind` this process holds: {(file, first byte, last byte)} - or None where they cannot be read.
+
+    Asked of each open descriptor (`/proc/self/fdinfo`), which lists the locks of its own file taken through it, all
+    at one moment. The machine's whole table (`/proc/locks`) is gone through piece by piece while others take and
+    leave locks, and a line of this process's may be left out of it (review 8204409884). A lock goes with the
+    descriptor it was taken through, so none this process holds is on a descriptor that is not there."""
+    found = set()
     try:
-        with open("/proc/locks") as table:
-            lines = [line.split() for line in table]
-        found = set()
-        for line in lines:
-            if line[1:4] == ["POSIX", "ADVISORY", kind] and line[4] == str(os.getpid()):
-                major, minor, inode = line[5].split(":")
-                found.add(((os.makedev(int(major, 16), int(minor, 16)), int(inode)), int(line[6])))
+        for name in os.listdir("/proc/self/fdinfo"):
+            try:
+                with open(f"/proc/self/fdinfo/{name}") as said:
+                    lines = [line.split() for line in said if line.startswith("lock:")]
+            except FileNotFoundError:
+                continue  # closed since it was listed - the listing's own descriptor is one
+            for line in lines:
+                if line[2:5] == ["POSIX", "ADVISORY", kind] and line[5] == str(os.getpid()):
+                    major, minor, inode = line[6].split(":")
+                    found.add(((os.makedev(int(major, 16), int(minor, 16)), int(inode)), int(line[7]), line[8]))
         return found
     except (OSError, ValueError, IndexError):
         return None
 
 
-def _file_of(db, new, held_before):
-    """The file a connection is on, by the locks it takes itself - or None: not known, and then no path's.
+def _covers(spans, file, *asked):
+    """Whether each byte asked for of a file is inside one of the locks: neighbours are given as one."""
+    return all(any(one == file and first <= byte and (last == "EOF" or byte <= int(last)) for one, first, last in spans) for byte in asked)
 
-    `new` is what came onto this process's descriptors as the connection was made, `held_before` the shared locks
-    this process held before that. Neither says which file the connection is on (reviews 8175893470, 8176299883):
-    the library makes a connection on a descriptor it kept where it has one, and a file that is new here may be
-    another opening's. What does:
 
-    - outside the log's mode, the one file a lock to write appears on as this connection begins to - whatever
-      was opened, and by whom;
-    - in the log's mode a connection's lock on its file is one with every other of this process's on that file,
-      and is not seen to be taken - nor, where this process closed any descriptor of the file since, to be held
-      at all (review 8177017745). The index it writes under is seen: where that index was not this process's
-      before and is now, the connection came by no kept descriptor, and its file is the one new file - when that
-      is one, locked now and not before. In every other case - a kept descriptor, the book open here already -
-      it is not known."""
-    try:
-        if db.in_transaction:
-            return None
-        log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
-        db.execute("SELECT count(*) FROM sqlite_master").fetchall()
-        waits = db.execute("PRAGMA busy_timeout").fetchone()[0]
-        before = _locks("WRITE")
-        db.execute("PRAGMA busy_timeout = 0")  # a book someone is writing in is not waited for: not known
+_TURNS = 8  # how often a connection takes a lock and lets go of it again, to be told by
+_TELLING = threading.RLock()  # one connection of this process at a time is asked which file it is on
+
+
+class _Untold(Exception):
+    """This system does not show what a connection holds: which file it is on cannot be asked here."""
+
+
+class _KeptAlone(Exception):
+    """A connection that may still keep its file to itself: it is not to be gone on with."""
+
+
+def _file_of(db):
+    """The file a connection is on - or None: not known, and then no path's. `_Untold` where the system has no means
+    of saying it.
+
+    The library does not say, and no one sign does: a connection may be made on a descriptor kept from before, a file
+    or a descriptor that is new here may be another opening's (reviews 8175893470, 8176299883, 8177017745), a lock or a
+    file that is not seen or read is not one that is not there (reviews 8204409884, 8208344982), and that there is no
+    other is no proof that it is this one. Nor may a second connection be made to the path to try them against each
+    other: what lies beside the path may be another file's log or journal, and is written into the file there, or
+    deleted, as it is opened. And what appears in this process as this connection does something may be another's doing
+    (review 8210249786). So it is told by what the library says this connection has got hold of at that very moment -
+    a page of its file (`_mapped`), or, where all it reads is in its log, its file to itself (`_held_alone`) - and only
+    where one file alone can be the one. No other file is read, and the path is not asked at all.
+
+    This is for a connection that is opened to write, as it is opened. It is not for a check that only reads."""
+    if db.in_transaction or _TELLING._is_owned():
+        return None  # (or it is asked in the midst of another's being asked, by a signal's handler: neither waits)
+    outside = sys.exception()
+    with _TELLING:
         try:
-            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT file <> '' FROM pragma_database_list WHERE name = 'main'").fetchone() != (1,):
+                return None  # on no file at all
+            waits = db.execute("PRAGMA busy_timeout").fetchone()[0]
             try:
-                after, held = _locks("WRITE"), _locks("READ")
+                db.execute("PRAGMA busy_timeout = 0")
+                try:
+                    db.execute("BEGIN IMMEDIATE")  # one somebody is writing in is not waited for, and not known
+                finally:
+                    _over(db)
+                log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+                try:
+                    file = _mapped(db)
+                except _Untold:
+                    if not log:
+                        raise
+                    file = None
+                return _held_alone(db) if file is None and log else file
             finally:
-                db.execute("ROLLBACK")
+                _put_back(db, "busy_timeout", waits)
+        except sqlite3.Error as why:  # a book that cannot be read or begun in now: not known
+            _passed_on(why, outside)
+            return None
+
+
+def _over(db):
+    """Whatever this connection has begun is taken back. The library may break that off too (review 8210249786): it is
+    tried again, and a connection that cannot be brought to let go is not gone on with."""
+    for _ in range(_LOOKS):
+        if not db.in_transaction:
+            return
+        with contextlib.suppress(sqlite3.Error):
+            db.execute("ROLLBACK")
+    if db.in_transaction:
+        raise _KeptAlone
+
+
+def _put_back(db, what, was):
+    """A setting of this connection's as it was, or the connection is not gone on with."""
+    for _ in range(_LOOKS):
+        with contextlib.suppress(sqlite3.Error):
+            db.execute(f"PRAGMA {what} = {int(was)}").fetchall()
+            if db.execute(f"PRAGMA {what}").fetchone() == (was,):
+                return
+    raise _KeptAlone
+
+
+def _passed_on(why, outside):
+    """What the library says is an answer. What broke in from elsewhere - an interrupt, a caller's own time being up -
+    is not, though the library said something more as things were put back: it goes on to whom it is for."""
+    while why is not None and why is not outside:
+        if not isinstance(why, sqlite3.Error):
+            raise why
+        why = why.__context__
+
+
+def _mapped(db):
+    """The file a connection has a page of in use, by a map of it - or None.
+
+    Let to, the library reads a page through a map of the file, which the system lists by the file itself
+    (`/proc/self/maps`), whatever that is called by now. While a statement of a connection's is on such a page, the
+    library will not change how much of its file that connection may map, and says what it was instead of what it was
+    told to be. That is its own word that THIS connection has a map of its file at this moment, and no other's doing
+    can bring it about (review 8210249786). Without it - all it reads is in its log - nothing is told here, whatever
+    else is mapped meanwhile.
+
+    With it, before the looks and after them, its file is among those that have a map no longer than it was let to
+    make. When that is one file alone, it is this connection's. When it is more, it is not known which: none is left
+    out for having been there before, or for staying after - that may be somebody taking turns with this one - or for
+    being too short for the page asked for: it may be on another page of its file just now, and that one in its log. Nothing is written, and the one page asked for is this connection's own."""
+    allowed = db.execute("PRAGMA mmap_size").fetchone()
+    if allowed is None:
+        raise _Untold  # this library makes no maps
+    log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    page, unit = db.execute("PRAGMA page_size").fetchone()[0], os.sysconf("SC_PAGE_SIZE")
+    limited = lambda much: db.execute(f"PRAGMA mmap_size = {much}").fetchone() == (much,)
+    try:
+        for table in ("trial", "once", "unconfirmed"):  # any one of them may be in the log, and the others not
+            root = db.execute("SELECT rootpage FROM main.sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
+            if root is None:
+                continue
+            much = -(-(root[0] + 1) * page // unit) * unit
+            if not (limited(0) and limited(much + unit) and limited(0) and limited(much)):
+                break  # it does not do as it is told: what it says later is no sign
+            db.execute("PRAGMA shrink_memory").fetchall()  # what it has in memory it would not read again
+            on = db.execute(f"SELECT x.rowid FROM main.sqlite_master LEFT JOIN main.{table} AS x NOT INDEXED")
+            try:
+                if db.execute(f"PRAGMA mmap_size = {much + unit}").fetchone() != (much,):
+                    continue  # it could be changed, or there was no answer: it is not known to have such a page
+                looks = [_maps(much) for _ in range(_LOOKS)]
+                if db.execute(f"PRAGMA mmap_size = {much + unit}").fetchone() != (much,):
+                    return None
+            finally:
+                on.close()
+            if not limited(0):
+                return None  # (it is let go of, and may be told again)
+            after = [_maps(much) for _ in range(_LOOKS)]
+            if not any(looks):
+                raise _Untold  # there is such a map, and the system does not show it
+            files = {file for look in looks if look for file in look}
+            if len(files) != 1:
+                return None
+            file, = files
+            here = [look[file] for look in looks if look is not None]
+            gone = [look[file] for look in after if look is not None]
+            if sum(there > 0 for there in here) < _LOOKS - 1 or len(gone) < _LOOKS - 1 or max(gone) >= max(here):
+                return None  # not seen as steadily as it was there, or no less of it once this one had let go
+            return file
+    finally:
+        _put_back(db, "mmap_size", allowed[0])
+    if not log:
+        raise _Untold  # it reads its file, and no way was found to be told of it
+    return None
+
+
+def _maps(much):
+    """How often each file that may be the one with a page in use is mapped in this process: from its start and to be
+    shared, over no more than `much` bytes - {(device, inode): times}, or None where that cannot be read. The library maps a database so. (A program's own parts are mapped to be private.) What cannot be
+    told from it so is a doubt and stays one, whatever its length or use (review 8211730934: a book with a byte
+    more at its end was left out for that, and another's file taken for it). No path is asked after."""
+    found = Counter()
+    try:
+        with open("/proc/self/maps", "rb") as said:  # (names are any bytes at all, and are not looked at)
+            for line in said:
+                there, how, start, device, inode, *_ = line.split(None, 5)
+                (first, last), (major, minor) = there.split(b"-"), device.split(b":")
+                if inode != b"0" and how[3:4] == b"s" and int(start, 16) == 0 and int(last, 16) - int(first, 16) <= much:
+                    found[os.makedev(int(major, 16), int(minor, 16)), int(inode)] += 1
+    except (OSError, ValueError):
+        return None
+    return found
+
+
+def _follows(byte, begin, begun, end):
+    """The one file on which this process holds the lock to write at `byte` while this connection has begun, and not
+    after it has ended, in every one of `_TURNS` turns - or None. It has such a lock while it has begun: where one file
+    alone is so locked, in all the looks together, it is that one. A second, whenever and whosever, and it is not known
+    which is this connection's - also one that was locked before, or stays so."""
+    follow = None
+    for _ in range(_TURNS):
+        try:
+            begin()
+            if not begun():
+                return None
+            held = [_writes(byte) for _ in range(_LOOKS)]
+            if not begun():
+                return None
         finally:
-            db.execute(f"PRAGMA busy_timeout = {int(waits)}")
-        if before is None or after is None or held is None:
+            end()
+        ended = [_writes(byte) for _ in range(_LOOKS)]
+        if not any(held) or sum(look is not None for look in ended) < _LOOKS - 1:
+            raise _Untold  # it has begun: there is such a lock, and the system does not show it
+        now = set().union(*(look for look in held if look))
+        if len(now) != 1 or sum(look == now for look in held) < _LOOKS - 1 or any(look and now & look for look in ended) or follow not in (None, now):
             return None
-        taken = after - before
-        if not log:
-            files = {file for file, first in taken if first == _RESERVED}
-            return next(iter(files)) if len(files) == 1 else None
-        index = {file for file, first in taken if first == _WRITER}
-        shared = {file for file, first in held if first == _SHARED}
-        if len(index) != 1:
-            return None
-        if held_before is not None and new is not None and len(new) == 1:
-            (file,), mark = new, (next(iter(index)), _KEPT)
-            if mark not in held_before and mark in held and (file, _SHARED) not in held_before and file in shared:
-                return file
+        follow = now
+    return next(iter(follow))
+
+
+def _held_alone(db):
+    """The file of a connection in the log's mode by its own lock on it: told to keep its file to itself, it takes the
+    lock to write on the file as it begins, and gives it back at its next reading once it is told not to. (The library
+    lets a connection that came into the log's mode sharing go over and back.) Nothing is written. None where anyone
+    else has the book open - the lock is refused then, and nobody is waited for or put out - or it was alone before.
+
+    Only as a book is opened to be written in, of that book alone, and tried on books of a test's own (review
+    8208344982): it is no leave for a machine others use, and no part of a check that only reads. Nobody else in this
+    process may open and close the book's file meanwhile: the system then drops the lock, and the library is not told."""
+    if db.execute("PRAGMA main.locking_mode").fetchone()[0].lower() != "normal":
         return None
-    except Exception:  # noqa: BLE001 - a book that cannot be begun in, a table that cannot be read: not known
+
+    def begun():
+        """That this connection has its file to itself and has begun: by what it does now, not by what it was told (review
+        8212551610). A lock that is seen where it has none is another's. A file it may only read it "begins" on as well,
+        and locks nothing: so it must be able to write - the number of the file's version, to another and back, seen to
+        be each time what it was made. That is in its memory alone: nothing of it is kept when it ends."""
+        mode = db.execute("PRAGMA main.locking_mode").fetchone()
+        if not db.in_transaction or mode is None or str(mode[0]).lower() != "exclusive":
+            return False
+        was = db.execute("PRAGMA main.user_version").fetchone()
+        if was is None:
+            return False
+        for number in (was[0] ^ 1, was[0]):
+            try:
+                db.execute(f"PRAGMA main.user_version = {number}")
+            except sqlite3.OperationalError:
+                return False
+            if db.execute("PRAGMA main.user_version").fetchone() != (number,):
+                return False
+        return db.in_transaction
+
+    def begin():
+        db.execute("PRAGMA main.locking_mode = exclusive").fetchall()
+        db.execute("BEGIN IMMEDIATE")
+
+    def end():
+        # The library may pass a request over and say nothing (review 8211730934). So what it does now is asked, and
+        # the lock is given back by a reading made after that: one that finds what is in the book, and no less. (Each
+        # try in words of its own: a statement that was passed over is kept, and would be again.)
+        for number in range(_LOOKS):
+            _over(db)
+            own = f" -- {number}" if number else ""
+            db.execute("PRAGMA main.locking_mode = normal" + own).fetchall()
+            mode = db.execute("PRAGMA main.locking_mode" + own).fetchone()
+            there = db.execute("SELECT count(*) FROM main.sqlite_master" + own).fetchone()
+            if mode is not None and str(mode[0]).lower() == "normal" and there is not None and there[0]:
+                return
+        raise _KeptAlone
+
+    outside = sys.exception()
+    try:
+        return _follows(_SHARED, begin, begun, end)
+    except sqlite3.OperationalError as why:  # somebody else has it open
+        _passed_on(why, outside)
         return None
+    finally:
+        _given_back(end)
+
+
+def _given_back(end):
+    """The end once more, whatever broke off the one before: it does nothing where there is nothing to give back. Broken
+    off itself it is done again; what broke it off is passed on afterwards."""
+    broken = None
+    for _ in range(_LOOKS):
+        try:
+            end()
+            break
+        except BaseException as why:  # noqa: BLE001 - also an interrupt: the file is given back first
+            broken = why
+    else:
+        raise _KeptAlone from broken
+    if broken is not None:
+        raise broken
+
+
+def _writes(byte):
+    """The files on which this process holds the lock to write at `byte`, or None where that cannot be read: by what
+    the system lists of each descriptor (`_spans`). It is asked for nothing a build of the interpreter may be without
+    (review 8208344982), and nothing is opened of a file, closed, read or locked."""
+    spans = _spans("WRITE")
+    return None if spans is None else {file for file, _, _ in spans if _covers(spans, file, byte)}
 
 
 class TrialBook:
@@ -313,9 +539,14 @@ class TrialBook:
 
     def __init__(self, path):
         self._path = path
-        before, held_before = _open_files(), _locks("READ")
         self._db = sqlite3.connect(path, isolation_level=None)
-        opened = _open_files()
+        try:
+            self._made()
+        except BaseException:  # broken off: no connection is left behind that may hold a lock
+            self._db.close()
+            raise
+
+    def _made(self):
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS trial ("
             " trial_id TEXT PRIMARY KEY, state TEXT NOT NULL, code TEXT NOT NULL,"
@@ -332,9 +563,11 @@ class TrialBook:
         # path may come to name another file while the connection goes on with the one it opened - also between
         # the opening and any look at the path afterwards. None when it is not known, and then nothing takes this
         # book for the file of any path.
-        new = None if before is None or opened is None else \
-            {file for name, file in opened.items() if before.get(name) != file}
-        self._file = _file_of(self._db, new, held_before)
+        self._gap = None  # why it could not even be asked: that is no sign of another file
+        try:
+            self._file = _file_of(self._db)
+        except _Untold:
+            self._file, self._gap = None, "book_file_untold"
 
     def close(self):
         self._db.close()
@@ -580,7 +813,9 @@ class Supervised:
     # does not say - and then, when both counts rose, whose time the children's count shows is not known.
     # Anything else is a count that was said: it is held against both counts it is a part of (review
     # 8154846407), and one that is no count, or more than either, contradicts them.
-    waited_us: int | None = None
+    # "not_yet" is no count either (review 8204409884): the group is empty and the wait for its worker has not been
+    # answered - what it used is not in the children's count, and will come into it later.
+    waited_us: int | str | None = None
 
 
 class _Watch:
@@ -835,11 +1070,17 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
             told, least, waited = False, getattr(failed, "least_cpu_us", 0), None  # what its group is known to have used, at least
             least = least if _whole(least) else 0
         call.update(left=0, live=None)  # no permit of this call is good any longer
-        measured = watch.read(least, True, waited, told)
+        waiting = told and waited == "not_yet"
+        measured = watch.read(least, True, 0 if waiting else waited, told)
         if not told:  # whether the step ran, runs still or was stopped is not known
             return closed(FAILED, "supervisor_failed", whole=True)
         if not said.group_gone:  # something it started may still be using the processor
             return closed(FAILED, "group_not_stopped", whole=True)
+        if waiting:
+            # Its time would be counted again when the wait is answered, in whatever is measured then (review
+            # 8204409884). The trial ends here, with no less than its budget taken, and the book takes no new one.
+            watch.known = False
+            return closed(FAILED, "usage_unknown", whole=True)
         if not measured:
             return closed(FAILED, "meter_failed", whole=True)
         if said.ended == "stopped":  # at a hard limit: nothing more is asked of the step, and nothing is completed

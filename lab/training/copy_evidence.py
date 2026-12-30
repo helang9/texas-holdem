@@ -28,6 +28,7 @@ complete, such an answer says nothing about the project.
 import hashlib
 import os
 import stat
+import sys
 from dataclasses import dataclass
 
 from .joint_prestart import together
@@ -199,11 +200,269 @@ class Source:
     expected: Expected
     copy: Copy
     host: Seen
+    # CASH-09D: what says whether the modules this process really loaded are the expectation's - called with nothing,
+    # None when they stand, else a fixed word (`version_manifest.standing`). None here: nothing is asked.
+    loaded: object = None
+
+
+def _loaded(source):
+    """None when nothing is asked of what was loaded or it stands; else a word. Whatever the asking does or gives
+    that is not None or a plain word is `not_judged`."""
+    if source.loaded is None:
+        return None
+    try:
+        said = source.loaded()
+    except Exception:  # noqa: BLE001
+        return "not_judged"
+    return said if said is None or (type(said) is str and said and said.isascii() and said.replace("_", "").isalnum()) else "not_judged"
+
+
+def _loaded_light(source):
+    """As `_loaded`, by the asking's own light form where it has one (`loaded.light()`: whether anything of what
+    was loaded has changed since it was last judged whole) - cheap enough to be asked before every hand."""
+    quick = getattr(source.loaded, "light", None)
+    if quick is None:
+        return _loaded(source)
+    try:
+        said = quick()
+    except Exception:  # noqa: BLE001
+        return "not_judged"
+    return said if said is None or (type(said) is str and said and said.isascii() and said.replace("_", "").isalnum()) else "not_judged"
+
+
+def stands(source):
+    """Whether what was loaded is still not known to be amiss: asked last, after everything else that is asked before
+    a hand is let go or a result is given (review 8200492309). A light asking can only answer for the moment it
+    looked; what was refused while it answered, or while something else was asked after it, is known here - whoever
+    caught the refusal. It is read from memory, by the asking's own `void()`, and calls nothing that was handed in
+    beside it. An asking with a light form and no `void` cannot say, and does not stand."""
+    loaded = getattr(source, "loaded", None)
+    if loaded is None:
+        return True
+    void = getattr(loaded, "void", None)
+    if void is None:
+        return getattr(loaded, "light", None) is None  # (asked whole each time: there is no earlier answer to go by)
+    try:
+        return void() is None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _took(maker, void, made_up):
+    """Whether what a supervisor's groups are made with took `void` to ask it before each thing it does. No, broken off
+    or no clear yes: it did not (review 8208344982) - and then a yes it is asked for goes out on what an entry saw
+    before. A stand-in on a fixture's records that has nothing to hold to anything, and says nothing of groups that
+    came back either, makes no group and lets nobody go: the entry's own askings are all there is. So it is where an
+    adapter is put before such a stand-in, and says itself that there is nothing under it to hand this on to."""
+    try:
+        under = _under(maker)
+        bare = made_up is True and not hasattr(under, "hold") and not hasattr(under, "turned")
+        if bare and not hasattr(maker, "hold"):
+            return True
+        said = maker.hold(void)
+        return said is True or (bare and under is not maker and said is False)
+    except Exception:  # noqa: BLE001 - not known to be held is not held
+        return False
+
+
+def _under(maker):
+    """What does what a maker is told: the operations an adapter stands before, or the maker itself."""
+    return getattr(maker, "_ops", maker)
+
+
+class _Silent:
+    """In the place of one that keeps no words of its own: a stand-in on a fixture's records."""
+    _why, _owed, _turned = None, (), 0
+
+
+_SILENT = (_Silent(), 0)
+
+
+def _words(under, count):
+    """Where a maker's operations have noted what they found amiss, to be looked at without asking them, and how often
+    they had read somebody in a group seen gone. Plain fields only: a look at one runs nothing."""
+    names = ("_why", "_owed", "_turned")
+    if type(count) is not int or any(hasattr(type(under), name) for name in names) or not all(name in getattr(under, "__dict__", ()) for name in names):
+        return _SILENT
+    return under, count
+
+
+def _record(void):
+    """The record a version's asking goes by (`version_manifest.standing`), or None: then there is its word alone."""
+    return getattr(void, "record", None)
+
+
+def hold_to(source, supervisors, made_up=False, beside=None):
+    """Hand the asking `stands` goes by down to what each supervisor's groups and workers are really made with, so that
+    it is asked there too: right before each group, fork and release, and before each piece of an order or a yes
+    (review 8202024399). Between an entry's own last asking and those there are readings of the machine, and a load
+    may be refused at any of them. True when there is nothing to hand down or every one took it (`_took`).
+
+    With an entry's `beside`: to the very makers it took, and still in their places afterwards, for as long as the
+    entry lasts. The next is held to what it is handed itself (review 8208344982)."""
+    void = getattr(getattr(source, "loaded", None), "void", None)
+    if void is None:
+        return True
+    if beside is None:
+        return all(_took(maker, void, made_up) for maker in makers(supervisors))
+    return beside.takes(void)
+
+
+def makers(supervisors):
+    """What each supervisor's groups and workers are really made with, taken once before anything is registered."""
+    return tuple(getattr(getattr(supervisor, "system", None), "_host", None) for supervisor in supervisors)
+
+
+def frozen_among(taken, supervisors, made_up):
+    """(which, why) of the first of the supervisors whose maker found something amiss that cannot be made out any more,
+    or None. Both are asked, the first too: with one maker each, what the first's found after its last start stops
+    nothing of the second's (review 8203185368). As it was taken before the start, and as it is there now. Asked last,
+    of each maker's memory: no file is read, nobody waited for, no account made again. One that breaks as it is asked
+    is `unknown`; one that keeps no such word is let by on a fixture's records alone."""
+    now = makers(supervisors)
+    for number, both in enumerate(zip(taken, now, strict=True)):
+        for maker in both:
+            ask = getattr(maker, "frozen", None)
+            try:
+                why = ask() if callable(ask) else "unsaid"
+            except Exception:  # noqa: BLE001 - it cannot say that nothing is amiss
+                why = "unknown"
+            if why == "unsaid" and made_up is True:
+                continue
+            if why is not None:
+                return number, why if type(why) is str else "unknown"
+    return None
+
+
+def turns(taken):
+    """How often each maker had read somebody in a group seen gone, as each counts it, before anything is registered."""
+    found = []
+    for maker in taken:
+        ask = getattr(maker, "turned", None)
+        try:
+            found.append(ask() if callable(ask) else "unsaid")
+        except Exception:  # noqa: BLE001 - it cannot say
+            found.append("unknown")
+    return tuple(found)
+
+
+def turned_among(taken, before, supervisors, made_up):
+    """The number of the first supervisor whose maker read somebody in a group seen gone since `before` was taken, or
+    None (review 8204409884). Asked before every permit, and of both, last of all, before there is a result: the
+    group being empty again does not undo it - for this entry; the next begins on what it finds then. From memory. A
+    maker put in another's place since, or one that cannot say, is one; one that keeps no such count is let by on a
+    fixture's records alone."""
+    now = makers(supervisors)
+    for number, (maker, count, said) in enumerate(zip(taken, before, turns(now), strict=True)):
+        if said == count == "unsaid" and made_up is True:
+            continue
+        if maker is not now[number] or type(said) is not int or said != count:
+            return number
+    return None
+
+
+class Beside:
+    """For the length of one entry: no yes, no start and no result once somebody was read in a group seen gone, by
+    whichever of the two makers (review 8204409884), or once either found something it cannot make out any more and
+    does nothing further itself (review 8210249786). Each maker is handed the asking too, for both: with one each,
+    what the first's finds while the second's yes is on its way out is known there. When the entry is over it stands
+    in nobody's way: what is begun later goes by what is found then.
+
+    Made before the entry reads or asks anything outside - what its own first askings show counts too - and put in
+    `ending` before a maker is handed anything: however the entry is left, it is over (`end`)."""
+
+    def __init__(self, supervisors, made_up, ending):
+        self._supervisors, self._made_up, self._over = supervisors, made_up, False
+        self._taken = makers(supervisors)
+        self._under = tuple(_under(maker) for maker in self._taken)
+        self._before = turns(self._taken)
+        ending.append(self)
+        self._words = tuple(_words(under, count) for under, count in zip(self._under, self._before, strict=True))
+        # What a maker goes by does not hang on whether what was loaded is asked about too (review 8213829098): it is
+        # handed the judgment of both as of one moment here, and `takes` adds to it what it says of the version.
+        self._took = [_took(maker, lambda: None if self._over else self._both(lambda: None, None), made_up) for maker in self._taken]
+        if made_up is not True:  # what keeps none of its words where they are read at one moment is not gone by
+            self._took = [took and words is not _SILENT for took, words in zip(self._took, self._words, strict=True)]
+
+    def back(self):
+        for number, (maker, under) in enumerate(zip(self._taken, self._under, strict=True)):
+            if _under(maker) is not under:
+                return number  # others were put under it, and took nothing: as a maker put in another's place
+        return turned_among(self._taken, self._before, self._supervisors, self._made_up)
+
+    def takes(self, void):
+        """Whether each of the makers took one asking more, for the length of the entry, and is where it was."""
+        took = [_took(maker, lambda: None if self._over else self._both(void, _record(void)), self._made_up) for maker in self._taken]
+        return all(took) and all(one is now for one, now in zip(self._taken, makers(self._supervisors), strict=True)) and self.amiss() is None
+
+    def _both(self, void, record):
+        """None while nothing is amiss with what was loaded and with either maker, or why not: judged as of one moment,
+        the last before this is answered (review 8212551610).
+
+        They are asked first, one after the other, in their own words. But whatever is asked first may have come to
+        something else by the time the last has answered, however often they are gone round. So what each of them has
+        noted is then looked at once more all together, in one expression that calls nothing: a refused load, a watch
+        that is over, a freeze, a child left, somebody back in a group are each noted by whoever finds them as they are
+        found, and there is no moment between the first and the last of these looks at which anything else is run. What
+        is found later comes after this answer: what the answer is asked for is done at once upon it."""
+        for asking in (void, self.void):
+            if (why := asking()) is not None:
+                return why
+        (one, had), (other, had_too) = self._words
+        if one._why is None and other._why is None and not one._owed and not other._owed and one._turned == had and other._turned == had_too \
+                and (record is None or (not record.odd and record.ended is None and sys.meta_path and sys.meta_path[0] is record._finder)):
+            return None
+        return void() or self.void() or "not_held"
+
+    def last(self, source):
+        """What an entry asks last of all, after every reading: before a run's registration is committed, before a
+        permit is counted, before a result is given. The same as the makers do before each thing they do."""
+        return self._both(lambda: None if stands(source) else "copy_changed", _record(getattr(getattr(source, "loaded", None), "void", None)))
+
+    def unfit(self, source, names, loaded):
+        """Why a result that is made is not given, in an entry's words - `loaded`: what it says of the version - or None."""
+        if self.last(source) is None:
+            return None
+        if not stands(source):
+            return loaded
+        return f"{loaded.partition(':')[0]}:not_held" if (amiss := self.amiss()) is None else f"{names[amiss[0]]}:{amiss[1]}"
+
+    def untaken(self):
+        """The number of the first supervisor whose maker did not take the asking, or None. Then nothing is begun: the
+        other may have taken it, and once this is over (`end`) that is in nobody's way."""
+        return None if all(self._took) else self._took.index(False)
+
+    def frozen(self):
+        return frozen_among(self._taken, self._supervisors, self._made_up)
+
+    def amiss(self):
+        """(which, why) of the first of the two that nothing more may be begun or given beside, or None. From memory."""
+        if (why := frozen_among(self._taken, self._supervisors, self._made_up)) is not None:
+            return why[0], f"host_frozen:{why[1]}"
+        return None if (whose := self.back()) is None else (whose, "group_back")
+
+    def frozen_side(self, names, under=None, own=False):
+        """Whose operations are frozen and why, in an entry's own words for the two, or None: a run that was refused or
+        not gone on with for it is said to be so of that side, whichever was `under` way. That one is asked first: with
+        one maker for both, what is frozen is its. With `own` it has words of its own for that, and is left them."""
+        order = sorted(range(len(names)), key=lambda number: names[number] != under)
+        for number in order:
+            why = frozen_among(self._taken[number:number + 1], self._supervisors[number:number + 1], self._made_up)
+            if why is not None:
+                return None if own and names[number] == under else f"{names[number]}:host_frozen:{why[1]}"
+        return None
+
+    def void(self):
+        return None if self._over or (why := self.amiss()) is None else why[1].partition(":")[0]
+
+    def end(self):
+        self._over = True
 
 
 def light(source):
     """What the needed files are without reading them: for each declared path, the file it comes to and its size and
-    times. None when any cannot be asked. The same answer twice is no proof the bytes are the same - they are read
+    times - and, where the source says how to ask what was loaded, that it stands. None when any cannot be asked,
+    or what was loaded does not stand. The same answer twice is no proof the bytes are the same - they are read
     whole before each run - but a file put in another's place, written or touched in between gives another."""
     try:
         base, found = os.path.realpath(source.copy.root, strict=True), []
@@ -214,6 +473,15 @@ def light(source):
             if not stat.S_ISREG(there.st_mode):
                 return None
             found.append((path, there.st_dev, there.st_ino, there.st_size, there.st_mtime_ns, there.st_ctime_ns))
+        if getattr(source, "loaded", None) is not None:
+            # CASH-09D (review 8197950186): what is loaded is one of the marks. The entries ask for the marks under
+            # each registration's lock and before every permit, so a source loaded from elsewhere after the last
+            # whole check - the bytes the same - is another mark there, and nothing more is registered or let go.
+            # Only `None` - it stands - is a mark: a word is no answer to hold a later one to (review 8198938959).
+            # The same word twice is twice amiss, not twice the same.
+            if _loaded_light(source) is not None or not stands(source):
+                return None
+            found.append(("loaded", None))
         return tuple(found)
     except Exception:  # noqa: BLE001
         return None
@@ -237,6 +505,7 @@ def entry(stages, book, history, source, given, made_up, joint=together):
     # read or registered. (`VERIFIED` is where such a source would be named; it is empty.)
     if made_up is not True and not any(source is one for one in VERIFIED):
         return joint(stages, book, history, made_up=made_up), "evidence:not_verified", None
+    word = _loaded(source)  # judged whole before the marks are taken: they are the marks of what was judged
     before = light(source)
     found = gathered(stages, book, history, source.expected, source.copy, given, source.host, made_up=made_up)
     after = light(source)
@@ -247,6 +516,8 @@ def entry(stages, book, history, source, given, made_up, joint=together):
         return found.joint, f"{section}:{item}:{what}", None
     if made_up is not True and found.project is not True:
         return found.joint, "evidence:not_the_project_s", None
+    if word is not None:
+        return found.joint, f"loaded:{word}", None  # the files are right and what runs is not known to be them
     if found.joint is None or before is None or before != after:
         return found.joint, "files:copy:changed_while_read", None
     return found.joint, None, after
@@ -258,6 +529,8 @@ def reread(source, number, held):
     try:
         if light(source) != held or held is None:
             return "copy_changed"
+        if _loaded(source) is not None:
+            return "loaded_differs"  # CASH-09D: asked again before every later run, not only before the first
         wanted = {}
         for _, files in source.expected.held:
             for path, digest in files:

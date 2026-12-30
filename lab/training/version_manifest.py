@@ -56,9 +56,11 @@ import ast
 import hashlib
 import os
 import sys
+import threading
 from dataclasses import dataclass
 from importlib.abc import MetaPathFinder
 from importlib.machinery import PathFinder, SourceFileLoader
+from types import MappingProxyType
 
 PACKAGES = ("agents", "analytics", "database", "engine", "solvers", "training")
 ENTRIES = (("training.t0_timing",), ("training.cash_trial",))
@@ -66,20 +68,22 @@ HANDOVER = ("training.chunk_handover", "training.wire_handover", "training.host_
 
 MAIN = "2bb148ee8ec052c4513b1eda0213584f628c606f"  # #78
 SUPERVISOR = "62c3e36cc494739af53b1c31b174f5733cac4125"  # #76
-WIRE = "0e9e07a41faf10989d359afd16b682f8931177c8"  # #72
+WIRE = "e7654e8b8522a5e405d03c0fe8ae19b787677947"  # #81: a yes asked after last, a call's worker waited for or said not to be, what was found amiss told
 BOOKING = "35d3e95135d43a7db3ce63f02cd3afb09a5a3b14"  # #51
 RESUME = "7680f7e6dd01df1d9aee6d28b1c8682e9b6e6891"  # #20
 LEDGER = "57a44494012eadfd4bd75ffcf88b60c695865388"  # #4
+ASKED = "a1ff9091984056ce704b1085dff81392873cd7e7"  # 09D: the entries ask what was loaded (`copy_evidence.Source.loaded`)
 
 # In order. "all": every path of the commit. "missing": those of the commit no rule before it gave. A tuple: those
 # paths, replacing what a rule before gave. (Review 8132134110 for the three of the books; 8196768765 for the rest.)
 RULES = (
     (MAIN, "all"),
-    (SUPERVISOR, ("training/cgroup_system.py", "training/host_adapter.py")),
-    (WIRE, ("training/wire_handover.py",)),
+    (SUPERVISOR, ("training/cgroup_system.py",)),
+    (WIRE, ("training/group_supervisor.py", "training/host_adapter.py", "training/wire_handover.py")),
     (BOOKING, "missing"),
     (RESUME, "missing"),
     (LEDGER, ("database/cash_ledger.py",)),
+    (ASKED, ("training/copy_evidence.py", "training/t0_timing.py", "training/cash_trial.py", "training/trial_guard.py", "training/prestart_check.py", "training/t0_entry.py")),
 )
 
 D01 = ("c785d58b6fa000222ef39bc075ec307693b4eb88", (("engine/game_engine.py", "a7e924860ce863d8deaf6e057ddea3a9eb74d890d2e2af7f53cb04675c17e50d"),))
@@ -140,26 +144,26 @@ MANIFEST = (
     ("training/cash_flow.py", MAIN, "bea1836a3fadef6d6e91d480a05e7497c6239b07e26e75f9614aa1edd9b8fb49"),
     ("training/cash_scenarios.py", MAIN, "400decaf4860f6e71a19fb9eef185ce255ca6039c0a67cd02bfd755e57cccef1"),
     ("training/cash_sources.py", MAIN, "4e7d1f810f21f1699a803abb5e793f77fcb647addae91dbdf2b00f246697de31"),
-    ("training/cash_trial.py", MAIN, "fad3ac03d5c5cd1d8c30fa5ecf367a3d248f2c4ee6575465b8b783b6410cbd8e"),
+    ("training/cash_trial.py", ASKED, "00a56401c4a195da2917b9dc3c44e2a207a14125ad503e655021b944e137d5a2"),
     ("training/cgroup_system.py", SUPERVISOR, "00f7f8c370830c67fffb0448d4e4b55cc6d3e6daf7c3da18215f8a0a916b718b"),
     ("training/chunk_handover.py", MAIN, "b80c7f0b3dbe4b79526de48fa3d22935d3a5e4693cad166539f83e3563a3803f"),
-    ("training/copy_evidence.py", MAIN, "d30bd24b926ff0b605e58dda37300f823bfc216d0d8804c7ff8a78c92bb21c2b"),
+    ("training/copy_evidence.py", ASKED, "c7d0cde3878a4a4905e5b5cf15a6cb79b225fc163a6c60df1acf573bbfa18a7b"),
     ("training/evaluation_report.py", MAIN, "1375b3dc408912da3ec645e19f80895c3d70d5130603499b38bff4f34fed8360"),
     ("training/evaluation_run.py", MAIN, "ce6ed03be91ebd027d0b2bfeefe784dde72baf62c2d82fa717bd9fc72913ea72"),
     ("training/first_trial_drill.py", MAIN, "9778d39b0d3636fc0831ac119ce17abdf00be5a84d6391c1209039ee2b0a74f2"),
-    ("training/group_supervisor.py", MAIN, "488e8a02e8f23aa7dc9db80690cdf79cf709d736ab4cf91ef58e1c3874270e8b"),
+    ("training/group_supervisor.py", WIRE, "e08f9fbbb5e58ca33150be24d983e0db5e8e7146af5fce0f64d814aac67bdb13"),
     ("training/hand_evidence.py", MAIN, "47a6b7409fc2126d917e8560df6c33d17fb9a3da03d33520d0e8a3982b389bb6"),
-    ("training/host_adapter.py", SUPERVISOR, "6f0c4c0880384799368e0ab23f75c7cd6be8b12560ddb2c390689b3678a206f7"),
+    ("training/host_adapter.py", WIRE, "ae80c9f2141d15b9209cc7bf9857ae1f84cf6545d5baa3e5a7d093b2d3b06877"),
     ("training/joint_prestart.py", MAIN, "b7cdc6dd4f7a0396c8b52555f8e6e3ccd460b260355a81b30d45f7e4716b4ad9"),
     ("training/ledger_audit.py", MAIN, "c7d961531d678692bfe56c1a3076dc937cd24af0016dae42622219a3520a76e8"),
     ("training/paired_update.py", MAIN, "9b32465314df6ace7f485d8b565fdfd47cd810a3509d07d7c8a6bbdbda4d9585"),
-    ("training/prestart_check.py", MAIN, "6d74615eb8e9d152b05eb1051dffeb8d5acb7004e7d6e1d6271816758c41a1de"),
+    ("training/prestart_check.py", ASKED, "fe4ae17da7114c600e5cca89c2addc700a484f0c0fc7c405201686d133675b71"),
     ("training/start_evidence.py", MAIN, "b5006d5dbe3b3d95486a8a552cd03aae808a9091991b9f76295894bbc449052f"),
-    ("training/t0_entry.py", MAIN, "7c12c2062ab771ff35f5f314a5a509e45fbf566a5ab8cbe1b8a14ee2065f1591"),
-    ("training/t0_timing.py", MAIN, "2ecc5c5070581a91396f2bde86bdf2cc5b14a06489ee14fae2feae25c2c23d68"),
+    ("training/t0_entry.py", ASKED, "9ab75294bcdeb4d04c93e302a102a7326e288d4979a9468a17d4e71d86b5337e"),
+    ("training/t0_timing.py", ASKED, "ce9f23b3ea11b660f6af711fbbf347a3c82dc2826c3c0941cead0fc66c799f09"),
     ("training/table_run.py", MAIN, "09bc1bcf5cfadbb0d5544d5ec35009f3fd86006e175d419377e7689c15a5c9f0"),
-    ("training/trial_guard.py", MAIN, "482090cf59add2d9896829fd26fbb3bbec5fdcc6af57d752c925a3eccdc51d70"),
-    ("training/wire_handover.py", WIRE, "2834aba1594f6b74eb60ebf9cb12ab5eeae689abfe683ebe6e48349c81189aac"),
+    ("training/trial_guard.py", ASKED, "d1786490a24d512ecfb2b0fbbbcdb9fbcc555bea42609b61937454bd74962132"),
+    ("training/wire_handover.py", WIRE, "23625ff1ddc38c1341444904a925ae91d72ba1c4786eae96e590c338db6bf521"),
 )
 # Per entry: the paths it and the handover end need - `needs` over the manifest's own sources.
 NEEDED = (
@@ -387,13 +391,18 @@ def _imports(source, name, package, packages):
                 full = node.module or ""
             note(full)
             for one in node.names:  # each may be a module of its own
-                if one.name != "*" and full.partition(".")[0] in packages:
+                if full.partition(".")[0] not in packages:
+                    continue
+                if one.name == "*":
+                    loose += 1  # whatever `__all__` says there: modules of their own among them, it may be
+                else:
                     maybe.add(full + "." + one.name)
         elif isinstance(node, ast.Call) and _importer(node.func, names):
             called_by.add(id(node.func))
             first = node.args[0] if node.args else None
             if isinstance(first, ast.Constant) and type(first.value) is str and not first.value.startswith("."):
                 note(first.value)
+                loose += len(node.args) > 1 or bool(node.keywords)  # `fromlist`, `level`, a package: more, or another, is meant
             else:
                 loose += 1
     # An importer that is named and not called there - given another name, handed on, asked for by `getattr` - may
@@ -460,6 +469,45 @@ class Record:
         self.loaded, self.odd, self._finder = {}, {}, None  # `loaded`: the last load of each name
         self.history, self.objects, self.before = [], {}, ()  # every load, in order; the module each ran in; what was there first
         self.loaders, self.ended = {}, None  # the loader each name was loaded by; why this record is over, once it is
+        self.sealed = None  # {path: sha256} once sealed: see `seal`
+        self.asking = threading.Lock()  # one judgment of a record at a time: see `standing`
+
+
+NOTHING = MappingProxyType({})  # sealed to nothing: no load at all
+
+
+class Sealed(ImportError):
+    """A load that a sealed record does not let happen: nothing of it was run."""
+
+
+def seal(record, manifest):
+    """From now on a module of the watched packages is loaded only if it is the first of its name, from its own
+    file of the manifest, with the bytes listed: anything else is `Sealed` as it is imported, before a line of it
+    is run, and is amiss for good (review 8199644533).
+
+    An asking can only say what had been loaded by then, and one more asking only moves the gap after it. This
+    turns it round: once what is loaded has been judged, what would make the judgment untrue does not happen, at
+    whatever point between two askings it is tried. Stopping the watch does not lift it, and no other watch of the
+    packages is begun over it. It holds for imports and reloads - what Python loads modules by. It is no guard
+    against code of this process that writes over a module's names, or puts an object or a finder of its own into
+    `sys.modules` or `sys.meta_path`: those are seen at the next asking or, written over in
+    place, not at all.
+
+    A record is sealed to one manifest, the first that what is loaded was judged clear by, and to no other after
+    it (review 8200492309): False, and nothing is changed, when another is handed in."""
+    held = {path: digest for path, _, digest in manifest}
+    if record.sealed:
+        return record.sealed == held
+    record.sealed = MappingProxyType(held)
+    return True
+
+
+def void(record):
+    """Why nothing more may be let go on this record, or None - from what it holds in memory: no file, no call to
+    anything handed in. A refused load is one from the moment it was refused, whoever caught it."""
+    if record.odd:
+        return next(iter(record.odd.values()))
+    return _over(record)
 
 
 class _Loader(SourceFileLoader):
@@ -470,14 +518,34 @@ class _Loader(SourceFileLoader):
     def get_code(self, fullname):
         path = self.get_filename(fullname)
         data = self.get_data(path)  # read once: these bytes are noted, and these are compiled - no cached bytecode
+        if self._record.sealed is not None:
+            self._allowed(fullname, path, data)
         self._record.loaded[fullname] = (os.path.realpath(path), hashlib.sha256(data).hexdigest())
         self._record.history.append((fullname, *self._record.loaded[fullname]))  # a later load does not take an earlier one away
         return compile(data, path, "exec", dont_inherit=True)
 
+    def _allowed(self, name, path, data):
+        record = self._record
+        mine = _path_of(name, record.sealed)
+        place = None if mine is None else _inside(record.root, mine)
+        if name in record.loaded or place is None or os.path.realpath(path) != os.path.join(record.root, *mine.split("/")) \
+                or hashlib.sha256(data).hexdigest() != record.sealed[mine]:
+            record.odd[name] = "refused_sealed"
+            raise Sealed(f"{name}: sealed", name=name)
+
     def exec_module(self, module):
-        self._record.objects[module.__name__] = module
-        self._record.loaders[module.__name__] = self
-        super().exec_module(module)
+        record, name = self._record, module.__name__
+        before = [(kept, name in kept, kept.get(name)) for kept in (record.objects, record.loaders)]
+        record.objects[name], record.loaders[name] = module, self
+        try:
+            super().exec_module(module)
+        except Sealed:  # nothing was run: what was noted of the one before stands
+            for kept, had, was in before:
+                if had:
+                    kept[name] = was
+                else:
+                    del kept[name]
+            raise
 
 
 class _Finder(MetaPathFinder):
@@ -494,6 +562,8 @@ class _Finder(MetaPathFinder):
             spec.loader = _Loader(name, spec.origin, self._record)
         else:
             self._record.odd[name] = "not_source"
+            if self._record.sealed is not None:
+                raise Sealed(f"{name}: sealed", name=name)
         return spec
 
 
@@ -502,6 +572,8 @@ def watch(root, packages=PACKAGES):
     record = Record(root, packages)
     for finder in sys.meta_path:
         if type(finder) is _Finder and set(finder._record.packages) & set(record.packages):
+            if finder._record.sealed is not None:
+                raise RuntimeError("sealed")
             finder._record.ended = finder._record.ended or "overtaken"  # what is loaded now is noted elsewhere: for good
     record.before = tuple(sorted(name for name in list(sys.modules) if type(name) is str and name.partition(".")[0] in record.packages))
     record._finder = _Finder(record)
@@ -511,7 +583,7 @@ def watch(root, packages=PACKAGES):
 
 def unwatch(record):
     record.ended = record.ended or "stopped"  # whatever is loaded from now on, this record does not know of it
-    if record._finder in sys.meta_path:
+    if record.sealed is None and record._finder in sys.meta_path:  # (sealed, it stays where it is and refuses still)
         sys.meta_path.remove(record._finder)
 
 
@@ -694,6 +766,60 @@ def _reach(names, listed, sources, packages):
             except Exception:  # noqa: BLE001, S112 - said by `needs` as not_read
                 continue
     return found
+
+
+def standing(record, manifest, versions, wanted, entries, **more):
+    """For `copy_evidence.Source.loaded`: asked with nothing, it judges anew - what the process holds now, the
+    disk now, `versions()` now - and gives None when that is clear, else the first thing amiss as one word.
+
+    The record is sealed to the manifest the first time it is clear by it, and stays so (`seal`): a manifest that
+    does not stand opens nothing, and another manifest than the first is `manifest_differs`. `void()` is what a
+    release or a result is held to last of all: a word from the moment a load was refused or the watch ended.
+
+    Its `light()` is for between whole judgments: None while nothing has been loaded since the last one that was
+    clear and every module noted then is still the object under its name - no file is read - else a word."""
+    last = {"marks": None}
+
+    def marks():
+        held = tuple(sorted(name for name in list(sys.modules) if type(name) is str and name.partition(".")[0] in record.packages))
+        return (len(record.history), len(record.odd), held, tuple(id(sys.modules.get(name)) for name in held),
+                all(sys.modules.get(name) is module and getattr(getattr(module, "__spec__", None), "loader", None) is record.loaders.get(name)
+                    for name, module in list(record.objects.items())))
+
+    def asked():
+        last["marks"] = None
+        if not record.asking.acquire(blocking=False):
+            return "being_judged"  # by another asking, or inside this one: what it seals is not this one's to lift
+        try:
+            if record.sealed and not seal(record, manifest):
+                return "manifest_differs"  # sealed to another: neither judged by this one nor opened to it
+            if record.sealed is None:
+                record.sealed = NOTHING  # while it is judged nothing is loaded at all: not by a manifest that may not stand
+            before = marks()
+            found = judged(record, manifest, sys.modules, versions(), wanted, entries, **more)
+            if found.clear:
+                if marks() != before:
+                    return "loaded_changed"  # loaded, or refused, while it was judged: not what was judged
+                seal(record, manifest)  # from nothing to this, and never open between
+                last["marks"] = before
+                return None
+        finally:
+            if record.sealed is NOTHING:
+                record.sealed = None
+            record.asking.release()
+        section, _, why = found.amiss[0]
+        return why if why.startswith(section) else f"{section}_{why}"
+
+    def light():
+        if last["marks"] is None:
+            return "loaded_not_judged"
+        if (why := _over(record)) is not None:
+            return f"record_{why}"
+        return None if marks() == last["marks"] else "loaded_changed"
+
+    asked.light, asked.void = light, lambda: void(record)
+    asked.void.record = record  # for whoever must know at one moment what this and others have come to
+    return asked
 
 
 def source_of(root, host, simulated=False):

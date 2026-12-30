@@ -10,6 +10,7 @@ import os
 import py_compile
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -254,20 +255,27 @@ def test_what_an_entry_needs_is_followed_through_the_sources_given_and_no_furthe
 def test_the_rules_take_all_of_the_first_replace_what_is_named_and_add_only_what_is_missing():
     trees = {
         vm.MAIN: {"training/a.py": b"main a", "training/cgroup_system.py": b"main group", "database/x.py": b"main x", "tests/test_a.py": b"t",
-                  "training/tests/test_b.py": b"t", "docs/a.md": b"d", "training/data.json": b"{}"},
+                  "training/tests/test_b.py": b"t", "docs/a.md": b"d", "training/data.json": b"{}", "training/t0_entry.py": b"main e"},
         vm.SUPERVISOR: {"training/cgroup_system.py": b"sup group", "training/host_adapter.py": b"sup host", "training/a.py": b"sup a"},
-        vm.WIRE: {"training/wire_handover.py": b"wire", "training/a.py": b"wire a"},
+        vm.WIRE: {"training/wire_handover.py": b"wire", "training/group_supervisor.py": b"wire sup", "training/host_adapter.py": b"wire host", "training/a.py": b"wire a"},
         vm.BOOKING: {"database/x.py": b"booking x", "database/y.py": b"booking y"},
         vm.RESUME: {"database/y.py": b"resume y", "database/z.py": b"resume z"},
         vm.LEDGER: {"database/cash_ledger.py": b"ledger", "database/z.py": b"ledger z"},
+        vm.ASKED: {"training/copy_evidence.py": b"asked", "training/t0_timing.py": b"asked t", "training/cash_trial.py": b"asked c", "training/a.py": b"asked a",
+                   "training/trial_guard.py": b"asked g", "training/prestart_check.py": b"asked p", "training/t0_entry.py": b"asked e"},
     }
     said = {path: (commit, digest) for path, commit, digest in vm.rebuilt(trees.__getitem__)}
-    want = {"training/a.py": (vm.MAIN, b"main a"), "training/cgroup_system.py": (vm.SUPERVISOR, b"sup group"), "training/host_adapter.py": (vm.SUPERVISOR, b"sup host"),
-            "training/wire_handover.py": (vm.WIRE, b"wire"), "database/x.py": (vm.MAIN, b"main x"), "database/y.py": (vm.BOOKING, b"booking y"),
-            "database/z.py": (vm.RESUME, b"resume z"), "database/cash_ledger.py": (vm.LEDGER, b"ledger")}
+    want = {"training/a.py": (vm.MAIN, b"main a"), "training/cgroup_system.py": (vm.SUPERVISOR, b"sup group"), "training/host_adapter.py": (vm.WIRE, b"wire host"),
+            "training/wire_handover.py": (vm.WIRE, b"wire"), "training/group_supervisor.py": (vm.WIRE, b"wire sup"), "database/x.py": (vm.MAIN, b"main x"), "database/y.py": (vm.BOOKING, b"booking y"),
+            "database/z.py": (vm.RESUME, b"resume z"), "database/cash_ledger.py": (vm.LEDGER, b"ledger"),
+            "training/copy_evidence.py": (vm.ASKED, b"asked"), "training/t0_timing.py": (vm.ASKED, b"asked t"),
+            "training/cash_trial.py": (vm.ASKED, b"asked c"), "training/trial_guard.py": (vm.ASKED, b"asked g"), "training/prestart_check.py": (vm.ASKED, b"asked p"),
+            "training/t0_entry.py": (vm.ASKED, b"asked e")}
     assert said == {path: (commit, hashlib.sha256(data).hexdigest()) for path, (commit, data) in want.items()}
     with pytest.raises(KeyError):
         vm.rebuilt(lambda commit: {} if commit == vm.WIRE else trees[commit])
+    with pytest.raises(KeyError):  # what a rule names is not taken from an earlier commit where its own lacks it
+        vm.rebuilt(lambda commit: {path: data for path, data in trees[commit].items() if (commit, path) != (vm.ASKED, "training/t0_entry.py")})
 
 
 def test_the_manifest_written_out_is_whole_and_of_full_commits():
@@ -275,18 +283,20 @@ def test_the_manifest_written_out_is_whole_and_of_full_commits():
     assert paths == sorted(set(paths)) and len(paths) == 66 and all(vm._ours(path) for path in paths)
     assert all(len(commit) == 40 and len(digest) == 64 and set(commit + digest) <= set("0123456789abcdef") for _, commit, digest in vm.MANIFEST)
     by = {path: commit for path, commit, _ in vm.MANIFEST}
-    assert by["training/cgroup_system.py"] == by["training/host_adapter.py"] == vm.SUPERVISOR and by["training/wire_handover.py"] == vm.WIRE
-    assert by["database/cash_ledger.py"] == vm.LEDGER and by["database/hand_store.py"] == vm.BOOKING and by["training/t0_timing.py"] == vm.MAIN
+    assert by["training/cgroup_system.py"] == vm.SUPERVISOR and by["training/host_adapter.py"] == by["training/wire_handover.py"] == by["training/group_supervisor.py"] == vm.WIRE
+    assert by["database/cash_ledger.py"] == vm.LEDGER and by["database/hand_store.py"] == vm.BOOKING and by["training/start_evidence.py"] == vm.MAIN
+    assert by["training/copy_evidence.py"] == by["training/t0_timing.py"] == by["training/cash_trial.py"] == by["training/trial_guard.py"] == by["training/prestart_check.py"] == by["training/t0_entry.py"] == vm.ASKED
     assert {path: digest for path, _, digest in vm.MANIFEST}["engine/game_engine.py"] == dict(vm.D01[1])["engine/game_engine.py"]
     assert len(vm.NEEDED) == 2 and all(set(one) <= set(paths) and len(one) == 60 for one in vm.NEEDED)
     assert "training/version_manifest.py" not in paths and not any("test" in path.rpartition("/")[2] for path in paths)
 
 
 def test_the_files_here_that_the_manifest_takes_from_this_branch_s_base_are_those():
-    """The working tree is #78's for every path the manifest takes from it - or the manifest is not this version's."""
+    """The working tree is #78's for every path the manifest takes from it, and 09D's for the five it takes from that -
+    or the manifest is not this version's."""
     lab = os.path.dirname(os.path.dirname(os.path.abspath(vm.__file__)))
     for path, commit, digest in vm.MANIFEST:
-        if commit == vm.MAIN:
+        if commit in (vm.MAIN, vm.ASKED):
             with open(os.path.join(lab, *path.split("/")), "rb") as file:
                 assert hashlib.sha256(file.read()).hexdigest() == digest, path
 
@@ -325,8 +335,7 @@ def test_a_clear_judgment_of_anything_but_this_module_s_own_constants_says_nothi
 def test_the_manifest_as_an_expectation_and_a_source_nobody_verified(tmp_path):
     want = vm.expected()
     assert type(want) is Expected and want.simulated is False and want.needed == vm.NEEDED
-    assert [commit for commit, _ in want.held] == [vm.MAIN, vm.SUPERVISOR, vm.BOOKING, vm.LEDGER, vm.WIRE] or {commit for commit, _ in want.held} == {
-        vm.MAIN, vm.SUPERVISOR, vm.WIRE, vm.BOOKING, vm.LEDGER}
+    assert {commit for commit, _ in want.held} == {vm.MAIN, vm.SUPERVISOR, vm.WIRE, vm.BOOKING, vm.LEDGER, vm.ASKED}
     assert sorted((path, digest) for _, files in want.held for path, digest in files) == sorted((path, digest) for path, _, digest in vm.MANIFEST)
     source = vm.source_of(str(tmp_path), Seen(*[None] * len(Seen.__dataclass_fields__)), simulated=True)
     assert type(source) is Source and source.copy.simulated is True and source.expected.simulated is True and VERIFIED == ()
@@ -753,3 +762,185 @@ def test_an_importer_handed_on_or_given_a_name_worked_out_is_said_and_not_passed
         assert amiss(made.judged()) == [("imports", "entry.py", "not_literal")]
     finally:
         made.close()
+
+
+# ------------------------------------------------------------- sealed once judged (review 8199644533)
+
+
+def sealed(made):
+    made.watch()
+    made.load(late=False)
+    asked = vm.standing(made.record, made.manifest, lambda: made.versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert asked() is None and asked.light() is None
+    return asked
+
+
+def test_a_sealed_record_lets_the_first_load_of_a_listed_file_by_and_asks_for_a_judgment_again(made):
+    asked = sealed(made)
+    assert importlib.import_module(made.pk + ".lazy").VALUE == 2
+    assert asked.light() == "loaded_changed" and asked() is None and asked.light() is None and made.record.odd == {}
+
+
+@pytest.mark.parametrize("how", ["reload", "other bytes", "from elsewhere", "again from its place", "not listed", "not source", "stopped first"])
+def test_a_sealed_record_runs_nothing_else(made, tmp_path, how):
+    asked = sealed(made)
+    pk, package = made.pk, sys.modules[made.pk]
+    core, name = sys.modules[pk + ".core"], pk + ".core"
+    if how == "stopped first":
+        vm.unwatch(made.record)
+    if how in ("reload", "stopped first"):
+        with pytest.raises(vm.Sealed):
+            importlib.reload(core)
+        assert sys.modules[name] is core and core.VALUE == 1 and made.record.objects[name] is core
+    else:
+        if how == "other bytes":
+            name = pk + ".lazy"
+            made.write("lazy.py", "VALUE = 9\n")
+        if how == "from elsewhere":
+            (tmp_path / "elsewhere").mkdir()
+            (tmp_path / "elsewhere" / "core.py").write_text(made.texts[pk + "/core.py"])
+            package.__path__.insert(0, str(tmp_path / "elsewhere"))
+        if how in ("from elsewhere", "again from its place"):
+            del sys.modules[name]
+        if how == "not listed":
+            name = pk + ".more"
+            made.write("more.py", "VALUE = 9\n")
+        if how == "not source":
+            name = pk + ".bare"
+            (made.root / pk / "bare").mkdir()
+        importlib.invalidate_caches()
+        with pytest.raises(vm.Sealed):
+            importlib.import_module(name)
+        assert name not in sys.modules
+    assert made.record.odd == {name: "refused_sealed" if how != "not source" else "not_source"}
+    assert asked.light() is not None and asked() is not None
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module(pk + ".nowhere")  # what is not there is not there, as ever
+    with pytest.raises(RuntimeError):
+        vm.watch(str(made.root), (pk,))
+
+
+# ------------------------------------------------------------- sealed once, to one manifest (review 8200492309)
+
+
+@pytest.mark.parametrize("versions", ["the right ones", "none"])
+def test_a_second_manifest_neither_judges_nor_opens_a_sealed_record(made, versions):
+    asked = sealed(made)
+    made.write("lazy.py", "VALUE = 9\n")
+    other = tuple((path, commit, hashlib.sha256(b"VALUE = 9\n").hexdigest() if path.endswith("/lazy.py") else digest)
+                  for path, commit, digest in made.manifest)
+    given = made.versions if versions == "the right ones" else {}
+    second = vm.standing(made.record, other, lambda: given, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert second() == "manifest_differs" and second.light() == "loaded_not_judged" and vm.seal(made.record, other) is False
+    assert asked.light() is None and asked.void() is None
+    with pytest.raises(vm.Sealed):
+        sys.modules[made.pk + ".entry"].late()
+    assert made.pk + ".lazy" not in sys.modules and asked.void() == second.void() == "refused_sealed"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_same_manifest_asked_by_again_changes_nothing(made, fails):
+    asked = sealed(made)
+    held = made.record.sealed
+    second = vm.standing(made.record, made.manifest, lambda: {} if fails else made.versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert (second() is None) is (not fails) and made.record.sealed is held and asked.light() is None and asked() is None
+    assert sys.modules[made.pk + ".entry"].late().VALUE == 2 and asked.void() is None
+    with pytest.raises(TypeError):
+        made.record.sealed[made.pk + "/lazy.py"] = "0" * 64
+
+
+def test_a_first_manifest_that_does_not_stand_seals_to_nothing_and_the_right_one_after_it_does(made):
+    """While it is judged nothing is loaded; not clear, it opens nothing and holds nothing."""
+    made.watch()
+    made.load(late=False)
+    entry, tried = sys.modules[made.pk + ".entry"], []
+
+    def versions():
+        tried.append(dict(made.record.sealed))
+        return {}
+
+    wrong = vm.standing(made.record, made.manifest, versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert wrong() == "versions_unknown" and tried == [{}] and made.record.sealed is None
+    right = vm.standing(made.record, made.manifest, lambda: made.versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert right() is None and dict(made.record.sealed) == {path: digest for path, _, digest in made.manifest}
+    assert entry.late().VALUE == 2 and right() is None and right.void() is None
+
+
+def test_nothing_is_loaded_while_the_first_judgment_is_made(made):
+    made.watch()
+    entry = made.load(late=False)
+
+    def versions():
+        with pytest.raises(vm.Sealed):
+            entry.late()
+        return made.versions
+
+    asked = vm.standing(made.record, made.manifest, versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+    assert asked() is not None and asked.void() == "refused_sealed" and made.pk + ".lazy" not in sys.modules
+
+
+# ------------------------------------------------------------- found on the way to answering review 8200492309
+
+
+def standing_of(made, versions, manifest=None):
+    return vm.standing(made.record, manifest or made.manifest, versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+
+
+@pytest.mark.parametrize("how", ["inside", "beside"])
+def test_an_asking_during_another_answers_nothing_and_neither_lifts_the_other_s_seal(made, how):
+    made.watch()
+    made.load(late=False)
+    second, said = standing_of(made, lambda: made.versions), []
+
+    def versions():
+        if how == "inside":
+            said.append(second())
+        else:
+            other = threading.Thread(target=lambda: said.append(second()))
+            other.start()
+            other.join()
+        return {}
+
+    first = standing_of(made, versions)
+    assert first() == "versions_unknown" and said == ["being_judged"] and made.record.sealed is None
+    assert second() is None and first() == "versions_unknown" and said == ["being_judged"] * 2
+    assert dict(made.record.sealed) == {path: digest for path, _, digest in made.manifest} and second.light() is not None
+    assert second() is None and second.light() is None
+    with pytest.raises(vm.Sealed):
+        importlib.reload(sys.modules[made.pk + ".core"])
+
+
+def test_the_record_is_never_open_between_the_judgment_and_the_seal(made, monkeypatch):
+    made.watch()
+    made.load(late=False)
+    made.write("more.py", "VALUE = 9\n")
+    importlib.invalidate_caches()
+    real, seen = vm.judged, []
+
+    def judged(*given, **more):
+        found = real(*given, **more)
+        with pytest.raises(vm.Sealed):
+            importlib.import_module(made.pk + ".more")
+        seen.append(found.clear)
+        return found
+
+    monkeypatch.setattr(vm, "judged", judged)
+    asked = standing_of(made, lambda: made.versions)
+    assert asked() == "loaded_changed" and seen == [True] and asked.light() == "loaded_not_judged" and asked.void() == "refused_sealed"
+
+
+def test_a_listed_name_that_is_a_link_to_another_file_is_refused_as_it_is_judged(made):
+    asked = sealed(made)
+    lazy = made.root / made.pk / "lazy.py"
+    (made.root / "data.txt").write_text(lazy.read_text())
+    lazy.unlink()
+    lazy.symlink_to(made.root / "data.txt")
+    with pytest.raises(vm.Sealed):
+        sys.modules[made.pk + ".entry"].late()
+    assert asked.void() == "refused_sealed"
+
+
+@pytest.mark.parametrize("line, loose", [("from training import *", 1), ("from json import *", 0), ("__import__('training', fromlist=['copy_evidence'])", 1),
+                                         ("__import__('training', None, None, ['copy_evidence'])", 1), ("__import__('training.copy_evidence')", 0)])
+def test_an_import_of_more_than_it_names_is_said(line, loose):
+    assert vm.imports_of(line, "training.x", False)[2] == loose

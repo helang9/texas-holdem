@@ -45,8 +45,13 @@ from engine.game_engine import Rules
 from .cash_flow import FlowError, opened_as_told, opens_as, plan_refused
 from .cash_scenarios import _file_of
 from .chunk_handover import _Fresh, _light, _looked, _path_of, _raw
+from .copy_evidence import (
+    Beside,
+    hold_to,
+    light,
+    reread,
+)
 from .copy_evidence import entry as evidence_for
-from .copy_evidence import light, reread
 from .hand_evidence import BadEvidence
 from .joint_prestart import Stage, together
 from .joint_prestart import loose as apart_from
@@ -468,8 +473,18 @@ def simulated_timing(book, version, run_ids, feed_plans, books, api, supervisors
     return dataclasses.replace(found, made_up=True)
 
 
-def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, enabled, history, listed, depends_on, made_up,
-            evidence=None) -> Timing:
+def _timing(*given) -> Timing:
+    """`_arms`, and what it held the makers of the groups to for its own length let go, however it ends."""
+    ending = []
+    try:
+        return _arms(ending, *given)
+    finally:
+        for one in ending:
+            one.end()
+
+
+def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, measures, enabled, history, listed, depends_on, made_up,
+          evidence=None) -> Timing:
     """Run the case's two arms in `book` and read their cost off it. See the module.
 
     `run_ids`, `feed_plans`, `books` ((store, ledger) of each arm), `supervisors` and `measures` are pairs, arm a
@@ -537,6 +552,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
     # and children's each for itself. One that shows less than it showed, though it shows more again at the next
     # reading, has been back.
     measures = [{**given, "meter": counts.of(given["meter"]), "outer_meter": counts.of(given["outer_meter"])} for given in measures]
+    beside = Beside(supervisors, made_up, ending)  # somebody in a group seen gone, since now (review 8204409884)
     start = _reading(measures[0]["outer_meter"]), walls[0]()  # arm a's start: before anything else is done
     if None in start or order.back or counts.back:
         return Timing(False, "a:quota_unknown")
@@ -583,6 +599,10 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
         return Timing(False, f"{ARMS[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
     if lacking or both is None:
         return Timing(False, f"both:{lacking or 'no_evidence'}")
+    if (number := beside.untaken()) is not None:
+        return Timing(False, f"{ARMS[number]}:not_held_to")  # its yes would go out unasked beside the other's group
+    if not hold_to(evidence, supervisors, made_up, beside):
+        return Timing(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     moved = lambda: held is not None and light(evidence) != held  # the copy's files, by their marks: asked before every hand
     records, wanted, whole, inside, used = [], [], [], [], None
     lights = []  # what each arm's files were, by `_light_mark`, when last read whole
@@ -641,11 +661,14 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             loose = lambda: [(ARMS[n], ":".join(where)) for n in (0, 1)
                              for where in (apart_from(supervisors[n], plans[n]),) if where is not None]
             still = lambda marks=tuple(was for _, was in settled), loose=loose, sent=sent: _all_intact(supervisors) and not loose() \
-                and not moved() and all(_mark(books[n]) == was for n, was in enumerate(marks)) and sent.settles()
+                and not moved() and all(_mark(books[n]) == was for n, was in enumerate(marks)) and sent.settles() \
+                and beside.last(evidence) is None
             if loose():
                 raise _Loose(*loose()[0])
             if moved() or (number and held is not None and reread(evidence, number, held)):
                 raise FlowError("copy_changed")  # arm b's files are read whole again before it is begun
+            if (amiss := beside.amiss()) is not None:
+                raise _Loose(ARMS[amiss[0]] if amiss[1] != "group_back" else arm, amiss[1])
             if not still():
                 raise FlowError("arm_a_differs" if _all_intact(supervisors) else "files_differ")
             watch = supervisor = _Watching(supervisors[number], still)
@@ -659,7 +682,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             # ... and both supervisors asked whose they are once more under each arm's registration lock (review
             # 8175893470): one that became another's after the look above is refused there - nothing registered.
             given["with_held"] = lambda loose=loose, sent=sent: \
-                _LOOSE if loose() else "copy_changed" if moved() else None if sent.still() else "inputs_changed"
+                _LOOSE if loose() else "copy_changed" if moved() else "inputs_changed" if not sent.still() else beside.last(evidence)
             record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given)
             if record.outcome.status == "refused" and record.outcome.code == _LOOSE:
                 raise _Loose(*(loose() or [(arm, "run_id:system_of_another_run")])[0])
@@ -675,7 +698,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             # still (review 8160613013): the entry, refusing, leaves the book as it found it.
             if number:
                 counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], order.back)
-            return Timing(False, f"{arm}:{outcome.code}", tuple(records))
+            return Timing(False, (outcome.code == "host_frozen" and beside.frozen_side(ARMS, arm)) or f"{arm}:{outcome.code}", tuple(records))
         try:
             # Whole: ended by itself, or stopped at its limit of hands and at nothing else - the budget is the case's hands.
             ended = outcome.status == "completed" or (outcome.status, outcome.code) == ("stopped", "hand_limit")
@@ -751,7 +774,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             whose = loose() or [(arm, "run_id:system_of_another_run")]
             return Timing(False, ":".join(whose[0]), tuple(records))  # the arm whose supervisor it is, and where
         if code is not None:
-            return Timing(False, f"{arm}:{code}", tuple(records))
+            return Timing(False, beside.frozen_side(ARMS, arm, own=True) or f"{arm}:{code}", tuple(records))
         inside.append(outcome.cpu_ms)
         whole.append(outcome.cpu_ms + tail[0] + booked[0])
     # After the last reading taken of anything (review 8176299883), and before there is a result: both arms'
@@ -789,5 +812,12 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
     if moved():  # CASH-08B: the copy's files, last of all - a timing of files that were replaced on the way is no timing
         return Timing(False, "both:copy_changed", tuple(records), tuple(wanted), difference)
     done = tuple(record.outcome.hands for record in records)
-    return Timing(True, None, tuple(records), tuple(wanted), difference, done, tuple(whole), tuple(inside),
-                  tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole))
+    timing = Timing(True, None, tuple(records), tuple(wanted), difference, done, tuple(whole), tuple(inside),
+                    tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole))
+    # Last of all, with the result made and nothing left to be done but to give it (review 8212551610): that no load was
+    # refused since, whoever caught it, and nothing found amiss with what either arm's groups were made with - an exit
+    # or a usage that could not be read, be it put right since, somebody in a group seen gone. As of one moment. The
+    # accounts stay as they are.
+    if (why := beside.unfit(evidence, ARMS, "both:copy_changed")) is not None:
+        return Timing(False, why, tuple(records), tuple(wanted), difference)
+    return timing
