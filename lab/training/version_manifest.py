@@ -24,6 +24,8 @@ Issue #1, plan 8196768765 (1). Three things, none of which starts, registers or 
                      disk     changed_since_load  the file is no longer what was loaded from it
                      needed   not_listed / not_there / bytes_differ / not_read
                                                   a path an entry needs, as the copy has it now
+                              gate_differs / gate_not_said
+                                                  the gate a worker becomes is not the one the operations go by
                      imports  not_literal         an import by a name that is worked out: where it leads is unknown
                      versions not_fixed / unknown / differs
                                                   a dependency outside the copy: no version fixed for it, none
@@ -54,6 +56,7 @@ What is NOT fixed here, each one a gap the judgment of the project's own copy sh
 
 import ast
 import hashlib
+import importlib
 import os
 import sys
 import threading
@@ -64,7 +67,13 @@ from types import MappingProxyType
 
 PACKAGES = ("agents", "analytics", "database", "engine", "solvers", "training")
 ENTRIES = (("training.t0_timing",), ("training.cash_trial",))
-HANDOVER = ("training.chunk_handover", "training.wire_handover", "training.host_adapter", "training.cgroup_system")
+# What stands between an entry and a worker, to the operations and the gate a worker becomes (CASH-10A): nothing an
+# entry imports names the last three - whoever makes the operations does - and a host is made of them all the same.
+HANDOVER = ("training.chunk_handover", "training.wire_handover", "training.host_adapter", "training.cgroup_system",
+            "training.linux_ops", "training.linux_reads", "training.worker_gate")
+# (the file that holds the digest, the name it has it under, the file it is the digest of): the gate is run by path in
+# another process, where no watch sees it, and the operations go by this digest. It must be the one listed.
+GATES = (("training/linux_ops.py", "GATE_SHA256", "training/worker_gate.py"),)
 
 MAIN = "2bb148ee8ec052c4513b1eda0213584f628c606f"  # #78
 SUPERVISOR = "62c3e36cc494739af53b1c31b174f5733cac4125"  # #76
@@ -72,14 +81,15 @@ WIRE = "e7654e8b8522a5e405d03c0fe8ae19b787677947"  # #81: a yes asked after last
 BOOKING = "35d3e95135d43a7db3ce63f02cd3afb09a5a3b14"  # #51
 RESUME = "7680f7e6dd01df1d9aee6d28b1c8682e9b6e6891"  # #20
 LEDGER = "57a44494012eadfd4bd75ffcf88b60c695865388"  # #4
-ASKED = "a1ff9091984056ce704b1085dff81392873cd7e7"  # 09D: the entries ask what was loaded (`copy_evidence.Source.loaded`)
+ASKED = "b6c1850003359218feea2f522d31e53add9e547c"  # 09D: the entries ask what was loaded (`copy_evidence.Source.loaded`)
 
 # In order. "all": every path of the commit. "missing": those of the commit no rule before it gave. A tuple: those
 # paths, replacing what a rule before gave. (Review 8132134110 for the three of the books; 8196768765 for the rest.)
 RULES = (
     (MAIN, "all"),
     (SUPERVISOR, ("training/cgroup_system.py",)),
-    (WIRE, ("training/group_supervisor.py", "training/host_adapter.py", "training/wire_handover.py")),
+    (WIRE, ("training/group_supervisor.py", "training/host_adapter.py", "training/wire_handover.py", "training/linux_ops.py", "training/linux_reads.py",
+            "training/worker_gate.py")),
     (BOOKING, "missing"),
     (RESUME, "missing"),
     (LEDGER, ("database/cash_ledger.py",)),
@@ -147,7 +157,7 @@ MANIFEST = (
     ("training/cash_trial.py", ASKED, "00a56401c4a195da2917b9dc3c44e2a207a14125ad503e655021b944e137d5a2"),
     ("training/cgroup_system.py", SUPERVISOR, "00f7f8c370830c67fffb0448d4e4b55cc6d3e6daf7c3da18215f8a0a916b718b"),
     ("training/chunk_handover.py", MAIN, "b80c7f0b3dbe4b79526de48fa3d22935d3a5e4693cad166539f83e3563a3803f"),
-    ("training/copy_evidence.py", ASKED, "c7d0cde3878a4a4905e5b5cf15a6cb79b225fc163a6c60df1acf573bbfa18a7b"),
+    ("training/copy_evidence.py", ASKED, "7b08178c54f2ec615e3dd247c304b1de8a3b6574f7d2de676491c18f09f6f81f"),
     ("training/evaluation_report.py", MAIN, "1375b3dc408912da3ec645e19f80895c3d70d5130603499b38bff4f34fed8360"),
     ("training/evaluation_run.py", MAIN, "ce6ed03be91ebd027d0b2bfeefe784dde72baf62c2d82fa717bd9fc72913ea72"),
     ("training/first_trial_drill.py", MAIN, "9778d39b0d3636fc0831ac119ce17abdf00be5a84d6391c1209039ee2b0a74f2"),
@@ -156,6 +166,8 @@ MANIFEST = (
     ("training/host_adapter.py", WIRE, "ae80c9f2141d15b9209cc7bf9857ae1f84cf6545d5baa3e5a7d093b2d3b06877"),
     ("training/joint_prestart.py", MAIN, "b7cdc6dd4f7a0396c8b52555f8e6e3ccd460b260355a81b30d45f7e4716b4ad9"),
     ("training/ledger_audit.py", MAIN, "c7d961531d678692bfe56c1a3076dc937cd24af0016dae42622219a3520a76e8"),
+    ("training/linux_ops.py", WIRE, "6698498c46f3596d8d2be78cfca1c463edba7fe7858ffcac6d3077bece49651a"),
+    ("training/linux_reads.py", WIRE, "f3c7e89eb41e2aa07a837f88f57f1dfd977743eb87a12b6085ba8a9d707db2cf"),
     ("training/paired_update.py", MAIN, "9b32465314df6ace7f485d8b565fdfd47cd810a3509d07d7c8a6bbdbda4d9585"),
     ("training/prestart_check.py", ASKED, "fe4ae17da7114c600e5cca89c2addc700a484f0c0fc7c405201686d133675b71"),
     ("training/start_evidence.py", MAIN, "b5006d5dbe3b3d95486a8a552cd03aae808a9091991b9f76295894bbc449052f"),
@@ -164,6 +176,7 @@ MANIFEST = (
     ("training/table_run.py", MAIN, "09bc1bcf5cfadbb0d5544d5ec35009f3fd86006e175d419377e7689c15a5c9f0"),
     ("training/trial_guard.py", ASKED, "d1786490a24d512ecfb2b0fbbbcdb9fbcc555bea42609b61937454bd74962132"),
     ("training/wire_handover.py", WIRE, "23625ff1ddc38c1341444904a925ae91d72ba1c4786eae96e590c338db6bf521"),
+    ("training/worker_gate.py", WIRE, "a6629221cbbb71f49fe326e8f8f407096ca4b51f0900450021165f6362d154a7"),
 )
 # Per entry: the paths it and the handover end need - `needs` over the manifest's own sources.
 NEEDED = (
@@ -220,6 +233,8 @@ NEEDED = (
         "training/host_adapter.py",
         "training/joint_prestart.py",
         "training/ledger_audit.py",
+        "training/linux_ops.py",
+        "training/linux_reads.py",
         "training/paired_update.py",
         "training/prestart_check.py",
         "training/start_evidence.py",
@@ -228,6 +243,7 @@ NEEDED = (
         "training/table_run.py",
         "training/trial_guard.py",
         "training/wire_handover.py",
+        "training/worker_gate.py",
     ),
     (
         "agents/__init__.py",
@@ -282,6 +298,8 @@ NEEDED = (
         "training/host_adapter.py",
         "training/joint_prestart.py",
         "training/ledger_audit.py",
+        "training/linux_ops.py",
+        "training/linux_reads.py",
         "training/paired_update.py",
         "training/prestart_check.py",
         "training/start_evidence.py",
@@ -290,6 +308,7 @@ NEEDED = (
         "training/table_run.py",
         "training/trial_guard.py",
         "training/wire_handover.py",
+        "training/worker_gate.py",
     ),
 )
 
@@ -581,6 +600,20 @@ def watch(root, packages=PACKAGES):
     return record
 
 
+def load_all(record, needed=NEEDED):
+    """Have every path the entries need loaded now, under the watch, before the version is judged the first time: how
+    many modules were noted for it. Several are imported only where they are used - the booking of the first hand of
+    all is one - and a module that comes in after the judgment is a change to it (`light`), though its bytes are the
+    manifest's: an entry would end at its second part. Nothing is excused here; what is loaded is judged as ever."""
+    if record.sealed is not None or _over(record) is not None:
+        raise RuntimeError("sealed" if record.sealed is not None else _over(record))
+    before = len(record.history)
+    for path in sorted({path for one in needed for path in one}):
+        name = path[:-3].replace("/", ".")
+        importlib.import_module(name.removesuffix(".__init__"))
+    return len(record.history) - before
+
+
 def unwatch(record):
     record.ended = record.ended or "stopped"  # whatever is loaded from now on, this record does not know of it
     if record.sealed is None and record._finder in sys.meta_path:  # (sealed, it stays where it is and refuses still)
@@ -723,6 +756,11 @@ def judged(record, manifest, modules, versions, wanted, entries, handover=HANDOV
             elif path not in sources:
                 data, why = _disk(record.root, path)
                 amiss.add(("needed", path, why or "bytes_differ"))
+        for holder, name, gate in GATES:
+            if holder in sources:  # (one that is not there, or not as listed, is said above)
+                said = _text_of(sources[holder], name)
+                if said is None or said != listed.get(gate):
+                    amiss.add(("needed", gate, "gate_not_said" if said is None else "gate_differs"))
         fixed = dict(wanted)
         for name in sorted(set(fixed) | other):
             want, have = fixed.get(name), versions.get(name) if type(versions) is dict else None
@@ -741,6 +779,16 @@ def judged(record, manifest, modules, versions, wanted, entries, handover=HANDOV
         return Judgment(clear, clear and simulated is False and ours, tuple(sorted(amiss)), tuple(loaded), checked, proven)
     except Exception:  # noqa: BLE001 - not judged is not clear
         return Judgment(False, False, (("judgment", "", "bad_input"),), ())
+
+
+def _text_of(source, name):
+    """The one text a source gives a name at its top, read and not run; None when it is given none, more than one, or
+    something that is worked out."""
+    given = [node for node in ast.walk(ast.parse(source)) if isinstance(node, (ast.Name, ast.arg, ast.alias))
+             and name == (node.id if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load) else getattr(node, "asname", None) or getattr(node, "name", None))]
+    held = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name) and node.targets[0].id == name]
+    return held[0].value if len(given) == len(held) == 1 and isinstance(held[0], ast.Constant) and type(held[0].value) is str else None
 
 
 def _reach(names, listed, sources, packages):
