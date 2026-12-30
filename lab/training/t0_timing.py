@@ -46,7 +46,16 @@ from .cash_flow import FlowError, opened_as_told, opens_as, plan_refused
 from .cash_scenarios import _file_of
 from .chunk_handover import _Fresh, _light, _looked, _path_of, _raw
 from .copy_evidence import entry as evidence_for
-from .copy_evidence import frozen_among, hold_to, light, makers, reread, stands
+from .copy_evidence import (
+    frozen_among,
+    hold_to,
+    light,
+    makers,
+    reread,
+    stands,
+    turned_among,
+    turns,
+)
 from .hand_evidence import BadEvidence
 from .joint_prestart import Stage, together
 from .joint_prestart import loose as apart_from
@@ -584,6 +593,8 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
     if lacking or both is None:
         return Timing(False, f"both:{lacking or 'no_evidence'}")
     made_with = makers(supervisors)
+    turned = turns(made_with)
+    back = lambda: turned_among(made_with, turned, supervisors, made_up)  # somebody in a group seen gone, since now
     if not hold_to(evidence, supervisors) and made_up is not True:
         return Timing(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     moved = lambda: held is not None and light(evidence) != held  # the copy's files, by their marks: asked before every hand
@@ -644,11 +655,14 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             loose = lambda: [(ARMS[n], ":".join(where)) for n in (0, 1)
                              for where in (apart_from(supervisors[n], plans[n]),) if where is not None]
             still = lambda marks=tuple(was for _, was in settled), loose=loose, sent=sent: _all_intact(supervisors) and not loose() \
-                and not moved() and all(_mark(books[n]) == was for n, was in enumerate(marks)) and sent.settles() and stands(evidence)
+                and not moved() and all(_mark(books[n]) == was for n, was in enumerate(marks)) and sent.settles() and stands(evidence) \
+                and back() is None
             if loose():
                 raise _Loose(*loose()[0])
             if moved() or (number and held is not None and reread(evidence, number, held)):
                 raise FlowError("copy_changed")  # arm b's files are read whole again before it is begun
+            if back() is not None:
+                raise FlowError("group_back")
             if not still():
                 raise FlowError("arm_a_differs" if _all_intact(supervisors) else "files_differ")
             watch = supervisor = _Watching(supervisors[number], still)
@@ -662,7 +676,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
             # ... and both supervisors asked whose they are once more under each arm's registration lock (review
             # 8175893470): one that became another's after the look above is refused there - nothing registered.
             given["with_held"] = lambda loose=loose, sent=sent: \
-                _LOOSE if loose() else "copy_changed" if moved() else "inputs_changed" if not sent.still() else None if stands(evidence) else "copy_changed"
+                _LOOSE if loose() else "copy_changed" if moved() else "inputs_changed" if not sent.still() else "copy_changed" if not stands(evidence) else None if back() is None else "group_back"
             record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given)
             if record.outcome.status == "refused" and record.outcome.code == _LOOSE:
                 raise _Loose(*(loose() or [(arm, "run_id:system_of_another_run")])[0])
@@ -798,5 +812,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
     # exit or a usage that could not be read, be it put right since, is no evidence. The accounts stay as they are.
     if (amiss := frozen_among(made_with, supervisors, made_up)) is not None:
         return Timing(False, f"{ARMS[amiss[0]]}:host_frozen:{amiss[1]}", tuple(records), tuple(wanted), difference)
+    if (whose := back()) is not None:  # ... nor beside a group seen gone that had somebody in it again (review 8204409884)
+        return Timing(False, f"{ARMS[whose]}:group_back", tuple(records), tuple(wanted), difference)
     return Timing(True, None, tuple(records), tuple(wanted), difference, done, tuple(whole), tuple(inside),
                   tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole))

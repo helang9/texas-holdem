@@ -103,7 +103,16 @@ from .cash_flow import FlowError
 from .cash_scenarios import ScenarioRun, _file_of, scenario_sources
 from .cash_sources import BadSource
 from .copy_evidence import entry as evidence_for
-from .copy_evidence import frozen_among, hold_to, light, makers, reread, stands
+from .copy_evidence import (
+    frozen_among,
+    hold_to,
+    light,
+    makers,
+    reread,
+    stands,
+    turned_among,
+    turns,
+)
 from .evaluation_run import EvaluationRun, evaluated, tables
 from .first_trial_drill import (
     _MEASURES,
@@ -792,6 +801,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
             return Trial(False, f"{('training', 'evaluation')[stage]}:{what}")
         return Trial(False, f"{('training', 'evaluation')[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
     made_with = makers((training_supervisor, evaluation_supervisor))
+    turned = turns(made_with)
+    back = lambda: turned_among(made_with, turned, (training_supervisor, evaluation_supervisor), made_up)  # since now
     if not hold_to(evidence, (training_supervisor, evaluation_supervisor)) and made_up is not True:
         return Trial(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     # The training's seats too (review 8188489259): what each of its tables really plays from - the agents made for
@@ -840,7 +851,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
                                with_free=((evaluation_plan.run_id, f"cash:{later}"),),
                                with_reserve_ms=budgets[1].cpu_seconds * 1000,
-                               with_held=lambda: None if apart() is None and sitting.held() and stands(evidence) else "not_held", **measures)
+                               with_held=lambda: None if apart() is None and sitting.held() and stands(evidence) and back() is None else "not_held", **measures)
     except FlowError as failed:
         return Trial(False, f"training:{failed.code}")
     waiting["training"] = (plan.run_id, meter, training)
@@ -940,7 +951,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     try:
         # under the registration's lock and before every permit: the same question of the flows, once more
         judged = evaluation.run(evaluation_plan, book, later, budget, supervisor=evaluation_supervisor,
-                                with_held=lambda: None if apart() is None and seats.held() and stands(evidence) else "not_held",
+                                with_held=lambda: None if apart() is None and seats.held() and stands(evidence) and back() is None else "not_held",
                                 **evaluating)
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")
@@ -1056,4 +1067,6 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # ... and what both runs' groups were made with, after everything that reads anything (review 8203185368)
     if (amiss := frozen_among(made_with, (training_supervisor, evaluation_supervisor), made_up)) is not None:
         return replace(kept, reason=f"{('training', 'evaluation')[amiss[0]]}:host_frozen:{amiss[1]}", evaluation=judged, pending_ms=booked[0])
+    if (whose := back()) is not None:  # ... nor beside a group seen gone that had somebody in it again (review 8204409884)
+        return replace(kept, reason=f"{('training', 'evaluation')[whose]}:group_back", evaluation=judged, pending_ms=booked[0])
     return replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])

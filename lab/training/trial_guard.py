@@ -241,27 +241,57 @@ _SHARED, _RESERVED = 0x40000002, 0x40000001  # where the library locks a databas
 _WRITER, _KEPT = 120, 128  # ... and the index of its log: the one writer, and every process that has it open
 
 
-def _locks(kind):
-    """The files this process holds a lock of `kind` on, by the byte it starts at: {(file, first byte)} - or None
-    where the table of locks cannot be read."""
+_LOOKS = 8  # how many times the same state is read again before what is not seen in it is not known
+
+
+def _spans(kind):
+    """The locks of `kind` this process holds: {(file, first byte, last byte)} - or None where they cannot be read.
+
+    Asked of each open descriptor (`/proc/self/fdinfo`), which lists the locks of its own file taken through it, all
+    at one moment. The machine's whole table (`/proc/locks`) is gone through piece by piece while others take and
+    leave locks, and a line of this process's may be left out of it (review 8204409884). A lock goes with the
+    descriptor it was taken through, so none this process holds is on a descriptor that is not there."""
+    found = set()
     try:
-        with open("/proc/locks") as table:
-            lines = [line.split() for line in table]
-        found = set()
-        for line in lines:
-            if line[1:4] == ["POSIX", "ADVISORY", kind] and line[4] == str(os.getpid()):
-                major, minor, inode = line[5].split(":")
-                found.add(((os.makedev(int(major, 16), int(minor, 16)), int(inode)), int(line[6])))
+        for name in os.listdir("/proc/self/fdinfo"):
+            try:
+                with open(f"/proc/self/fdinfo/{name}") as said:
+                    lines = [line.split() for line in said if line.startswith("lock:")]
+            except FileNotFoundError:
+                continue  # closed since it was listed - the listing's own descriptor is one
+            for line in lines:
+                if line[2:5] == ["POSIX", "ADVISORY", kind] and line[5] == str(os.getpid()):
+                    major, minor, inode = line[6].split(":")
+                    found.add(((os.makedev(int(major, 16), int(minor, 16)), int(inode)), int(line[7]), line[8]))
         return found
     except (OSError, ValueError, IndexError):
         return None
 
 
-def _file_of(db, new, held_before):
+def _locks(kind):
+    """The files this process holds a lock of `kind` on, by the byte it starts at: {(file, first byte)} - or None
+    where that cannot be read."""
+    found = _spans(kind)
+    return None if found is None else {(file, first) for file, first, _ in found}
+
+
+def _named(file):
+    """What this process's descriptors of a file are called now, wherever it was moved."""
+    found = set()
+    for name, one in (_open_files() or {}).items():
+        if one == file:
+            try:
+                found.add(os.readlink(f"/proc/self/fd/{name}"))
+            except OSError:
+                pass
+    return found
+
+
+def _file_of(db, new, held_before, open_before):
     """The file a connection is on, by the locks it takes itself - or None: not known, and then no path's.
 
     `new` is what came onto this process's descriptors as the connection was made, `held_before` the shared locks
-    this process held before that. Neither says which file the connection is on (reviews 8175893470, 8176299883):
+    this process held before that and `open_before` its descriptors then. None says which file the connection is on (reviews 8175893470, 8176299883):
     the library makes a connection on a descriptor it kept where it has one, and a file that is new here may be
     another opening's. What does:
 
@@ -272,7 +302,14 @@ def _file_of(db, new, held_before):
       at all (review 8177017745). The index it writes under is seen: where that index was not this process's
       before and is now, the connection came by no kept descriptor, and its file is the one new file - when that
       is one, locked now and not before. In every other case - a kept descriptor, the book open here already -
-      it is not known."""
+      it is not known.
+
+    A lock that is not seen is not one that is not held (review 8204409884): one line left out, once, had a used
+    book taken for the empty one at its path. So nothing rests on a line's not being there. That an index was not
+    this process's before is told by its descriptors then - an index in use here is open here - with none of them
+    gone since, and the index is called what its file is, with `-shm`; the locks may only speak against it. What must
+    be there is looked for again, `_LOOKS` times at the most, in the one state - this connection's own begun
+    writing, nothing written - and all of it in one look: no two looks are put together."""
     try:
         if db.in_transaction:
             return None
@@ -284,28 +321,46 @@ def _file_of(db, new, held_before):
         try:
             db.execute("BEGIN IMMEDIATE")
             try:
-                after, held = _locks("WRITE"), _locks("READ")
+                look = (lambda: _under_the_log(new, held_before, open_before)) if log else _reserved
+                found = next((seen for seen in (look() for _ in range(_LOOKS)) if seen is not None), None)
             finally:
                 db.execute("ROLLBACK")
         finally:
             db.execute(f"PRAGMA busy_timeout = {int(waits)}")
-        if before is None or after is None or held is None:
+        ended = _locks("WRITE")
+        if found is None or before is None or ended is None:
             return None
-        taken = after - before
-        if not log:
-            files = {file for file, first in taken if first == _RESERVED}
-            return next(iter(files)) if len(files) == 1 else None
-        index = {file for file, first in taken if first == _WRITER}
-        shared = {file for file, first in held if first == _SHARED}
-        if len(index) != 1:
-            return None
-        if held_before is not None and new is not None and len(new) == 1:
-            (file,), mark = new, (next(iter(index)), _KEPT)
-            if mark not in held_before and mark in held and (file, _SHARED) not in held_before and file in shared:
-                return file
-        return None
+        file, mine = found
+        return None if mine in before or mine in ended else file  # a lock that was there already, or still is, is another's
     except Exception:  # noqa: BLE001 - a book that cannot be begun in, a table that cannot be read: not known
         return None
+
+
+def _reserved():
+    """(the file, the lock) of the one file this process has begun to write in, outside the log's mode - or None."""
+    after = _locks("WRITE")
+    files = {file for file, first in after or () if first == _RESERVED}
+    if len(files) != 1:
+        return None
+    (file,) = files
+    return file, (file, _RESERVED)
+
+
+def _under_the_log(new, held_before, open_before):
+    """(the file, the lock) in the log's mode, from one look - or None. See `_file_of`."""
+    after, held, now = _locks("WRITE"), _locks("READ"), _open_files()
+    if None in (after, held, now, new, held_before, open_before) or len(new) != 1:
+        return None
+    indexes = {file for file, first in after if first == _WRITER}
+    if len(indexes) != 1:
+        return None
+    (file,), (index,) = new, indexes
+    if index in open_before.values() or any(now.get(name) != one for name, one in open_before.items()):
+        return None  # its index was open here before, or something that was open is gone: what, and since when, is not known
+    if (index, _KEPT) in held_before or (file, _SHARED) in held_before or (index, _KEPT) not in held or (file, _SHARED) not in held:
+        return None
+    names = _named(file)
+    return (file, (index, _WRITER)) if names and _named(index) == {name + "-shm" for name in names} else None
 
 
 class TrialBook:
@@ -334,7 +389,7 @@ class TrialBook:
         # book for the file of any path.
         new = None if before is None or opened is None else \
             {file for name, file in opened.items() if before.get(name) != file}
-        self._file = _file_of(self._db, new, held_before)
+        self._file = _file_of(self._db, new, held_before, before)
 
     def close(self):
         self._db.close()
@@ -580,7 +635,9 @@ class Supervised:
     # does not say - and then, when both counts rose, whose time the children's count shows is not known.
     # Anything else is a count that was said: it is held against both counts it is a part of (review
     # 8154846407), and one that is no count, or more than either, contradicts them.
-    waited_us: int | None = None
+    # "not_yet" is no count either (review 8204409884): the group is empty and the wait for its worker has not been
+    # answered - what it used is not in the children's count, and will come into it later.
+    waited_us: int | str | None = None
 
 
 class _Watch:
@@ -835,11 +892,17 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
             told, least, waited = False, getattr(failed, "least_cpu_us", 0), None  # what its group is known to have used, at least
             least = least if _whole(least) else 0
         call.update(left=0, live=None)  # no permit of this call is good any longer
-        measured = watch.read(least, True, waited, told)
+        waiting = told and waited == "not_yet"
+        measured = watch.read(least, True, 0 if waiting else waited, told)
         if not told:  # whether the step ran, runs still or was stopped is not known
             return closed(FAILED, "supervisor_failed", whole=True)
         if not said.group_gone:  # something it started may still be using the processor
             return closed(FAILED, "group_not_stopped", whole=True)
+        if waiting:
+            # Its time would be counted again when the wait is answered, in whatever is measured then (review
+            # 8204409884). The trial ends here, with no less than its budget taken, and the book takes no new one.
+            watch.known = False
+            return closed(FAILED, "usage_unknown", whole=True)
         if not measured:
             return closed(FAILED, "meter_failed", whole=True)
         if said.ended == "stopped":  # at a hard limit: nothing more is asked of the step, and nothing is completed

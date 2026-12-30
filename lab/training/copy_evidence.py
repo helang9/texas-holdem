@@ -291,6 +291,33 @@ def frozen_among(taken, supervisors, made_up):
     return None
 
 
+def turns(taken):
+    """How often each maker had read somebody in a group seen gone, as each counts it, before anything is registered."""
+    found = []
+    for maker in taken:
+        ask = getattr(maker, "turned", None)
+        try:
+            found.append(ask() if callable(ask) else "unsaid")
+        except Exception:  # noqa: BLE001 - it cannot say
+            found.append("unknown")
+    return tuple(found)
+
+
+def turned_among(taken, before, supervisors, made_up):
+    """The number of the first supervisor whose maker read somebody in a group seen gone since `before` was taken, or
+    None (review 8204409884). Asked before every permit, and of both, last of all, before there is a result: the
+    group being empty again does not undo it - for this entry; the next begins on what it finds then. From memory. A
+    maker put in another's place since, or one that cannot say, is one; one that keeps no such count is let by on a
+    fixture's records alone."""
+    now = makers(supervisors)
+    for number, (maker, count, said) in enumerate(zip(taken, before, turns(now), strict=True)):
+        if said == count == "unsaid" and made_up is True:
+            continue
+        if maker is not now[number] or type(said) is not int or said != count:
+            return number
+    return None
+
+
 def light(source):
     """What the needed files are without reading them: for each declared path, the file it comes to and its size and
     times - and, where the source says how to ask what was loaded, that it stands. None when any cannot be asked,

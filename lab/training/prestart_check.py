@@ -79,7 +79,7 @@ from urllib.parse import quote
 from .group_supervisor import REQUIRED
 from .ledger_audit import ON_RECORD, _bad, audit, entry_error
 from .t0_entry import _SHA, SHARES, Plan, _runs, _tails
-from .trial_guard import Budget, TrialBook
+from .trial_guard import _LOOKS, Budget, TrialBook, _spans
 
 ITEMS = ("task", "run_id", "version", "depends_on", "inputs", "budget", "isolation", "records", "share", "book", "reclaimed",
          "entry")
@@ -150,16 +150,11 @@ def _line_error(line, labels):
 
 def _kept_open(file, index):
     """Whether a connection of this process keeps the book open in the log's mode: it holds, for as long as it
-    does, a shared lock on the file's shared bytes and one on byte 128 of the index. Read from the table of locks;
-    False where that cannot be read - not shown is not known."""
-    def lock(of, first, last):
-        return f"{os.getpid()} {os.major(of.st_dev):02x}:{os.minor(of.st_dev):02x}:{of.st_ino} {first} {last}"
-    try:
-        with open("/proc/locks") as table:
-            locks = {" ".join(line.split()[4:]) for line in table if line.split()[1:4] == ["POSIX", "ADVISORY", "READ"]}
-    except (OSError, ValueError):
-        return False
-    return lock(index, 128, 128) in locks and lock(file, 0x40000002, 0x40000002 + 509) in locks
+    does, a shared lock on the file's shared bytes and one on byte 128 of the index. Both must be seen in one look;
+    a look that shows fewer is taken again, a few times (review 8204409884), and what no look shows is not known:
+    False."""
+    needed = {((index.st_dev, index.st_ino), 128, "128"), ((file.st_dev, file.st_ino), 0x40000002, str(0x40000002 + 509))}
+    return any(needed <= (_spans("READ") or set()) for _ in range(_LOOKS))
 
 
 def _opened(plan, book):
