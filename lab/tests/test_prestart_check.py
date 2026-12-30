@@ -2227,3 +2227,84 @@ def test_one_who_maps_another_file_in_a_time_of_its_own_is_not_taken_for_this_co
         over.set()
         thread.join()
         book.close()
+
+
+@pytest.mark.parametrize("what", [TimeoutError, KeyboardInterrupt])
+@pytest.mark.parametrize("turn", [1, 8, 9])
+@pytest.mark.parametrize("statement", ["ROLLBACK", "PRAGMA main.locking_mode = normal", "SELECT count(*) FROM main.sqlite_master"])
+@pytest.mark.parametrize("after", [False, True])
+def test_a_book_is_given_back_whenever_the_asking_is_broken_off(tmp_path, path, monkeypatch, what, turn, statement, after):
+    """The seventh adversarial review's own: broken off as it gave its file back, the connection went on keeping the
+    file to itself, and every other process was kept out. (The ninth is the end that is made sure of at last.)"""
+    from training import trial_guard
+
+    beside, kept, real, seen = in_the_log(str(tmp_path / "other.db")), in_the_log(path), sqlite3.connect, []
+    log = [open(path + side, "rb").read() for side in ("", "-wal")]  # noqa: SIM115
+    kept.close()
+    for side, had in zip(("", "-wal"), log, strict=True):
+        with open(path + side, "wb") as file:
+            file.write(had)  # as it is left when nobody comes to close it
+    alone = trial_guard._held_alone
+
+    class Broken(sqlite3.Connection):
+        breaks = False
+
+        def execute(self, said, *more):
+            if self.breaks and said == statement:
+                seen.append(said)
+                if len(seen) == turn:
+                    if after:
+                        super().execute(said, *more)
+                    raise what
+            return super().execute(said, *more)
+
+    def held_alone(db):
+        db.breaks = True
+        return alone(db)
+
+    monkeypatch.setattr(trial_guard, "_held_alone", held_alone)
+    monkeypatch.setattr(trial_guard.sqlite3, "connect", lambda *args, **more: real(*args, factory=Broken, **more))
+    book = None
+    try:
+        book = TrialBook(path)
+        assert book._file == (None if len(seen) >= turn else id_of(path))
+        assert book._db.execute("PRAGMA locking_mode").fetchone() == ("normal",) and book._db.in_transaction is False
+    except KeyboardInterrupt:
+        assert what is KeyboardInterrupt
+    second = real(path, isolation_level=None, timeout=0)
+    try:
+        assert len(seen) >= turn or statement == "ROLLBACK"  # (there is nothing to take back in the ninth)
+        assert (book is None) is (what is KeyboardInterrupt and len(seen) >= turn)
+        second.execute("INSERT INTO unconfirmed VALUES ('by another')")
+    finally:
+        second.close()
+        beside.close()
+        if book is not None:
+            book.close()
+
+
+def test_a_book_that_cannot_be_given_back_is_closed_and_not_handed_out(tmp_path, path, monkeypatch):
+    from training import trial_guard
+
+    beside, first = in_the_log(str(tmp_path / "other.db")), in_the_log(path)
+    monkeypatch.setattr(trial_guard, "_mapped", lambda _db: None)
+    first.close()
+
+    def broken(_byte, begin, _end):
+        begin()
+        raise OSError
+
+    def never(_end):
+        raise trial_guard._KeptAlone
+
+    real = trial_guard._follows
+    monkeypatch.setattr(trial_guard, "_follows", lambda byte, *more: real(byte, *more) if byte != FILE_SHARED else broken(byte, *more))
+    monkeypatch.setattr(trial_guard, "_given_back", never)
+    try:
+        with pytest.raises(trial_guard._KeptAlone):
+            TrialBook(path)
+        second = sqlite3.connect(path, isolation_level=None, timeout=0)
+        second.execute("INSERT INTO unconfirmed VALUES ('by another')")
+        second.close()
+    finally:
+        beside.close()
