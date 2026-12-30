@@ -343,6 +343,19 @@ class LinuxOps:
     def _member(self, path, name, text, seen=()):
         return self._noted(path, self._agreed(path, name, text, seen))
 
+    def _read_in(self, path, seen, name, text):
+        """`_observed`, and noted if it shows somebody in a group seen gone: by the one reading, whatever the other file
+        says and whatever is read next. Somebody who is gone again by then was there (review 8204409884)."""
+        try:
+            there = self._observed(seen, name, text)
+        except Blocked as blocked:
+            if blocked.code == "exit_evidence_conflict":  # somebody there, after nobody was
+                self._noted(path, True)
+            raise
+        if there:
+            self._noted(path, True)
+        return there
+
     def _agreed(self, path, name, text, seen):
         """Whether a group of this object's has a member, from its two files: `text` is what `name` said just now,
         and the other is read after it. They are never read at one instant, and a member may go between them: that
@@ -356,13 +369,13 @@ class LinuxOps:
         Every reading is held to those before it (`_observed`), and to what `seen` says was read for this same asking
         before `text` was. A file missing, or not whole, is `Blocked` as ever."""
         seen = set(seen)
-        there = self._observed(seen, name, text)
+        there = self._read_in(path, seen, name, text)
         other = "cgroup.procs" if name == "cgroup.events" else "cgroup.events"
-        if self._observed(seen, other, self._beside(path, other)) == there:
+        if self._read_in(path, seen, other, self._beside(path, other)) == there:
             return there
         for _ in range(TRIES):
-            said = self._observed(seen, "cgroup.events", self._beside(path, "cgroup.events"))
-            if self._observed(seen, "cgroup.procs", self._beside(path, "cgroup.procs")):
+            said = self._read_in(path, seen, "cgroup.events", self._beside(path, "cgroup.events"))
+            if self._read_in(path, seen, "cgroup.procs", self._beside(path, "cgroup.procs")):
                 return True
             if not said:
                 return False

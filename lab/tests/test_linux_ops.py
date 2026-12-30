@@ -1941,6 +1941,26 @@ def test_how_often_a_group_seen_gone_had_somebody_in_it_is_counted_once_each_tim
     assert adapter.turned() == 2 and len(sim.log) == asked  # from memory
 
 
+@pytest.mark.parametrize("first", ["cgroup.procs", "cgroup.events"])
+def test_somebody_shown_by_one_file_and_by_nothing_read_after_it_was_there(first):
+    """The other file, read at once after, has nobody, and so has every reading since: the group is empty, nothing is
+    frozen - and it is counted all the same, once."""
+    sim = Sim()
+    ops, adapter, system, groups = two_gone(sim)
+    path, real = f"{ROOT}/run-t-1/{first}", sim.read
+
+    def read(where, size=None):
+        if where != path:
+            return real(where, size)
+        sim.read = real
+        return "555\n" if first == "cgroup.procs" else "populated 1\nfrozen 0\n"
+
+    sim.read = read
+    ops.read_file(path)
+    assert ops.turned == adapter.turned() == 1 and ops.frozen is None
+    assert groups[0].gone() is True and system.missing() == () and ops.turned == 1
+
+
 @pytest.mark.parametrize("again", [False, True], ids=["still there", "empty again at once"])
 def test_a_worker_let_go_before_has_no_further_yes_once_an_earlier_group_had_somebody_in_it(again):
     """The channel of a running worker: a yes stands; then the first group is read with somebody in it. No yes more
