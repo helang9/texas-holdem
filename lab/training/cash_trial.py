@@ -854,7 +854,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
                                with_free=((evaluation_plan.run_id, f"cash:{later}"),),
                                with_reserve_ms=budgets[1].cpu_seconds * 1000,
-                               with_held=lambda: None if apart() is None and sitting.held() and stands(evidence) and beside_both.amiss() is None else "not_held", **measures)
+                               with_held=lambda: None if apart() is None and sitting.held() and beside_both.last(evidence) is None else "not_held", **measures)
     except FlowError as failed:
         return Trial(False, f"training:{failed.code}")
     waiting["training"] = (plan.run_id, meter, training)
@@ -958,7 +958,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     try:
         # under the registration's lock and before every permit: the same question of the flows, once more
         judged = evaluation.run(evaluation_plan, book, later, budget, supervisor=evaluation_supervisor,
-                                with_held=lambda: None if apart() is None and seats.held() and stands(evidence) and beside_both.amiss() is None else "not_held",
+                                with_held=lambda: None if apart() is None and seats.held() and beside_both.last(evidence) is None else "not_held",
                                 **evaluating)
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")

@@ -358,14 +358,12 @@ def _mapped(db):
     else is mapped meanwhile.
 
     With it, before the looks and after them, its file is among those that have a map no longer than it was let to
-    make, and no shorter than that page needs. When that is one file alone, it is this connection's. When it is more, it is not known which: none is left
-    out for having been there before, or for staying after - that may be somebody taking turns with this one. Nothing is
-    written, and the one page asked for is this connection's own."""
+    make. When that is one file alone, it is this connection's. When it is more, it is not known which: none is left
+    out for having been there before, or for staying after - that may be somebody taking turns with this one - or for
+    being too short for the page asked for: it may be on another page of its file just now, and that one in its log. Nothing is written, and the one page asked for is this connection's own."""
     allowed = db.execute("PRAGMA mmap_size").fetchone()
     if allowed is None:
         raise _Untold  # this library makes no maps
-    if ("MMAP_READWRITE",) in db.execute("PRAGMA compile_options").fetchall():
-        raise _Untold  # one that maps a database to be written: its maps are not what `_maps` looks for
     log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     page, unit = db.execute("PRAGMA page_size").fetchone()[0], os.sysconf("SC_PAGE_SIZE")
     limited = lambda much: db.execute(f"PRAGMA mmap_size = {much}").fetchone() == (much,)
@@ -374,8 +372,7 @@ def _mapped(db):
             root = db.execute("SELECT rootpage FROM main.sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
             if root is None:
                 continue
-            least = root[0] * page  # its map holds that page to its end
-            much = -(-(least + page) // unit) * unit
+            much = -(-(root[0] + 1) * page // unit) * unit
             if not (limited(0) and limited(much + unit) and limited(0) and limited(much)):
                 break  # it does not do as it is told: what it says later is no sign
             db.execute("PRAGMA shrink_memory").fetchall()  # what it has in memory it would not read again
@@ -383,14 +380,14 @@ def _mapped(db):
             try:
                 if limited(much + unit):
                     continue  # it could be changed: it has no such page
-                looks = [_maps(least, much) for _ in range(_LOOKS)]
+                looks = [_maps(much) for _ in range(_LOOKS)]
                 if db.execute(f"PRAGMA mmap_size = {much + unit}").fetchone() != (much,):
                     return None
             finally:
                 on.close()
             if not limited(0):
                 return None  # (it is let go of, and may be told again)
-            after = [_maps(least, much) for _ in range(_LOOKS)]
+            after = [_maps(much) for _ in range(_LOOKS)]
             if not any(looks):
                 raise _Untold  # there is such a map, and the system does not show it
             files = {file for look in looks if look for file in look}
@@ -409,36 +406,22 @@ def _mapped(db):
     return None
 
 
-def _maps(least, much):
-    """How often each file that may be a database with a page in use is mapped in this process: from its start, shared
-    and to be read alone, over no less than `least` bytes and no more than `much` - {(device, inode): times}, or None
-    where that cannot be read. The library maps a database so. (The index of a log is mapped to be written, a
-    program's own parts to be private.) A file with less than `least` bytes in it has no such page and is not one, nor
-    is one of a length no database has (`_no_book`): the language's own table of character sets, that many a process
-    maps for good."""
+def _maps(much):
+    """How often each file that may be the one with a page in use is mapped in this process: from its start and to be
+    shared, over no more than `much` bytes - {(device, inode): times}, or None where that cannot be read. The library maps a database so. (A program's own parts are mapped to be private.) What cannot be
+    told from it so is a doubt and stays one, whatever its length or use (review 8211730934: a book with a byte
+    more at its end was left out for that, and another's file taken for it). No path is asked after."""
     found = Counter()
     try:
-        with open("/proc/self/maps", "rb") as said:  # (names are any bytes at all)
+        with open("/proc/self/maps", "rb") as said:  # (names are any bytes at all, and are not looked at)
             for line in said:
-                there, how, start, device, inode, *name = line.split(None, 5)
+                there, how, start, device, inode, *_ = line.split(None, 5)
                 (first, last), (major, minor) = there.split(b"-"), device.split(b":")
-                if inode != b"0" and how == b"r--s" and int(start, 16) == 0 and least <= int(last, 16) - int(first, 16) <= much:
-                    file = os.makedev(int(major, 16), int(minor, 16)), int(inode)
-                    if not _no_book(file, name[0].rstrip(b"\n") if name else b"", least):
-                        found[file] += 1
+                if inode != b"0" and how[3:4] == b"s" and int(start, 16) == 0 and int(last, 16) - int(first, 16) <= much:
+                    found[os.makedev(int(major, 16), int(minor, 16)), int(inode)] += 1
     except (OSError, ValueError):
         return None
     return found
-
-
-def _no_book(file, name, least):
-    """Whether a file is known to be no database with `least` bytes in it, by its own size, where it still has the name:
-    it has fewer, or it is not of whole pages - the smallest there are have 512, and the library writes whole ones."""
-    try:
-        there = os.stat(name)
-    except (OSError, ValueError):
-        return False  # not known: it counts
-    return (there.st_dev, there.st_ino) == file and (there.st_size < least or there.st_size % 512 != 0)
 
 
 def _follows(byte, begin, end):
@@ -479,9 +462,18 @@ def _held_alone(db):
         db.execute("BEGIN IMMEDIATE")
 
     def end():
-        _over(db)
-        db.execute("PRAGMA main.locking_mode = normal").fetchall()
-        db.execute("SELECT count(*) FROM main.sqlite_master").fetchall()
+        # The library may pass a request over and say nothing (review 8211730934). So what it does now is asked, and
+        # the lock is given back by a reading made after that: one that finds what is in the book, and no less. (Each
+        # try in words of its own: a statement that was passed over is kept, and would be again.)
+        for number in range(_LOOKS):
+            _over(db)
+            own = f" -- {number}" if number else ""
+            db.execute("PRAGMA main.locking_mode = normal" + own).fetchall()
+            mode = db.execute("PRAGMA main.locking_mode" + own).fetchone()
+            there = db.execute("SELECT count(*) FROM main.sqlite_master" + own).fetchone()
+            if mode is not None and str(mode[0]).lower() == "normal" and there is not None and there[0]:
+                return
+        raise _KeptAlone
 
     outside = sys.exception()
     try:

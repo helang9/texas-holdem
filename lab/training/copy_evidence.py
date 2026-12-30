@@ -364,8 +364,21 @@ class Beside:
 
     def takes(self, void):
         """Whether each of the makers took one asking more, for the length of the entry, and is where it was."""
-        took = [_took(maker, lambda: None if self._over else void(), self._made_up) for maker in self._taken]
+        took = [_took(maker, lambda: None if self._over else self._both(void), self._made_up) for maker in self._taken]
         return all(took) and all(one is now for one, now in zip(self._taken, makers(self._supervisors), strict=True)) and self.amiss() is None
+
+    def _both(self, void):
+        """What was loaded, and the two makers - and again: the one may come to nothing while the other is asked (review
+        8211730934). From memory: neither reads anything, or calls anybody."""
+        for asking in (void, self.void) * 2:
+            if (why := asking()) is not None:
+                return why
+        return None
+
+    def last(self, source):
+        """What an entry asks last of all, after every reading: before a run is registered, before a permit is counted.
+        The same as the makers do before each thing they do. None, or why not."""
+        return self._both(lambda: None if stands(source) else "copy_changed")
 
     def untaken(self):
         """The number of the first supervisor whose maker did not take the asking, or None. Then nothing is begun: the

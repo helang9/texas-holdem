@@ -662,8 +662,8 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
             loose = lambda: [(ARMS[n], ":".join(where)) for n in (0, 1)
                              for where in (apart_from(supervisors[n], plans[n]),) if where is not None]
             still = lambda marks=tuple(was for _, was in settled), loose=loose, sent=sent: _all_intact(supervisors) and not loose() \
-                and not moved() and all(_mark(books[n]) == was for n, was in enumerate(marks)) and sent.settles() and stands(evidence) \
-                and beside.amiss() is None
+                and not moved() and all(_mark(books[n]) == was for n, was in enumerate(marks)) and sent.settles() \
+                and beside.last(evidence) is None
             if loose():
                 raise _Loose(*loose()[0])
             if moved() or (number and held is not None and reread(evidence, number, held)):
@@ -683,7 +683,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
             # ... and both supervisors asked whose they are once more under each arm's registration lock (review
             # 8175893470): one that became another's after the look above is refused there - nothing registered.
             given["with_held"] = lambda loose=loose, sent=sent: \
-                _LOOSE if loose() else "copy_changed" if moved() else "inputs_changed" if not sent.still() else "copy_changed" if not stands(evidence) else beside.void()
+                _LOOSE if loose() else "copy_changed" if moved() else "inputs_changed" if not sent.still() else beside.last(evidence)
             record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given)
             if record.outcome.status == "refused" and record.outcome.code == _LOOSE:
                 raise _Loose(*(loose() or [(arm, "run_id:system_of_another_run")])[0])
