@@ -392,6 +392,7 @@ def test_the_operations_answer_for_the_children_of_their_own_groups_only(on):
 
 def test_operations_that_cannot_answer_for_other_children_leave_the_record_unsettled(on, monkeypatch):
     monkeypatch.setattr(on.ops, "shared", None, raising=False)
+    on.watcher = GroupSupervisor(CgroupSystem(on.adapter, ROOT, "run-t", enabled=True), "task", SHA, "run-t")  # they never could
     said = on.call()
     record = on.watcher.handed.records[0]
     assert said.waited_us == 200_000 and (record.exit, record.overlap_us, record.amiss) == ("unsaid", None, "wait_unknown")
@@ -899,3 +900,117 @@ def test_a_second_record_of_a_group_or_of_a_number_never_speaks_for_it(on, chang
     with pytest.raises(Unsettled):
         handed.charged_us(again, 100_000, 300_000)
     assert handed.written(record, ledger(record))(ONE, 500_000) is True
+
+
+# ------------------------------------------------------------- review 8216539558
+
+
+@pytest.mark.parametrize("change", [{}, {"version": "b" * 40}, {"task": "other"}, {"run_id": "run-u"}, {"task": None, "version": None}])
+@pytest.mark.parametrize("ends", ["returned", "raised", "a call inside", "the clock", "stopped"])
+def test_whose_a_call_is_is_fixed_before_anything_is_asked(on, change, ends):
+    """A permit gave the supervisor another version, and 700 ms were that one's."""
+    def renames():
+        for name, value in change.items():
+            setattr(on.watcher, name, value)
+
+    events = iter((("ask",), None))
+    on.act = lambda: next(events) or (("lost",) if ends == "raised" and on.ends() else on.ends())
+
+    def permit():
+        renames()
+        if ends == "a call inside":
+            with pytest.raises(Exception, match="not_ready"):
+                on.call()
+        return True
+
+    if ends == "the clock":
+        clock = on.watcher.system.clock_us
+        on.watcher.system.clock_us = lambda: (renames(), clock())[1]
+    on.watcher.call(WORK, ("the order", permit), 500_000 if ends == "stopped" else LONG, LONG)
+    record = next(one for one in on.watcher.handed.records if one.group == ONE)
+    line = on.watcher.records[-1]
+    assert (record.task, record.version, record.run_id, record.chunk, record.amiss) == ("task", SHA, "run-t", 1, None)
+    assert (line["task"], line["version"], line["run_id"]) == ("task", SHA, "run-t")
+    held = ledger(record)
+    assert on.ops.retire(ONE, on.watcher.handed.written(record, held)) is True
+
+
+@pytest.mark.parametrize("change", [{"version": "b" * 40}, {"task": "other"}])
+def test_a_start_that_failed_is_whose_it_was_too(on, change):
+    on.sim.ready = None
+    kill = on.sim.kill
+    on.sim.kill = lambda pid: ([setattr(on.watcher, name, value) for name, value in change.items()], kill(pid))[1]
+    record = on.fails()
+    assert (record.task, record.version, record.run_id, record.group) == ("task", SHA, "run-t", ONE)
+
+
+def test_a_group_that_is_another_run_s_by_its_name_is_not_this_call_s(on):
+    on.watcher.run_id = "run-u"
+    record = on.record()
+    assert (record.run_id, record.group, record.amiss) == ("run-u", ONE, "not_its_group")
+    stays(on, ONE, record, ledger(record))
+
+
+@pytest.mark.parametrize("lost, late, kids, known, charged", [
+    (None, False, 0.3, True, 600_000), ("gone", False, 0.3, False, 600_000), ("gone", True, 0.2, False, 600_000),
+    ("no answer", False, 0.3, False, 600_000), ("raises", False, 0.3, False, 600_000), ("a word", False, 0.3, False, 600_000),
+])
+@pytest.mark.parametrize("two", [True, False])
+def test_a_count_of_all_the_children_lost_while_the_call_runs_is_known_to_nobody(on, monkeypatch, two, lost, late, kids, known, charged):
+    if two:
+        second(on)
+    elif late or lost is None:
+        kids, late = 0.2, False
+    act, real = on.act, on.sim.wait
+    on.sim.wait = lambda pid: None if late and pid == getattr(on, "other", None) else real(pid)
+    answers = {"gone": None, "no answer": lambda path: None, "raises": lambda path: 1 // 0, "a word": lambda path: "none"}
+
+    def acts():
+        done = act()
+        if lost is not None:
+            monkeypatch.setattr(on.ops, "shared", answers[lost], raising=False)
+        return done
+
+    on.act = acts
+    counts, now = [0.0, 0.0], [0.0]
+    watch = _Watch(lambda: tuple(counts), lambda: now[0])
+    watch.enter()
+    assert on.watcher.ready() is True
+    said = on.call()
+    counts[:], now[0] = [0.1, kids], 1.0
+    record = on.watcher.handed.records[0]
+    assert (record.amiss is None) is known is watch.read(said.cpu_us, True, said.waited_us, True) is watch.read() is watch.known
+    assert watch.cpu == charged
+    if not known:
+        held = ledger(record)
+        assert on.ops.retire(ONE, on.watcher.handed.written(record, held)) == ("child_not_settled" if late else "line_not_written")
+        assert held.asked == [] and ONE in on.sim.dirs
+
+
+def test_a_count_that_was_there_for_the_call_before_is_not_one_that_never_was(on, monkeypatch):
+    on.call()
+    monkeypatch.setattr(on.ops, "shared", None, raising=False)
+    assert on.call().waited_us == -1 and on.watcher.handed.records[-1].amiss == "wait_unknown"
+
+
+@pytest.mark.parametrize("used", [100_000, 0])
+@pytest.mark.parametrize("when", ["before it is taken away", "as the ledger is asked", "never"])
+def test_one_more_in_the_group_after_the_record_was_made_keeps_it(on, used, when):
+    """The group's reading is the same, and so is the line: 200 ms were shared by then, and 300 are now."""
+    record = on.record()
+    held, handed = ledger(record), on.watcher.handed
+
+    def comes():
+        worker = on.ops.fork((901, 902))
+        on.ops.join(ONE, worker)
+        on.sim.procs[worker.pid]["used"] = used
+        on.sim._gone(worker.pid)
+        assert on.ops.shared(ONE) == 200_000 + used
+
+    if when == "never":
+        assert on.ops.retire(ONE, handed.written(record, held)) is True
+        return
+    if when.startswith("before"):
+        comes()
+    stays(on, ONE, record, held if when.startswith("before") else lambda one: (comes(), held(one))[1], "changed_while_retired")
+    assert len(held.asked) == (0 if when.startswith("before") else 1)

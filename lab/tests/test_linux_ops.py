@@ -1361,9 +1361,8 @@ def test_a_child_made_for_a_group_while_its_line_was_written_keeps_it(ended):
         sim.unwaited = not ended
         return True
 
-    said = ops.retire(path, written)
-    assert (said, sim.names().count("rmdir")) == ((True, 1) if ended else ("changed_while_retired", 0))
-    assert ops.frozen == (None if ended else "changed_while_retired")
+    # (ended or not: until review 8216539558 one that had ended by then was let pass)
+    assert ops.retire(path, written) == "changed_while_retired" == ops.frozen and "rmdir" not in sim.names()
 
 
 @pytest.mark.parametrize("taken", [True, False])

@@ -214,6 +214,7 @@ class LinuxOps:
         self._calls, self._reads, self._root, self._mount, self._python, self._gate = calls, reads, root, mount, python, gate
         self._made, self._gone, self._meters, self._why = [], set(), {}, None
         self._retired, self._owed, self._surveyed = set(), [], None  # groups taken away; children not known gone; the survey
+        self._counted = {}  # by group, who its children were and what each used there, as `shared` first answered for them
         self._unknown = set()  # groups a child may have been made for that nobody has the number of
         self._children = []  # every fork this object made
         self._emptied, self._again = set(), set()  # groups read as empty since a worker was last put in them; of those, with somebody in now
@@ -562,6 +563,11 @@ class LinuxOps:
             used, before = meter.usage_us(), [child for child in self._children if child.path == path and child.joined]
             if used and not before:
                 raise Blocked("overlap_unknown")  # somebody used time there, and no child is known to have been in it
+            # The children the line was made of are the group's still, one for one, and are when it was read (review
+            # 8216539558): one more changes what is shared - or used nothing, and is one more all the same.
+            counted = self._counted.get(path, self._children_of(path))
+            if self._children_of(path) != counted:
+                raise Blocked("changed_while_retired")
             if written(path, used) is not True:
                 raise Blocked("line_not_written")
             if path not in self._made:
@@ -580,7 +586,7 @@ class LinuxOps:
                 # Whoever was told the line may have asked something itself, and found something amiss (review
                 # 8200492309): the line stands as it was written, and so does the group.
                 return self.frozen
-            if any(child.path == path and self._settled(child) is not None for child in self._children):
+            if any(child.path == path and self._settled(child) is not None for child in self._children) or self._children_of(path) != counted:
                 raise Blocked("changed_while_retired")  # one made for it meanwhile: the line does not have what it used
             calls.rmdir(path)
         except Blocked as blocked:
@@ -596,6 +602,7 @@ class LinuxOps:
         for seen in (self._gone, self._emptied, self._again):
             seen.discard(path)
         del self._meters[path]
+        self._counted.pop(path, None)
         return True
 
     # ------------------------------------------------------------- the two ways
@@ -871,7 +878,13 @@ class LinuxOps:
         put = [child for child in made if child.joined]
         if not put and self._meter(path)._last != 0:  # as last read, by whoever read it: no file is read here
             raise Refused("overlap_unknown")
-        return sum(child.used - child.before_us for child in put)
+        total = sum(child.used - child.before_us for child in put)
+        self._counted.setdefault(path, self._children_of(path))
+        return total
+
+    def _children_of(self, path):
+        """Who was put in the group, and what each used there. (One made for it that never was in it is none of these.)"""
+        return tuple((child, child.used, child.before_us) for child in self._children if child.path == path and child.joined)
 
 
 class _Noting(Meter):

@@ -224,6 +224,10 @@ class HostAdapter:
             total = held[1]
         return total
 
+    def shares(self):
+        """Whether the operations keep the count `shared` asks for. Asks nothing of them."""
+        return callable(getattr(self._ops, "shared", None))
+
     def shared(self, path):
         """The time of every child the operations made for this path, not of the one worker `waited` answers for alone:
         one that never became a worker, or that somebody else put in the group, is the operations' to know of

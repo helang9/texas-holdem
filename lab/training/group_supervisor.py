@@ -77,6 +77,8 @@ class GroupSupervisor:
     def __init__(self, system, task, version, run_id, tick_us=1_000_000):
         self.system, self.task, self.version, self.run_id, self.tick_us = system, task, version, run_id, tick_us
         self.records, self._last = [], None
+        self._counts = None  # whether the system's groups answer for all their children; once they did, they do
+        self._shares()
         self.handed, self._issue = issuing()  # the calls' records, to be asked of; and the one way another gets among them
 
     def missing(self):
@@ -103,7 +105,11 @@ class GroupSupervisor:
         if not (_whole(cpu_left) and _whole(wall_left)) or len(args) < 1 or not callable(args[-1]):
             raise Unsupervisable("bad_call")
         permit = args[-1]
-        line = {}  # this call's own, as it was written: a call made inside this one has another (review 8215869520)
+        # This call's own, as it was written: a call made inside this one has another (review 8215869520). Whose it is
+        # is fixed here, before anything outside is asked: what a permit or a system makes of the supervisor's names
+        # while the call runs moves nothing that was used to another task, version or run (review 8216539558).
+        line = {"task": self.task, "version": self.version, "run_id": self.run_id}
+        self._shares()
         self._last = None
         began = self._clock()
         try:
@@ -195,21 +201,36 @@ class GroupSupervisor:
     def _write(self, line, **said):
         """The call's line - and in `line`, for its record, what it said as it was written: `records` is anybody's to
         change, and another call's line may be the last there by the time this one's record is made."""
-        line.update({"task": self.task, "version": self.version, "run_id": self.run_id, **said})
+        line.update(said)
         self.records.append(dict(line))
+
+    def _shares(self):
+        """Note whether the system says its groups answer for all their children: before a call, when nothing of it is
+        there yet. True stays True. What was there and cannot be asked any more is not known - and is not taken for
+        a system that never had it (review 8216539558). None: the system does not say, and the group is gone by."""
+        ask = getattr(self.system, "shares", None)
+        if ask is None or self._counts is True:
+            return
+        try:
+            self._counts = ask() is not False
+        except Exception:  # noqa: BLE001 - no clear no
+            self._counts = True
 
     def _settle(self, group, used, line):
         """How much of the group's time is in the children's count, by all its children, and the call's record handed out
         with the same - also when the asking was cut short: then nothing is known of the wait. One answer for the
         guard and for the record (review 8215869520): a child that is late, or whose time does not agree, is so for
-        both. Only of a group that cannot answer for the others at all is the worker's own count returned as before,
-        while the record says it is not known: what makes such groups starts one worker in each, and takes none away."""
+        both. Only of a group that never could answer for the others (`_shares`) is the worker's own count returned as
+        before, while the record says it is not known: what makes such groups starts one worker in each, and takes
+        none away. Of one that could, or that has the question and gives no answer, it is known to neither."""
         known = None
         try:
             waited = known = self._waited(group, used)
             if line["group_gone"] is True and _whole(waited):
                 known = None
                 known = self._shared(group, waited)
+                if known is None and (hasattr(group, "shared_us") if self._counts is None else self._counts):
+                    known = -1  # asked, and no answer: not the same as not said
             return waited if known is None else known
         finally:
             self._hand_out(group, known, line)

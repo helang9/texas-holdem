@@ -150,6 +150,11 @@ class CgroupSystem:
     def clock_us(self):
         return self._host.clock_us()
 
+    def shares(self):
+        """Whether the host can answer for every child of a group, and not for its one worker alone (CASH-10B)."""
+        ask = getattr(self._host, "shares", None)
+        return ask() is True if callable(ask) else callable(getattr(self._host, "shared", None))
+
     def spawn(self, step, args):
         """A group of this trial's own with the worker in it - or nothing at all."""
         if self.missing() != ():
