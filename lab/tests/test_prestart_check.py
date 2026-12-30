@@ -6,6 +6,7 @@ Issue #1, plan 8162722153 (4). Nothing is started, measured or booked by what is
 import contextlib
 import os
 import sqlite3
+import sys
 from collections import Counter
 from dataclasses import replace
 
@@ -2454,7 +2455,7 @@ def test_what_another_connection_maps_meanwhile_is_not_this_one_s(tmp_path, path
             one.execute("PRAGMA shrink_memory")
             one.execute("SELECT count(*) FROM once").fetchall()
 
-    def maps(least, much):
+    def maps(much):
         looks.append(much)
         at = len(looks)
         lengths = {"as in the review": {3: (4096,), 4: (8192,)}.get(at % 6, ()), "both lengths at once": (8192, 12288),
@@ -2462,7 +2463,7 @@ def test_what_another_connection_maps_meanwhile_is_not_this_one_s(tmp_path, path
                    "only in the looks": (much,) if at % 16 in range(1, 9) else (), "only one length": (4096,) if at % 6 == 3 else ()}[beat]
         for one, length in zip(beside, (*lengths, 0, 0), strict=False):
             read(one, length)
-        return real(least, much)
+        return real(much)
 
     def asked(db):
         hand_over(path, moved, spare)
@@ -2718,9 +2719,10 @@ def test_whatever_bytes_a_name_is_of_the_book_is_known(tmp_path, path, journal, 
 @pytest.mark.parametrize("journal", ["delete", "wal"])
 @pytest.mark.parametrize("bytes_", [27028, 28672])
 @pytest.mark.parametrize("more", [0, 400], ids=["as it is made", "with many trials before the others were made"])
-def test_what_a_program_maps_of_its_own_is_no_book_where_it_is_too_short_for_one(tmp_path, path, journal, bytes_, more):
+def test_what_a_program_maps_of_its_own_is_a_doubt_where_it_could_be_the_book(tmp_path, path, journal, bytes_, more):
     """The ninth adversarial review's own: a book in the log's mode, read by another, with its first tables' pages in the
-    log again. The language's table of character sets - 27028 bytes, in a map of 28672 - was a second that could be it."""
+    log again. The language's table of character sets - 27028 bytes, in a map of 28672 - is a second that could be it. It
+    is not known then, and refused: a length is no sign (review 8211730934)."""
     import mmap
 
     if more:
@@ -2742,8 +2744,187 @@ def test_what_a_program_maps_of_its_own_is_no_book_where_it_is_too_short_for_one
     with open(table, "rb") as file, mmap.mmap(file.fileno(), 0, prot=mmap.PROT_READ):
         book = TrialBook(path)
         try:
-            could = bytes_ == 28672 and journal == "wal" and not more  # as long as a book of that length: it might be one
+            could = journal == "wal" and not more
             assert book._file == (None if could else id_of(path)) and book._gap is None
         finally:
             book.close()
             reader.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+@pytest.mark.parametrize("tail", [0, 1, 511, 512])
+@pytest.mark.parametrize("other", ["mapped", "not mapped", "no other"])
+def test_a_book_with_bytes_after_its_end_is_not_left_out_for_another_file(tmp_path, path, monkeypatch, journal, tail, other):
+    """Review 8211730934's own: a used book of 65537 bytes, all of it to be read, was no candidate for being of no whole
+    pages, and the empty one another connection had mapped was taken for it: clear, 43200000 ms left."""
+    from tests.test_joint_prestart import pair
+    from training import trial_guard
+    from training.joint_prestart import together
+
+    first_run_by_another(path, journal)
+    with open(path, "ab") as file:
+        file.write(b"\0" * tail)
+    spare, moved = str(tmp_path / "spare.db"), str(tmp_path / "used.db")
+    TrialBook(spare).close()
+    used, looks, beside = id_of(path), [], []
+
+    def watch(frame, event, _what):
+        if event != "call":
+            return
+        if frame.f_code is trial_guard._file_of.__code__ and not beside:
+            sys.setprofile(None)
+            hand_over(path, moved, spare)
+            beside.append(sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None))
+            sys.setprofile(watch)
+        elif frame.f_code is trial_guard._maps.__code__:
+            looks.append(None)
+            if other == "mapped" and len(looks) in (1, 9):
+                sys.setprofile(None)
+                beside[0].execute(f"PRAGMA mmap_size = {12288 if len(looks) == 1 else 0}")
+                assert beside[0].execute("SELECT count(*) FROM once").fetchone() == (0,)
+                sys.setprofile(watch)
+
+    before = sys.getprofile()
+    if other != "no other":
+        sys.setprofile(watch)
+    try:
+        book = TrialBook(path)
+    finally:
+        sys.setprofile(before)
+    for one in beside:
+        one.close()
+    try:
+        assert book._db.execute("SELECT count(*) FROM once").fetchone() == (1,)
+        assert book._file in ((used,) if other != "mapped" else (used, None))
+        found, both = checked_on(book, path, **FIRST), together(pair(path)[0], book, ON_RECORD)
+        assert found.clear is both.clear is False
+        if other == "no other":
+            taken(found)
+        else:
+            assert len(looks) >= 16 and states(found)["book"] == (GAP, "book_mismatch") and any("book_mismatch" in gap for gap in both.gaps)
+            assert rows(path) == []  # nothing is registered in the one at the path
+            hand_over(path, spare, moved)
+    finally:
+        book.close()
+    again = TrialBook(path)
+    try:
+        assert again._file == used
+        taken(checked_on(again, path, **FIRST))
+        assert again._db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    finally:
+        again.close()
+
+
+def rows(path):
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return db.execute("SELECT trial_id FROM once UNION ALL SELECT trial_id FROM trial").fetchall()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("answer", [sqlite3.SQLITE_IGNORE, sqlite3.SQLITE_DENY], ids=["passed over", "denied"])
+@pytest.mark.parametrize("what", ["to share again", "the reading after it", "nothing"])
+@pytest.mark.parametrize("times", [1, 2, 3, "for good"])
+def test_a_book_that_was_told_to_share_again_and_does_not_is_not_handed_out(tmp_path, path, monkeypatch, answer, what, times):
+    """Review 8211730934's own: the library passed over the request to share the file again. The book was handed out with
+    no transaction and its file still to itself."""
+    from training import trial_guard
+
+    left_in_its_log(tmp_path, path)
+    asks, said, alone = trial_guard._file_of, [], []
+
+    def leave(action, first, second, _name, _by):
+        if action == sqlite3.SQLITE_PRAGMA and first == "locking_mode":
+            alone.append(second == "exclusive")
+        if what == "to share again":
+            hit = action == sqlite3.SQLITE_PRAGMA and (first, second) == ("locking_mode", "normal")
+        else:
+            hit = what != "nothing" and action == sqlite3.SQLITE_SELECT and True in alone
+        if hit:
+            said.append(None)
+            if times == "for good" or len(said) <= times:
+                return answer
+        return sqlite3.SQLITE_OK
+
+    made = []
+
+    def asked(db):
+        made.append(db)
+        db.set_authorizer(leave)
+        try:
+            return asks(db)
+        finally:
+            db.set_authorizer(None)
+
+    monkeypatch.setattr(trial_guard, "_file_of", asked)
+    book = None
+    try:
+        book = TrialBook(path)
+        assert times != "for good" or what == "nothing"
+        assert book._db.execute("PRAGMA locking_mode").fetchone() == ("normal",) and book._db.in_transaction is False
+        assert book._file in (id_of(path), None) and (what != "nothing" or book._file == id_of(path))
+    except (sqlite3.DatabaseError, trial_guard._KeptAlone):
+        assert times == "for good" and what != "nothing"
+        with pytest.raises(sqlite3.ProgrammingError):
+            made[0].execute("SELECT 1")
+    assert (said != []) is (what != "nothing")
+    other = sqlite3.connect(path, isolation_level=None, timeout=0)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        other.execute("ROLLBACK")
+    finally:
+        other.close()
+        if book is not None:
+            book.close()
+
+
+@pytest.mark.parametrize("more, long", [(0, 0), (4, 3000), (8, 3000), (60, 0)])
+@pytest.mark.parametrize("beside", [True, False], ids=["another mapped", "no other"])
+def test_a_page_in_use_need_not_be_the_one_that_was_asked_for(tmp_path, path, monkeypatch, more, long, beside):
+    """The tenth adversarial review's own: the used book's tables all in its log, and past the end of its file; what the
+    connection had a page of was the list of tables. Its map was too short for the page asked for and was left out."""
+    from training import trial_guard
+
+    made = sqlite3.connect(path)
+    made.execute("PRAGMA journal_mode = wal")
+    for number in range(more):
+        made.execute(f"CREATE TABLE more{number} (a, b) /* {'x' * long} */")
+    made.commit()
+    made.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    keeps = sqlite3.connect(path)  # so that nothing goes from the log into the file as the others close
+    keeps.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    made.close()
+    first = TrialBook(path)
+    first._db.execute("INSERT INTO trial VALUES ('z', 'x', '', 1, 1, 0, 0)")
+    first.close()
+    spare, moved = str(tmp_path / "spare.db"), str(tmp_path / "used.db")
+    TrialBook(spare).close()
+    wide = sqlite3.connect(spare)
+    wide.executescript("CREATE TABLE filler (a); INSERT INTO filler VALUES (zeroblob(400000)); DROP TABLE filler;")
+    wide.close()
+    used, asks, real, looks, others = id_of(path), trial_guard._file_of, trial_guard._maps, [], []
+
+    def maps(much):
+        looks.append(None)
+        if len(looks) % 16 in (1, 9):
+            others[0].execute(f"PRAGMA mmap_size = {much if len(looks) % 16 == 1 else 0}")
+            others[0].execute("SELECT count(*) FROM once").fetchone()
+        return real(much)
+
+    def asked(db):
+        hand_over(path, moved, spare)
+        others.append(sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None))
+        return asks(db)
+
+    if beside:
+        monkeypatch.setattr(trial_guard, "_maps", maps)
+        monkeypatch.setattr(trial_guard, "_file_of", asked)
+    book = TrialBook(path)
+    try:
+        assert book._db.execute("SELECT count(*) FROM trial").fetchone() == (1,) and book._file in (used, None)
+        if beside:
+            assert checked_on(book, path, **FIRST).clear is False
+    finally:
+        for one in (book, keeps, *others):
+            one.close()

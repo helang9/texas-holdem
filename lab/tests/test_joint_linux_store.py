@@ -27,6 +27,7 @@ LinuxOps, GATE_PATH, GATE_SHA256, PYTHON_PATH = _ops.LinuxOps, _ops.GATE_PATH, _
 LinuxReads, DEDICATED, decode, serve, WORK = _reads.LinuxReads, _reads.DEDICATED, _wire.decode, _wire.serve, _gate.WORK
 
 import importlib
+import sqlite3
 import sys
 from dataclasses import replace
 
@@ -1886,3 +1887,151 @@ def test_a_side_that_is_frozen_is_the_one_that_is_named(tmp_path, monkeypatch, e
         assert (found.valid, found.report, found.reason) == (False, None, reason)
         assert [row[5:7] for row in trials] == {"after the training": [(4, 40)], "as the training begins": [(0, 0)]}.get(when, [])
     assert fired == [when] and yeses(host.of.get("speed-b") or host.of["run-e"], "speed-b" if entry == "timing" else "run-e") == []
+
+
+# -------------------------------------- review 8211730934: what is found amiss as what was loaded is being asked after
+
+
+def at_the_next_asking(act):
+    """`act` is run as `version_manifest.void` is entered next, whoever asks: nothing of it is replaced or answered for."""
+    before = sys.getprofile()
+
+    def watch(frame, event, _what):
+        if event == "call" and frame.f_code is vm.void.__code__:
+            sys.setprofile(before)
+            act()
+
+    sys.setprofile(watch)
+
+
+@pytest.mark.parametrize("found_at", ["at once", "as what was loaded is asked"])
+@pytest.mark.parametrize("made_with", ["one host", "a host each"])
+@pytest.mark.parametrize("arm", ["a", "b"])
+@pytest.mark.parametrize("where", STARTING + ANSWERING)
+def test_what_is_found_as_the_version_is_asked_stops_a_timing_too(tmp_path, monkeypatch, found_at, made_with, arm, where):
+    Two.handed_out(monkeypatch, table_handover)
+    host = Waited(cost=S // 4, piece=4096) if made_with == "one host" else Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096)
+    mine, theirs = for_run(host, f"speed-{arm}"), for_run(host, f"speed-{'ba'['ab'.index(arm)]}")
+    group = ROOT + "/speed-a-1" if arm == "b" else froze_before(theirs)
+    seen = []
+
+    def act():
+        seen.append(what_was_done(mine, f"speed-{arm}"))
+        evidence_amiss(theirs, group)
+
+    at = At(mine, monkeypatch, f"speed-{arm}", where, act if found_at == "at once" else lambda: at_the_next_asking(act))
+    evidence = replace(source(tmp_path, TIMED_AT), loaded=Loaded(tmp_path))
+    found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=evidence)
+    assert at.fired is True and len(seen) == 1 and what_was_done(mine, f"speed-{arm}")[:3] == seen[0][:3], (seen, found.reason)
+    given = {"the clock before the second yes": [1], "the second yes not taken": [2], "the second yes taken by a byte": [2]}.get(where, [])
+    assert (found.valid, found.cost_ms) == (False, ()) and yeses(mine, f"speed-{arm}") == given, found.reason
+    assert mine.sim.used.get(ROOT + f"/speed-{arm}-1", 0) == (S // 4 if given else 0)
+    assert written(files)["ab".index(arm)][0] <= (1 if given else 0) and len(trials) == (2 if arm == "b" else 1)
+    assert not given or trials[-1][5:7] == (2, 250)
+    assert all(proc.exited for proc in mine.sim.workers) and sorted(mine.sim.closed) == list(range(10, mine.sim.fd))
+
+
+@pytest.mark.parametrize("found_at", ["at once", "as what was loaded is asked"])
+@pytest.mark.parametrize("made_with", ["one host", "a host each"])
+@pytest.mark.parametrize("part", ["run-t", "run-e"])
+@pytest.mark.parametrize("where", STARTING + ANSWERING)
+def test_what_is_found_as_the_version_is_asked_stops_a_trial_too(tmp_path, monkeypatch, found_at, made_with, part, where):
+    Two.handed_out(monkeypatch, trial_chain)
+    host = OnLinux(piece=4096) if made_with == "one host" else Two("run-t", "run-e", piece=4096)
+    mine, theirs = for_run(host, part), for_run(host, "run-e" if part == "run-t" else "run-t")
+    group = ROOT + "/run-t-1" if part == "run-e" else froze_before(theirs)
+    if part == "run-e":
+        mine.sim.crash = lambda proc: proc.group.endswith("/run-e-1")
+    seen = []
+
+    def act():
+        seen.append(what_was_done(mine, part))
+        evidence_amiss(theirs, group)
+
+    at = At(mine, monkeypatch, part, where, act if found_at == "at once" else lambda: at_the_next_asking(act))
+    made = Stored(tmp_path, "WAL").handed(host)
+    try:
+        found, trials = made.run(chunk=(4, 7), evidence=replace(source(tmp_path, SHA), loaded=Loaded(tmp_path)))
+        hands = sum(len(one) for one, _ in made.booked()[TRAINED:])
+    finally:
+        made.close()
+    assert at.fired is True and len(seen) == 1 and what_was_done(mine, part)[:3] == seen[0][:3], (seen, found.reason)
+    given = {"the clock before the second yes": [1], "the second yes not taken": [2], "the second yes taken by a byte": [2]}.get(where, [])
+    assert (found.valid, found.report) == (False, None) and yeses(mine, part) == given, found.reason
+    assert mine.sim.used.get(ROOT + f"/{part}-1", 0) == (S // 100 if given else 0)
+    if part == "run-e":
+        assert trials[0][5:7] == (4, 40) and hands <= (1 if given else 0) and yeses(theirs, "run-t") == [4]
+    else:
+        assert len(trials) == 1 and yeses(theirs, "run-e") == [] and hands == 0
+    assert all(proc.exited for proc in mine.sim.workers)
+
+
+@pytest.mark.parametrize("entry", ["timing", "trial"])
+@pytest.mark.parametrize("which", [0, 1], ids=["the first run", "the second run"])
+@pytest.mark.parametrize("asked", ["void", "amiss", "back", "turned"])
+@pytest.mark.parametrize("cause", ["frozen", "back in a group", "the version"])
+def test_what_is_found_in_the_midst_of_the_last_asking_registers_nothing(tmp_path, monkeypatch, entry, which, asked, cause):
+    """The tenth adversarial review's own: as a run is about to be registered, one of the last askings is entered, and
+    what another of them speaks for comes to nothing just then."""
+    from training import copy_evidence, trial_guard
+
+    Two.handed_out(monkeypatch, table_handover if entry == "timing" else trial_chain)
+    names = ("speed-a", "speed-b") if entry == "timing" else ("run-t", "run-e")
+    host = Two(*names, Waited, cost=S // 4, piece=4096) if entry == "timing" else Two(*names, piece=4096)
+    theirs, loaded, fired, rounds = for_run(host, names[1 - which]), Loaded(tmp_path), [], []
+    code = {"void": vm.void, "amiss": copy_evidence.Beside.amiss, "back": copy_evidence.Beside.back, "turned": copy_evidence.turned_among}[asked].__code__
+    last = copy_evidence.Beside.last
+
+    def act():
+        fired.append(asked)
+        if cause == "frozen":
+            theirs.ops._freeze("exit_evidence_missing")
+        elif cause == "back in a group":
+            theirs.ops._turned += 1
+        else:
+            loaded.swap()
+
+    def asking(beside, evidence):
+        rounds.append(None)
+        if len(runs_of(book_path[0])) != which or fired or sys._getframe(1).f_code.co_name != "<lambda>":
+            return last(beside, evidence)
+        before = sys.getprofile()
+
+        def watch(frame, event, _what):
+            if event == "call" and frame.f_code is code and not fired:
+                sys.setprofile(before)
+                act()
+
+        sys.setprofile(watch)
+        try:
+            return last(beside, evidence)
+        finally:
+            sys.setprofile(before)
+
+    monkeypatch.setattr(copy_evidence.Beside, "last", asking)
+    real, book_path = trial_guard.TrialBook.__init__, []
+
+    def opened(self, path):
+        book_path[:] = book_path or [path]
+        real(self, path)
+
+    monkeypatch.setattr(trial_guard.TrialBook, "__init__", opened)
+    evidence = replace(source(tmp_path, TIMED_AT if entry == "timing" else SHA), loaded=loaded)
+    if entry == "timing":
+        found = timed(tmp_path, "WAL", 2, host=host, evidence=evidence)[0]
+    else:
+        made = Stored(tmp_path, "WAL").handed(host)
+        try:
+            found = made.run(chunk=(4, 7), evidence=evidence)[0]
+        finally:
+            made.close()
+    assert fired == [asked] and found.valid is False and len(runs_of(book_path[0])) == which, found.reason
+    assert yeses(for_run(host, names[which]), names[which]) == []
+
+
+def runs_of(path):
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return db.execute("SELECT run_id FROM run").fetchall() if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'run'").fetchone() else []
+    finally:
+        db.close()
