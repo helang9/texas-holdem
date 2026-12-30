@@ -1501,3 +1501,73 @@ def test_a_group_that_breaks_as_it_is_asked_which_it_is_leaves_one_record_that_i
     record, = watcher.handed.records
     assert (record.chunk, record.group) == (None, None) and record.amiss is not None and len(watcher.records) == 1
     assert watcher.handed.written(record, ledger(record))(ONE, 500_000) is False
+
+
+# ------------------------------------------------------------- every operation of a call, broken in turn
+
+
+CALLS = [name for name in dir(Sim) if not name.startswith("_") and callable(getattr(Sim, name)) and name != "names"]
+
+
+def broken_at(monkeypatch, scene, at, times, after, breaks):
+    """One call on a machine on which the operation of that number, and the next `times` - 1, break - before they are
+    done, or after. Returns the machine, what came out, how many there were and the first that broke."""
+    on, seen = Machine(monkeypatch), {"count": 0, "inside": True, "first": None}
+    if scene == "bind":
+        on.sim.fail.add("bind")
+    if scene == "stopped":
+        on.act = lambda: (on.usage(ONE, 500_000), ("idle",))[1]
+
+    def watched(name, real):
+        def asked(*args, **more):
+            if seen["inside"]:
+                return real(*args, **more)
+            seen["count"] += 1
+            breaks_now = at <= seen["count"] < at + times
+            seen["inside"] = True
+            try:
+                said = real(*args, **more) if after or not breaks_now else None
+            finally:
+                seen["inside"] = False
+            if breaks_now:
+                seen["first"] = seen["first"] or (name, args)
+                raise breaks("broken")
+            return said
+        return asked
+
+    for name in CALLS:
+        setattr(on.sim, name, watched(name, getattr(on.sim, name)))
+    failed, seen["inside"] = None, False
+    try:
+        on.call(400_000 if scene == "stopped" else LONG)
+    except (Exception, KeyboardInterrupt) as broke:  # noqa: BLE001
+        failed = broke
+    seen["inside"] = True
+    return on, failed, seen["count"], seen["first"]
+
+
+@pytest.mark.parametrize("breaks", [OSError, KeyboardInterrupt])
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("scene", ["returns", "bind", "stopped"])
+def test_whatever_operation_of_a_call_breaks_and_how_often_the_group_the_line_and_the_least_are_kept(monkeypatch, scene, after, breaks):
+    """No worker that is left with a machine that says it is ready, or with a settled record; one line and one record;
+    the group named; the least it used with the failure. An interruption twice over between the fork and the join had
+    left a child nobody answered for."""
+    count = broken_at(monkeypatch, scene, 0, 0, after, breaks)[2]
+    assert count > 50
+    for times in (1, 2, 3, HUGE):
+        for at in range(1, count + 1):
+            on, failed, _, first = broken_at(monkeypatch, scene, at, times, after, breaks)
+            if first is not None and first[0] == "fork" and after and breaks is OSError:
+                continue  # the system's own no to a fork is one: it made no child
+            what, records, lines = (at, times, first, repr(failed)), on.watcher.handed.records, on.watcher.records
+            left = [one for one in on.sim.procs.values() if not one["exited"]]
+            assert len(lines) == len(records) <= 1 and (records or not on.sim.dirs), what
+            if left:
+                assert on.watcher.ready() is False and records[0].amiss is not None, what
+            if times == 1 and not (scene == "stopped" and first[0] == "write_text" and first[1][0].endswith("cgroup.kill")):
+                assert not [one for one in left if one["group"]], what  # (the one kill of a call at its limit is tried once)
+            if any(one["group"] for one in on.sim.procs.values()):
+                assert records[0].group == ONE, what
+            if failed is not None and lines and lines[0]["least_cpu_us"]:
+                assert failed.least_cpu_us == lines[0]["least_cpu_us"], what

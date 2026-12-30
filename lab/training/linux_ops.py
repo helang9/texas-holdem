@@ -715,20 +715,27 @@ class LinuxOps:
                 # number nobody has - to be ended by nobody, and never waited for (CASH-10B).
                 self._unknown.add(self._made[-1])
                 self._freeze("child_unknown")
+            if child is not None:
+                self._owe(child)  # before anything else: whatever cuts this short too, it is answered for until it is waited for
             for end in (gate_read, gate_write, ready_read, ready_write):
                 if end is not None:
                     self._close(end)
-            if child is not None and not self._end(child):
-                self._owe(child)
+            if child is not None:
+                self._end(child)
             return None
 
     def _end(self, child):
-        """End one child and wait for it. True when it is known gone."""
+        """End one child and wait for it. True when it is known gone. Until then it is owed for - from before it is
+        tried: an ending that is cut short leaves a child that may be there, and nothing more is made beside it."""
+        self._owe(child)
         try:
             self._calls.kill(child.pid)
         except Exception:  # noqa: BLE001, S110 - gone already, perhaps: the wait says
             pass
-        return any(self._waited(child) is not None for _ in range(TRIES))
+        gone = any(self._waited(child) is not None for _ in range(TRIES))
+        if gone:
+            self._owed.remove(child)
+        return gone
 
     def join(self, path, worker):
         calls = self._on()
@@ -833,9 +840,9 @@ class LinuxOps:
                     raise Refused("gate_not_said")
                 said = said[wrote:]
         except BaseException:
+            self._owe(worker.child)
             self._close(gate)  # closed all the same: a gate half said is no entry's name, and the worker ends
-            if not self._end(worker.child):
-                self._owe(worker.child)
+            self._end(worker.child)
             raise
         self._close(gate)
 
@@ -843,11 +850,11 @@ class LinuxOps:
         self._on()
         if type(worker) is not Worker or worker.released:
             raise Refused("released")  # one that may be running is the group's to kill, not this
+        self._owe(worker.child)  # as with one that never said it was ready: answered for until it is waited for
         if worker.gate is not None:
-            self._close(worker.gate)
-            worker.gate = None
+            gate, worker.gate = worker.gate, None
+            self._close(gate)
         if not self._end(worker.child):
-            self._owe(worker.child)  # as with one that never said it was ready: answered for until it is waited for
             raise Refused("not_gone")
 
     def reap(self, worker):
