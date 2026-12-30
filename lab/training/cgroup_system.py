@@ -58,6 +58,11 @@ class _Group:
     def __init__(self, host, path, channel):
         self._host, self._path, self._channel = host, path, channel
 
+    @property
+    def path(self):
+        """Which group this is: what a call's record names it by (CASH-10B)."""
+        return self._path
+
     def poll(self, timeout_us):
         return self._channel.poll(timeout_us)
 
@@ -74,6 +79,12 @@ class _Group:
         children's count - as the host kept it from each wait; None from a host that keeps none."""
         waited = getattr(self._host, "waited", None)
         return waited(self._path) if callable(waited) else None
+
+    def shared_us(self):
+        """As `waited_us`, of every child there was for this group and not only of the one worker that was started in
+        it (CASH-10B); None from a host that cannot answer for the others."""
+        shared = getattr(self._host, "shared", None)
+        return shared(self._path) if callable(shared) else None
 
     def kill(self):
         self._host.write(self._path + "/cgroup.kill", "1")
@@ -139,6 +150,11 @@ class CgroupSystem:
     def clock_us(self):
         return self._host.clock_us()
 
+    def shares(self):
+        """Whether the host can answer for every child of a group, and not for its one worker alone (CASH-10B)."""
+        ask = getattr(self._host, "shares", None)
+        return ask() is True if callable(ask) else callable(getattr(self._host, "shared", None))
+
     def spawn(self, step, args):
         """A group of this trial's own with the worker in it - or nothing at all."""
         if self.missing() != ():
@@ -162,14 +178,16 @@ class CgroupSystem:
             # whether it is gone, reads what it used and writes the line. Before the start, a member that is
             # there - or a group that cannot be read - is not known to be ours: nothing is started and
             # nothing is killed; the group still goes with the failure, to be asked, read and written down.
-            if started:
-                try:
-                    group.kill()
-                except Exception:  # noqa: BLE001, S110 - the failure that is raised is the first one
-                    pass
+            # The group is with the failure before the kill is tried, and what cuts this kill short - an
+            # interruption too - takes the place of nothing: the supervisor's own comes next (review 8218628930).
             try:
                 failed.group, failed.started = group, started
             except Exception:  # noqa: BLE001, S110 - a failure that takes no note
                 pass
+            if started:
+                try:
+                    group.kill()
+                except BaseException:  # noqa: BLE001, S110 - the failure that is raised is the first one
+                    pass
             raise
         return group

@@ -15,6 +15,8 @@ What each operation does with the calls, for one worker:
                        else. The ready pipe closes by itself as the child becomes the gate: the parent waits for
                        that once, within a limit, before it says there is a worker. A child that could not get so far
                        says a byte on it instead and ends; it is ended and waited for here, and there is no worker.
+                       A fork that fails is not known to have made nobody, whatever it fails with, unless the calls
+                       say so by `NotMade`; else this object is frozen. `SystemCalls` never says it.
     join(path, w)      the worker's number written to `cgroup.procs` of a group this object made - no other; then
                        what the worker has used so far is read from its own processor clock
     confine(w)         the worker bound to the one core this process is on
@@ -77,6 +79,12 @@ class Refused(Exception):
     def __init__(self, code):
         super().__init__(code)
         self.code = code
+
+
+class NotMade(Exception):
+    """What the calls' `fork` raises where it knows that there is no child: at the refusal itself, before anything is
+    made, and nowhere else. The one no to a fork that is taken for one (review 8219816628): an error of the system's,
+    whatever its number and its text, may come from before the child or from after it."""
 
 
 class _Child:
@@ -214,8 +222,11 @@ class LinuxOps:
         self._calls, self._reads, self._root, self._mount, self._python, self._gate = calls, reads, root, mount, python, gate
         self._made, self._gone, self._meters, self._why = [], set(), {}, None
         self._retired, self._owed, self._surveyed = set(), [], None  # groups taken away; children not known gone; the survey
+        self._counted = {}  # by group, who its children were and what each used there, as `shared` first answered for them
+        self._unknown = set()  # groups a child may have been made for that nobody has the number of
         self._children = []  # every fork this object made
         self._emptied, self._again = set(), set()  # groups read as empty since a worker was last put in them; of those, with somebody in now
+        self._came_back = set()  # of those, the ones somebody was read in all the same, though nobody is by now
         self._turned = 0  # how many times somebody was read in a group seen gone
         self._asked = {}  # group -> what was last read of it from outside, where that was `said to be empty`
         self._voids = []  # what this object is held to beside itself: see `hold`
@@ -273,6 +284,7 @@ class LinuxOps:
         if there:
             if path in self._gone or path in self._emptied or path in self._again:
                 self._again.add(path)
+                self._came_back.add(path)
                 self._turned += 1  # each reading of him: whoever counts from here on was shown him too
             self._gone.discard(path)
             self._emptied.discard(path)
@@ -561,6 +573,13 @@ class LinuxOps:
             used, before = meter.usage_us(), [child for child in self._children if child.path == path and child.joined]
             if used and not before:
                 raise Blocked("overlap_unknown")  # somebody used time there, and no child is known to have been in it
+            # The children the line was made of are the group's still, one for one, and are when it was read (review
+            # 8216539558): one more changes what is shared - or used nothing, and is one more all the same.
+            counted = self._counted.get(path, self._children_of(path))
+            if self._children_of(path) != counted or path in self._came_back:
+                # (or somebody was read in it since it was seen empty, whoever read him, and is gone again: what he used
+                # there is in no line - review 8217453495)
+                raise Blocked("changed_while_retired")
             if written(path, used) is not True:
                 raise Blocked("line_not_written")
             if path not in self._made:
@@ -579,7 +598,8 @@ class LinuxOps:
                 # Whoever was told the line may have asked something itself, and found something amiss (review
                 # 8200492309): the line stands as it was written, and so does the group.
                 return self.frozen
-            if any(child.path == path and self._settled(child) is not None for child in self._children):
+            if any(child.path == path and self._settled(child) is not None for child in self._children) or self._children_of(path) != counted \
+                    or path in self._came_back:
                 raise Blocked("changed_while_retired")  # one made for it meanwhile: the line does not have what it used
             calls.rmdir(path)
         except Blocked as blocked:
@@ -595,6 +615,8 @@ class LinuxOps:
         for seen in (self._gone, self._emptied, self._again):
             seen.discard(path)
         del self._meters[path]
+        self._counted.pop(path, None)
+        self._came_back.discard(path)
         return True
 
     # ------------------------------------------------------------- the two ways
@@ -669,14 +691,19 @@ class LinuxOps:
         if self.frozen is not None:
             return None
         gate_read = gate_write = ready_read = ready_write = pid = child = None
+        asked = False  # a child asked for, and what came of it not noted yet
         try:
             gate_read, gate_write = calls.pipe()
             ready_read, ready_write = calls.pipe(cloexec=True)
             self._held()  # after the last thing asked of the machine, and before there is a child
+            asked = True
             pid = calls.fork()
+            if type(pid) is not int or pid < 0:
+                raise Refused("child_unknown")
             if pid:
                 child = _Child(pid, self._made[-1])
                 self._children.append(child)
+            asked = False
             if pid == 0:
                 self._child(keep, gate_read, ready_write, self._made[-1].rpartition("/")[2].rpartition("-")[0])
                 return None  # (a made-up child comes back; a real one has ended)
@@ -690,21 +717,34 @@ class LinuxOps:
             end, ready_read = ready_read, None
             calls.close(end)
             return Worker(child, gate_write)
-        except BaseException:  # noqa: BLE001 - no worker: what was opened is closed, and a child that is there is ended
+        except BaseException as failed:  # noqa: BLE001 - no worker: what was opened is closed, and a child that is there is ended
+            if asked and child is None and type(failed) is not NotMade:
+                # Broken off in any other way than by that word - an error of the system's too (reviews 8219135004,
+                # 8219816628) - there may be a child whose number nobody has: to be ended by nobody, and never waited
+                # for (CASH-10B).
+                self._unknown.add(self._made[-1])
+                self._freeze("child_unknown")
+            if child is not None:
+                self._owe(child)  # before anything else: whatever cuts this short too, it is answered for until it is waited for
             for end in (gate_read, gate_write, ready_read, ready_write):
                 if end is not None:
                     self._close(end)
-            if child is not None and not self._end(child):
-                self._owe(child)
+            if child is not None:
+                self._end(child)
             return None
 
     def _end(self, child):
-        """End one child and wait for it. True when it is known gone."""
+        """End one child and wait for it. True when it is known gone. Until then it is owed for - from before it is
+        tried: an ending that is cut short leaves a child that may be there, and nothing more is made beside it."""
+        self._owe(child)
         try:
             self._calls.kill(child.pid)
         except Exception:  # noqa: BLE001, S110 - gone already, perhaps: the wait says
             pass
-        return any(self._waited(child) is not None for _ in range(TRIES))
+        gone = any(self._waited(child) is not None for _ in range(TRIES))
+        if gone:
+            self._owed.remove(child)
+        return gone
 
     def join(self, path, worker):
         calls = self._on()
@@ -809,9 +849,9 @@ class LinuxOps:
                     raise Refused("gate_not_said")
                 said = said[wrote:]
         except BaseException:
+            self._owe(worker.child)
             self._close(gate)  # closed all the same: a gate half said is no entry's name, and the worker ends
-            if not self._end(worker.child):
-                self._owe(worker.child)
+            self._end(worker.child)
             raise
         self._close(gate)
 
@@ -819,11 +859,11 @@ class LinuxOps:
         self._on()
         if type(worker) is not Worker or worker.released:
             raise Refused("released")  # one that may be running is the group's to kill, not this
+        self._owe(worker.child)  # as with one that never said it was ready: answered for until it is waited for
         if worker.gate is not None:
-            self._close(worker.gate)
-            worker.gate = None
+            gate, worker.gate = worker.gate, None
+            self._close(gate)
         if not self._end(worker.child):
-            self._owe(worker.child)  # as with one that never said it was ready: answered for until it is waited for
             raise Refused("not_gone")
 
     def reap(self, worker):
@@ -839,6 +879,34 @@ class LinuxOps:
         if why is not None:
             raise Refused(why)  # ended, and what it used is lost, or does not agree: not the same as not ended yet
         return child.used - child.before_us if child.joined else 0
+
+    def shared(self, path):
+        """How much of a group's time is in this process's children's count too: `reap`, over every child made for the
+        group or put in it, whoever asked for it and whether or not it became a worker (CASH-10B). None while one of
+        them is not known to have ended. `Refused` for a group that is not this object's, where what one of them used
+        there cannot be made out, and where the group used something and no child is known to have been in it."""
+        self._on()
+        if path not in self._made:
+            raise Refused("not_our_group")
+        if path in self._unknown:
+            raise Refused("child_unknown")
+        made = [child for child in self._children if child.path == path]
+        for child in made:
+            why = self._settled(child)
+            if why == "child_not_settled":
+                return None
+            if why is not None:
+                raise Refused(why)
+        put = [child for child in made if child.joined]
+        if not put and self._meter(path)._last != 0:  # as last read, by whoever read it: no file is read here
+            raise Refused("overlap_unknown")
+        total = sum(child.used - child.before_us for child in put)
+        self._counted.setdefault(path, self._children_of(path))
+        return total
+
+    def _children_of(self, path):
+        """Who was put in the group, and what each used there. (One made for it that never was in it is none of these.)"""
+        return tuple((child, child.used, child.before_us) for child in self._children if child.path == path and child.joined)
 
 
 class _Noting(Meter):

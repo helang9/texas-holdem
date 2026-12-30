@@ -120,8 +120,14 @@ class HostAdapter:
                 raise
 
     def _shut_all(self, path):
+        cut = None
         for end in tuple(self._ends.get(path, ())):  # each for itself: one that fails does not keep the others open
-            self._shut(path, end)
+            try:
+                self._shut(path, end)
+            except BaseException as broke:  # noqa: BLE001 - nor does an interruption, which is passed on after the last
+                cut = cut or broke
+        if cut is not None:
+            raise cut
 
     def hold(self, void):
         """Hand on to the operations one asking more that every action is held to (`LinuxOps.hold`). True when they
@@ -223,6 +229,21 @@ class HostAdapter:
                 held[1] = used
             total = held[1]
         return total
+
+    def shares(self):
+        """Whether the operations keep the count `shared` asks for. Asks nothing of them."""
+        return callable(getattr(self._ops, "shared", None))
+
+    def shared(self, path):
+        """The time of every child the operations made for this path, not of the one worker `waited` answers for alone:
+        one that never became a worker, or that somebody else put in the group, is the operations' to know of
+        (CASH-10B). `NOT_YET` while one of them has not been waited for; None, which is `not said`, from operations
+        that keep no such count - which is not that there is no other."""
+        ask = getattr(self._on(), "shared", None)
+        if not callable(ask):
+            return None
+        said = ask(path)
+        return NOT_YET if said is None else said
 
     def start(self, path, step, args):
         ops = self._on()

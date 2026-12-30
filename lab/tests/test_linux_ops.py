@@ -1,6 +1,7 @@
 """CASH-09C: the remaining operations, on made-up calls only. No process is started and nothing of this machine is
 touched: `Sim` below is the whole machine, `SystemCalls` is never made, and `worker_gate.main` is never called."""
 
+
 import pytest
 
 from training import worker_gate
@@ -13,6 +14,7 @@ from training.linux_ops import (
     PYTHON_PATH,
     READY_US,
     LinuxOps,
+    NotMade,
     Refused,
 )
 from training.linux_reads import DEDICATED, LIMIT, LinuxReads, NotEnabled
@@ -48,6 +50,8 @@ class Sim:
     def _op(self, name, *args):
         self.log.append((name, *args))
         if name in self.fail:
+            if name == "fork":
+                raise NotMade  # refused, and nothing was made: said by the word there is for it
             raise OSError(name)
 
     def names(self):
@@ -1184,7 +1188,7 @@ AMISS = [("procs gone", {"cgroup.procs": None}, "exit_evidence_missing"), ("even
 @pytest.mark.parametrize("what, files, code", AMISS, ids=[one[0] for one in AMISS])
 def test_what_is_amiss_as_another_run_is_begun_is_found_for_good(what, files, code):
     """The group was seen empty and its child waited for; then its files are amiss as a run of another name asks
-    for its group, and right again. Two that agree somebody is there are no gap: it may go yet, and then all is well."""
+    for its group, and right again. Two that agree somebody is there are no gap: it may go yet, and then another run may begin."""
     sim = Sim()
     ops, adapter, _system, group = started(sim)
     path = ROOT + "/run-t-1"
@@ -1204,7 +1208,9 @@ def test_what_is_amiss_as_another_run_is_begun_is_found_for_good(what, files, co
     if code is None:
         assert CgroupSystem(adapter, ROOT, "run-v", enabled=True).spawn(WORK, ("the order",)) is not None
         assert sim.names().count("mkdir") == sim.names().count("fork") == 2
-        assert ops.retire(path, lambda where, used: asked.append(used) or used == 200_000) is True and asked == [200_000]
+        # (... but the group he was in stays, and its line is not asked for: until review 8217453495 it was taken away)
+        assert ops.retire(path, lambda where, used: asked.append(used) or used == 200_000) == "changed_while_retired" and asked == []
+        assert "rmdir" not in sim.names()
         return
     with pytest.raises(Exception):  # noqa: B017
         CgroupSystem(adapter, ROOT, "run-v", enabled=True).spawn(WORK, ("the order",))
@@ -1361,9 +1367,8 @@ def test_a_child_made_for_a_group_while_its_line_was_written_keeps_it(ended):
         sim.unwaited = not ended
         return True
 
-    said = ops.retire(path, written)
-    assert (said, sim.names().count("rmdir")) == ((True, 1) if ended else ("changed_while_retired", 0))
-    assert ops.frozen == (None if ended else "changed_while_retired")
+    # (ended or not: until review 8216539558 one that had ended by then was let pass)
+    assert ops.retire(path, written) == "changed_while_retired" == ops.frozen and "rmdir" not in sim.names()
 
 
 @pytest.mark.parametrize("taken", [True, False])
