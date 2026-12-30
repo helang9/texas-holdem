@@ -9,6 +9,7 @@ said, a group is two dicts, the clock is a number. No process is started, nothin
 is a fixture's and says so.
 """
 
+import contextlib
 import queue
 import threading
 
@@ -1596,3 +1597,103 @@ def test_every_maker_s_count_is_held_to_what_it_was(counts, made_up, expected):
         else:
             now[number] = count
     assert turned_among(taken, before, supervisors, made_up) == expected
+
+
+@contextlib.contextmanager
+def does_not_take_it(host, how, times=1):
+    """The maker's `hold` breaks, or says no, the first time it is asked - and does as ever afterwards."""
+    real, left = host.hold, [None] * times
+
+    def hold(void):
+        if not left:
+            return real(void)
+        left.pop()
+        if how == "breaks":
+            raise OSError
+        if how == "breaks, and took it":
+            real(void)
+            raise OSError
+        return {"no": False, "nothing": None, "no plain yes": 1}[how]
+
+    host.hold = hold
+    yield left
+    host.hold = real
+
+
+NOT_TAKEN = ("no", "breaks", "breaks, and took it", "nothing", "no plain yes")
+
+
+@JOURNALS
+@pytest.mark.parametrize("arm", ["a", "b"])
+@pytest.mark.parametrize("how", NOT_TAKEN)
+def test_a_timing_whose_asking_one_maker_did_not_take_begins_nothing(tmp_path, monkeypatch, how, arm, journal):
+    """Review 8208344982: b's maker did not take it once, a's group was read with somebody in it before b's second yes,
+    and that yes went out. Nothing is registered or made; and who took it is not held to it afterwards."""
+    Two.handed_out(monkeypatch, table_handover)
+    host = Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096)
+    with does_not_take_it(host.of[f"speed-{arm}"], how) as left:
+        found, trials, files, _path, _ = timed(tmp_path, journal, 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert left == [] and (found.valid, found.reason, found.cost_ms) == (False, f"{arm}:not_held_to", ())
+    assert trials == [] and written(files) == [(0, 0)] * 2 and all(one.sim.log == [] == one.channels for one in host.of.values())
+    a = host.of["speed-a"]
+    group = ROOT + "/run-x-1"
+    a.ops.mkdir(group)
+    assert "populated 0" in a.ops.read_file(group + "/cgroup.events")
+    come_back(a, group, False)
+    assert all(one.ops.holds() is True for one in host.of.values())
+    (tmp_path / "later").mkdir()
+    found, trials, files, _path, _ = timed(tmp_path / "later", journal, 2, host=host, evidence=source(tmp_path / "later", TIMED_AT))
+    assert (found.valid, found.reason, found.cost_ms) == (True, None, (500, 500)) and written(files) == [(2, 26)] * 2
+    assert [row[5:7] for row in trials] == [(2, 500)] * 2
+
+
+@pytest.mark.parametrize("part", ["run-t", "run-e"])
+@pytest.mark.parametrize("how", NOT_TAKEN)
+def test_a_first_trial_whose_asking_one_maker_did_not_take_begins_nothing(tmp_path, monkeypatch, how, part):
+    Two.handed_out(monkeypatch, trial_chain)
+    host, history = Two("run-t", "run-e", piece=4096), used()
+    for number, whole in enumerate((False, True)):  # and the next, on the same makers, stands
+        (folder := tmp_path / str(number)).mkdir()
+        made = Stored(folder, "DELETE", given={"principal": 40_000}).handed(host)
+        try:
+            more = {"measures": {**made.measures(4), "history": history}, "evaluating": {**made.measures(180), "history": history}}
+            with contextlib.nullcontext() if whole else does_not_take_it(host.of[part], how):
+                found, trials = made.run(chunk=(4, 180), evidence=source(folder, SHA), **more)
+            if whole:
+                assert (found.valid, found.reason) == (True, None) and [row[5:7] for row in trials] == [(4, 40), (180, 1800)]
+            else:
+                assert (found.valid, found.report, found.reason) == (False, None, {"run-t": "training", "run-e": "evaluation"}[part] + ":not_held_to")
+                assert trials == [] and all(one.sim.log == [] == one.channels for one in host.of.values())
+        finally:
+            made.close()
+
+
+@pytest.mark.parametrize("which", ["speed-a", "speed-b"])
+def test_what_was_loaded_that_one_maker_did_not_take_begins_nothing_on_a_fixture_either(tmp_path, loaded, monkeypatch, which):
+    Two.handed_out(monkeypatch, table_handover)
+    host = Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096)
+    real = host.of[which].hold
+    host.of[which].hold = lambda void: False if void == loaded.void else real(void)
+    found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded))
+    assert (found.valid, found.reason) == (False, "both:evidence:not_held_to") and trials == [] and written(files) == [(0, 0)] * 2
+    assert all(one.sim.log == [] for one in host.of.values())
+
+
+@pytest.mark.parametrize("lacking", [False, True])
+@JOURNALS
+def test_the_two_hands_stand_without_the_asking_of_one_lock_and_a_system_that_cannot_say_begins_nothing(tmp_path, monkeypatch, journal, lacking):
+    """Review 8208344982: on the fixed interpreter every book was unknown, and called another's."""
+    import fcntl
+
+    from training import trial_guard
+
+    monkeypatch.delattr(fcntl, "F_OFD_GETLK", raising=False)
+    if lacking:
+        monkeypatch.setattr(trial_guard, "_maps", lambda: None)
+        monkeypatch.setattr(trial_guard, "_spans", lambda _kind: None)
+    host = OnLinux(cost=S // 4, piece=4096)
+    found, trials, files, _path, _ = timed(tmp_path, journal, 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    if lacking:
+        assert (found.valid, found.reason) == (False, "a:book:book_file_untold") and trials == [] and host.sim.log == [] and written(files) == [(0, 0)] * 2
+    else:
+        assert (found.valid, found.cost_ms) == (True, (500, 500)) and written(files) == [(2, 26)] * 2
