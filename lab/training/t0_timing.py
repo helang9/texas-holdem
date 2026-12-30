@@ -45,17 +45,14 @@ from engine.game_engine import Rules
 from .cash_flow import FlowError, opened_as_told, opens_as, plan_refused
 from .cash_scenarios import _file_of
 from .chunk_handover import _Fresh, _light, _looked, _path_of, _raw
-from .copy_evidence import entry as evidence_for
 from .copy_evidence import (
-    frozen_among,
+    Beside,
     hold_to,
     light,
-    makers,
     reread,
     stands,
-    turned_among,
-    turns,
 )
+from .copy_evidence import entry as evidence_for
 from .hand_evidence import BadEvidence
 from .joint_prestart import Stage, together
 from .joint_prestart import loose as apart_from
@@ -477,8 +474,18 @@ def simulated_timing(book, version, run_ids, feed_plans, books, api, supervisors
     return dataclasses.replace(found, made_up=True)
 
 
-def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measures, enabled, history, listed, depends_on, made_up,
-            evidence=None) -> Timing:
+def _timing(*given) -> Timing:
+    """`_arms`, and what it held the makers of the groups to for its own length let go, however it ends."""
+    ending = []
+    try:
+        return _arms(ending, *given)
+    finally:
+        for one in ending:
+            one.end()
+
+
+def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, measures, enabled, history, listed, depends_on, made_up,
+          evidence=None) -> Timing:
     """Run the case's two arms in `book` and read their cost off it. See the module.
 
     `run_ids`, `feed_plans`, `books` ((store, ledger) of each arm), `supervisors` and `measures` are pairs, arm a
@@ -592,9 +599,9 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
         return Timing(False, f"{ARMS[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
     if lacking or both is None:
         return Timing(False, f"both:{lacking or 'no_evidence'}")
-    made_with = makers(supervisors)
-    turned = turns(made_with)
-    back = lambda: turned_among(made_with, turned, supervisors, made_up)  # somebody in a group seen gone, since now
+    beside = Beside(supervisors, made_up)  # what both arms' groups are made with, as it is before anything is begun
+    ending.append(beside)
+    back = beside.back  # somebody in a group seen gone, since now
     if not hold_to(evidence, supervisors) and made_up is not True:
         return Timing(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     moved = lambda: held is not None and light(evidence) != held  # the copy's files, by their marks: asked before every hand
@@ -810,7 +817,7 @@ def _timing(book, version, run_ids, feed_plans, books, api, supervisors, measure
         return Timing(False, "both:copy_changed", tuple(records), tuple(wanted), difference)
     # ... and what both arms' groups were made with, after everything that reads anything (review 8203185368): an
     # exit or a usage that could not be read, be it put right since, is no evidence. The accounts stay as they are.
-    if (amiss := frozen_among(made_with, supervisors, made_up)) is not None:
+    if (amiss := beside.frozen()) is not None:
         return Timing(False, f"{ARMS[amiss[0]]}:host_frozen:{amiss[1]}", tuple(records), tuple(wanted), difference)
     if (whose := back()) is not None:  # ... nor beside a group seen gone that had somebody in it again (review 8204409884)
         return Timing(False, f"{ARMS[whose]}:group_back", tuple(records), tuple(wanted), difference)

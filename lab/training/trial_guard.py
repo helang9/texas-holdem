@@ -80,11 +80,14 @@ The answer is a status, a fixed code and what was used. An error of the
 callback is not passed on: its text may quote hands.
 """
 
+import fcntl
 import math
 import os
 import re
+import signal
 import sqlite3
 import stat
+import threading
 import time
 from dataclasses import dataclass
 
@@ -268,50 +271,130 @@ def _spans(kind):
         return None
 
 
+def _covers(spans, file, *asked):
+    """Whether each byte asked for of a file is inside one of the locks: neighbours are given as one."""
+    return all(any(one == file and first <= byte and (last == "EOF" or byte <= int(last)) for one, first, last in spans) for byte in asked)
+
+
 def _locks(kind):
-    """The files this process holds a lock of `kind` on, by the byte it starts at: {(file, first byte)} - or None
-    where that cannot be read."""
-    found = _spans(kind)
-    return None if found is None else {(file, first) for file, first, _ in found}
+    """The files this process holds a lock of `kind` on, by the bytes that say something of a database: {(file, byte)} -
+    or None where that cannot be read."""
+    spans = _spans(kind)
+    return None if spans is None else {(file, byte) for file, _, _ in spans for byte in (_SHARED, _RESERVED, _WRITER, _KEPT) if _covers(spans, file, byte)}
 
 
-def _named(file):
-    """What this process's descriptors of a file are called now, wherever it was moved."""
-    found = set()
-    for name, one in (_open_files() or {}).items():
-        if one == file:
-            try:
-                found.add(os.readlink(f"/proc/self/fd/{name}"))
-            except OSError:
-                pass
+def _called(files):
+    """What each of these descriptors is called now, wherever its file was moved: {descriptor: name}."""
+    found = {}
+    for number in files:
+        try:
+            found[number] = os.readlink(f"/proc/self/fd/{number}")
+        except OSError:
+            pass
     return found
 
 
-def _file_of(db, new, held_before, open_before):
-    """The file a connection is on, by the locks it takes itself - or None: not known, and then no path's.
+class _Openings:
+    """What was opened, as a connection was made (review 8204409884).
 
-    `new` is what came onto this process's descriptors as the connection was made, `held_before` the shared locks
-    this process held before that and `open_before` its descriptors then. None says which file the connection is on (reviews 8175893470, 8176299883):
-    the library makes a connection on a descriptor it kept where it has one, and a file that is new here may be
-    another opening's. What does:
+    A descriptor's number and file say nothing of when it was opened: the one that was there may have been closed and
+    the same file opened again under its number. So each that is open before is marked - by the signal it would be
+    told by, which no regular file gives and which is nought on whatever is opened anew - and the mark is taken off
+    again. `fresh()`: the files opened since, or None where that cannot be told.
 
-    - outside the log's mode, the one file a lock to write appears on as this connection begins to - whatever
-      was opened, and by whom;
-    - in the log's mode a connection's lock on its file is one with every other of this process's on that file,
-      and is not seen to be taken - nor, where this process closed any descriptor of the file since, to be held
-      at all (review 8177017745). The index it writes under is seen: where that index was not this process's
-      before and is now, the connection came by no kept descriptor, and its file is the one new file - when that
-      is one, locked now and not before. In every other case - a kept descriptor, the book open here already -
-      it is not known.
+    `brought()` is the one file the connection can be on: it came with a descriptor of its own unless the library had
+    one kept for it - and it keeps one only of a file it has open besides. Another file that was opened twice before
+    may be such a one, unless its index was open too (then the connection would be known by that index, `_begun`) or
+    it is no database. A descriptor copied from another is no second opening: it has the mark of the first."""
 
-    A lock that is not seen is not one that is not held (review 8204409884): one line left out, once, had a used
-    book taken for the empty one at its path. So nothing rests on a line's not being there. That an index was not
-    this process's before is told by its descriptors then - an index in use here is open here - with none of them
-    gone since, and the index is called what its file is, with `-shm`; the locks may only speak against it. What must
-    be there is looked for again, `_LOOKS` times at the most, in the one state - this connection's own begun
-    writing, nothing written - and all of it in one look: no two looks are put together."""
+    def __init__(self):
+        self._marked, self.before = [], _open_files()
+        for number in tuple(self.before or ()):
+            try:
+                if fcntl.fcntl(int(number), fcntl.F_GETSIG) == 0:
+                    fcntl.fcntl(int(number), fcntl.F_SETSIG, int(signal.SIGURG))  # (to a process that does not ask for it, nothing)
+                    self._marked.append(int(number))
+            except OSError:
+                self.before = None  # it cannot be told from one opened later
+                break
+        self._names = _called(self.before or ())
+        self._twice = self._opened_twice()
+        self.new = None
+
+    def _opened_twice(self):
+        """The databases (or what may be one) that were opened more than once before, and had no index open."""
+        names, seen, twice = set(self._names.values()), set(), set()
+        for number in self._marked:
+            file = self.before[str(number)] if self.before else None
+            if file in seen and self._names.get(str(number), "") + "-shm" not in names:
+                try:
+                    start = os.pread(number, 16, 0)
+                except OSError:
+                    start = b""  # it cannot be read here: it may be one
+                if start in (b"", b"SQLite format 3\0"):
+                    twice.add(file)
+            seen.add(file)
+        return twice
+
+    def _fresh(self):
+        """{descriptor: file} of what is open and has no mark."""
+        found = {}
+        for number, file in (_open_files() or {}).items():
+            try:
+                if fcntl.fcntl(int(number), fcntl.F_GETSIG) == 0:
+                    found[number] = file
+            except OSError:
+                return None
+        return found
+
+    def made(self):
+        """The connection was made just now."""
+        fresh = None if self.before is None else self._fresh()
+        self.new = None if fresh is None else set(fresh.values())
+
+    def brought(self):
+        if self.before is None or self.new is None or len(self.new) != 1:
+            return None
+        (file,) = self.new
+        return None if self._twice - {file} else file
+
+    def index_is_new(self, index):
+        """Whether an index is one that was not open before, with every index that was still open since."""
+        fresh = self._fresh()
+        if fresh is None or index in self.before.values():
+            return False
+        now = _open_files() or {}
+        return all(now.get(number) == file and number not in fresh for number, file in self.before.items()
+                   if self._names.get(number, "-shm").removesuffix(" (deleted)").endswith("-shm"))
+
+    def done(self):
+        for number in self._marked:
+            try:
+                fcntl.fcntl(number, fcntl.F_SETSIG, 0)
+            except OSError:
+                pass
+
+
+_OPENING = threading.RLock()  # one at a time: the marks are the process's
+
+
+def _file_of(db, openings, held_before):
+    """The file a connection is on - or None: not known, and then no path's.
+
+    The library does not say, and no one sign does: a connection may be made on a descriptor kept from before, a file
+    that is new here may be another opening's (reviews 8175893470, 8176299883), and in the log's mode its lock on its
+    file is one with every other of this process's (review 8177017745). A lock that is not seen, besides, is not one
+    that is not held (review 8204409884): one line left out, once, had a used book taken for the empty one at its path.
+
+    So the file is told by what was opened: the one file opened as the connection was made, where the connection can
+    only have come by a descriptor of its own (`_Openings.brought`). The locks are held against that and tell nothing
+    by themselves. As this connection begins to write - nothing is written, and it is taken back - there must be
+    one lock to write that was not there before and is not after: outside the log's mode on that very file; in it on an
+    index that was not open here before, called what the file is with `-shm`, with the file and that index both kept
+    open. What must be there is looked for `_LOOKS` times at the most in that one state, and all of it in one look."""
     try:
-        if db.in_transaction:
+        file = openings.brought()
+        if db.in_transaction or file is None:
             return None
         log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         db.execute("SELECT count(*) FROM sqlite_master").fetchall()
@@ -321,46 +404,39 @@ def _file_of(db, new, held_before, open_before):
         try:
             db.execute("BEGIN IMMEDIATE")
             try:
-                look = (lambda: _under_the_log(new, held_before, open_before)) if log else _reserved
-                found = next((seen for seen in (look() for _ in range(_LOOKS)) if seen is not None), None)
+                mine = None
+                for _ in range(_LOOKS if before is not None else 0):
+                    if (mine := _begun(file, log, openings, before, held_before)) is not None:
+                        break
             finally:
                 db.execute("ROLLBACK")
         finally:
             db.execute(f"PRAGMA busy_timeout = {int(waits)}")
         ended = _locks("WRITE")
-        if found is None or before is None or ended is None:
-            return None
-        file, mine = found
-        return None if mine in before or mine in ended else file  # a lock that was there already, or still is, is another's
+        return None if mine is None or ended is None or mine in ended else file
     except Exception:  # noqa: BLE001 - a book that cannot be begun in, a table that cannot be read: not known
         return None
 
 
-def _reserved():
-    """(the file, the lock) of the one file this process has begun to write in, outside the log's mode - or None."""
-    after = _locks("WRITE")
-    files = {file for file, first in after or () if first == _RESERVED}
-    if len(files) != 1:
+def _begun(file, log, openings, before, held_before):
+    """The one lock to write that was not there before, if one look shows it where a connection on `file` has it."""
+    after, held = _locks("WRITE"), _locks("READ")
+    if after is None or held is None or held_before is None:
         return None
-    (file,) = files
-    return file, (file, _RESERVED)
-
-
-def _under_the_log(new, held_before, open_before):
-    """(the file, the lock) in the log's mode, from one look - or None. See `_file_of`."""
-    after, held, now = _locks("WRITE"), _locks("READ"), _open_files()
-    if None in (after, held, now, new, held_before, open_before) or len(new) != 1:
+    taken = {one for one in after - before if one[1] == (_WRITER if log else _RESERVED)}
+    if len(taken) != 1:
         return None
-    indexes = {file for file, first in after if first == _WRITER}
-    if len(indexes) != 1:
-        return None
-    (file,), (index,) = new, indexes
-    if index in open_before.values() or any(now.get(name) != one for name, one in open_before.items()):
-        return None  # its index was open here before, or something that was open is gone: what, and since when, is not known
+    (mine,) = taken
+    if not log:
+        return mine if mine[0] == file else None
+    index = mine[0]
     if (index, _KEPT) in held_before or (file, _SHARED) in held_before or (index, _KEPT) not in held or (file, _SHARED) not in held:
         return None
-    names = _named(file)
-    return (file, (index, _WRITER)) if names and _named(index) == {name + "-shm" for name in names} else None
+    if not openings.index_is_new(index):
+        return None
+    now = _open_files() or {}
+    called = lambda one: set(_called([number for number, there in now.items() if there == one]).values())
+    return mine if called(file) and called(index) == {name + "-shm" for name in called(file)} else None
 
 
 class TrialBook:
@@ -368,9 +444,18 @@ class TrialBook:
 
     def __init__(self, path):
         self._path = path
-        before, held_before = _open_files(), _locks("READ")
-        self._db = sqlite3.connect(path, isolation_level=None)
-        opened = _open_files()
+        with _OPENING:
+            openings = _Openings()
+            try:
+                held_before = _locks("READ")
+                self._db = sqlite3.connect(path, isolation_level=None)
+                openings.made()
+                self._file = self._made(openings, held_before)
+            finally:
+                openings.done()
+
+    def _made(self, openings, held_before):
+        """The book's tables, made if they are not there; and which file it is."""
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS trial ("
             " trial_id TEXT PRIMARY KEY, state TEXT NOT NULL, code TEXT NOT NULL,"
@@ -387,9 +472,7 @@ class TrialBook:
         # path may come to name another file while the connection goes on with the one it opened - also between
         # the opening and any look at the path afterwards. None when it is not known, and then nothing takes this
         # book for the file of any path.
-        new = None if before is None or opened is None else \
-            {file for name, file in opened.items() if before.get(name) != file}
-        self._file = _file_of(self._db, new, held_before, before)
+        return _file_of(self._db, openings, held_before)
 
     def close(self):
         self._db.close()

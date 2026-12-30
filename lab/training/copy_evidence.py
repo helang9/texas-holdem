@@ -318,6 +318,37 @@ def turned_among(taken, before, supervisors, made_up):
     return None
 
 
+class Beside:
+    """For the length of one entry: no yes, no start and no result once somebody was read in a group seen gone, by
+    whichever of the two makers (review 8204409884). Each maker is handed the asking too, for both: with one each,
+    what the first's finds while the second's yes is on its way out is known there. When the entry is over it stands
+    in nobody's way: what is begun later goes by what is found then."""
+
+    def __init__(self, supervisors, made_up):
+        self._supervisors, self._made_up, self._over = supervisors, made_up, False
+        self._taken = makers(supervisors)
+        self._before = turns(self._taken)
+        for maker in self._taken:
+            hold = getattr(maker, "hold", None)
+            try:
+                if callable(hold):
+                    hold(self.void)
+            except Exception:  # noqa: BLE001, S110 - the entry's own askings are there all the same (and see `hold_to`)
+                pass
+
+    def back(self):
+        return turned_among(self._taken, self._before, self._supervisors, self._made_up)
+
+    def frozen(self):
+        return frozen_among(self._taken, self._supervisors, self._made_up)
+
+    def void(self):
+        return None if self._over or self.back() is None else "group_back"
+
+    def end(self):
+        self._over = True
+
+
 def light(source):
     """What the needed files are without reading them: for each declared path, the file it comes to and its size and
     times - and, where the source says how to ask what was loaded, that it stands. None when any cannot be asked,

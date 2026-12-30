@@ -79,7 +79,7 @@ from urllib.parse import quote
 from .group_supervisor import REQUIRED
 from .ledger_audit import ON_RECORD, _bad, audit, entry_error
 from .t0_entry import _SHA, SHARES, Plan, _runs, _tails
-from .trial_guard import _LOOKS, Budget, TrialBook, _spans
+from .trial_guard import _KEPT, _LOOKS, _SHARED, Budget, TrialBook, _covers, _spans
 
 ITEMS = ("task", "run_id", "version", "depends_on", "inputs", "budget", "isolation", "records", "share", "book", "reclaimed",
          "entry")
@@ -153,8 +153,9 @@ def _kept_open(file, index):
     does, a shared lock on the file's shared bytes and one on byte 128 of the index. Both must be seen in one look;
     a look that shows fewer is taken again, a few times (review 8204409884), and what no look shows is not known:
     False."""
-    needed = {((index.st_dev, index.st_ino), 128, "128"), ((file.st_dev, file.st_ino), 0x40000002, str(0x40000002 + 509))}
-    return any(needed <= (_spans("READ") or set()) for _ in range(_LOOKS))
+    def shown(spans):
+        return _covers(spans, (index.st_dev, index.st_ino), _KEPT) and _covers(spans, (file.st_dev, file.st_ino), _SHARED, _SHARED + 509)
+    return any(shown(_spans("READ") or ()) for _ in range(_LOOKS))
 
 
 def _opened(plan, book):
