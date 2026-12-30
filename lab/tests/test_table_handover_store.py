@@ -207,7 +207,8 @@ def test_a_supervisor_that_is_another_s_once_the_first_hand_is_back_gets_no_more
     found, _, _, path, host = ran(tmp_path, journal, host=host)
     assert found.valid is False and found.reason.startswith("a:") and found.cost_ms == () and found.nets == ()
     assert given(host) == 1 and len(host.channels) == 1 and account(path) == (250, False, ["speed-a"])  # arm b is not begun
-    assert host.watch[0]._inner.records[-1][name] != {"version": SHA, "task": CASE.task, "run_id": "speed-a"}[name]
+    # (the call was the first one's, and its line says so whatever its supervisor is called by now: review 8216539558)
+    assert host.watch[0]._inner.records[-1][name] == {"version": SHA, "task": CASE.task, "run_id": "speed-a"}[name]
 
 
 @JOURNALS

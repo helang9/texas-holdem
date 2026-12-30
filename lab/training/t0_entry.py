@@ -95,7 +95,9 @@ registered next.
 What the real thing still lacks (none of it is here): a host for
 `CgroupSystem` (fork into the group, empty environment, no network, one
 core, the channel); proof on the machine of those four; removal of a group's
-directory.
+directory, which the entries of two runs ask for once both are booked
+(`copy_evidence.Beside.retire`, on the lines `held_lines` reads) of whatever
+makes the groups and can.
 """
 
 import json
@@ -105,18 +107,23 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass, replace
+from urllib.parse import quote
 
 from .trial_guard import (
+    _UNKNOWN,
+    COMPLETED,
     CORES,
     CPU_LIMIT_SECONDS,
     FIRST_TRIAL,
     HAND_LIMIT,
     REFUSED,
+    STOPPED,
     Allowance,
     Budget,
     Outcome,
     _reading,
     _tick,
+    call_lines,
     process_meter,
     run_first_trial,
     run_trial,
@@ -558,6 +565,101 @@ def _write(book, sql, args, wanted, confirm=True, also=None):
     return runs is not None and wanted in runs and history is not None and history == book._history()
 
 
+def _calls_amiss(db, runs, trials):
+    """Why the lines of the calls (CASH-10C) are not those of the book's own runs and trials, or None - as for a book
+    that has none. Each is of a run that is there and of that run's own trial, says of itself what it is written
+    under, and the lines of a trial say no more used than the trial was charged. (A trial closed as `unknown` was
+    charged what could be told, and its book is stopped by that.) `trials`: {trial id: its row}.
+
+    What this can NOT say: that a line is missing. A trial whose supervisor hands nothing out has none, and nothing in
+    the book says how many one had: lines taken out of it later, or the whole table, look like that. Whoever has the
+    records can say it (`held_lines`), and it is asked last when the groups are gone, before there is a result."""
+    lines = call_lines(db)
+    if lines is None:
+        return "book_unverifiable"
+    of, used = {run[0]: run[7] for run in runs}, {}
+    for run_id, chunk, trial_id, line in lines:
+        try:
+            said = json.loads(line)
+            if of.get(run_id) != trial_id or trial_id not in trials or said["run_id"] != run_id or type(said["chunk"]) is not int \
+                    or said["chunk"] != chunk or not (said["cpu_us"] is None or (type(said["cpu_us"]) is int and said["cpu_us"] >= 0)):
+                return "book_inconsistent"
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return "book_inconsistent"
+        used[trial_id] = used.get(trial_id, 0) + (said["cpu_us"] or 0)
+    return "book_inconsistent" if any(us > trials[one][6] * 1000 and trials[one][1] != _UNKNOWN for one, us in used.items()) else None
+
+
+class _Found:
+    """A book as another connection finds it: what reads a book (`ledger_audit.audit`) reads by that one."""
+
+    def __init__(self, book, db):
+        self._book, self._db = book, db
+
+    def _history(self, db=None):
+        return self._book._history(db or self._db)
+
+    def charged(self, trials):
+        return self._book.charged(trials)
+
+
+def held_lines(book, record, supervisor):
+    """`held(call)` for the calls of the settled run of `record`: the line of that call as it is committed now, or None
+    (CASH-10C). It is what a group is taken away on (`copy_evidence.Beside.retire`), so nothing of it is from memory.
+    Each asking reads the book twice, each time in one view of it: by a connection of its own that can only read, on
+    the file at the plan's path, and by the connection this process wrote the run with. The two find the same, and
+    the path names the file of the second (`book._file`) - so a file that stood at the path only while the first was
+    opened says nothing: what the second reads is the book. And in either
+
+        the book stands by the project's own audit of it: nothing stops it - no halt, no note of a meter, no closing
+          that waits, no trial open or of no run, no account missing, and the lines the runs' and trials' own
+        the run is there as it was planned, ended, and its trial closed whole, with the use and the hands of `record`
+        the run has as many lines as `supervisor` handed out records, and one under this call's number, of this trial
+
+    Whether the text is the record's to the letter is asked by whoever has the record (`Handed.written`). A line
+    that is not there, or not to be read, says nothing of the group: it stays."""
+    from .ledger_audit import audit
+
+    plan, outcome = record.plan, record.outcome
+
+    def line(db, call):
+        db.execute("BEGIN")  # (in the midst of something of its own, a connection says nothing here)
+        try:
+            runs = db.execute("SELECT * FROM run WHERE run_id = ?", (plan.run_id,)).fetchall()  # a book that is locked is waited for once
+            if audit(_Found(book, db), ()).stops:
+                return None
+            if len(runs) != 1 or runs[0][1:4] != (plan.task, plan.version, plan.kind) or runs[0][7] != record.trial_id \
+                    or runs[0][8] not in (_ENDED, _CLEARED):
+                return None
+            rows = [row for row in book._history(db)[0] if row[0] == record.trial_id]
+            whole = len(rows) == 1 and (rows[0][1] == COMPLETED or rows[0][1:3] == (STOPPED, "hand_limit"))
+            if not whole or rows[0][1:3] != (outcome.status, outcome.code) or rows[0][5:] != (outcome.hands, outcome.cpu_ms):
+                return None
+            lines = [one for one in call_lines(db) if one[0] == plan.run_id]
+            found = [one[3] for one in lines if one[1:3] == (call.chunk, record.trial_id)]
+            return found[0] if len(lines) == len(supervisor.handed.records) and len(found) == 1 else None
+        finally:
+            db.execute("ROLLBACK")
+
+    def held(call):
+        try:
+            if (call.run_id, call.task, call.version) != (plan.run_id, plan.task, plan.version):
+                return None
+            other = sqlite3.connect(f"file:{quote(plan.book_path)}?mode=ro", uri=True, isolation_level=None)
+            try:
+                found = line(other, call)
+            finally:
+                other.close()
+            if found is None or line(book._db, call) != found:
+                return None
+            there = os.stat(plan.book_path)
+            return found if type(book._file) is tuple and book._file == (there.st_dev, there.st_ino) else None
+        except Exception:  # noqa: BLE001 - not known to stand
+            return None
+
+    return held
+
+
 def _contradiction(book, runs, waiting=None):
     """Why the runs and the trials of the book do not tell one story, or None when they do.
 
@@ -609,7 +711,9 @@ def _contradiction(book, runs, waiting=None):
     if any(held and not (run == waiting and held == _SETTLED) for run, (_, held) in tails.items()):
         return "halted"  # a run whose cost after its trial was held and never settled: what it used is not known
     # The first small trial, both ways: every first run that was opened has the one mark, and the mark is of such a run.
-    return None if len(firsts) <= 1 and [tuple(mark) for mark in read[1]] == firsts else "book_inconsistent"
+    if len(firsts) > 1 or [tuple(mark) for mark in read[1]] != firsts:
+        return "book_inconsistent"
+    return _calls_amiss(db, runs, trials)
 
 
 def _used(book, kind):

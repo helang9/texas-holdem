@@ -40,6 +40,15 @@ records are the runs' own:
                training's evidence asked for once more, now that the
                evaluation has taken its account over: a training whose
                account does not stand after the hand-over gives no report.
+  6 groups     both runs booked, with the line of each of their calls, and
+               all of it read: the groups their calls were made in are taken
+               away - these and no others, each on its own line in the book,
+               once (`copy_evidence.Beside.retire`, CASH-10C). One that
+               stays, or one line that is not there any more when they are
+               gone, and the report is not given - and the operations that
+               made them begin nothing further. A stand-in on a fixture's
+               records whose groups cannot be taken away leaves them, and
+               `Trial.taken` says so.
 
 Neither run's step is taken out of it: each goes through its own `run`, and
 that through `t0_entry.run_t0`. Nothing is opened a second time for a
@@ -64,7 +73,7 @@ over. This entry does not wait for that to judge (review 8145994092):
     the time of a group its supervisor reports later. The same time counts
     against the evaluation's budget at the end: booked once, limited twice;
   - after the evaluation's records, the report and the training's evidence
-    are taken - the last things done here - that time is booked to the
+    are taken and the groups are gone - the last things done here - that time is booked to the
     evaluation's run in the book (`t0_entry.charge_after`): added to what
     it spent outside its trial, the reading it left moved on, in one
     transaction. With it the run must be within the evaluation's budget -
@@ -123,7 +132,16 @@ from .joint_prestart import Stage, loose, together
 from .ledger_audit import ON_RECORD, audit, names_cross, names_error
 from .paired_update import paired_update
 from .prestart_check import GAP
-from .t0_entry import Plan, Record, _finite, _left, charge_after, precheck, taken
+from .t0_entry import (
+    Plan,
+    Record,
+    _finite,
+    _left,
+    charge_after,
+    held_lines,
+    precheck,
+    taken,
+)
 from .trial_guard import (
     STOPPED,
     Allowance,
@@ -148,6 +166,9 @@ class Trial:
     report: dict | None = None
     pending_ms: int | None = None  # spent after the evaluation's last reading, as booked to its run before this is given out
     made_up: bool = False  # an answer of `simulated_first_trial`, on a fixture's records: not the project's
+    # CASH-10C: of a valid trial, how many groups of the training and of the evaluation were taken away once booked: all
+    # of their calls'. None: its groups were made by a stand-in that takes none away, and stand.
+    taken: tuple = ()
 
 
 def _measures(given, phase):
@@ -1049,6 +1070,13 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return replace(kept, reason="report:not_the_frozen_snapshot", evaluation=judged)
     if stand() != (marks, True):
         return replace(kept, reason="report:files_differ", evaluation=judged)
+    # CASH-10C: both runs are booked, their calls' lines with them, and all there is to be read of them has been: their
+    # groups are taken away, here, where doing it is still counted to the evaluation. What was confirmed is asked for
+    # once more just before; what comes to nothing afterwards is found below.
+    gone, why = beside_both.retire(evidence, (held_lines(book, trained, training_supervisor), held_lines(book, judged, evaluation_supervisor)),
+                                   _SIDES, "training:copy_changed", apart)
+    if why is not None:
+        return replace(kept, reason=why, evaluation=judged)
     # The last thing done here: what all of that cost since the evaluation's last reading, before anything is given out.
     lasted = _since(wall_later, opened)
     lasted = None if seen.back else lasted
@@ -1073,7 +1101,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # Last of all, with the result made and nothing left to be done but to give it (review 8212551610): that no load was
     # refused since, whoever caught it, and nothing found amiss with what either run's groups were made with. As of one
     # moment. What was used stays used.
-    trial = replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])
+    trial = replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0], taken=gone)
     if (why := beside_both.unfit(evidence, _SIDES, "training:copy_changed")) is not None:
         return replace(kept, reason=why, evaluation=judged, pending_ms=booked[0])
     return trial

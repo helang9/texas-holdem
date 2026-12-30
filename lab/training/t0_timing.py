@@ -22,6 +22,12 @@ run before and after its trial - reading the records, checking the evidence, the
 kind's share shows used before and after. A hand's cost is the whole of that over the hands, exact. With made-up
 readings these figures only show that the reading adds up - they say nothing of any machine (`MISSING`).
 
+Once both arms are booked, with the line of each of their calls, and all is read, the groups their calls were made
+in are taken away - these and no others, each on its own line in the book, once (`copy_evidence.Beside.retire`,
+CASH-10C) - before the last reading, and only then is there a timing: one group that stays, or one line that is not
+there any more when they are gone, and there is none - and the operations that made them begin nothing further. A
+stand-in on a fixture's records whose groups cannot be taken away leaves them, and `Timing.taken` says so.
+
 Closed: `timing(...)` does nothing - no book opened, no run registered - unless it is called with `enabled=True`,
 and the entry it then goes through still asks for a plan that is enabled and for the records beside the book
 (`ledger_audit.ON_RECORD` unless others are bound). By those records the speed share's balance is not known, so a
@@ -64,6 +70,7 @@ from .t0_entry import (
     _plan_error,
     _storable,
     charge_after,
+    held_lines,
     hold_open,
     note_back,
     pair_mark,
@@ -129,6 +136,9 @@ class Timing:
     used_ms: int | None = None  # what the speed share shows used more than before: the two arms, and nothing else
     missing: tuple = MISSING
     made_up: bool = False  # an answer of `simulated_timing`, on a fixture's records: not the project's
+    # CASH-10C: of a valid timing, how many groups of each arm were taken away once booked: all of its calls'. None:
+    # its groups were made by a stand-in that takes none away, and stand.
+    taken: tuple = ()
 
 
 def expected(plan, feed_plan, arm):
@@ -605,6 +615,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
         return Timing(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     moved = lambda: held is not None and light(evidence) != held  # the copy's files, by their marks: asked before every hand
     records, wanted, whole, inside, used = [], [], [], [], None
+    taken = ()
     lights = []  # what each arm's files were, by `_light_mark`, when last read whole
     settled, watch = [], None  # (the flow, its files' marks) of each arm once it is confirmed; arm b's supervisor
     roles = Roles(CASE.seeds, CASE.apart, (CALLER.id,), ("t0-timing-apart",))
@@ -635,7 +646,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
         given["outer_start"] = began
         if number == 0:
             given["outer_seen"] = (_reading(given["outer_meter"]), walls[0]())
-        code = tail = booked = None
+        code = tail = booked = kept = None
         try:
             # CASH-05A: the table as a run whose calls can be handed on (`chunk_handover.Handing`) - each call's
             # receipt taken over before the entry hears of it, whoever the supervisor has do the call.
@@ -750,6 +761,14 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
                 after = audit(book, history)
                 used = None if before is None or after.stops else after.used_ms["speed"] - before
                 code = None if used is not None else "book_differs"
+            if code is None and number == 1:
+                # CASH-10C: both arms are booked, their calls' lines with them, and all there is to be read of them has
+                # been: their groups are taken away, here, where doing it is still counted to an arm. What was
+                # confirmed is asked for once more just before; what comes to nothing afterwards is found below.
+                taken, kept = beside.retire(evidence, tuple(held_lines(book, one, made) for one, made in zip(records, supervisors, strict=True)),
+                                            ARMS, "both:copy_changed",
+                                            lambda loose=loose: ":".join(where[0]) if (where := loose()) else "both:copy_changed" if moved() else None)
+                code = kept
         except BadEvidence as failed:
             code = failed.code
         except Exception:  # noqa: BLE001 - the last look failing: the arm is closed and charged all the same
@@ -773,8 +792,8 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
         if code is _LOOSE:
             whose = loose() or [(arm, "run_id:system_of_another_run")]
             return Timing(False, ":".join(whose[0]), tuple(records))  # the arm whose supervisor it is, and where
-        if code is not None:
-            return Timing(False, beside.frozen_side(ARMS, arm, own=True) or f"{arm}:{code}", tuple(records))
+        if code is not None:  # (a group that was not taken away froze what made it: said for what it was, not for that)
+            return Timing(False, kept or beside.frozen_side(ARMS, arm, own=True) or f"{arm}:{code}", tuple(records))
         inside.append(outcome.cpu_ms)
         whole.append(outcome.cpu_ms + tail[0] + booked[0])
     # After the last reading taken of anything (review 8176299883), and before there is a result: both arms'
@@ -813,7 +832,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
         return Timing(False, "both:copy_changed", tuple(records), tuple(wanted), difference)
     done = tuple(record.outcome.hands for record in records)
     timing = Timing(True, None, tuple(records), tuple(wanted), difference, done, tuple(whole), tuple(inside),
-                    tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole))
+                    tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole), taken=taken)
     # Last of all, with the result made and nothing left to be done but to give it (review 8212551610): that no load was
     # refused since, whoever caught it, and nothing found amiss with what either arm's groups were made with - an exit
     # or a usage that could not be read, be it put right since, somebody in a group seen gone. As of one moment. The

@@ -5,11 +5,13 @@ Issue #1, comment 8126962273. No hand is played and nothing is trained here:
 callback says so.
 """
 
+import json
 import sqlite3
 
 import pytest
 
 from training.trial_guard import (
+    _CALLS,
     CORES,
     CPU_LIMIT_SECONDS,
     HAND_LIMIT,
@@ -19,7 +21,9 @@ from training.trial_guard import (
     Roles,
     Supervised,
     TrialBook,
+    _OnRecord,
     bound_cores,
+    call_lines,
     process_meter,
     run_trial,
 )
@@ -926,3 +930,177 @@ def test_the_real_meter_gives_two_finite_numbers_that_do_not_go_down():
     first, second = process_meter(), process_meter()
     assert len(first) == 2 and all(type(x) is float and x >= 0 for x in first)
     assert sum(second) >= sum(first)
+
+
+# ------------------------------------------------------------- CASH-10C: the lines of the calls, booked with the trial
+
+
+class Call:
+    """A record as a supervisor hands one out of a call."""
+
+    def __init__(self, chunk, cpu_us=0, run_id="run-1", said=""):
+        self.run_id, self.chunk, self.cpu_us, self.said = run_id, chunk, cpu_us, said
+
+    def text(self):
+        return json.dumps({"run_id": self.run_id, "chunk": self.chunk, "cpu_us": self.cpu_us, "said": self.said})
+
+
+class HandsOut(Machine):
+    """The machine above, whose supervisor hands out a record of every call: `makes(number)` gives those of a call."""
+
+    def __init__(self, makes=lambda number: [Call(number)], **more):
+        super().__init__(**more)
+        self.handed, self._makes, self._was = self, makes, {}
+        self.records = ()
+
+    def call(self, *given):
+        try:
+            return super().call(*given)
+        finally:
+            for one in self._makes(len(self.limits)):
+                self.records += (one,)
+                self._was[id(one)] = one.text()
+
+    def amiss(self, one):
+        return None if self._was.get(id(one)) == one.text() else "not_handed_out"
+
+
+TWO = Budget(1800, 2)
+CALLS = [("run-1", number, "T1", Call(number).text()) for number in (1, 2)]
+
+
+def tables(book):
+    return {name for name, in book._db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def test_a_supervisor_that_hands_nothing_out_leaves_the_book_as_it_always_was(book):
+    assert go(book, Machine(), budget=TWO).code == "hand_limit" and "call" not in tables(book) and call_lines(book._db) == []
+    assert book.called([("run-1", 1, "")]) is False and "call" not in tables(book)  # nor does looking make one
+
+
+def test_a_line_a_call_is_written_with_the_closing_and_nothing_is_charged_by_it(tmp_path):
+    seen = []
+    for name, machine in (("without", Machine()), ("with", HandsOut())):
+        one = TrialBook(str(tmp_path / name))
+        found = go(one, machine, budget=TWO)
+        seen.append((found, one.trials(), one.charged(), one.unconfirmed()))
+        if name == "with":
+            assert call_lines(one._db) == CALLS
+            go(one, HandsOut(lambda number: [Call(number, run_id="run-2")]), trial_id="T2", budget=TWO)
+            assert [line[:3] for line in call_lines(one._db)] == [("run-1", 1, "T1"), ("run-1", 2, "T1"), ("run-2", 1, "T2"), ("run-2", 2, "T2")]
+        one.close()
+    assert seen[0] == seen[1] and seen[0][0] == Outcome("stopped", "hand_limit", 2, 2000) and seen[0][2:] == ((2000, 2), [])
+
+
+def test_records_of_calls_before_the_trial_are_not_the_trial_s(book):
+    machine = HandsOut()
+    machine.records = (Call(7),)
+    assert go(book, machine, budget=TWO).code == "hand_limit" and call_lines(book._db) == CALLS
+
+
+@pytest.mark.parametrize("makes", [
+    lambda number: [Call(number)] if number == 1 else [], lambda number: [Call(number), Call(number + 10)],
+    lambda number: [Call(number, cpu_us=number - 1)], lambda number: [Call(number, cpu_us=None)]],
+    ids=["one missing", "one too many", "another use than was told", "no use"])
+def test_records_that_are_not_the_trial_s_calls_make_no_trial_and_what_it_used_stays_as_measured(book, makes):
+    found = go(book, HandsOut(makes), budget=TWO)
+    assert found == Outcome("failed", "call_unrecorded", 2, 2000) and book.trials()[0][1:] == ("failed", "call_unrecorded", 1800, 2, 2, 2000)
+    assert book.unconfirmed() == [] and go(book, Machine(), trial_id="T2", budget=TWO).code == "hand_limit"
+
+
+def test_a_record_altered_since_is_not_written_and_makes_no_trial(book):
+    machine = HandsOut()
+    real = machine.meter
+
+    def meter():
+        if len(machine.records) == 2:
+            machine.records[0].said = "altered"
+        return real()
+
+    machine.meter = meter
+    assert go(book, machine, budget=TWO) == Outcome("failed", "call_unrecorded", 2, 2000)
+    assert [line[1] for line in call_lines(book._db)] == [2]
+
+
+def test_records_that_cannot_be_read_make_no_trial(book):
+    machine = HandsOut()
+    machine.amiss = lambda one: 1 / 0
+    assert go(book, machine, budget=TWO) == Outcome("failed", "call_unrecorded", 2, 2000) and call_lines(book._db) == []
+
+
+def test_a_trial_that_failed_keeps_its_own_reason_and_what_lines_there_are(book):
+    found = go(book, HandsOut(lambda number: [Call(number if number == 1 else None)], fail_at=2), budget=TWO)
+    assert found.code == "step_failed" and call_lines(book._db) == CALLS[:1]  # a call that had no number of the run's has no line
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_line_that_stands_already_is_not_written_again_though_it_be_the_same_text(book, fails):
+    assert go(book, HandsOut(), budget=TWO).code == "hand_limit"
+    found = go(book, HandsOut(fail_at=2 if fails else None), trial_id="T2", budget=TWO)
+    assert (found.status, found.code, found.cpu_ms) == ("failed", "step_failed" if fails else "call_on_record", 2000)
+    assert call_lines(book._db) == CALLS and [row[6] for row in book.trials()] == [2000, 2000] and book.unconfirmed() == []
+
+
+@pytest.mark.parametrize("calls", [[("run-1", 1, "a"), ("run-1", 1, "a")], [("run-1", 1, None)], [("run-1", "x", "a")], [("run-0", 1, "a")]],
+                         ids=["twice", "no text", "no number", "one that stands"])
+def test_a_line_that_cannot_be_written_as_it_is_leaves_nothing_of_the_closing(book, calls):
+    book.open("T0", TWO, PLENTY)
+    assert book.settle("T0", "stopped", "hand_limit", 2, 2000, [("run-0", 1, "a")]) is True
+    book.open("T1", TWO, PLENTY)
+    was = book.trials(), call_lines(book._db)
+    if calls[0][:2] == ("run-0", 1) or len(calls) == 2:  # what is there is there: it can be closed without them
+        with pytest.raises(_OnRecord):
+            book.settle("T1", "stopped", "hand_limit", 2, 2000, calls)
+    else:
+        assert book.settle("T1", "stopped", "hand_limit", 2, 2000, calls) is False
+    assert (book.trials(), call_lines(book._db)) == was and book.unconfirmed() == [] and not book._db.in_transaction
+    assert was[0][1][1] == "open" and go(book, Machine(), trial_id="T2", budget=TWO) == Outcome("refused", "trial_open")
+
+
+def test_the_table_goes_with_the_closing_that_would_have_made_it(book):
+    book.open("T1", TWO, PLENTY)
+    assert book.settle("T1", "stopped", "hand_limit", 2, 2000, [("run-1", 1, "a"), ("run-1", 2, None)]) is False and "call" not in tables(book)
+
+
+def test_two_records_under_one_number_are_no_lines_and_what_was_used_stays_as_measured(book):
+    found = go(book, HandsOut(lambda number: [Call(1)]), budget=TWO)
+    assert found == Outcome("failed", "call_on_record", 2, 2000) and book.trials()[0][1:] == ("failed", "call_on_record", 1800, 2, 2, 2000)
+    assert call_lines(book._db) == [] and book.unconfirmed() == []
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+def test_a_line_another_writes_as_the_closing_begins_is_found_in_the_closing_itself(tmp_path, journal, fails):
+    """After whatever was asked beforehand: the look and the write are one transaction, and what was used is booked."""
+    path = str(tmp_path / "book")
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute(f"PRAGMA journal_mode = {journal}")
+    book, real = TrialBook(path), TrialBook.settle
+
+    class First(TrialBook):
+        def settle(self, *given):
+            if call_lines(other) == []:
+                other.execute(_CALLS)
+                other.execute("INSERT INTO call VALUES (?, ?, ?, ?)", CALLS[0])
+            return real(self, *given)
+
+    book.__class__ = First
+    found = go(book, HandsOut(fail_at=2 if fails else None), budget=TWO)
+    assert (found.status, found.code, found.cpu_ms) == ("failed", "step_failed" if fails else "call_on_record", 2000)
+    assert [row[1:3] + row[6:] for row in book.trials()] == [("failed", found.code, 2000)] and call_lines(book._db) == CALLS[:1] and book.unconfirmed() == []
+    book.close()
+    other.close()
+
+
+def test_a_table_of_that_name_that_is_not_the_calls_closes_no_trial(book):
+    book._db.execute("CREATE TABLE call (something TEXT)")
+    assert call_lines(book._db) is None
+    assert go(book, HandsOut(), budget=TWO).code == "settle_unconfirmed" and book.trials()[0][1] == "open"
+
+
+def test_lines_a_second_connection_does_not_find_leave_the_trial_on_the_list(book, monkeypatch):
+    from training import trial_guard
+
+    monkeypatch.setattr(trial_guard, "call_lines", lambda db: call_lines(db) if db is book._db else [])
+    assert go(book, HandsOut(), budget=TWO).code == "settle_unconfirmed"
+    assert book.unconfirmed() == ["T1"] and book.trials()[0][1:3] == ("stopped", "hand_limit") and call_lines(book._db) == CALLS

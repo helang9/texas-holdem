@@ -14,7 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from training.cash_trial import ENDS, evaluation_inputs, training_inputs
-from training.copy_evidence import Copy, Expected, gathered, named, read_copy
+from training.copy_evidence import Beside, Copy, Expected, gathered, named, read_copy
 from training.evaluation_run import tables
 from training.ledger_audit import ON_RECORD
 from training.prestart_check import CONFLICT, GAP, HELD
@@ -344,3 +344,137 @@ def test_a_copy_that_is_not_there_is_no_copy(tmp_path, copy):
     assert found.complete is False and at(found)[("files", "0:read:")] == (GAP, "no_copy", UNKNOWN)
     assert at(found)[("files", "0:needed:database/store.py")] == (GAP, "not_loaded", UNKNOWN)
     assert asked(tmp_path, None if False else Copy("")).complete is False
+
+
+# ------------------------------------------------------------- CASH-10C: which groups are taken away, and by whom
+
+
+class Takes:
+    """What makes the groups, and takes one away."""
+
+    def __init__(self):
+        self.gone, self.says, self.stays = [], True, ()
+
+    def retire(self, path, written):
+        assert written(path) == path  # the one's own line is asked for, and no other's
+        self.gone.append(path)
+        if isinstance(self.says, Exception):
+            raise self.says
+        return self.says
+
+    def exists(self, path):
+        return path in self.stays
+
+
+def hands_out(*paths, amiss=lambda call: None):
+    calls = tuple(SimpleNamespace(group=path, text=lambda path=path: "line " + path) for path in paths)
+    return SimpleNamespace(records=calls, amiss=amiss, written=lambda call, held: lambda path: held(call).removeprefix("line "))
+
+
+def sides(*of, made_up=True):
+    """An entry's two supervisors, each (what makes its groups, what it hands out)."""
+    both = tuple(SimpleNamespace(system=SimpleNamespace(_host=maker), **({} if handed is None else {"handed": handed})) for maker, handed in of)
+    return Beside(both, made_up, [])
+
+
+HELD_TO = (lambda call: "line " + call.group,) * 2
+
+
+def test_every_group_of_both_sides_is_taken_away_once_in_the_order_it_was_made():
+    one, other = Takes(), Takes()
+    both = sides((one, hands_out("/a-1", "/a-2")), (other, hands_out("/b-1")))
+    assert both.retire(None, HELD_TO, ("a", "b"), "x:y") == ((2, 1), None) and (one.gone, other.gone) == (["/a-1", "/a-2"], ["/b-1"])
+
+
+@pytest.mark.parametrize("first, second, made_up, said", [
+    (False, False, True, ((None, None), None)), (False, False, False, ((), "a:group_kept:cannot_retire")),
+    (True, False, True, ((), "b:group_kept:cannot_retire")), (False, True, True, ((), "a:group_kept:cannot_retire"))])
+def test_a_maker_that_takes_no_group_away_is_let_by_on_a_fixture_where_neither_can(first, second, made_up, said):
+    makers = [Takes() if able else SimpleNamespace() for able in (first, second)]
+    both = sides((makers[0], hands_out("/a-1")), (makers[1], hands_out("/b-1")), made_up=made_up)
+    assert both.retire(None, HELD_TO, ("a", "b"), "x:y") == said and all(getattr(one, "gone", []) == [] for one in makers)
+
+
+@pytest.mark.parametrize("sides_so", [(0,), (1,), (0, 1)])
+def test_a_maker_nobody_can_ask_whether_it_takes_one_away_is_not_let_by(sides_so):
+    class Unasked:
+        @property
+        def retire(self):
+            raise RuntimeError("asked")
+
+    both = sides(*((Unasked() if number in sides_so else SimpleNamespace(), hands_out(f"/{number}-1")) for number in (0, 1)))
+    assert both.retire(None, HELD_TO, ("a", "b"), "x:y") == ((), "a:group_kept:cannot_retire")
+
+
+@pytest.mark.parametrize("handed, held, why", [
+    (None, None, "not_handed_out"), (hands_out(), None, "not_handed_out"), (SimpleNamespace(records=5), None, "not_handed_out"),
+    (hands_out("/b-1", amiss=lambda call: "not_waited"), None, "not_waited"), (hands_out("/b-1", amiss=lambda call: 7), None, "unknown"),
+    (hands_out("/b-1"), lambda call: None, "line_not_written"), (hands_out("/b-1"), lambda call: "line /b-2", "line_not_written")])
+def test_one_call_of_either_that_does_not_stand_as_it_was_handed_out_keeps_every_group(handed, held, why):
+    one, other = Takes(), Takes()
+    found = sides((one, hands_out("/a-1")), (other, handed)).retire(None, (HELD_TO[0], held or HELD_TO[1]), ("a", "b"), "x:y")
+    assert found == ((), f"b:group_kept:{why}") and one.gone == other.gone == []
+
+
+def test_one_that_does_not_say_whether_it_is_there_is_not_gone():
+    one, other = Takes(), Takes()
+    one.exists = lambda path: None
+    found = sides((one, hands_out("/a-1")), (other, hands_out("/b-1"))).retire(None, HELD_TO, ("a", "b"), "x:y")
+    assert found == ((), "a:group_kept:still_there") and other.gone == []
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_a_line_that_is_gone_when_the_groups_are_leaves_no_yes(side):
+    one, other = Takes(), Takes()
+    lost = lambda call: None if other.gone else "line " + call.group
+    held = tuple(lost if number == side else HELD_TO[0] for number in (0, 1))
+    both = sides((one, hands_out("/a-1")), (other, hands_out("/b-1")))
+    assert both.retire(None, held, ("a", "b"), "x:y") == ((), f"{'ab'[side]}:line_lost") and (one.gone, other.gone) == (["/a-1"], ["/b-1"])
+
+
+class Holds(Takes):
+    """... that goes by what it is held to, for good."""
+
+    def __init__(self):
+        super().__init__()
+        self.voids = []
+
+    def hold(self, void):
+        self.voids.append(void)
+        return True
+
+    def holds(self):
+        return all(void() is None for void in self.voids)
+
+
+@pytest.mark.parametrize("ends", ["taken", "a no", "why not before", "broken off", "a line lost"])
+def test_what_makes_the_groups_is_stopped_for_good_unless_all_of_them_went(ends):
+    one, other = Holds(), Holds()
+    both, unless = sides((one, hands_out("/a-1")), (other, hands_out("/b-1"))), lambda: "a:why" if ends == "why not before" else None
+    held = HELD_TO
+    if ends == "a no":
+        other.says = "members_present"
+    elif ends == "broken off":
+        other.says = KeyboardInterrupt()
+        other.retire = lambda path, written: (_ for _ in ()).throw(other.says)
+    elif ends == "a line lost":
+        held = (lambda call: None if other.gone else "line " + call.group, HELD_TO[1])
+    assert both.untaken() is None and one.holds() is other.holds() is True
+    try:
+        both.retire(None, held, ("a", "b"), "x:y", unless)
+    except KeyboardInterrupt:
+        assert ends == "broken off"
+    both.end()
+    stands = ends == "taken"
+    assert one.holds() is other.holds() is stands and all({void() for void in it.voids} == {None if stands else "group_kept"} for it in (one, other))
+    assert sides((one, hands_out("/a-2")), (other, hands_out("/b-2"))).untaken() == (None if stands else 0)
+    assert sides((Holds(), None), (other, None)).untaken() == (None if stands else 1)  # the side it is said of
+
+
+@pytest.mark.parametrize("says, stays, why", [("members_present", (), "members_present"), (None, (), "unknown"), (False, (), "unknown"), (1, (), "unknown"),
+                                              ("a b", (), "unknown"), (OSError("text"), (), "unknown"), (True, ("/a-1",), "still_there")])
+def test_the_first_group_that_is_not_known_gone_is_the_last_that_is_tried(says, stays, why):
+    one, other = Takes(), Takes()
+    one.says, one.stays = says, stays
+    found = sides((one, hands_out("/a-1", "/a-2")), (other, hands_out("/b-1"))).retire(None, HELD_TO, ("a", "b"), "x:y")
+    assert found == ((), f"a:group_kept:{why}") and one.gone == ["/a-1"] and other.gone == []

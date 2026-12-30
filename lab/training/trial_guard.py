@@ -64,6 +64,12 @@ may ask for less, never for more.
               whole budget; while it is open no other trial is opened in
               this book (`trial_open`), whatever the allowance: whether its
               processes have stopped is not known.
+  calls       what the supervisor hands out of each call (`handed`, CASH-10B)
+              is written with the closing, in its transaction, one line a
+              call under its run and number, and never a second under the
+              same (CASH-10C). It is what a group is taken away on later,
+              and no account: nothing is charged by it. A trial whose
+              records are not its calls has not ended well.
   allowance   the processor seconds and hands this book may spend in all,
               given by the caller. None, or anything that is not two whole
               numbers, is refused (`quota_unknown`). What every trial used -
@@ -534,6 +540,62 @@ def _writes(byte):
     return None if spans is None else {file for file, _, _ in spans if _covers(spans, file, byte)}
 
 
+# CASH-10C: what the supervisor handed out of each call (`call_record.CallRecord.text`, to the letter), written as the
+# trial is closed and in no other way. A run is supervised once, so a call's number in it is written once: a second
+# line under it is refused, also one of the same text. The lines are no account - nothing is charged by them.
+_CALLS = ("CREATE TABLE IF NOT EXISTS call (run_id TEXT NOT NULL, chunk INTEGER NOT NULL, trial_id TEXT NOT NULL, line TEXT NOT NULL,"
+          " PRIMARY KEY (run_id, chunk)) STRICT")
+
+
+def call_lines(db):
+    """[(run_id, chunk, trial_id, line), ...] as they were written, or None when they cannot all be read. A book that
+    never had one - kept before there were any, or by supervisors that hand nothing out - has no such table: none
+    is made by looking, and nothing is known of its calls."""
+    try:
+        if db.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'call'").fetchall() == [(0,)]:
+            return []
+        rows = db.execute("SELECT run_id, chunk, trial_id, line FROM call ORDER BY rowid").fetchall()
+        count = db.execute("SELECT count(*) FROM call").fetchall()
+    except sqlite3.Error:
+        return None
+    if count != [(len(rows),)] or len({row[:2] for row in rows}) != len(rows):
+        return None
+    return rows if all(tuple(map(type, row)) == (str, int, str, str) for row in rows) else None
+
+
+class _OnRecord(Exception):
+    """A line stands already under the run and number of one of a trial's calls: nothing of its closing was written."""
+
+
+class _Calls:
+    """The records a supervisor hands out of one trial's calls (`GroupSupervisor.handed`, CASH-10B) - those since the
+    trial began, held to what the guard was told of each call. A supervisor without any - a stand-in, or one from
+    before there were records - has no lines, and that is not held against it here: what its groups were is then in
+    no book, and nobody can take one away on it."""
+
+    def __init__(self, supervisor):
+        self._handed = getattr(supervisor, "handed", None)
+        self.told = []  # of each call, what the guard was told its group used: what the trial was charged by
+        try:
+            self._had = 0 if self._handed is None else len(self._handed.records)
+        except Exception:  # noqa: BLE001 - records that cannot be read are not known to be these calls'
+            self._had = None
+
+    def lines(self):
+        """([(run_id, chunk, text), ...], whether they are all of the trial's calls and say what the guard was told).
+        A record nothing can be made of is a line all the same, for a person to read; one that was altered since it
+        was handed out, or that names no call of the run's, is none."""
+        if self._handed is None:
+            return [], True
+        try:
+            new = self._handed.records[self._had:]
+            own = [one for one in new if self._handed.amiss(one) != "not_handed_out"]
+            sound = len(own) == len(new) == len(self.told) and all(one.cpu_us == used for one, used in zip(own, self.told, strict=True))
+            return [(one.run_id, one.chunk, one.text()) for one in own if _whole(one.chunk, 1)], sound
+        except Exception:  # noqa: BLE001
+            return [], False
+
+
 class TrialBook:
     """Every trial ever opened, in one SQLite file. One writer."""
 
@@ -720,7 +782,23 @@ class TrialBook:
         finally:
             other.close()
 
-    def settle(self, trial_id, state, code, hands, cpu_ms):
+    def called(self, calls):
+        """Whether a line stands already under the run and number of any of `calls`, or two of them have the same."""
+        there, keys = {row[:2] for row in call_lines(self._db) or ()}, [call[:2] for call in calls]
+        return len(set(keys)) != len(keys) or any(key in there for key in keys)
+
+    def _note(self, trial_id, calls):
+        """The lines of the trial's calls, in the transaction that is open: whether each is there as it was given,
+        under its own key, and all that was there before."""
+        there, new = call_lines(self._db), [(run_id, chunk, trial_id, line) for run_id, chunk, line in calls]
+        if there is None:
+            return False
+        self._db.execute(_CALLS)
+        for row in new:
+            self._db.execute("INSERT INTO call VALUES (?, ?, ?, ?)", row)  # a second under one key breaks off here
+        return call_lines(self._db) == there + new
+
+    def settle(self, trial_id, state, code, hands, cpu_ms, calls=()):
         """Close the open trial with what it used. True only when the closed row is known to be in the file.
 
         Reviews 8131790934, 8131947869. A row count of one says a row was touched, not what was
@@ -735,6 +813,12 @@ class TrialBook:
           confirmed          off the list; the book goes on
 
         False is returned for the first two. Nothing is tried again.
+
+        `calls` ((run id, number, text) each, CASH-10C): what the supervisor handed out of the trial's calls, one
+        line a call. They are written in the same transaction and found by the same second connection: a line
+        stands where the trial's use is booked, and nowhere else, and neither is there without the other. Whether
+        a line stands already under one of their names is asked in that transaction too, where nobody else can
+        write one: then nothing is written, `_OnRecord` is raised, and the trial can be closed without them.
         """
         db = self._db
         try:
@@ -747,6 +831,8 @@ class TrialBook:
             listed = self.unconfirmed()
             if len(before) != 1 or before[0][:3] != (trial_id, _OPEN, _OPEN) or listed is None or trial_id in listed:
                 return self._undo()
+            if calls and self.called(calls):
+                raise _OnRecord
             wanted = (trial_id, state, code, *before[0][3:5], hands, cpu_ms)
             done = db.execute("UPDATE trial SET state = ?, code = ?, hands = ?, cpu_ms = ? WHERE trial_id = ? AND state = ?",
                               (state, code, hands, cpu_ms, trial_id, _OPEN)).rowcount
@@ -754,7 +840,7 @@ class TrialBook:
             after = db.execute("SELECT * FROM trial WHERE trial_id = ?", (trial_id,)).fetchall()
             if (done, noted) != (1, 1) or after != [wanted] or [tuple(map(type, row)) for row in after] != [tuple(map(type, wanted))]:
                 return self._undo()
-            if self.unconfirmed() != [*listed, trial_id]:
+            if self.unconfirmed() != [*listed, trial_id] or (calls and not self._note(trial_id, calls)):
                 return self._undo()
             db.execute("COMMIT")
         except sqlite3.Error:
@@ -772,6 +858,8 @@ class TrialBook:
         try:
             found = self._history(other)
             if found is None or wanted not in found[0] or self.unconfirmed(other) != [*listed, trial_id]:
+                return False
+            if calls and [(run_id, chunk, line) for run_id, chunk, of, line in call_lines(other) or () if of == trial_id] != list(calls):
                 return False
         finally:
             other.close()
@@ -992,6 +1080,7 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
         return Outcome(REFUSED, code)
 
     cpu_limit, hands = budget.cpu_seconds * 1_000_000, 0
+    calls = _Calls(supervisor)
 
     def loose():
         """Whether what the caller holds this trial to (`held`: a callable that gives None while it stands) no
@@ -1008,13 +1097,27 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
         """Book what is known to be used, rounded up to a millisecond - or, `whole`, the budget if that is more.
 
         If what was used cannot be told at all the trial is closed as `unknown`, which stops the book.
+
+        With it go the lines of the trial's calls (CASH-10C). A trial that would have ended well and whose records
+        are not its calls - one missing, altered, or of another use than the guard was told - or stand in the book
+        already has not: `call_unrecorded`, `call_on_record`. What it used is booked as measured; one that failed
+        keeps its own reason.
         """
         cpu_ms, booked = -(-watch.cpu // 1000), hands + call["granted"]
         if whole or not watch.known:
             cpu_ms, booked = max(cpu_ms, budget.cpu_seconds * 1000), max(booked, budget.hands)
         if not watch.known:
             state, code = FAILED, "usage_unknown"
-        if not book.settle(trial_id, _UNKNOWN if code in _UNTOLD else state, code, booked, cpu_ms):
+        lines, sound = calls.lines()
+        if not sound and state != FAILED:
+            state, code = FAILED, "call_unrecorded"
+        try:
+            done = book.settle(trial_id, _UNKNOWN if code in _UNTOLD else state, code, booked, cpu_ms, *((lines,) if lines else ()))
+        except _OnRecord:  # another call's: not written a second time, and nothing is made of these. What was used is booked
+            if state != FAILED:
+                state, code = FAILED, "call_on_record"
+            done = book.settle(trial_id, _UNKNOWN if code in _UNTOLD else state, code, booked, cpu_ms)
+        if not done:
             # The book does not say how this trial ended. What is returned is what was measured; what the
             # book holds may be the trial still open. Either way nothing is to start before it is looked at.
             return Outcome(FAILED, "settle_unconfirmed", hands, cpu_ms)
@@ -1070,6 +1173,7 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
             told, least, waited = False, getattr(failed, "least_cpu_us", 0), None  # what its group is known to have used, at least
             least = least if _whole(least) else 0
         call.update(left=0, live=None)  # no permit of this call is good any longer
+        calls.told.append(least if told else None)
         waiting = told and waited == "not_yet"
         measured = watch.read(least, True, 0 if waiting else waited, told)
         if not told:  # whether the step ran, runs still or was stopped is not known

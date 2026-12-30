@@ -4,14 +4,18 @@ Issue #1, comment 8132134110.
 """
 
 import json
+import os
+import shutil
 import sqlite3
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
-from training.t0_entry import SHARES, Plan
+from training.ledger_audit import audit
+from training.t0_entry import SHARES, Plan, held_lines
 from training.t0_entry import run_t0 as entry_t0
-from training.trial_guard import Budget, Outcome, TrialBook
+from training.trial_guard import _CALLS, Budget, Outcome, TrialBook
 
 from .test_group_supervisor import ROLES, Sim, hand, supervisor
 
@@ -706,4 +710,99 @@ def test_one_failed_reading_of_the_book_after_the_trial_never_clears_a_run_on_a_
     late = Sim(hand(0.5))
     again = run(plan(path, run_id="run-2"), book, late, name="b")
     assert (again.outcome == Outcome("refused", "halted") and late.groups == []) if found.halted else again.halted is False
+    book.close()
+
+
+# ------------------------------------------------------------- CASH-10C: the lines of the calls, and the runs they are of
+
+
+def called(book, *rows):
+    """Lines as they stand in a book: (run, number, trial, what the line says)."""
+    book._db.execute(_CALLS)
+    for run_id, chunk, trial_id, said in rows:
+        book._db.execute("INSERT INTO call VALUES (?, ?, ?, ?)", (run_id, chunk, trial_id, said if type(said) is str else json.dumps(said)))
+
+
+def says(run_id="run-1", chunk=1, cpu_us=500_000, **more):
+    return {"run_id": run_id, "chunk": chunk, "cpu_us": cpu_us, **more}
+
+
+GOOD = ("run-1", 1, "cash:a", says())
+
+
+@pytest.mark.parametrize("rows, stops", [
+    ([], None), ([GOOD], None), ([("run-1", 1, "cash:a", says(cpu_us=None))], None),
+    ([("run-1", 1, "cash:a", says(cpu_us=300_000)), ("run-1", 2, "cash:a", says(chunk=2, cpu_us=200_000))], None),
+    ([("run-1", 1, "cash:a", says(cpu_us=300_000)), ("run-1", 2, "cash:a", says(chunk=2, cpu_us=200_001))], "book_inconsistent"),
+    ([("run-1", 1, "cash:a", says(cpu_us=500_001))], "book_inconsistent"), ([("run-1", 1, "cash:a", says(cpu_us=-1))], "book_inconsistent"),
+    ([("run-1", 1, "cash:a", says(cpu_us="5"))], "book_inconsistent"), ([("run-1", 1, "cash:b", says())], "book_inconsistent"),
+    ([("run-x", 1, "cash:a", says("run-x"))], "book_inconsistent"), ([("run-1", 1, "cash:a", says("run-x"))], "book_inconsistent"),
+    ([("run-1", 2, "cash:a", says())], "book_inconsistent"), ([("run-1", 1, "cash:a", says(chunk=True))], "book_inconsistent"),
+    ([("run-1", 1, "cash:a", "no such text")], "book_inconsistent"), ([("run-1", 1, "cash:a", [1])], "book_inconsistent"),
+    ([("run-1", 1, "cash:a", {})], "book_inconsistent")])
+def test_lines_that_are_not_the_book_s_own_runs_and_trials_stop_every_kind(path, rows, stops):
+    book = TrialBook(path)
+    run(plan(path), book, Sim(hand(0.5)))
+    assert book.trials() == [("cash:a", "stopped", "hand_limit", 1, 1, 1, 500)]
+    called(book, *rows)
+    assert audit(book, ()).stops == (((stops, ""),) if stops else ())
+    again = run(plan(path, run_id="run-2"), book, late := Sim(hand(0.5)), name="b")
+    assert again.outcome == (Outcome("refused", stops) if stops else Outcome("stopped", "hand_limit", 1, 500)) and (late.groups == []) is (stops is not None)
+    book.close()
+
+
+def test_lines_of_the_calls_that_cannot_be_read_stop_every_kind(path):
+    book = TrialBook(path)
+    run(plan(path), book, Sim(hand(0.5)))
+    book._db.execute("CREATE TABLE call (something TEXT)")
+    assert audit(book, ()).stops == (("book_unverifiable", ""),)
+    assert run(plan(path, run_id="run-2"), book, Sim(hand(0.5)), name="b").outcome == Outcome("refused", "book_unverifiable")
+    book.close()
+
+
+@JOURNALS
+def test_the_line_a_call_is_held_to_is_read_from_the_file_anew_each_time(path, journal):
+    journal_of(path, journal)
+    book = TrialBook(path)
+    record = run(wanted := plan(path), book, Sim(hand(0.5)))
+    call = SimpleNamespace(run_id="run-1", task=wanted.task, version=wanted.version, chunk=1)
+    held = held_lines(book, record, SimpleNamespace(handed=SimpleNamespace(records=(call,))))
+    assert held(call) is None  # no table: there never was a line, and none is made up
+    called(book, GOOD)
+    assert held(call) == json.dumps(says()) == held(call)
+    for name, value in (("run_id", "run-x"), ("task", "another"), ("version", "b" * 40), ("chunk", 2), ("chunk", None)):
+        assert held(SimpleNamespace(**{**vars(call), name: value})) is None, name
+    assert held(None) is None and held_lines(book, record, SimpleNamespace())(call) is None
+    assert held_lines(book, record, SimpleNamespace(handed=SimpleNamespace(records=(call, call))))(call) is None  # one line, two calls
+    for change in ({"code": "cpu_limit"}, {"hands": 2}, {"cpu_ms": 501}, {"status": "completed"}):
+        other = replace(record, outcome=replace(record.outcome, **change))
+        assert held_lines(book, other, SimpleNamespace(handed=SimpleNamespace(records=(call,))))(call) is None, change
+    book._db.execute("BEGIN IMMEDIATE")
+    book._db.execute("UPDATE call SET line = 'x'")
+    assert held(call) is None  # what is not committed is not there, and the connection it is on says nothing meanwhile
+    assert book._db.in_transaction
+    book._db.execute("ROLLBACK")
+    for sql, undo in (("INSERT INTO unconfirmed VALUES ('cash:z')", "DELETE FROM unconfirmed"),
+                      ("UPDATE run SET state = 'pending'", "UPDATE run SET state = 'ended'"),
+                      ("INSERT INTO anomaly (run_id, own, children) VALUES ('run-1', 1.0, 1.0)", "DELETE FROM anomaly"),
+                      ("INSERT INTO trial VALUES ('speed:x', 'open', 'open', 1, 1, 0, 0)", "DELETE FROM trial WHERE trial_id = 'speed:x'"),
+                      ("UPDATE run SET task = 'x'", f"UPDATE run SET task = '{wanted.task}'"),
+                      ("UPDATE trial SET state = 'failed'", "UPDATE trial SET state = 'stopped'"),
+                      ("UPDATE trial SET code = 'cpu_limit'", "UPDATE trial SET code = 'hand_limit'")):
+        book._db.execute(sql)
+        assert held(call) is None, sql
+        book._db.execute(undo)
+        assert held(call) == json.dumps(says()), undo
+    # a trial that did not end whole is none a group is taken away on, though the record, the run and the trial agree
+    book._db.execute("UPDATE trial SET code = 'cpu_limit'")
+    book._db.execute("UPDATE run SET ended = replace(ended, 'hand_limit', 'cpu_limit')")
+    other = replace(record, outcome=replace(record.outcome, code="cpu_limit"))
+    assert audit(book, ()).stops == () and held_lines(book, other, SimpleNamespace(handed=SimpleNamespace(records=(call,))))(call) is None
+    book._db.execute("UPDATE trial SET code = 'hand_limit'")
+    book._db.execute("UPDATE run SET ended = replace(ended, 'cpu_limit', 'hand_limit')")
+    assert held(call) == json.dumps(says())
+    book._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    shutil.copy(path, path + ".copy")
+    os.replace(path + ".copy", path)
+    assert held(call) is None  # the same to the letter, and another file
     book.close()
