@@ -699,7 +699,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
             # still (review 8160613013): the entry, refusing, leaves the book as it found it.
             if number:
                 counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], order.back)
-            return Timing(False, (outcome.code == "host_frozen" and beside.frozen_side(ARMS)) or f"{arm}:{outcome.code}", tuple(records))
+            return Timing(False, (outcome.code == "host_frozen" and beside.frozen_side(ARMS, arm)) or f"{arm}:{outcome.code}", tuple(records))
         try:
             # Whole: ended by itself, or stopped at its limit of hands and at nothing else - the budget is the case's hands.
             ended = outcome.status == "completed" or (outcome.status, outcome.code) == ("stopped", "hand_limit")
@@ -775,7 +775,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
             whose = loose() or [(arm, "run_id:system_of_another_run")]
             return Timing(False, ":".join(whose[0]), tuple(records))  # the arm whose supervisor it is, and where
         if code is not None:
-            return Timing(False, beside.frozen_side(ARMS, arm) or f"{arm}:{code}", tuple(records))
+            return Timing(False, beside.frozen_side(ARMS, arm, own=True) or f"{arm}:{code}", tuple(records))
         inside.append(outcome.cpu_ms)
         whole.append(outcome.cpu_ms + tail[0] + booked[0])
     # After the last reading taken of anything (review 8176299883), and before there is a result: both arms'

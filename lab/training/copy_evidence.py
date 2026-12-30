@@ -381,12 +381,16 @@ class Beside:
             return why[0], f"host_frozen:{why[1]}"
         return None if (whose := self.back()) is None else (whose, "group_back")
 
-    def frozen_side(self, names, own=None):
+    def frozen_side(self, names, under=None, own=False):
         """Whose operations are frozen and why, in an entry's own words for the two, or None: a run that was refused or
-        not gone on with for it is said to be so of that side, whichever was under way. (`own`: the one under way, that has
-        words of its own for what it found amiss in itself, and is left them.)"""
-        why = self.amiss()
-        return None if why is None or why[1] == "group_back" or names[why[0]] == own else f"{names[why[0]]}:{why[1]}"
+        not gone on with for it is said to be so of that side, whichever was `under` way. That one is asked first: with
+        one maker for both, what is frozen is its. With `own` it has words of its own for that, and is left them."""
+        order = sorted(range(len(names)), key=lambda number: names[number] != under)
+        for number in order:
+            why = frozen_among(self._taken[number:number + 1], self._supervisors[number:number + 1], self._made_up)
+            if why is not None:
+                return None if own and names[number] == under else f"{names[number]}:host_frozen:{why[1]}"
+        return None
 
     def void(self):
         return None if self._over or (why := self.amiss()) is None else why[1].partition(":")[0]

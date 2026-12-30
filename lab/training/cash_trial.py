@@ -864,10 +864,10 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
                                 "later_names_cross", "later_share_short"):
         return Trial(False, "evaluation:" + trained.outcome.code[len("later_"):])
     if trained.outcome.code == "not_held" and trained.outcome.status == "refused":
-        return Trial(False, apart() or beside_both.frozen_side(_SIDES) or "training:not_held")  # under its registration's lock: nothing registered
+        return Trial(False, apart() or beside_both.frozen_side(_SIDES, "training") or "training:not_held")  # under its registration's lock: nothing registered
     if (why := apart()) is not None:
         return Trial(False, why, trained)  # what it used stays used; nothing is built on it
-    if (why := beside_both.frozen_side(_SIDES, None if trained.outcome.code == "not_held" else "training")) is not None:
+    if (why := beside_both.frozen_side(_SIDES, "training", own=trained.outcome.code != "not_held")) is not None:
         return Trial(False, why, trained)
     if not _whole(trained):
         return Trial(False, f"training:{trained.outcome.code}", trained)
@@ -917,7 +917,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return replace(kept, reason="freeze:over_limit")  # past the first limit, or nothing left to evaluate in: none is started
     # CASH-06C: before the second run is begun, what is left of the share and what the supervisor lacks, once more -
     # as the book and the system stand now, with the training booked. What the training used stays used.
-    if (why := beside_both.frozen_side(_SIDES)) is not None:  # said of the side it is, before the other is asked anything
+    if (why := beside_both.frozen_side(_SIDES, "training")) is not None:  # said of the side it is, before the other is asked anything
         return replace(kept, reason=why)
     try:
         lacking = evaluation_supervisor.missing()
@@ -965,7 +965,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     waiting["evaluation"] = (evaluation_plan.run_id, meter_later, evaluation)
     waiting["walls"]["evaluation"] = (wall_later, opened, budgets[1].cpu_seconds)
     wall_later()
-    if (why := beside_both.frozen_side(_SIDES, None if judged.outcome.code == "not_held" else "evaluation")) is not None:
+    if (why := beside_both.frozen_side(_SIDES, "evaluation", own=judged.outcome.code != "not_held")) is not None:
         return replace(kept, reason=why, evaluation=judged)
     if not _whole(judged) or (judged.outcome.status == STOPPED and judged.outcome.code != "hand_limit"):
         return replace(kept, reason=f"evaluation:{judged.outcome.code}", evaluation=judged)
