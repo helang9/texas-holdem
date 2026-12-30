@@ -377,8 +377,10 @@ class Beside:
         self._under = tuple(_under(maker) for maker in self._taken)
         self._before = turns(self._taken)
         ending.append(self)
-        self._took = [_took(maker, self.void, made_up) for maker in self._taken]
         self._words = tuple(_words(under, count) for under, count in zip(self._under, self._before, strict=True))
+        # What a maker goes by does not hang on whether what was loaded is asked about too (review 8213829098): it is
+        # handed the judgment of both as of one moment here, and `takes` adds to it what it says of the version.
+        self._took = [_took(maker, lambda: None if self._over else self._both(lambda: None, None), made_up) for maker in self._taken]
         if made_up is not True:  # what keeps none of its words where they are read at one moment is not gone by
             self._took = [took and words is not _SILENT for took, words in zip(self._took, self._words, strict=True)]
 

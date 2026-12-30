@@ -457,7 +457,8 @@ def _held_alone(db):
     else has the book open - the lock is refused then, and nobody is waited for or put out - or it was alone before.
 
     Only as a book is opened to be written in, of that book alone, and tried on books of a test's own (review
-    8208344982): it is no leave for a machine others use, and no part of a check that only reads."""
+    8208344982): it is no leave for a machine others use, and no part of a check that only reads. Nobody else in this
+    process may open and close the book's file meanwhile: the system then drops the lock, and the library is not told."""
     if db.execute("PRAGMA main.locking_mode").fetchone()[0].lower() != "normal":
         return None
 
