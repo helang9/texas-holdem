@@ -201,7 +201,8 @@ class Source:
     copy: Copy
     host: Seen
     # CASH-09D: what says whether the modules this process really loaded are the expectation's - called with nothing,
-    # None when they stand, else a fixed word (`version_manifest.standing`). None here: nothing is asked.
+    # None when they stand, else a fixed word (`version_manifest.standing`). None here: nothing is asked. One whose
+    # `void()` shows no record to be looked at is turned away before anything is registered (`hold_to`).
     loaded: object = None
 
 
@@ -288,8 +289,11 @@ def _words(under, count):
 
 
 def _record(void):
-    """The record a version's asking goes by (`version_manifest.standing`), or None: then there is its word alone."""
-    return getattr(void, "record", None)
+    """The record a version's asking goes by (`version_manifest.standing`), its plain fields to be looked at without
+    asking it, or None: it keeps none, or none that can be looked at so."""
+    record = getattr(void, "record", None)
+    names = ("odd", "ended", "_finder")
+    return record if all(name in getattr(record, "__dict__", ()) for name in names) and not any(hasattr(type(record), name) for name in names) else None
 
 
 def hold_to(source, supervisors, made_up=False, beside=None):
@@ -299,10 +303,16 @@ def hold_to(source, supervisors, made_up=False, beside=None):
     may be refused at any of them. True when there is nothing to hand down or every one took it (`_took`).
 
     With an entry's `beside`: to the very makers it took, and still in their places afterwards, for as long as the
-    entry lasts. The next is held to what it is handed itself (review 8208344982)."""
-    void = getattr(getattr(source, "loaded", None), "void", None)
-    if void is None:
+    entry lasts. The next is held to what it is handed itself (review 8208344982).
+
+    An asking that has no `void()`, or whose `void()` shows no record, is not gone by at all: there is only its word,
+    from before the makers were asked, and what was refused since would be known to nobody."""
+    loaded = getattr(source, "loaded", None)
+    if loaded is None:
         return True
+    void = getattr(loaded, "void", None)
+    if _record(void) is None:
+        return False
     if beside is None:
         return all(_took(maker, void, made_up) for maker in makers(supervisors))
     return beside.takes(void)

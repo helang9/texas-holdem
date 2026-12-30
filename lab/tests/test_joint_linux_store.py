@@ -875,7 +875,7 @@ def test_a_light_asking_that_never_says_it_stands_begins_nothing(tmp_path, loade
     host = OnLinux(cost=S // 4, piece=4096)
 
     class Amiss:
-        asked = 0
+        asked, void = 0, staticmethod(loaded.void)  # (it could be gone by, but for what its light form says)
 
         def __call__(self):
             return loaded()
@@ -2284,3 +2284,42 @@ def test_a_maker_goes_by_both_sides_at_one_moment_with_no_version_to_ask(tmp_pat
     assert part != "speed-b" or trials[0][5:7] == (2, 500)
     assert part != "run-e" or trials[0][5:7] == (4, 40)
     assert all(proc.exited for proc in mine.sim.workers)
+
+
+@pytest.mark.parametrize("entry", ["timing", "trial"])
+@pytest.mark.parametrize("form", ["a bare asking", "a void with no record", "a void with a record that is none", "as the project's own"])
+@pytest.mark.parametrize("arrangement", ["one host", "a host each"])
+def test_a_version_that_cannot_be_looked_at_with_the_makers_is_not_gone_by(tmp_path, monkeypatch, loaded, entry, form, arrangement):
+    """What the next adversarial review found: with only its word to go by, a load refused while the makers were asked
+    let a group, a yes, a registration and a valid timing through."""
+    from types import SimpleNamespace
+
+    Two.handed_out(monkeypatch, table_handover if entry == "timing" else trial_chain)
+    names, more = (("speed-a", "speed-b"), {"cost": S // 4}) if entry == "timing" else (("run-t", "run-e"), {"cost": S // 100})
+    host = Waited(piece=4096, **more) if arrangement == "one host" else Two(*names, Waited, piece=4096, **more)
+
+    class Asks(SimpleNamespace):
+        def __call__(self):
+            return loaded()
+
+    asks = Asks()
+    if form != "a bare asking":
+        asks = Asks(void=lambda: loaded.void(), light=loaded.light)
+        if form != "a void with no record":
+            asks.void.record = loaded.void.record if form.startswith("as") else object()
+    evidence = replace(source(tmp_path, TIMED_AT if entry == "timing" else SHA), loaded=asks)
+    if entry == "timing":
+        found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=evidence)
+        hands = [one[0] for one in written(files)]
+    else:
+        made = Stored(tmp_path, "WAL").handed(host)
+        try:
+            found, trials = made.run(chunk=(4, 180), evidence=evidence)
+            hands = [len(one) for one, _ in made.booked()]
+        finally:
+            made.close()
+    if form.startswith("as"):
+        assert found.valid is True and sum(hands) > 0, found.reason
+        return
+    assert found.valid is False and found.reason.endswith("not_held_to"), found.reason
+    assert trials == [] and sum(hands) == 0 and all(for_run(host, name).sim.log == [] for name in names)
