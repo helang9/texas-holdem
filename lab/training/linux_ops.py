@@ -230,7 +230,7 @@ class LinuxOps:
 
     @property
     def turned(self):
-        """How many times somebody was read in a group that had been seen gone (review 8204409884). It only rises: a
+        """How many readings showed somebody in a group that had been seen gone (review 8204409884). It only rises: a
         group that is empty again is one that may be started beside, and not one that never had anybody in it. Whoever
         took this number before something was begun, and finds another, began it beside a group it is not known of
         who used the machine from there."""
@@ -271,11 +271,11 @@ class LinuxOps:
         not gone, and nothing is ready, made or released until its two files say again that it is. Not frozen: two
         files that agree are no gap (review 8200492309)."""
         if there:
-            if path in self._gone or path in self._emptied:
+            if path in self._gone or path in self._emptied or path in self._again:
                 self._again.add(path)
-                self._turned += 1
+                self._turned += 1  # each reading of him: whoever counts from here on was shown him too
             self._gone.discard(path)
-            self._emptied.discard(path)  # (told once each time: seen gone again, it may come back again)
+            self._emptied.discard(path)
         else:
             self._again.discard(path)
             self._emptied.add(path)  # (a group whose own worker is put in it later is taken out again as that is done)

@@ -1926,19 +1926,21 @@ def test_somebody_read_in_a_group_whose_start_failed_before_a_worker_was_in_it_s
 # ------------------------------------------------------------- review 8204409884
 
 
-def test_how_often_a_group_seen_gone_had_somebody_in_it_is_counted_once_each_time_and_never_taken_back():
+def test_how_often_a_group_seen_gone_had_somebody_in_it_is_counted_by_every_reading_and_never_taken_back():
     sim = Sim()
     ops, adapter, system, groups = two_gone(sim)
     path = ROOT + "/run-t-1"
     assert ops.turned == adapter.turned() == 0
-    for times in (1, 2):
+    for _ in (1, 2):
         occupied(sim, path)
-        for _ in range(3):  # read again and again while somebody is there: once
-            assert groups[0].gone() is False and ops.turned == adapter.turned() == times
+        for _ in range(3):  # each reading of him, so that one who counts from any moment on is told
+            before = ops.turned
+            assert groups[0].gone() is False and ops.turned == adapter.turned() > before
         occupied(sim, path, "")
-        assert groups[0].gone() is True and system.missing() == () and ops.turned == times and ops.frozen is None
+        before = ops.turned
+        assert groups[0].gone() is True and system.missing() == () and ops.turned == before and ops.frozen is None
     asked = len(sim.log)
-    assert adapter.turned() == 2 and len(sim.log) == asked  # from memory
+    assert adapter.turned() >= 6 and len(sim.log) == asked  # from memory
 
 
 @pytest.mark.parametrize("first", ["cgroup.procs", "cgroup.events"])
