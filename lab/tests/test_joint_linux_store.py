@@ -1689,7 +1689,7 @@ def test_the_two_hands_stand_without_the_asking_of_one_lock_and_a_system_that_ca
 
     monkeypatch.delattr(fcntl, "F_OFD_GETLK", raising=False)
     if lacking:
-        monkeypatch.setattr(trial_guard, "_maps", lambda: None)
+        monkeypatch.setattr(trial_guard, "_maps", lambda *_: None)
         monkeypatch.setattr(trial_guard, "_spans", lambda _kind: None)
     host = OnLinux(cost=S // 4, piece=4096)
     found, trials, files, _path, _ = timed(tmp_path, journal, 2, host=host, evidence=source(tmp_path, TIMED_AT))
@@ -1762,3 +1762,127 @@ def test_what_one_maker_took_of_a_source_that_was_refused_is_not_held_against_th
     (tmp_path / "later").mkdir()
     found, _trials, files, _path, _ = timed(tmp_path / "later", "WAL", 2, host=host, evidence=source(tmp_path / "later", TIMED_AT))
     assert (found.valid, found.reason, found.cost_ms) == (True, None, (500, 500)) and written(files) == [(2, 26)] * 2
+
+
+# --------------------------------- review 8210249786: one side finds what it cannot make out, the other is under way
+
+
+def froze_before(host):
+    """A group of an earlier run on this machine, seen gone: what can be found amiss of it later."""
+    group = ROOT + "/run-x-1"
+    host.ops.mkdir(group)
+    assert "populated 0" in host.ops.read_file(group + "/cgroup.events")
+    return group
+
+
+@pytest.mark.parametrize("made_with", ["one host", "a host each"])
+@pytest.mark.parametrize("arm", ["a", "b"])
+@pytest.mark.parametrize("where", STARTING + ANSWERING)
+def test_nothing_more_is_begun_or_given_in_a_timing_once_either_side_is_frozen(tmp_path, monkeypatch, made_with, arm, where):
+    """The other side's exit could not be read for once, and can be read again: b went from one permit to two, 250000
+    to 500000 us, with both sides' asking taken. `arm` is the one under way; the other finds it."""
+    Two.handed_out(monkeypatch, table_handover)
+    host = Waited(cost=S // 4, piece=4096) if made_with == "one host" else Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096)
+    mine, theirs = for_run(host, f"speed-{arm}"), for_run(host, f"speed-{'ba'['ab'.index(arm)]}")
+    group = ROOT + "/speed-a-1" if arm == "b" else froze_before(theirs)
+    seen = []
+
+    def act():
+        seen.append(what_was_done(mine, f"speed-{arm}"))
+        evidence_amiss(theirs, group)
+
+    at = At(mine, monkeypatch, f"speed-{arm}", where, act)
+    found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert at.fired is True and what_was_done(mine, f"speed-{arm}")[:3] == seen[0][:3], (seen, found.reason)
+    if made_with == "a host each":  # (with one for both, it is the one under way that finds it)
+        assert found.reason == f"{'ba'['ab'.index(arm)]}:host_frozen:exit_evidence_missing"
+    given = {"the clock before the second yes": [1], "the second yes not taken": [2], "the second yes taken by a byte": [2]}.get(where, [])
+    assert (found.valid, found.cost_ms) == (False, ()) and yeses(mine, f"speed-{arm}") == given, found.reason
+    assert mine.sim.used.get(ROOT + f"/speed-{arm}-1", 0) == (S // 4 if given else 0)
+    if arm == "b":
+        assert trials[0][5:7] == (2, 500) and written(files)[0] == (2, 26) and written(files)[1][0] <= (1 if given else 0)
+        assert yeses(theirs, "speed-a") == [2]
+    else:
+        assert len(trials) == 1 and written(files)[1] == (0, 0) and yeses(theirs, "speed-b") == []
+    if given:
+        assert trials[-1][5:7] == (2, 250)  # what was let go is what is booked for it
+    assert all(proc.exited for proc in mine.sim.workers) and sorted(mine.sim.closed) == list(range(10, mine.sim.fd))
+
+
+@pytest.mark.parametrize("made_with", ["one host", "a host each"])
+@pytest.mark.parametrize("part", ["run-t", "run-e"])
+@pytest.mark.parametrize("where", ["the last look before the group", "the worker bound", *ANSWERING])
+def test_nothing_more_is_begun_or_given_in_a_trial_once_either_side_is_frozen(tmp_path, monkeypatch, made_with, part, where):
+    Two.handed_out(monkeypatch, trial_chain)
+    host = OnLinux(piece=4096) if made_with == "one host" else Two("run-t", "run-e", piece=4096)
+    mine, theirs = for_run(host, part), for_run(host, "run-e" if part == "run-t" else "run-t")
+    group = ROOT + "/run-t-1" if part == "run-e" else froze_before(theirs)
+    if part == "run-e":  # the first evaluation chunk is stored, and its receipt lost
+        mine.sim.crash = lambda proc: proc.group.endswith("/run-e-1")
+    seen = []
+
+    def act():
+        seen.append(what_was_done(mine, part))
+        evidence_amiss(theirs, group)
+
+    at = At(mine, monkeypatch, part, where, act)
+    made = Stored(tmp_path, "WAL").handed(host)
+    try:
+        found, trials = made.run(chunk=(4, 7), evidence=source(tmp_path, SHA))
+        hands = sum(len(one) for one, _ in made.booked()[TRAINED:])
+    finally:
+        made.close()
+    assert at.fired is True and what_was_done(mine, part)[:3] == seen[0][:3], (seen, found.reason)
+    if made_with == "a host each":
+        assert found.reason == f"{'evaluation' if part == 'run-t' else 'training'}:host_frozen:exit_evidence_missing"
+    given = {"the clock before the second yes": [1], "the second yes not taken": [2], "the second yes taken by a byte": [2]}.get(where, [])
+    assert (found.valid, found.report) == (False, None) and yeses(mine, part) == given, found.reason
+    assert mine.sim.used.get(ROOT + f"/{part}-1", 0) == (S // 100 if given else 0)
+    if part == "run-e":
+        assert trials[0][5:7] == (4, 40) and hands <= (1 if given else 0) and yeses(theirs, "run-t") == [4]
+    else:
+        assert len(trials) == 1 and yeses(theirs, "run-e") == [] and hands == 0
+    assert all(proc.exited for proc in mine.sim.workers)
+
+
+@pytest.mark.parametrize("entry, frozen, when, reason", [
+    ("timing", "speed-b", "as a is registered", "b:host_frozen:exit_evidence_missing"),
+    ("trial", "run-e", "as the training is registered", "evaluation:host_frozen:exit_evidence_missing"),
+    ("trial", "run-e", "as the training begins", "evaluation:host_frozen:exit_evidence_missing"),
+    ("trial", "run-t", "after the training", "training:host_frozen:exit_evidence_missing"),
+    ("trial", "run-e", "after the training", "evaluation:host_frozen:exit_evidence_missing")])
+def test_a_side_that_is_frozen_is_the_one_that_is_named(tmp_path, monkeypatch, entry, frozen, when, reason):
+    from training import cash_trial
+
+    Two.handed_out(monkeypatch, table_handover if entry == "timing" else trial_chain)
+    host = Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096) if entry == "timing" else Two("run-t", "run-e", piece=4096)
+    theirs, fired = for_run(host, frozen), []
+    group = ROOT + "/run-t-1" if (frozen, when) == ("run-t", "after the training") else froze_before(theirs)
+
+    def act():
+        if not fired:
+            fired.append(when)
+            evidence_amiss(theirs, group)
+
+    if entry == "timing":
+        calls = []
+        reading = lambda _host: act() if calls.append(None) or len(calls) == 2 else None
+        found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, reading=reading, evidence=source(tmp_path, TIMED_AT))
+        assert (found.valid, found.reason) == (False, reason) and trials == [] and written(files) == [(0, 0)] * 2
+    else:
+        made = Stored(tmp_path, "WAL").handed(host)
+        real = cash_trial.paired_update
+        try:
+            more, at = {}, 2 if when == "as the training is registered" else 5
+            if when == "after the training":
+                monkeypatch.setattr(cash_trial, "paired_update", lambda *given: (real(*given), act())[0])
+            else:
+                measures, calls = made.measures(4), []
+                meter = measures["meter"]
+                more["measures"] = {**measures, "meter": lambda: (calls.append(None), act() if len(calls) == at else None, meter())[-1]}
+            found, trials = made.run(chunk=(4, 7), evidence=source(tmp_path, SHA), **more)
+        finally:
+            made.close()
+        assert (found.valid, found.report, found.reason) == (False, None, reason)
+        assert [row[5:7] for row in trials] == {"after the training": [(4, 40)], "as the training begins": [(0, 0)]}.get(when, [])
+    assert fired == [when] and yeses(host.of.get("speed-b") or host.of["run-e"], "speed-b" if entry == "timing" else "run-e") == []
