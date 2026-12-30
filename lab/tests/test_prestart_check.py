@@ -1446,6 +1446,7 @@ def test_a_line_missed_while_nothing_is_amiss_is_looked_for_again_and_a_line_nev
 
     if not reads:  # all it reads is in its log
         monkeypatch.setattr(trial_guard, "_mapped", lambda _db: None)
+        monkeypatch.setattr(trial_guard, "_held_alone", lambda _db: None)  # and somebody else has it open
     made = sqlite3.connect(path)
     made.execute(f"PRAGMA journal_mode = {journal}")
     made.close()
@@ -1483,6 +1484,7 @@ def test_what_two_looks_show_between_them_is_not_what_one_shows(path, monkeypatc
 
     monkeypatch.setattr(trial_guard, "_locks", looked)
     monkeypatch.setattr(trial_guard, "_mapped", lambda _db: None)  # all it reads is in its log
+    monkeypatch.setattr(trial_guard, "_held_alone", lambda _db: None)  # and somebody else has it open
     book = TrialBook(path)
     try:
         assert len(looks) == 64 and book._file is None
@@ -2058,6 +2060,8 @@ def test_two_databases_in_the_log_s_mode_that_change_names_without_their_indexes
         assert book._file == really == (used if when == "as it is opened" else empty)
         assert checked_on(book, path, **FIRST).clear is (really == id_of(path))
         monkeypatch.setattr(trial_guard, "_mapped", lambda _db: None)
+        assert trial_guard._file_of(book._db) in ((really,) if when == "as it is opened" else (None,))  # by its own lock, if alone
+        monkeypatch.setattr(trial_guard, "_held_alone", lambda _db: None)
         assert trial_guard._file_of(book._db) is None  # by names and locks alone it is not known, with two of them here
     finally:
         for one in (book, other, *first):
@@ -2108,4 +2112,118 @@ def test_how_the_connection_reads_and_waits_is_as_it_was_after_it_is_asked(path,
         assert _file_of(book._db) == id_of(path) and book._db.in_transaction is False
         assert [book._db.execute(f"PRAGMA {one}").fetchone()[0] for one in ("mmap_size", "busy_timeout", "journal_mode")] == [allowed, 1234, journal]
     finally:
+        book.close()
+
+
+def in_the_log(name):
+    """A book all of whose pages but the first are in its log alone, and what keeps them there."""
+    made = sqlite3.connect(name, isolation_level=None)
+    made.execute("PRAGMA journal_mode = wal")
+    book = TrialBook(name)
+    book._db.execute("PRAGMA wal_autocheckpoint = 0")
+    made.close()
+    return book
+
+
+@pytest.mark.parametrize("others", [1, 5])
+def test_a_new_book_with_all_it_has_in_its_log_is_known_beside_others_in_that_mode(tmp_path, path, others):
+    """The joint suites' own: it reads nothing from its file, and is not the only one. It was not known, and every
+    healthy first trial beside a store in the log's mode was refused."""
+    from training import trial_guard
+
+    beside = [in_the_log(str(tmp_path / f"other-{one}.db")) for one in range(others)]
+    book = in_the_log(path)
+    try:
+        assert os.path.getsize(path) == 4096 and trial_guard._mapped(book._db) is None
+        assert book._file == id_of(path) and checked_on(book, path, **FIRST).clear is True
+        assert [one._file for one in beside] == [id_of(str(tmp_path / f"other-{one}.db")) for one in range(others)]
+        assert book._db.execute("PRAGMA locking_mode").fetchone() == ("normal",) and book._db.in_transaction is False
+        assert os.path.getsize(path) == 4096
+        second = sqlite3.connect(path, isolation_level=None, timeout=0)  # nobody is kept out afterwards
+        second.execute("INSERT INTO unconfirmed VALUES ('by another')")
+        assert book._db.execute("SELECT count(*) FROM unconfirmed").fetchone() == (1,)
+        second.close()
+    finally:
+        for one in (book, *beside):
+            one.close()
+
+
+def test_a_book_in_its_log_alone_that_another_connection_has_open_too_is_not_taken_for_the_other_book(tmp_path, path):
+    """The sixth adversarial review's own: the lock on the book's file and the one on the other's index are both dropped
+    by files opened and closed. One index and one file were left to be seen, and they were not each other's. And
+    whoever has the book open is not put out by its being asked."""
+    other = str(tmp_path / "other.db")
+    first, beside = in_the_log(path), in_the_log(other)
+    for one in (path, other + "-shm"):
+        open(one, "rb").close()
+    book = TrialBook(path)
+    try:
+        assert book._file in (id_of(path), None)
+        assert book._db.execute("PRAGMA locking_mode").fetchone() == ("normal",) and book._db.in_transaction is False
+        for number, one in enumerate((first, book, first)):
+            one._db.execute("PRAGMA busy_timeout = 0")
+            one._db.execute("INSERT INTO unconfirmed VALUES (?)", (str(number),))
+        assert beside._db.execute("SELECT count(*) FROM unconfirmed").fetchone() == (0,)
+    finally:
+        for one in (book, beside, first):
+            one.close()
+
+
+def test_a_book_that_another_connection_reads_through_a_map_all_the_while_is_known(tmp_path, path):
+    for name in (path, str(tmp_path / "other.db")):
+        in_the_log(name).close()
+    other, reads = sqlite3.connect(str(tmp_path / "other.db")), sqlite3.connect(path)
+    reads.execute("PRAGMA mmap_size = 268435456")
+    for one in (other, reads):
+        one.execute("SELECT count(*) FROM once").fetchall()
+        one.execute("SELECT count(*) FROM trial").fetchall()
+    book = TrialBook(path)
+    try:
+        assert book._file == id_of(path) and checked_on(book, path, **FIRST).clear is True
+    finally:
+        for one in (book, other, reads):
+            one.close()
+
+
+@pytest.mark.parametrize("what", ["a book in another mode", "a file that is no book", "a book in the log's mode"])
+def test_one_who_maps_another_file_in_a_time_of_its_own_is_not_taken_for_this_connection(tmp_path, path, what):
+    """The sixth adversarial review's own: the book reads nothing from its file, and a thread maps another file and
+    lets go of it. By one look at each it fell in with the asking about once in a hundred times."""
+    import mmap
+    import threading
+    import time
+
+    from training.trial_guard import _file_of
+
+    other, over = str(tmp_path / "other.db"), threading.Event()
+    TrialBook(other).close()
+    if what == "a book in the log's mode":
+        in_the_log(other).close()
+
+    def maps():
+        if what == "a file that is no book":
+            with open(tmp_path / "data", "w+b") as file:
+                file.write(b"x" * 8192)
+                file.flush()
+                while not over.is_set():
+                    mmap.mmap(file.fileno(), 0).close()
+                    time.sleep(2e-5)
+            return
+        db = sqlite3.connect(other)
+        while not over.is_set():
+            db.execute("PRAGMA mmap_size = 1048576")
+            db.execute("PRAGMA shrink_memory")
+            db.execute("SELECT count(*) FROM once").fetchall()
+            time.sleep(2e-5)
+            db.execute("PRAGMA mmap_size = 0")
+            time.sleep(2e-5)
+        db.close()
+
+    book, thread = in_the_log(path), threading.Thread(target=maps)
+    thread.start()
+    try:
+        assert {_file_of(book._db) for _ in range(60)} <= {id_of(path), None}
+    finally:
+        over.set()
+        thread.join()
         book.close()
