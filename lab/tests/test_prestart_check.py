@@ -3,6 +3,7 @@
 Issue #1, plan 8162722153 (4). Nothing is started, measured or booked by what is tested here.
 """
 
+import contextlib
 import os
 import sqlite3
 from dataclasses import replace
@@ -1998,7 +1999,7 @@ def test_one_who_writes_in_the_other_file_in_a_rhythm_is_not_taken_for_this_conn
     def touch():
         while not over.is_set():  # (its index was made at the path, or was moved with it)
             for one in (moved, moved + "-shm", path + "-shm"):
-                if os.path.exists(one):
+                with contextlib.suppress(FileNotFoundError):  # (gone again just now)
                     open(one, "rb").close()
 
     def start(one):
