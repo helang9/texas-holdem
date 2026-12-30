@@ -2340,38 +2340,102 @@ def test_a_version_that_cannot_be_looked_at_with_the_makers_is_not_gone_by(tmp_p
     assert trials == [] and sum(hands) == 0 and all(for_run(host, name).sim.log == [] for name in names)
 
 
-@pytest.mark.parametrize("what", ["the watch is stopped", "the record is another's copy", "the record is gone", "nothing"])
+LOST = {"the watch is stopped": lambda asks, record: vm.unwatch(record),
+        "the record is another's copy": lambda asks, record: setattr(asks.void, "record", copied(record)),
+        "the record is gone": lambda asks, record: delattr(asks.void, "record"),
+        "the asking is another": lambda asks, record: setattr(asks, "void", shown(record)),
+        "the asking is gone": lambda asks, record: delattr(asks, "void"),
+        "nothing": lambda asks, record: None}
+
+
+def shown(record):
+    """An asking that finds nothing amiss, and shows the very record."""
+    def void():
+        return None
+
+    void.record = record
+    return void
+
+
+class Asks:
+    """The project's own asking, handed on by another that keeps the `void` and its record itself."""
+
+    def __init__(self, loaded):
+        self._loaded, self.light, self.void = loaded, loaded.light, lambda: loaded.void()
+        self.void.record = loaded.void.record
+
+    def __call__(self):
+        return self._loaded()
+
+
+@pytest.mark.parametrize("asking", ["the project's own", "handed on by another"])
+@pytest.mark.parametrize("what", LOST)
+@pytest.mark.parametrize("entry", ["timing", "trial"])
+@pytest.mark.parametrize("arranged", ["one host", "a host each"])
+def test_nothing_is_registered_once_what_was_bound_is_lost_while_it_is_judged(tmp_path, monkeypatch, loaded, arranged, entry, what, asking):
+    """Review 8215869520: `a:not_held` and `training:not_held` - and the run, the trial and the first start on record."""
+    from training import copy_evidence, t0_entry
+
+    timing, each = entry == "timing", arranged == "a host each"
+    if each:
+        Two.handed_out(monkeypatch, table_handover if timing else trial_chain)
+        host = Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096) if timing else Two("run-t", "run-e", piece=4096)
+    else:
+        host = OnLinux(cost=S // 4, piece=4096) if timing else OnLinux(piece=4096)
+    asks, record = loaded._standing if asking.startswith("the") else Asks(loaded), loaded.void.record
+    paths, came, real = [], [], t0_entry._run_t0
+
+    def entered(plan, *given, **more):
+        paths.append(plan.book_path)
+        fired, undo = as_it_is_asked("turned", 1, [real, copy_evidence.Beside._version, copy_evidence.Beside._both], lambda: LOST[what](asks, record))
+        try:
+            return real(plan, *given, **more)
+        finally:
+            undo()
+            came.append(bool(fired))
+
+    monkeypatch.setattr(t0_entry, "_run_t0", entered)
+    evidence = replace(source(tmp_path, TIMED_AT if timing else SHA), loaded=asks)
+    if timing:
+        found = timed(tmp_path, "WAL", 2, host=host, evidence=evidence)[0]
+    else:
+        made = Stored(tmp_path, "WAL").handed(host)
+        try:
+            found = made.run(chunk=(4, 180), evidence=evidence)[0]
+        finally:
+            made.close()
+    db = sqlite3.connect(f"file:{paths[0]}?mode=ro", uri=True)
+    try:
+        counts = [db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in ("run", "trial", "once")]
+    finally:
+        db.close()
+    assert came[0] is True
+    if what == "nothing":
+        assert found.valid is True and counts == ([2, 2, 0] if timing else [2, 2, 1]), found.reason
+    else:
+        assert found.valid is False and counts == [0, 0, 0] and came == [True], (found.reason, counts)
+
+
+@pytest.mark.parametrize("what", LOST)
 @pytest.mark.parametrize("where", ["as a yes goes out", "as the result is judged"])
 @pytest.mark.parametrize("part", ["speed-b", "run-e"])
 def test_the_record_that_was_bound_is_the_one_gone_by_to_the_end(tmp_path, monkeypatch, loaded, part, where, what):
-    """Review 8215068913: b went from 250 ms to 500 and two hands, run-e from 10 to 20, and a timing was valid."""
-    from types import SimpleNamespace
-
+    """Reviews 8215068913, 8215869520: b went from 250 ms to 500 and two hands, run-e from 10 to 20, and a timing was valid."""
     from training import copy_evidence
-
-    class Asks(SimpleNamespace):
-        def __call__(self):
-            return loaded()
 
     timing = part == "speed-b"
     Two.handed_out(monkeypatch, table_handover if timing else trial_chain)
     names = ("speed-a", "speed-b") if timing else ("run-t", "run-e")
     host = Two(*names, Waited, cost=S // 4, piece=4096) if timing else Two(*names, piece=4096)
     mine, going_out = for_run(host, part), where == "as a yes goes out"
-    asks = Asks(void=lambda: loaded.void(), light=loaded.light)
-    asks.void.record = record = loaded.void.record
+    asks, record = Asks(loaded), loaded.void.record
     if part == "run-e" and going_out:
         mine.sim.crash = lambda proc: proc.group.endswith("/run-e-1")
     done, hooks, real = [], [], copy_evidence.Beside.unfit
 
     def act():
         done.append(what_was_done(mine, part))
-        if what == "the watch is stopped":
-            vm.unwatch(record)
-        elif what == "the record is gone":
-            del asks.void.record
-        elif what != "nothing":
-            asks.void.record = copied(record)
+        LOST[what](asks, record)
 
     def hook():
         hooks.append(as_it_is_asked("turned", 1, [copy_evidence.Beside._version, copy_evidence.Beside._both], act))
@@ -2401,14 +2465,11 @@ def test_the_record_that_was_bound_is_the_one_gone_by_to_the_end(tmp_path, monke
             undo()
     assert len(done) == 1 and (at.fired is True if going_out else True)
     assert trials[0][5:7] == ((2, 500) if timing else (4, 40))
-    # Taken from its place while it is being judged, the bound one is still looked at, and that was right as it was
-    # looked at: the next asking is refused, and nothing is asked after the last.
-    late = what in ("the record is another's copy", "the record is gone")
-    if what == "nothing" or (late and not going_out):
+    if what == "nothing":
         assert found.valid is (timing or not going_out), found.reason
         assert hands > 1
         return
-    assert found.valid is False
-    if going_out and not late:
+    assert found.valid is False and getattr(found, "report", None) is None
+    if going_out:
         assert what_was_done(mine, part)[:3] == done[0][:3] and yeses(mine, part) == [2] and hands == 0
         assert mine.sim.used[ROOT + f"/{part}-1"] == (S // 4 if timing else S // 100)
