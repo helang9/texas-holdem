@@ -648,7 +648,11 @@ def test_a_timing_whose_records_were_not_its_calls_leaves_a_book_that_says_so(fr
     assert untouched(path, host.sim) == was
     assert (found.complete, found.registered, found.permits) == (False, 0, 0)
     for which in ("timing", "trial"):
-        assert found.missing(which) == {"taking_away": (("call:speed-b:1", code), ("call:speed-b", code))}
+        missing, kind = found.missing(which), "speed" if which == "timing" else "cash"
+        assert missing["taking_away"] == (("book", "calls_in_doubt"), ("call:speed-b:1", code), ("call:speed-b", code)) and set(missing) == {"run_ids", "history", "taking_away"}
+        # nor is anything held that rests on a book of which that is so: whose the names are, and what is left
+        assert set(missing["run_ids"]) == {(item, "calls_in_doubt") for item in ("0:run_id", "1:run_id", "0:book", "1:book", "0:entry", "1:entry", "both:state")}
+        assert {(f"{number}:{kind}:balance", "not_known") for number in (0, 1)} < set(missing["history"]) and not [one for one in found.lines if "left:" in one[4]]
         assert [one[2:5] for one in found.lines if one[0] == which and one[2].startswith("call:speed-a")] == [("call:speed-a:1", "held", "gone"), ("call:speed-a:2", "held", "gone")]
 
 

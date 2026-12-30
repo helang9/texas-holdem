@@ -9,7 +9,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
@@ -19,13 +19,12 @@ from training.cgroup_system import CgroupSystem
 from training.group_supervisor import GroupSupervisor
 from training.ledger_audit import ON_RECORD, Earlier
 from training.run_material import HEADINGS, UNDERTAKINGS, Material, Planned, material
-from training.trial_guard import TrialBook, call_lines
+from training.trial_guard import Budget, Supervised, TrialBook, call_lines
 
 from .test_cgroup_system import ROOT, Host
 from .test_joint_prestart import pair
 from .test_prestart_check import DEP, SHA
-from .test_trial_guard import Call, HandsOut, go
-from .test_trial_guard import book as a_guard_s_book  # noqa: F401 - a fixture
+from .test_trial_guard import ROLES, HandsOut, go
 
 A_FILE, B_FILE, OF_A = "training/a.py", "training/b.py", hashlib.sha256(b"A = 1\n").hexdigest()
 
@@ -489,7 +488,8 @@ def changed(made, *statements):
     try:
         db.execute("BEGIN IMMEDIATE")
         for sql, args in statements:
-            assert db.execute(sql, args).rowcount == 1, sql
+            count = db.execute(sql, args).rowcount
+            assert count == 1 or sql.startswith("DELETE"), sql
         db.execute("COMMIT")
     finally:
         db.close()
@@ -509,8 +509,9 @@ def earlier(made, journal="DELETE"):
             db.execute("INSERT INTO tail VALUES (?, 7, 0, ?)", (run, held))
             for chunk in range(1, calls + 1):
                 db.execute("INSERT INTO call VALUES (?, ?, ?, ?)", (run, chunk, f"speed:{run}", their(run, chunk)))
-        db.execute("INSERT INTO handover VALUES ('late', 1.5, 0.5, 60000)")
+        db.execute("INSERT INTO handover VALUES ('late', 1.5, 0.5, 61000)")
         db.execute("INSERT INTO highest VALUES (1, 1.5, 0.5)")
+        db.execute("INSERT INTO begun VALUES ('late', 1.5, 0.5)")  # (all of it was used by its groups)
     finally:
         db.close()
 
@@ -571,14 +572,55 @@ def test_a_line_is_held_to_the_run_and_the_trial_it_was_booked_for(made, journal
         assert not [one for one in found.lines if one[0] == which and one[2] == f"call:{call}" and one[3] == "held"]
 
 
+RESTS = {"0:run_id", "1:run_id", "0:book", "1:book", "0:entry", "1:entry", "both:state"}  # what is held of a book that is well, and ...
+OF_SUMS = {"0:share", "1:share", "both:share"}  # ... of what is left in it, beside each run's balance
+
+
+def beside(missing, word="calls_in_doubt"):
+    """What is missing of one undertaking but for its calls, and that this is all that rests on the book: nothing of its
+    names, its state or its sums is held, and there is no balance."""
+    kind = next(item.split(":")[1] for item, _ in missing["history"] if item.endswith(":balance"))
+    assert set(missing) == {"run_ids", "history", "taking_away"} and set(missing["run_ids"]) == {(item, word) for item in RESTS}, missing
+    assert set(missing["history"]) == {(item, word) for item in OF_SUMS} | {(f"{number}:{kind}:balance", "not_known") for number in (0, 1)}, missing
+    assert missing["taking_away"][0] == ("book", word)
+    return missing["taking_away"][1:]
+
+
+def in_doubt(found, word="calls_in_doubt"):
+    """What is said of the calls, the same to both undertakings, where the rest is taken back for it."""
+    assert found.complete is False and not [one for one in found.lines if "left:" in one[4] or "at_least" in one[4]]
+    first, second = (beside(found.missing(which), word) for which in UNDERTAKINGS)
+    assert first == second
+    return first
+
+
 @pytest.mark.parametrize("journal", JOURNALS)
-def test_a_line_alone_in_a_book_is_of_no_run(made, journal):
-    """Nothing else of the book says so: it has no run, no trial and no account, and nothing stops it."""
-    made.booked(("old", 1, text()))
+@pytest.mark.parametrize("name", ["speed-a", "run-e", "old"])
+def test_a_line_alone_in_a_book_is_of_no_run_and_nothing_of_the_book_is_gone_by(made, journal, name):
+    """Nothing else of the book says so: it has no run, no trial and no account, and nothing stops it. Whose the name is -
+    one that is planned, or another's - and what is left is to be looked into. Nothing is charged for it."""
+    made.booked()
     changed_to(made, journal)
+    assert made.asked().gaps == ()  # tables, and nothing in them
+    changed(made, ("INSERT INTO call VALUES (?, 1, 'speed:zz', ?)", (name, their(name, 1, cpu_us=250_000, wall_us=300_000))))
+    assert in_doubt(made.asked()) == ((f"call:{name}:1", "no_run"),)
+    changed(made, ("DELETE FROM call", ()))
+    assert made.asked().gaps == ()
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("change, item, word", [({"exit": "unsaid"}, "exit", "exit_unsaid"), ({"exit": "not_exited"}, "exit", "exit_not_exited"), ({"cpu_us": None}, "use", "usage_unknown"),
+                                                ({"overlap_us": 9}, "use", "overlap_unknown")])
+def test_where_a_call_s_exit_or_use_is_not_made_out_there_is_no_sum(made, journal, change, item, word):
+    """The names and the state of the book are as they were; what was used, and what is left, rests on that call too."""
+    earlier(made, journal)
+    changed(made, line_of("old", 1, **change))
     found = made.asked()
-    assert found.complete is False and found.missing("trial") == found.missing("timing") == {"taking_away": (("call:old:1", "no_run"),)}
-    assert [one[4] for one in found.lines if one[2] == "0:speed:balance"] == ["left:7200000ms"]
+    for which, kind in (("timing", "speed"), ("trial", "cash")):
+        missing = found.missing(which)
+        assert missing["taking_away"] == ((f"call:old:1:{item}", word),) and set(missing["run_ids"]) == {(f"{number}:entry", "use_in_doubt") for number in (0, 1)}
+        assert set(missing["history"]) == {(item, "use_in_doubt") for item in OF_SUMS} | {(f"{number}:{kind}:balance", "not_known") for number in (0, 1)}
+    assert not [one for one in found.lines if "left:" in one[4]]
 
 
 def changed_to(made, journal):
@@ -598,13 +640,57 @@ def test_that_the_last_line_was_taken_out_cannot_be_told(made):
     assert found.complete is True and ("trial", "taking_away", "book", "held", "runs:2:lines:2", "simulated") in found.lines
 
 
-def closed_as(state, code, hands, *ends, cpu_ms=500, booked=None, first=5):
-    """The run `late` and its trial, both rewritten to have ended so, with a line for each of `ends`."""
-    booked = hands if booked is None else booked
-    return (("UPDATE trial SET state = ?, code = ?, budget_hands = 2, hands = ?, cpu_ms = ? WHERE trial_id = 'speed:late'", (state, code, booked, cpu_ms)),
+LIMIT_MS = 60_000  # of the trial of `earlier`'s runs
+WHOLE = ("step_overran", "bad_step", "supervisor_stopped", "meter_failed", "supervisor_failed", "group_not_stopped", "usage_unknown")
+
+
+def closed_as(state, code, hands, *ends, cpu_ms=None, booked=None, budget=None, first=5):
+    """The run `late` and its trial, both rewritten to have ended so, with a line for each of `ends`. What is not said is as
+    the guard would have it: one hand more to go but at the limit of hands, and the whole budget booked where it books that."""
+    whole = code in WHOLE or ends[-1:] == ("stopped",)
+    budget = hands + (code != "hand_limit") if budget is None else budget
+    booked = (budget if whole else hands) if booked is None else booked
+    if cpu_ms is None:
+        cpu_ms = LIMIT_MS + 1 if code == "cpu_overrun" else LIMIT_MS if whole else 39_000 if code == "cpu_limit" else 500
+    return (("UPDATE trial SET state = ?, code = ?, budget_hands = ?, hands = ?, cpu_ms = ? WHERE trial_id = 'speed:late'", (state, code, budget, booked, cpu_ms)),
             ("UPDATE run SET ended = ? WHERE run_id = 'late'", (json.dumps([state, code, hands, cpu_ms, booked]),)), ("DELETE FROM call WHERE run_id = 'late'", ()),
             *(("INSERT INTO call VALUES ('late', ?, 'speed:late', ?)", (number, their("late", number, ended=ended, cpu_us=first if number == 1 else 5)))
               for number, ended in enumerate(ends, 1)))
+
+
+def over_marked():
+    return ("UPDATE tail SET over = 1 WHERE run_id = 'late'", ())
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("code, ms", [("cpu_limit", 39_000), ("wall_limit", 500)])
+def test_a_trial_whose_last_call_was_cut_off_is_booked_its_whole_budget_and_no_less(made, journal, code, ms):
+    """Review 8232: the two ways to one reason. The call came back, and the next would have gone over: as measured. It was
+    cut off: all the hands and all the milliseconds. Less than that is no such trial's, and is not put right here."""
+    earlier(made, journal)
+    left = lambda found: {one[4] for one in found.lines if one[2] == "0:speed:balance"}
+    changed(made, *closed_as("stopped", code, 2, "returned", "returned", cpu_ms=ms, budget=3))
+    found = made.asked()
+    assert found.gaps == () and left(found) == {f"left:{7_200_000 - 500 - 14 - ms}ms"}
+    changed(made, line_of("late", 2, ended="stopped"))  # the review's first two books
+    assert in_doubt(made.asked()) == (("call:late:1", "run_in_doubt"), ("call:late:2", "run_in_doubt"), ("call:late", "not_its_charge"))
+    changed(made, *closed_as("stopped", code, 1, "returned", "stopped", cpu_ms=60_000, booked=3, budget=3))
+    found = made.asked()
+    assert found.gaps == () and left(found) == {"left:7139486ms"}
+    for less in ({"cpu_ms": 59_999, "booked": 3}, {"cpu_ms": 60_000, "booked": 2}):  # one millisecond, one hand
+        changed(made, *closed_as("stopped", code, 1, "returned", "stopped", budget=3, **less))
+        assert ("call:late", "not_its_charge") in in_doubt(made.asked())
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_a_trial_that_had_trained_all_its_hands_began_no_further_call(made, journal):
+    """Review 8232: two hands, three calls, its own end - of a budget of three. Of two, or of one, there was no third."""
+    earlier(made, journal)
+    changed(made, *closed_as("completed", "completed", 2, *("returned",) * 3, budget=3))
+    assert made.asked().gaps == ()
+    for budget in (2, 1):
+        changed(made, ("UPDATE trial SET budget_hands = ? WHERE trial_id = 'speed:late'", (budget,)))
+        assert ("call:late", "not_its_hands") in in_doubt(made.asked())
 
 
 @pytest.mark.parametrize("journal", JOURNALS)
@@ -618,7 +704,7 @@ def test_a_trial_that_was_closed_because_its_records_were_not_its_calls_is_named
     assert found.complete is False
     for which in UNDERTAKINGS:
         wanted = [*((f"call:late:{number}", code) for number in range(1, len(ends) + 1)), *([] if ends else [("call:late", "no_line")]), ("call:late", code)]
-        assert found.missing(which) == {"taking_away": tuple(wanted)}  # (the other run's are as they were, and the balance is)
+        assert in_doubt(found) == tuple(wanted)  # (whether its last call was cut off, and the whole budget due, is in the records only)
         assert [one[2:5] for one in found.lines if one[0] == which and one[2].startswith("call:") and one[3] == "held"] == ALL_GONE[:2]
 
 
@@ -636,10 +722,15 @@ ENDINGS = {  # (state, code, hands trained, how each call ended ...) -> what is 
     "a limit, and the last never started": (("stopped", "cpu_limit", 2, "not_started"), "late:1 another_end"),
     "a limit, and the last was stopped": (("stopped", "wall_limit", 2, "returned", "stopped"), None),
     "a limit before a call": (("stopped", "cpu_limit", 2, "returned"), None),
+    "a limit before any call": (("stopped", "cpu_limit", 0), None),
+    "not held any more before any call": (("failed", "not_held", 0), None),
+    "its own end before any call": (("completed", "completed", 0), "late no_line"),
+    "a limit, a hand trained and no call": (("stopped", "cpu_limit", 1), "late no_line"),
     "its own end, and the last was stopped": (("completed", "completed", 2, "returned", "stopped"), "late:2 another_end"),
     "stopped by the supervisor, and the last returned": (("failed", "supervisor_stopped", 0, "returned"), "late:1 another_end"),
-    "a reason the guard never gives": (("failed", "other", 2, "returned"), "late:1 another_end"),
-    "a reason of another state": (("stopped", "step_failed", 2, "raised"), "late:1 another_end"),
+    "a reason the guard never gives": (("failed", "other", 2, "returned"), "late no_such_end"),
+    "a reason of another state": (("stopped", "step_failed", 2, "raised"), "late no_such_end"),
+    "a use that is not known, and a balance": (("failed", "usage_unknown", 0, "returned"), "late no_such_end"),
     "its own end, by a last call of no hand": (("completed", "completed", 2, *("returned",) * 3), None),
     "one more than that": (("completed", "completed", 2, *("returned",) * 4), "late:4 more_than_hands"),
     "all its hands, a call each": (("stopped", "hand_limit", 2, *("returned",) * 2), None),
@@ -653,35 +744,37 @@ ENDINGS = {  # (state, code, hands trained, how each call ended ...) -> what is 
 def test_the_calls_are_as_many_and_ended_as_the_trial_s_own_reason_allows(made, journal, what):
     ended, said = ENDINGS[what]
     earlier(made, journal)
-    changed(made, *closed_as(*ended))
+    changed(made, *closed_as(*ended), over_marked())
     found = made.asked()
     if said is None:
         assert (found.complete, found.gaps) == (True, ())
     else:
         call, word = said.split()
-        assert found.complete is False and found.missing("timing") == found.missing("trial") == {"taking_away": ((f"call:{call}", word),)}
+        rest = [one for one in in_doubt(found) if one[1] != "run_in_doubt"]
+        assert rest == [(f"call:{call}", word)]
+        assert [one[2:5] for one in found.lines if one[0] == "trial" and one[2].startswith("call:") and one[3] == "held"] == ALL_GONE[:2]  # the other run's
 
 
 @pytest.mark.parametrize("journal", JOURNALS)
 def test_a_trial_cut_off_is_booked_its_budget_and_had_no_more_calls_for_that(made, journal):
     """No hand trained, two booked: the one call that was cut off, and none after it."""
     earlier(made, journal)
-    changed(made, *closed_as("stopped", "cpu_limit", 0, "stopped", booked=2))
+    changed(made, *closed_as("stopped", "cpu_limit", 0, "stopped", booked=2, budget=2))
     assert made.asked().gaps == ()
     changed(made, *closed_as("stopped", "cpu_limit", 0, "returned", "returned", booked=2)[2:])
-    assert made.asked().missing("timing") == {"taking_away": (("call:late:2", "more_than_hands"),)}
+    assert ("call:late:2", "more_than_hands") in in_doubt(made.asked())
 
 
 @pytest.mark.parametrize("ended", ["returned", "not_started", "unknown"])
 def test_of_a_trial_whose_use_is_not_known_the_lines_are_held_to_no_sum_and_no_end(made, ended):
     """Charged what could be told, which may be less than its lines say. The book has no balance after it, and says so."""
     earlier(made)
-    changed(made, *closed_as("unknown", "supervisor_failed", 2, ended, first=600_000))
+    changed(made, *closed_as("unknown", "supervisor_failed", 0, ended, first=60_000_005))
     found = made.asked()
     assert found.complete is False and "0:speed:balance" in dict(found.missing("timing")["history"])
     use = [("call:late:1:use", "gap", "end_unknown")] if ended == "unknown" else []
     assert [one[2:5] for one in found.lines if one[0] == "timing" and one[2].startswith("call:late")] == [*use, ("call:late:1", "held", "gone")]
-    changed(made, *closed_as("failed", "cpu_overrun", 2, "returned", first=600_000))
+    changed(made, *closed_as("failed", "cpu_overrun", 2, "returned", first=60_002_000), over_marked())
     assert ("call:late:1", "more_than_charged") in made.asked().missing("timing")["taking_away"]
 
 
@@ -726,27 +819,719 @@ WAYS = [  # the ways out of `trial_guard.run_trial` once a trial is open: a mach
     (lambda: Closing(says=lambda said: replace(said, ended="stopped")), 9), (lambda: Closing(own=1900.0, says=lambda said: said), 9),
     (lambda: Closing(own=1.0, dear={2: 1900.0}), 9), (lambda: Late(own=1.0), 9),
     (lambda: Closing(own=1900.0, hard=False, says=lambda said: replace(said, ended="stopped")), 9),
+    (lambda: Closing(gone=False), 9), (lambda: Closing(says=lambda said: 1 / 0), 9), (lambda: Closing(says=lambda said: replace(said, waited_us="not_yet")), 9),
 ]
 
 
-def test_how_a_last_call_can_have_ended_and_how_many_there_are_is_what_the_guard_makes_of_it(a_guard_s_book):  # noqa: F811
-    """Each way a trial is closed, by the guard itself: its reason is one that is told here, with this end and this number
-    of calls. A reason the guard gives and that is not told here is refused as no reason of its own."""
-    came, fewest = {}, set()
+def rows_of(book):
+    """(the run's row, the trial's, what each call's line says) of a closed trial, as `Closed` has it."""
+    trial = ("speed:late", book.state, book.code, book.seconds, book.budget, book.booked, book.ms)
+    run = ("late", "earlier", OTHER, "speed", 0, "[]", "[]", "speed:late", "cleared", json.dumps([book.state, book.code, book.hands, book.ms, book.booked]))
+    return run, trial, {number: {"ended": ended, "cpu_us": used, "wall_us": took} for number, (ended, used, took) in enumerate(book.calls, 1)}
+
+
+def amiss(book):
+    """What the one table says of a closed trial, by itself: [] of one the guard can have left."""
+    run, trial, lines = rows_of(book)
+    word = run_material._account(run, trial, None, None)
+    return [(None, word)] if word else run_material._closing(trial, book.hands, lines)
+
+
+@dataclass(frozen=True)
+class Closed:
+    """A closed trial, all of it that its row, its run and its calls' lines have."""
+
+    state: str
+    code: str
+    hands: int  # trained, as the run says
+    booked: int
+    ms: int
+    seconds: int
+    budget: int
+    calls: tuple = ()  # of each: (how it ended, the group's microseconds, how long it took)
+
+
+def test_every_way_out_of_the_guard_as_its_own_tests_have_them_is_in_the_table(tmp_path):
+    came = set()
     for number, (make, hands) in enumerate(WAYS):
         for held in (None, lambda: "gone" if machine.ends else None):  # noqa: B023 - asked within this very turn
-            machine, name = make(), f"T{number}{held is None}"
-            machine._makes = lambda chunk, name=name: [Call(chunk, run_id=name)]
-            found = go(a_guard_s_book, machine, trial_id=name, budget=trial_guard.Budget(1800, hands), allowance=trial_guard.Allowance(10**6, 10**6), held=held)
-            assert found.status != "refused" and machine.ends, (number, found)
-            came.setdefault((found.status, found.code), set()).add(machine.ends[-1])
-            run, trial = (*(None,) * 9, json.dumps([found.status, found.code, found.hands])), a_guard_s_book.trials()[-1]
-            assert run_material._fewest(run, trial, machine.ends[-1]) <= len(machine.ends) <= run_material._hands(run, trial) + (found.code not in run_material._NONE_MORE), (number, found)
-            fewest.add((found.code, run_material._fewest(run, trial, machine.ends[-1]), len(machine.ends)))
-    assert all(ends <= set(run_material._LAST[reason]) for reason, ends in came.items()) and set(came) == set(run_material._LAST), came
-    assert {code for code, least, there in fewest if least == there == 2} >= {"completed", "bad_step", "cpu_limit"}, fewest  # as few as is asked for there can be
+            machine, book = make(), TrialBook(str(tmp_path / f"{number}{held is None}"))
+            found = go(book, machine, budget=Budget(1799, hands), held=held)
+            (_, state, code, *_, booked, ms), = book.trials()
+            book.close()
+            closed = Closed(state, code, found.hands, booked, ms, 1799, hands, tuple((ended, 0, 0) for ended in machine.ends))
+            assert found.status != "refused" and machine.ends and amiss(closed) == [], (number, closed, amiss(closed))
+            came.add((state, code))
+    assert came == set(run_material._WAYS)
 
 
+@dataclass(frozen=True)
+class Turn:
+    """One call of a `Script`: the permits it asks for, and one more that is refused; what is made of it; what its line says."""
+
+    hands: int = 0
+    how: str = "returned"  # or raised, stopped; bad, more: another answer than its hands; group, not_yet; mute, fails; no_group
+    refused: bool = False
+    says: str | None = None
+    used: int = 0
+    told: int | None = None  # what the guard is told of that, where it is not the same
+    took: int = 0
+    seen: bool = False  # what it used is in the children's count too
+
+
+class Failed(Exception):
+    def __init__(self, least):
+        super().__init__()
+        self.least_cpu_us = least
+
+
+class Script:
+    """A machine that does what it is told at each reading the guard takes: `costs` {number of the reading: (own, children's,
+    clock's microseconds)}, those at which what it is held to does not stand (`loose`), at which the clock (`dumb`) or a count of
+    the meter (`dead`) gives nothing."""
+
+    task, version, run_id = "earlier", OTHER, "late"
+
+    def __init__(self, turns=(), costs=(), loose=(), dumb=None, dead=None, first=-1):
+        self.turns, self.costs, self.loose, self.dumb, self.dead, self.first = turns, dict(costs), loose, dumb, dead, first
+        self.at, self.count, self.made, self.handed, self.records, self.was = None, [5_000_000, 2_000_000], [], self, (), {}
+        self.now = 1_000_000_000
+
+    def ready(self):
+        self.at = self.first
+        return True
+
+    def meter(self):
+        if self.at is not None:
+            self.at += 1
+            own, children, took = self.costs.get(self.at, (0, 0, 0)) if self.at >= 0 else (0, 0, 0)
+            self.count, self.now = [self.count[0] + own, self.count[1] + children], self.now + took
+        return self.count[0] / 1e6, None if self.at is not None and self.at == self.dead else self.count[1] / 1e6
+
+    def clock(self):
+        return None if self.at is not None and self.at == self.dumb else self.now / 1e6
+
+    def held(self):
+        return "gone" if self.at is not None and self.at in self.loose else None
+
+    def step(self, _request, _seeds, _opponents, permit):
+        turn, given = self.made[-1], 0
+        while given < turn.hands and permit():
+            given += 1
+        if turn.refused:
+            assert permit() is False
+        return {"bad": "x", "more": given + 1}.get(turn.how, given)
+
+    def call(self, step, args, _cpu_left, _wall_left):
+        turn = self.turns[len(self.made)] if len(self.made) < len(self.turns) else Turn()
+        self.made.append(turn)
+        value, ended = step(*args), turn.how if turn.how in ("raised", "stopped") else "returned"
+        if turn.how != "no_group":
+            text_, number = their(self.run_id, len(self.made), ended=turn.says or ended, cpu_us=turn.used, wall_us=turn.took), len(self.made)
+            self.records += (SimpleNamespace(run_id=self.run_id, chunk=number, cpu_us=turn.used, text=lambda: text_),)
+        if turn.how in ("fails", "no_group"):
+            raise Failed(turn.used if turn.told is None else turn.told)
+        waited = "not_yet" if turn.how == "not_yet" else turn.used if turn.seen else None
+        return None if turn.how == "mute" else Supervised(turn.says or ended, value, turn.how != "group", turn.used, waited)
+
+    def amiss(self, _one):
+        return None
+
+
+def left_by(book, script, seconds, budget):
+    """The closed trial the real guard leaves of a script, in a book that has nothing else in it."""
+    for table in ("trial", "unconfirmed", "call"):
+        book._db.execute(f"DELETE FROM {table}")
+    script.first = -2  # its first reading is where the trial starts
+    found = go(book, script, budget=Budget(seconds, budget), chunk=budget, held=script.held)
+    (_, state, code, *_, booked, ms), = book.trials()
+    lines = [json.loads(line) for *_, line in call_lines(book._db)]
+    return Closed(state, code, found.hands, booked, ms, seconds, budget, tuple((said["ended"], said["cpu_us"], said["wall_us"]) for said in lines))
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    """A book for `left_by`."""
+    book = TrialBook(str(tmp_path / "one.db"))
+    book._db.execute(trial_guard._CALLS)
+    book._db.execute("PRAGMA synchronous = OFF")  # (nothing in it is to last)
+    yield book
+    book.close()
+
+
+def scripts(seconds, budget):
+    """Scripts of every kind for one budget: calls that train, then a last one that ends in each way there is, with what is
+    used at the first reading, at the last or a little at each - nothing, about half of the limit, all of it, a little more."""
+    limit = seconds * 1_000_000
+    trains = {(), (1,), (1, 1), (2,), (budget,), (1,) * budget, (budget - 1,), (1, budget - 1)}
+    for hands in sorted(one for one in trains if sum(one) <= budget and 0 not in one):
+        before = tuple(Turn(one, used=3, took=5) for one in hands)
+        room, start = budget - sum(hands), 1 + sum(one + 2 for one in hands)  # readings: the one before the next call is `start - 1`
+        lasts = [()] + [(Turn(how=how, says=says, used=3, took=5),) for how, says in (
+            ("returned", None), ("raised", None), ("stopped", None), ("bad", None), ("more", None), ("group", "raised"), ("not_yet", None), ("mute", "stopped"),
+            ("fails", "unknown"), ("fails", "not_started"), ("no_group", None))] * (room > 0) + [(Turn(1, "raised", used=3), ), (Turn(1, "stopped"), )] * (room > 0)
+        for last in lasts:
+            end = start - 1 + (last[0].hands + 1 if last else 0)
+            for much in (0, limit // 2, limit // 2 + 1, limit - 1_000, limit, limit + 1):
+                for which in (0, 1, 2):
+                    for place in {0, end}:
+                        yield Script((*before, *last), {place: tuple(max(much - 20, 0) if much < limit else much - 3 * len(before + last) * (which < 2)
+                                                                     if one == which else 0 for one in range(3))})
+            yield Script((*before, *last), dumb=end)
+            yield Script((*before, *last), dead=end)
+            yield Script((*before, *last), loose=(end,))
+            yield Script((*before, *last), {number: (limit // (end + 3), 0, limit // (end + 3)) for number in range(end + 1)})
+
+
+BUDGETS = [(1, 1), (60, 3), (31, 2), (1799, 5)]
+
+
+def left(ledger, seconds, budget):
+    """Every closed trial the guard leaves of those scripts, each once."""
+    return list(dict.fromkeys(left_by(ledger, script, seconds, budget) for script in scripts(seconds, budget)))
+
+
+@pytest.mark.parametrize("seconds, budget", BUDGETS)
+def test_whatever_the_guard_leaves_is_in_the_table_and_every_way_of_the_table_is_come_by(ledger, seconds, budget):
+    came, books = set(), left(ledger, seconds, budget)
+    for book in books:
+        assert amiss(book) == [], (book, amiss(book))
+        _, trial, lines = rows_of(book)
+        for way in run_material._WAYS[book.state, book.code]:
+            span = run_material._calls(way[0], book.hands, book.budget)
+            if (not lines or book.calls[-1][0] in way[1]) and span and span[0] <= len(lines) <= span[1] \
+                    and run_material._booked_so(way, trial, book.hands, [used for _, used, _ in book.calls]):
+                came.add((book.state, book.code, way))
+    of_all = {(*reason, way) for reason, ways in run_material._WAYS.items() for way in ways}
+    never = of_all - came
+    # (with one hand to train a call that trained is the last, whatever became of it: nothing else is not held any more)
+    assert never == set(), (len(books), never)
+
+
+def spread(much, room, costs, places, which):
+    """So much of one count, laid on these readings, no more than `room` on any with what is there: whether it all went."""
+    for place in places:
+        part = min(much, max(room - costs[place][3 + (which == 2)], 0))
+        costs[place][which] += part
+        costs[place][3 + (which == 2)] += part
+        much -= part
+    return much == 0
+
+
+def by_the_guard(ledger, book):
+    """The closed trial the real guard leaves of a script made for this very one - its last call one that trained no hand that
+    is counted, or not. Nothing of the summary's own is used: all that is asked is whether the two are the same."""
+    found = None
+    for idle in (False, True)[:1 + bool(book.calls)]:
+        found = made_for(ledger, book, idle) or found
+        if found == book:
+            break
+    return found
+
+
+def made_for(ledger, book, idle):
+    code, limit, calls, last = book.code, book.seconds * 1_000_000, len(book.calls), book.calls[-1][0] if book.calls else None
+    used, took = [one[1] for one in book.calls], [max(one[2] - 1, 0) for one in book.calls]
+    unsaid = code == "supervisor_failed" and not idle  # its last call had no group and has no line
+    short = code in ("supervisor_failed", "usage_unknown") and idle and sum(used) > book.ms * 1000  # its call failed, and not all it used was said with that
+    if short:
+        used[-1] = 0
+    spared = code in ("completed", "hand_limit", "not_held") or (code == "wall_limit" and last != "stopped")
+    least = max(book.ms * 1000 - 999, sum(used), 0)
+    if spared or code in ("step_failed", "wall_overrun") and last != "stopped":
+        cost = least
+    elif code in ("cpu_overrun", "cpu_limit"):
+        cost = book.ms * 1000
+    else:
+        cost = sum(used) if book.ms == book.seconds * 1000 else book.ms * 1000
+    room = limit - (cost if spared else sum(used if unsaid else used[:-1])), limit - (sum(took) if unsaid or (spared and code != "wall_limit") else sum(took[:-1]))
+    trained = calls - idle
+    if min(room) < 0 or (not trained and book.hands) or trained > book.hands or cost < sum(used):
+        return None
+    hands = [max([1] + [-(-much // max(most, 1)) - 2 + (number == calls and book.hands == book.budget) for much, most, free in ((used[number - 1], room[0], not spared), (took[number - 1], room[1], not spared or code == "wall_limit"))
+                  if number < calls or unsaid or not free])
+             for number in range(1, trained + 1)]
+    if sum(hands) > book.hands:
+        return None
+    if hands:
+        hands[0] += book.hands - sum(hands)
+    turns, places, loose, at, done = [], [], [], 0, 0
+    how = {"bad_step": "bad", "step_overran": "more", "group_not_stopped": "group", "supervisor_failed": "fails", "usage_unknown": "fails"}
+    for number, (ended, *_) in enumerate(book.calls):
+        mine, final = hands[number] if number < trained else 0, number == calls - 1
+        refused = done + mine < book.budget and (spared or unsaid or not final)
+        done += mine
+        at += 1 + mine + refused
+        places.append(list(range(at - mine - refused, at + 1)))
+        if refused:
+            loose.append(at - 1)
+        turns.append(Turn(mine, how[code] if final and idle and code in how else ended, refused, ended, book.calls[number][1], used[number], book.calls[number][2],
+                          not (final and idle and code == "usage_unknown")))
+        at += 1  # the reading before the next call
+    back = idle or last == "raised" or (code in ("cpu_overrun", "wall_overrun") and calls)
+    end = at - bool(back)
+    if unsaid:
+        turns.append(Turn(how="no_group"))
+        end += 1
+    costs = {number: [0, 0, 0, 0, 0] for number in range(end + 1)}
+    for number, where in enumerate(places):
+        final = number == calls - 1
+        free = final and not spared and not unsaid
+        if turns[number].seen and not spread(used[number], 2**62 if free else room[0], costs, where[-1:] if free else where, 1):
+            return None
+        if not turns[number].seen:
+            costs[where[-1]][3] += used[number]
+        free = final and not unsaid and (not spared or code == "wall_limit")
+        if not spread(took[number], 2**62 if free else room[1], costs, where[-1:] if free else where, 2):
+            return None
+    if not spread(cost - sum(used), room[0] if spared else 2**62, costs, range(end + 1) if spared else [end], 0):
+        return None
+    long = {"wall_limit": limit, "wall_overrun": max(limit + 1, sum(took) + 1)}.get(code, 0)
+    costs[end][2] += max(long - sum(took), 0)
+    if code == "not_held":
+        loose.append(end)
+    script = Script(turns, {number: tuple(one[:3]) for number, one in costs.items()}, tuple(loose), dumb=end if code == "meter_failed" else None,
+                    dead=end if code == "usage_unknown" else None)
+    try:
+        return left_by(ledger, script, book.seconds, book.budget)
+    except (AssertionError, ValueError):
+        return None
+
+
+def altered(book):
+    """(what was altered, the closed trial with that one thing another) - where the run's row has it too, in both."""
+    limit = book.seconds * 1000
+    figures = {
+        "hands": (book.hands - 1, book.hands + 1, 0, book.budget, book.budget - 1, book.budget + 1), "booked": (book.booked - 1, book.booked + 1, 0, book.budget, book.budget - 1, book.budget + 1),
+        "ms": (book.ms - 1, book.ms + 1, 0, limit, limit - 1, limit + 1, limit // 2, limit // 2 + 1), "budget": (book.budget - 1, book.budget + 1, 0, 1, book.hands, book.hands + 1, 1000, 1001),
+        "seconds": (book.seconds - 1, book.seconds + 1, 0, 1, 1799, 1800), "state": ("completed", "stopped", "failed", "unknown", "open", "other"),
+        "code": (*{code for _, code in run_material._WAYS}, "other"),
+    }
+    for name, values in figures.items():
+        yield from ((f"{name}: {value}", replace(book, **{name: value})) for value in dict.fromkeys(values) if value != getattr(book, name))
+    for state, code in run_material._WAYS:  # a reason goes with its state: both
+        if (state, code) != (book.state, book.code):
+            yield f"reason: {code}", replace(book, state=state, code=code)
+    for number, (ended, used, took) in enumerate(book.calls):
+        for what, one in [*((f"end: {word}", (word, used, took)) for word in ("returned", "raised", "stopped", "not_started", "unknown") if word != ended),
+                          *((f"used: {much}", (ended, much, took)) for much in dict.fromkeys((used - 1, used + 1, 0, book.ms * 1000, limit * 1000 - 1, limit * 1000, limit * 1000 + 1)) if much not in (used, -1)),
+                          *((f"took: {much}", (ended, used, much)) for much in dict.fromkeys((took - 1, took + 1, 0, limit * 1000 // 2, limit * 1000, limit * 2000)) if much not in (took, -1))]:
+            yield f"call {number + 1}, {what}", replace(book, calls=(*book.calls[:number], one, *book.calls[number + 1:]))
+    if book.calls:
+        yield "the last line taken out", replace(book, calls=book.calls[:-1])
+    for word in ("returned", "raised", "stopped"):
+        yield f"a line more: {word}", replace(book, calls=(*book.calls, (word, 3, 5)))
+
+
+@pytest.mark.parametrize("seconds, budget", BUDGETS)
+def test_what_is_altered_is_no_book_of_the_guard_s_or_it_is_another_the_guard_leaves(ledger, seconds, budget):
+    """From each book the guard leaves, one number or word another: it is refused, or the real guard, by a script made for
+    it, leaves that very book. Then nothing in it says that it was altered, and nothing can be said."""
+    alike, refused, tried = {}, 0, {}
+    for book in left(ledger, seconds, budget):
+        for what, other in altered(book):
+            if amiss(other):
+                refused += 1
+                continue
+            if other not in tried:
+                tried[other] = by_the_guard(ledger, other)
+            assert tried[other] == other, (what, book, other, tried[other])
+            alike[what.partition(", ")[2].partition(":")[0] or what.partition(":")[0]] = alike.get(what.partition(", ")[2].partition(":")[0] or what.partition(":")[0], 0) + 1
+    print(f"\n{seconds} s, {budget} hands: refused {refused}, as good as another {alike}")
+    assert refused > 1000
+
+
+def one_of_each(ledger, seconds=60, budget=3):
+    """[(the number of a script, what the guard leaves of it), ...]: one of each reason with each end of its last call, and
+    of those where that call was cut off or came back."""
+    found = {}
+    for number, script in enumerate(scripts(seconds, budget)):
+        book = left_by(ledger, script, seconds, budget)
+        found.setdefault((book.state, book.code, book.calls[-1][0] if book.calls else None, len(book.calls) > book.hands), (number, book))
+    return list(found.values())
+
+
+def entered(made, journal, script, seconds, budget):
+    """The run `late`, by the entry itself: its trial is given a second less than it (`RESERVE_SECONDS`)."""
+    changed_to(made, journal)
+    book = TrialBook(made.path)
+    try:
+        plan = t0_entry.Plan("speed", "earlier", OTHER, "late", made.path, (DEP,), ("x",), enabled=True)
+        found = t0_entry.run_t0(plan, book, "late", Budget(seconds + 1, budget), ROLES, script.step, supervisor=script, meter=script.meter, outer_meter=script.meter,
+                                clock=script.clock, cores=lambda: 1, chunk=budget, with_held=script.held)
+        (_, state, code, *_, booked, ms), = book.trials()
+        (*_, run_state, ended), = book._db.execute("SELECT * FROM run").fetchall()
+        lines = [json.loads(line) for *_, line in call_lines(book._db)]
+    finally:
+        book.close()
+    return found, run_state, ended, Closed(state, code, found.outcome.hands, booked, ms, seconds, budget, tuple((said["ended"], said["cpu_us"], said["wall_us"]) for said in lines))
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_each_book_the_entry_leaves_after_each_way_out_of_the_guard_is_well_or_stopped_by_its_own_word(ledger, tmp_path, monkeypatch, journal):
+    """The whole of it, by both: a run that is ended is a book with nothing missing and its balance. One of which something is
+    not known is left as it is, and the book is stopped by that - and by nothing the table would say of it."""
+    monkeypatch.setattr(copy_evidence, "named", lambda given: given)
+    came = set()
+    for number, book in one_of_each(ledger):
+        (tmp_path / str(number)).mkdir()
+        made = Made(tmp_path / str(number))
+        ran, state, ended, left = entered(made, journal, list(scripts(60, 3))[number], 60, 3)
+        assert left == book, (left, book)
+        found = made.asked()
+        came.add((book.code, state))
+        if ended:
+            assert (state, found.gaps) == ("ended", ()) and {one[4] for one in found.lines if one[2] == "0:speed:balance"} == {f"left:{ran.kind_left_ms}ms"}, (book, found.gaps)
+        else:
+            assert state == "pending" and ran.halted and not [one for one in found.lines if "left:" in one[4]]
+            assert seen_of(made).doubts == [], (book, seen_of(made).doubts)
+    assert {code for code, state in came if state == "pending"} == {"supervisor_failed", "group_not_stopped", "usage_unknown", "meter_failed"}
+    assert {code for code, _ in came} == {code for _, code in run_material._WAYS}
+
+
+def seen_of(made):
+    """The one view of the book by itself."""
+    return run_material._looked_at([(made.timing.stages, SimpleNamespace(joint=None))], SimpleNamespace(given=()), True)
+
+
+def written(book):
+    """The run `late`, its trial and its lines made to be this closed trial's, in one commit."""
+    run = json.dumps([book.state, book.code, book.hands, book.ms, book.booked])
+    return (("UPDATE trial SET state = ?, code = ?, budget_cpu_seconds = ?, budget_hands = ?, hands = ?, cpu_ms = ? WHERE trial_id = 'speed:late'",
+             (book.state, book.code, book.seconds, book.budget, book.booked, book.ms)), ("UPDATE run SET ended = ? WHERE run_id = 'late'", (run,)),
+            ("UPDATE handover SET limit_ms = ?", ((book.seconds + 1) * 1000,)), ("DELETE FROM call WHERE run_id = 'late'", ()),
+            *(("INSERT INTO call VALUES ('late', ?, 'speed:late', ?)", (number, their("late", number, ended=ended, cpu_us=used, overlap_us=0, wall_us=took)))
+              for number, (ended, used, took) in enumerate(book.calls, 1)))
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_each_of_them_altered_is_told_in_the_book_itself(ledger, made, journal):
+    """The same alterations, committed: what is said of the book is what the table says of it - and for one of each reason that
+    is refused, and one that is not, all of what is said to both undertakings."""
+    earlier(made, journal)
+    changed(made, over_marked())
+    whole = set()
+    for _, book in one_of_each(ledger):
+        for what, other in altered(book):
+            if other.state == "other" or min(other.hands, other.booked, other.ms, other.seconds, other.budget) < 0:
+                continue  # (no trial's at all: the book itself cannot be read as one, or its audit says so)
+            changed(made, *written(other))
+            seen, wrong = seen_of(made), amiss(other)
+            assert seen.why is None and bool(seen.doubts) is bool(wrong), (what, other, wrong, seen.doubts, seen.why)
+            if (book.state, book.code, bool(wrong)) not in whole:
+                whole.add((book.state, book.code, bool(wrong)))
+                found = made.asked()
+                known = other.state != "unknown"
+                assert bool([one for one in found.lines if "left:" in one[4] and "speed" in one[2]]) is (known and not wrong), (what, other)
+                assert not wrong or not [one for one in found.lines if "left:" in one[4] or (one[3] == "held" and (one[2] in RESTS | OF_SUMS or one[2].startswith("call:late")))]
+                assert (found.gaps == ()) is (known and not wrong), (what, other, found.gaps)
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_what_a_run_cost_after_its_trial_is_within_its_limit_or_it_is_marked_over(made, journal):
+    """Its limit is a second more than its trial's, and what was left of a second where an evaluation is given what is left."""
+    earlier(made, journal)
+    changed(made, ("UPDATE tail SET ms = ? WHERE run_id = 'late'", (61_000 - 500 + 999,)))
+    assert made.asked().gaps == ()
+    changed(made, ("UPDATE tail SET ms = ms + 1 WHERE run_id = 'late'", ()))
+    assert ("call:late", "over_not_marked") in in_doubt(made.asked())
+    changed(made, over_marked())
+    assert made.asked().gaps == ()
+    for limit in (60_999, 61_001, 60_000, 62_000):  # and it is the limit its trial's budget was taken from
+        changed(made, ("UPDATE handover SET limit_ms = ?", (limit,)))
+        assert ("call:late", "not_its_budget") in in_doubt(made.asked())
+
+
+def taken_out(run, *left):
+    """Every row of a run, but for those of the tables named."""
+    return tuple((f"DELETE FROM {table} WHERE {'trial_id' if table == 'trial' else 'run_id'} = ?", (f"speed:{run}" if table == "trial" else run,))
+                 for table in ("call", "run", "trial", "tail", "handover", "begun") if table not in left)
+
+
+def balances(found):
+    return [one[4] for one in found.lines if "left:" in one[4]]
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("name", ["speed-b", "run-t", "old", "zzz"])
+def test_a_start_of_no_run_is_a_name_that_may_be_used_and_nothing_of_the_book_is_gone_by(made, journal, name):
+    """Where a run took over another's account is written with the run's own row: without that something is gone. Alone in a
+    book, and beside two runs that are well."""
+    start = ("INSERT INTO begun VALUES (?, 1.5, 0.5)", (name,))
+    made.booked()
+    db = sqlite3.connect(made.path, isolation_level=None)
+    db.execute(t0_entry._BEGUN)
+    db.execute(f"PRAGMA journal_mode = {journal}")
+    db.close()
+    assert made.asked().gaps == ()
+    changed(made, start)
+    assert in_doubt(made.asked()) == ((f"call:{name}", "no_run"),)
+    changed(made, ("DELETE FROM begun", ()))
+    assert made.asked().gaps == ()
+    earlier(made, journal)
+    assert made.asked().gaps == ()
+    if name != "old":
+        changed(made, start)
+        assert (f"call:{name}", "no_run") in in_doubt(made.asked())
+
+
+def in_turn(made, *runs, before=None):
+    """These runs by the entry itself, one after the other, on one meter: (kind, run, script) of each."""
+    book, out = TrialBook(made.path), []
+    try:
+        for kind, run, script in runs:
+            script.run_id = run
+            if before is not None:
+                script.count, script.now = [before.count[0] + 2_000, before.count[1]], before.now + 2_000  # (what is used between two runs)
+            plan = t0_entry.Plan(kind, "earlier", OTHER, run, made.path, (DEP,), ("x",), enabled=True)
+            out.append(t0_entry.run_t0(plan, book, run, Budget(61, 3), ROLES, script.step, supervisor=script, meter=script.meter, outer_meter=script.meter,
+                                       clock=script.clock, cores=lambda: 1, chunk=3, with_held=script.held))
+            before = script
+    finally:
+        book.close()
+    return out
+
+
+def using(own=0, children=0, group=0):
+    return Script((Turn(3, used=group, took=5),), {2: (own, children, 5)})
+
+
+KINDS = ("speed", "speed", "cash", "speed", "speed")
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_what_the_entry_leaves_of_runs_that_take_each_other_over_is_a_book_that_is_well(made, journal):
+    """Of one share and of another, by this process's use, its children's and a group's: after
+    each run nothing is missing. And none of the accounts it leaves can be of less than the meter showed."""
+    changed_to(made, journal)
+    runs = [(kind, f"r{number}", using(*use)) for number, (kind, use) in enumerate(zip(KINDS, ((9_000_000,), (0, 7_000_000), (5_000_000,), (3, 0, 8_000_000), (6_000_000, 1)), strict=True))]
+    before = None
+    for count, (_, _, script) in enumerate(runs):
+        ran, = in_turn(made, runs[count], before=before)
+        before, found = script, made.asked()
+        assert not ran.halted and found.gaps == (), (count, ran, found.gaps)
+        assert f"left:{ran.kind_left_ms}ms" in balances(found)
+    seen = seen_of(made)
+    assert set(seen.begun) == {"r1", "r4"} and seen.doubts == []
+    booked = {run[0]: json.loads(run[9])[3] + seen.tails[run[0]][0] for run in seen.runs.values()}
+    changed(made, ("UPDATE run SET ended = json_set(ended, '$[3]', 5) WHERE run_id = 'r4'", ()), ("UPDATE trial SET cpu_ms = 5 WHERE trial_id = 'speed:r4'", ()))
+    assert booked["r4"] > 5_000 and ("call:r4", "less_than_measured") in in_doubt(made.asked())
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("run, left, of, word", [("d", ("begun",), "d", "no_run"), ("a", (), "b", "not_taken_over"), ("c", (), "b", "less_than_measured")])
+def test_a_run_taken_out_is_told_by_what_the_runs_beside_it_say(made, journal, run, left, of, word):
+    """Four runs of the entry's, of one share. The last taken out but for where it began; the first, whose account the second
+    says it took over; and one between, which
+    leaves the meter gone on by more than the one before was booked. Of the second that is not told: the first says no start."""
+    changed_to(made, journal)
+    ran = in_turn(made, *(("speed", name, using(9_000_000)) for name in "abcd"))
+    assert made.asked().gaps == () and balances(made.asked())[0] == f"left:{ran[-1].kind_left_ms}ms"
+    if run == "c":
+        changed_to(made, "DELETE")
+        with open(made.path, "rb") as file:
+            whole = file.read()
+        changed(made, *taken_out("b"))
+        assert made.asked().gaps == ()
+        with open(made.path, "wb") as file:
+            file.write(whole)
+        changed_to(made, journal)
+    changed(made, *taken_out(run, *left))
+    assert (f"call:{of}", word) in in_doubt(made.asked())
+
+
+def standing(made, sql):
+    changed(made, (sql, ()))
+    return [one for one in in_doubt(made.asked()) if one[1] != "run_in_doubt"]
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("sql, word", [
+    ("UPDATE run SET kind = 'cash', trial_id = 'cash:old' WHERE run_id = 'old'", "not_taken_over"),
+    ("INSERT INTO begun VALUES ('old', 1.0, 0.25)", "not_taken_over"),
+    ("UPDATE begun SET own = 1.6", "not_its_reading"), ("UPDATE begun SET children = 0.6", "not_its_reading"), ("UPDATE begun SET own = -1", "not_its_reading"),
+    ("UPDATE begun SET own = 9e999", "not_its_reading"), ("UPDATE highest SET own = 1.4", "not_its_reading"), ("DELETE FROM highest", "not_its_reading"),
+    ("UPDATE handover SET own = 1.4", "not_its_reading"), ("UPDATE begun SET own = 0.992", "less_than_measured"), ("UPDATE begun SET own = 1.2, children = 0.29", "less_than_measured"),
+])
+def test_where_a_run_began_is_held_to_the_run_before_it_and_to_the_meter(made, journal, sql, word):
+    earlier(made, journal)
+    of = "old" if "'old', 1.0" in sql else "late"
+    if "trial_id" in sql:
+        changed(made, ("UPDATE trial SET trial_id = 'cash:old' WHERE trial_id = 'speed:old'", ()), ("UPDATE call SET trial_id = 'cash:old' WHERE run_id = 'old' AND chunk = 1", ()),
+                ("UPDATE call SET trial_id = 'cash:old' WHERE run_id = 'old' AND chunk = 2", ()))
+    assert standing(made, sql) == [(f"call:{of}", word)]
+
+
+@pytest.mark.parametrize("sql", ["UPDATE begun SET own = 0.993", "UPDATE begun SET own = 0.9925", "UPDATE handover SET own = 1.6, children = 0.6"])
+def test_as_much_as_was_booked_the_meter_may_have_gone_on_by(made, sql):
+    """507 ms and what rounding makes of it; and the reading left is moved on with what is booked after (`charge_after`), which
+    does not raise the highest one."""
+    earlier(made)
+    changed(made, (sql, ()))
+    assert made.asked().gaps == ()
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("sql", ["UPDATE highest SET own = -1", "DELETE FROM begun; UPDATE highest SET own = -1", "DROP TABLE begun", "CREATE TABLE begun (run_id TEXT)"])
+def test_a_meter_or_a_start_that_cannot_be_read_is_no_book_that_was_read(made, journal, sql):
+    earlier(made, journal)
+    if sql.startswith("CREATE"):
+        changed_by(made, "DROP TABLE begun")
+    changed_by(made, sql)
+    found = made.asked()
+    if sql.startswith("DROP"):  # as before there was such a table, or as a person who cleared the run before it leaves it
+        assert found.gaps == ()
+    else:
+        assert not balances(found) and ("book", "book_unverifiable") in found.missing("timing")["taking_away"]
+
+
+def changed_by(made, sql):
+    db = sqlite3.connect(made.path, isolation_level=None)
+    try:
+        db.executescript(sql)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_that_the_last_run_was_taken_out_whole_cannot_be_told(made, journal):
+    """What is then there is what a person leaves who has cleared the last run (`t0_entry`): a book that is well, on which the
+    entry goes on. The balance is of the runs that are there - more than there was."""
+    earlier(made, journal)
+    assert set(balances(made.asked())) >= {"left:7198986ms"}
+    changed(made, *taken_out("late"))
+    found = made.asked()
+    assert found.gaps == () and "left:7199493ms" in balances(found)
+    ran, = in_turn(made, ("speed", "next", using()))
+    assert not ran.halted and made.asked().gaps == () and seen_of(made).begun == {}  # and the next run took over nothing
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("lost", [2, 1])
+def test_a_cost_that_was_held_and_never_measured_is_not_said_to_go_over(made, journal, lost):
+    """The reading after a trial is had, and what is held for it is more than the limit; the one after that is not. Whether it
+    went over was never written: the book is stopped by the run that is left, and that is all that is said of it."""
+    changed_to(made, journal)
+    script = using(19_000_000)
+    real, seen = script.meter, []
+
+    def meter():
+        got = real()
+        if script.at is not None and script.at > 5:
+            seen.append(got)
+            return (None, None) if len(seen) >= lost else (got[0] + 45, got[1])
+        return got
+
+    script.meter = meter
+    ran, = in_turn(made, ("speed", "late", script))
+    seen = seen_of(made)
+    assert ran.halted and seen.tails["late"][1:] == (0, 1) and (seen.tails["late"][0] == 45_000 or lost == 1)
+    assert seen.doubts == [] and set(seen.stops) == {"run_left", "halted"}
+    found = made.asked()
+    assert not found.complete and not balances(found) and not [one for one in found.gaps if one[4] in ("calls_in_doubt", "run_in_doubt", "over_not_marked")]
+
+
+# (accepted, and what of it is not) - each at the edge of one rule, by itself
+def edge(state, code, hands, booked, ms, *calls):
+    return Closed(state, code, hands, booked, ms, 60, 3, calls)
+
+
+EDGES = {
+    "an idle call is seen twice": (edge("completed", "completed", 0, 0, 40_000, ("returned", 40_000_000, 5)), {"calls": (("returned", 40_000_001, 5),), "ms": 40_001}, "not_its_charge"),
+    "near by what was used after": (Closed("stopped", "cpu_limit", 3, 3, 40_001, 60, 5, (("returned", 40_000_000, 5), ("returned", 0, 5))), {"ms": 40_000}, "not_its_charge"),
+    "a microsecond of each call": (edge("failed", "step_failed", 1, 1, 5, ("raised", 5, 60_000_001)), {"calls": (("raised", 5, 60_000_002),)}, "not_its_time"),
+}
+
+
+@pytest.mark.parametrize("what", EDGES)
+def test_the_edge_of_a_rule_is_the_guard_s_own(ledger, what):
+    book, change, word = EDGES[what]
+    assert amiss(book) == [] and by_the_guard(ledger, book) == book
+    assert amiss(replace(book, **change)) == [(None, word)] and by_the_guard(ledger, replace(book, **change)) != replace(book, **change)
+
+
+@pytest.mark.parametrize("booked, ms", [(1, 0), (0, 1), (3, 60_000)])
+def test_a_trial_that_is_open_has_nothing_booked(booked, ms):
+    trial = lambda booked, ms: ("speed:late", "open", "open", 60, 3, booked, ms)
+    assert run_material._closing(trial(0, 0), None, {}) == [] and run_material._closing(trial(booked, ms), None, {}) == [(None, "no_such_end")]
+
+
+def test_what_a_run_says_is_what_its_own_state_and_its_trial_let_it_say():
+    run = lambda state, ended: ("late", "earlier", OTHER, "speed", 0, "[]", "[]", "speed:late", state, ended)
+    trial, done, off = ("speed:late", "stopped", "hand_limit", 60, 2, 2, 500), '["stopped","hand_limit",2,500,2]', '["refused","quota_exhausted",0,0,0]'
+    account = run_material._account
+    assert account(run("pending", ""), trial, None, None) is None and account(run("ended", done), trial, None, 61_000) is None
+    for state, ended in (("pending", done), ("pending", " "), ("ended", ""), ("cleared", "")):
+        assert account(run(state, ended), trial, None, None) == "run_says_another"
+    assert account(run("ended", off), None, (7, 0, 2), 61_000) is None
+    for figures in ("1,0,0", "0,1,0", "0,0,1"):
+        assert account(run("ended", off.replace("0,0,0", figures)), None, None, None) == "no_trial"
+    # what a refused run cost is held to the limit it left, as another's is
+    assert account(run("ended", off), None, (61_999, 0, 2), 61_000) is None and account(run("ended", off), None, (62_000, 0, 2), 61_000) == "over_not_marked"
+    assert account(run("ended", off), None, (62_000, 1, 2), 61_000) is account(run("ended", off), None, (62_000, 0, 1), 61_000) is None
+    for seconds, word in ((1799, None), (1800, "not_its_budget"), (0, "not_its_budget")):  # of the most a run is given, one second is not its trial's
+        assert account(run("ended", done), (*trial[:3], seconds, *trial[4:]), None, None) == word
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("code", ["call_unrecorded", "call_on_record"])
+def test_a_trial_whose_records_were_not_its_calls_is_still_charged_as_one_that_ended_well(made, journal, code):
+    earlier(made, journal)
+    for ms, wrong in ((500, False), (60_000, False), (60_001, True)):
+        changed(made, *closed_as("failed", code, 2, "returned", cpu_ms=ms, budget=3, booked=3 if ms == 60_000 else 2), over_marked())
+        assert (("call:late", "not_its_charge") in in_doubt(made.asked())) is wrong, ms
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("statement, word", [(line_of("late", 1, ended="stopped"), "calls_in_doubt"), (line_of("old", 1, exit="unsaid"), "use_in_doubt")])
+def test_what_is_booked_of_a_call_on_record_is_not_gone_by_where_the_book_is_in_doubt(made, journal, statement, word):
+    stage = made.timing.stages[0]
+    stage.supervisor.records.append({"task": stage.plan.task, "version": stage.plan.version, "run_id": "speed-a", "ended": "returned", "cpu_us": 5, "least_cpu_us": 5, "wall_us": 7,
+                                     "group_gone": True})
+    earlier(made, journal)
+    given = (Earlier("speed", stage.plan.task, stage.plan.version, "speed-a", 5, True, stage.plan.depends_on, stage.plan.inputs, source="a fixture"),)
+    said = lambda: {one[2]: one[3:5] for one in material(made.timing, made.trial, given, made.source, CLEAR, True).lines if one[0] == "timing" and one[2].endswith(":reclaimed")}
+    assert said()["0:reclaimed"][0] == said()["1:reclaimed"][0] == "held"
+    changed(made, statement)
+    assert said()["0:reclaimed"] == ("gap", word) and said()["1:reclaimed"][0] == "held"  # (of no call no book was asked)
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("left", [("trial",), ("trial", "tail"), ("tail",), ("handover",), ("tail", "handover"), ("run",), ("run", "trial", "handover")], ids="-".join)
+def test_what_is_left_of_a_run_without_the_rest_of_it_leaves_no_balance(made, journal, left):
+    """Not only a line of a call: a trial, a cost or a reading of a run that is not there, or a run without its own."""
+    earlier(made, journal)
+    changed(made, *((f"DELETE FROM {table} WHERE {'trial_id' if table == 'trial' else 'run_id'} = ?", ("speed:late" if table == "trial" else "late",))
+                    for table in ("call", "run", "trial", "tail", "handover") if table not in left))
+    found = made.asked()
+    assert not found.complete and not [one for one in found.lines if "left:" in one[4]]
+    assert not [one for one in found.lines if one[3] == "held" and one[2] in RESTS | OF_SUMS], left
+
+
+@pytest.mark.parametrize("budget", [3, 5])
+@pytest.mark.parametrize("each", [(3,), (1, 2), (1, 1, 1)])
+def test_the_most_that_can_be_used_with_no_limit_reached_is_what_the_guard_lets_be_used(ledger, each, budget):
+    """The same at every reading there can be, as much as can be with one more like it left: the guard goes on, and a
+    millisecond more it cannot have booked. With all the hands given a last call asks for no permit that is refused."""
+    full = sum(each) == budget
+    turns, loose, at = [], [], 0
+    for number, hands in enumerate(each, 1):
+        refused = not (full and number == len(each))
+        at += hands + refused + 2
+        turns.append(Turn(hands, refused=refused))
+        if refused:
+            loose.append(at - 2)  # the permit refused: what it is held to does not stand, for that one moment
+    readings = at + 1
+    script = Script(turns, {number: (1_000_000, 0, 0) for number in range(readings)}, (*loose, *(() if full else (at,))))
+    book = left_by(ledger, script, readings + 1, budget)
+    assert (book.code, book.hands, book.ms) == ("hand_limit" if full else "not_held", sum(each), readings * 1000) and amiss(book) == []
+    assert amiss(replace(book, ms=book.ms + 1)) == [(None, "not_its_charge")]
+
+
+def test_no_more_is_booked_than_the_guard_can_count():
+    """Of what is not a number it can hold (`_MOST`) the guard makes no usage: and then it books the budget."""
+    book = Closed("failed", "step_overran", 0, 3, trial_guard._MOST // 1000, 60, 3, (("returned", 3, 5),))
+    assert amiss(book) == [] and amiss(replace(book, ms=book.ms + 1)) == [(None, "not_its_charge")]
 # every column the summary could rest on, altered alone: what it is made -> (table, row, column, value)
 ROWS = {"run": "run_id", "trial": "trial_id", "tail": "run_id", "handover": "run_id", "call": "run_id"}
 COLUMNS = {
@@ -758,21 +1543,16 @@ COLUMNS = {
     "call": {"run_id": "zz", "chunk": 7, "trial_id": "speed:zz", "line": "{}"},
 }
 ANOTHER = [(table, column, value) for table, columns in COLUMNS.items() for column, value in columns.items()]
-# ... and what it does not rest on, or cannot tell: another value that would do as well. Nothing is said of any of these
-OF_NO_ACCOUNT = {("trial", "budget_cpu_seconds")}
-
-
 @pytest.mark.parametrize("table, column, value", ANOTHER, ids=[f"{table}.{column}" for table, column, _ in ANOTHER])
-def test_each_column_altered_alone_is_a_gap_or_nothing_rests_on_it(made, table, column, value):
+def test_each_column_altered_alone_is_a_gap_and_leaves_no_balance(made, table, column, value):
     earlier(made)
-    was = made.asked()
+    assert made.asked().gaps == ()
     row = "late" if table != "trial" else "speed:late"
     changed(made, (f"UPDATE {table} SET {column} = ? WHERE {ROWS[table]} = ?", (value, row)))
     found = made.asked()
-    if (table, column) in OF_NO_ACCOUNT:
-        assert found == was
-    else:
-        assert found.complete is False and any(found.missing("timing").get(heading) for heading in ("run_ids", "taking_away"))
+    for which in UNDERTAKINGS:
+        missing = found.missing(which)
+        assert missing["run_ids"] and missing["taking_away"] and not [one for one in found.lines if "left:" in one[4]]
 
 
 SAID = {"task": "other", "version": "e" * 40, "run_id": "zz", "chunk": 2, "group": f"{ROOT}/zz-1", "ended": "raised", "exit": "unsaid", "cpu_us": None, "overlap_us": 6, "wall_us": None}
