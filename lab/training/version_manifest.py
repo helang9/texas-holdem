@@ -80,7 +80,7 @@ WIRE = "1a01b69ff03eead6d80c1fad9d40722879d04326"  # #84 (10B): a call's record 
 BOOKING = "35d3e95135d43a7db3ce63f02cd3afb09a5a3b14"  # #51
 RESUME = "7680f7e6dd01df1d9aee6d28b1c8682e9b6e6891"  # #20
 LEDGER = "57a44494012eadfd4bd75ffcf88b60c695865388"  # #4
-ASKED = "6d41d7abfc1ea0749e3f818cea7250e28de45c18"  # 10C: a call's line is booked with its trial and its group taken away after, over 10A
+ASKED = "6e4326e465d7ef15060146063a51ef8e08f98d06"  # 10C: a call's line is booked with its trial and its group taken away after, over 10A
 
 # In order. "all": every path of the commit. "missing": those of the commit no rule before it gave. A tuple: those
 # paths, replacing what a rule before gave. (Review 8132134110 for the three of the books; 8196768765 for the rest.)
@@ -153,10 +153,10 @@ MANIFEST = (
     ("training/cash_flow.py", MAIN, "bea1836a3fadef6d6e91d480a05e7497c6239b07e26e75f9614aa1edd9b8fb49"),
     ("training/cash_scenarios.py", MAIN, "400decaf4860f6e71a19fb9eef185ce255ca6039c0a67cd02bfd755e57cccef1"),
     ("training/cash_sources.py", MAIN, "4e7d1f810f21f1699a803abb5e793f77fcb647addae91dbdf2b00f246697de31"),
-    ("training/cash_trial.py", ASKED, "ecf82f53b406aecd78b66b5cebf4bde17ea79b7417bf19ec562b7c672f6356af"),
+    ("training/cash_trial.py", ASKED, "d968305315e29a9bd63387ac7c4c7be72db38fcb7e0f561446d402d0d0ba802d"),
     ("training/cgroup_system.py", WIRE, "85876df182a5ab2cd205d1a679627cd7a3dc4a42507a660cfbfb4e16e9781fae"),
     ("training/chunk_handover.py", MAIN, "b80c7f0b3dbe4b79526de48fa3d22935d3a5e4693cad166539f83e3563a3803f"),
-    ("training/copy_evidence.py", ASKED, "bac05381e671fbd505c1432c90397109d146720d984c4a35d41959c56572be4b"),
+    ("training/copy_evidence.py", ASKED, "65c9c6e551210a103cb959667054f2ebe83a5f2f0a8263ae492e2fa5cb0e30ef"),
     ("training/evaluation_report.py", MAIN, "1375b3dc408912da3ec645e19f80895c3d70d5130603499b38bff4f34fed8360"),
     ("training/evaluation_run.py", MAIN, "ce6ed03be91ebd027d0b2bfeefe784dde72baf62c2d82fa717bd9fc72913ea72"),
     ("training/first_trial_drill.py", MAIN, "9778d39b0d3636fc0831ac119ce17abdf00be5a84d6391c1209039ee2b0a74f2"),
@@ -170,8 +170,8 @@ MANIFEST = (
     ("training/paired_update.py", MAIN, "9b32465314df6ace7f485d8b565fdfd47cd810a3509d07d7c8a6bbdbda4d9585"),
     ("training/prestart_check.py", ASKED, "fe4ae17da7114c600e5cca89c2addc700a484f0c0fc7c405201686d133675b71"),
     ("training/start_evidence.py", MAIN, "b5006d5dbe3b3d95486a8a552cd03aae808a9091991b9f76295894bbc449052f"),
-    ("training/t0_entry.py", ASKED, "d1486994e42ccbd4633f2fa607c5716991bd2a09f810511437cad3ea245c5b7c"),
-    ("training/t0_timing.py", ASKED, "c93c08c754aee9957e8d0886b036e6137fe93af6fdc9b74d2a94d417f60cf56f"),
+    ("training/t0_entry.py", ASKED, "778ed300a6a484c923d6d15b006445227617d2aa728a355945c04c163a187b4d"),
+    ("training/t0_timing.py", ASKED, "8fbb8b2303db1370109a27dc842c3c106ca9436d90ee169906264935b66543bd"),
     ("training/table_run.py", MAIN, "09bc1bcf5cfadbb0d5544d5ec35009f3fd86006e175d419377e7689c15a5c9f0"),
     ("training/trial_guard.py", ASKED, "ffe1a8c8daf77175f4b123d4b85dead2e52fe5cf9d6343fc888f543d7f7c6689"),
     ("training/wire_handover.py", WIRE, "23625ff1ddc38c1341444904a925ae91d72ba1c4786eae96e590c338db6bf521"),
