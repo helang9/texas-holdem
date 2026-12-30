@@ -12,10 +12,11 @@ from training.cgroup_system import CgroupSystem
 from training.group_supervisor import WAITS, GroupSupervisor, Unsupervisable
 from training.host_adapter import HostAdapter
 from training.linux_ops import Refused
-from training.trial_guard import _Watch
+from training.trial_guard import Budget, TrialBook, _Watch, run_trial
 from training.worker_gate import WORK
 
-from .test_linux_ops import ROOT, Sim, ops_on
+from .test_group_supervisor import PLENTY, ROLES
+from .test_linux_ops import ROOT, Sim, occupied, ops_on
 
 SHA = "a1b2c3d4e5" * 4
 ONE, TWO = ROOT + "/run-t-1", ROOT + "/run-t-2"
@@ -1014,3 +1015,138 @@ def test_one_more_in_the_group_after_the_record_was_made_keeps_it(on, used, when
         comes()
     stays(on, ONE, record, held if when.startswith("before") else lambda one: (comes(), held(one))[1], "changed_while_retired")
     assert len(held.asked) == (0 if when.startswith("before") else 1)
+
+
+# ------------------------------------------------------------- review 8217453495
+
+
+@pytest.mark.parametrize("answer", [None, lambda path: None])
+def test_a_worker_not_answered_for_where_all_the_children_are_is_not_known_and_is_waited_for(on, answer):
+    on.sim.unwaited = True
+    act = on.act
+
+    def acts():
+        done = act()
+        on.adapter.waited = answer
+        return done
+
+    on.act = acts
+    counts, now = [0.0, 0.0], [0.0]
+    watch = _Watch(lambda: tuple(counts), lambda: now[0])
+    watch.enter()
+    said = on.call()
+    counts[:], now[0] = [0.1, 0.0], 1.0
+    record = on.watcher.handed.records[0]
+    assert (said.waited_us, record.exit, record.amiss) == ("not_yet", "not_waited", "not_waited") and on.sim.names().count("wait") == WAITS
+    assert watch.read(said.cpu_us, True, said.waited_us, True) is watch.read() is watch.known is False and watch.cpu == 600_000
+
+
+class Asking(Bare):
+    """Asks once, and returns one hand. `lost` is done to it before it says so."""
+
+    def __init__(self, path, waited=200_000, shared=300_000, lost=None):
+        super().__init__(waited, path=path, shared=shared)
+        self.events, self.lost, self.answers = [("done", "returned", 1), ("ask",)], lost, []
+
+    def poll(self, _us):
+        event = self.events.pop()
+        if event[0] == "done" and self.lost is not None:
+            self.lost(self)
+        return event
+
+    def answer(self, yes):
+        self.answers.append(yes)
+
+
+def without(name):
+    return lambda group: delattr(group, name)
+
+
+def says(name, what):
+    return lambda group: setattr(group, name, lambda: what)
+
+
+def alone(group):  # it never could answer for others: the class that has the question is not its own
+    del group.shared_us
+
+
+@pytest.mark.parametrize("declares, change, kids, given, ended", [
+    (True, {}, 0.3, 2, ("hand_limit", 1200)),
+    (False, {}, 0.3, 2, ("hand_limit", 1200)),
+    (True, {"waited": "not_yet", "shared": "not_yet"}, 0.0, 1, ("usage_unknown", None)),
+    (True, {"shared": "not_yet", "lost": says("waited_us", None)}, 0.0, 1, ("usage_unknown", None)),
+    (True, {"shared": "not_yet", "lost": lambda group: setattr(group, "waited_us", None)}, 0.0, 1, ("usage_unknown", None)),
+    (True, {"lost": says("waited_us", None)}, 0.0, 1, ("usage_unknown", None)),
+    (False, {"lost": says("waited_us", None)}, 0.0, 1, ("usage_unknown", None)),
+    (False, {"lost": without("shared_us")}, 0.3, 1, ("usage_unknown", None)),
+    (True, {"lost": without("shared_us")}, 0.3, 1, ("usage_unknown", None)),
+    (False, {"lost": says("shared_us", None)}, 0.3, 1, ("usage_unknown", None)),
+])
+def test_two_calls_and_the_second_is_not_made_when_the_first_is_not_known(tmp_path, declares, change, kids, given, ended):
+    """The first group is the changed one. Two permits went out, and 1200 or 1300 ms were booked as known."""
+    groups, counts, clock = [Asking(ONE, **change), Asking(TWO)], [0.0, 0.0], [0.0]
+    system = Plain(*groups)
+    system.missing = lambda: ()
+    if declares:
+        system.shares = lambda: True
+    watcher, real = GroupSupervisor(system, "task", SHA, "run-t"), GroupSupervisor.call
+
+    def call(*args):
+        said = real(watcher, *args)
+        counts[0] += 0.1
+        counts[1] += kids if len(watcher.records) == 1 else 0.3
+        return said
+
+    watcher.call = call
+    book = TrialBook(str(tmp_path / "trials.db"))
+    try:
+        found = run_trial(book, "T1", Budget(5, 2), ROLES, PLENTY, lambda *args: 0, supervisor=watcher, meter=lambda: tuple(counts),
+                          clock=lambda: clock.__setitem__(0, clock[0] + 0.01) or clock[0], cores=lambda: 1, chunk=1)
+        charged = book.charged()
+    finally:
+        book.close()
+    assert sum(group.answers.count(True) for group in groups) == given and found.code == ended[0]
+    assert (charged is None) is (ended[1] is None) and (charged is None or charged[0] == ended[1])
+    if ended[1] is None:
+        assert found.cpu_ms >= 600 and watcher.handed.records[0].amiss is not None and len(watcher.records) == 1
+
+
+def test_a_group_that_never_could_answer_for_others_is_gone_by_as_before():
+    group = Bare(200_000)
+    alone(group)
+    watcher = GroupSupervisor(Plain(group), "task", SHA, "run-t")
+    assert watcher.call(WORK, ("the order", lambda: True), LONG, LONG).waited_us == 200_000 and watcher.handed.records[0].amiss == "wait_unknown"
+
+
+def test_one_group_that_could_answer_makes_the_next_that_cannot_unknown():
+    first, second_group = Bare(200_000), Bare(200_000, path=TWO)
+    alone(second_group)
+    watcher = GroupSupervisor(Plain(first, second_group), "task", SHA, "run-t")
+    assert [watcher.call(WORK, ("the order", lambda: True), LONG, LONG).waited_us for _ in range(2)] == [200_000, -1]
+
+
+@pytest.mark.parametrize("asked", ["cgroup.procs", "cgroup.events"])
+@pytest.mark.parametrize("when", ["before it is taken away", "as the ledger is asked", "in the other group", "never"])
+def test_somebody_read_in_the_group_and_gone_again_keeps_it(on, when, asked):
+    """555 was read in it, and the group was empty again by the next look: the directory was taken away."""
+    first, second_record = on.record(), on.record()
+    held, handed = ledger(first, second_record), on.watcher.handed
+
+    def comes(path):
+        occupied(on.sim, path)
+        assert on.ops.read_file(f"{path}/{asked}") != ""
+        occupied(on.sim, path, "")
+
+    if when.startswith("before"):
+        comes(ONE)
+    elif when.startswith("in the"):
+        comes(TWO)
+    if when in ("never", "in the other group"):
+        assert on.ops.retire(ONE, handed.written(first, held)) is True and on.sim.names().count("rmdir") == 1
+        if when == "never":
+            assert on.ops.retire(TWO, handed.written(second_record, held)) is True
+        else:
+            assert on.ops.retire(TWO, handed.written(second_record, held)) == "changed_while_retired" and TWO in on.sim.dirs
+        return
+    stays(on, ONE, first, held if when.startswith("before") else lambda one: (comes(ONE), held(one))[1], "changed_while_retired")
+    assert TWO in on.sim.dirs

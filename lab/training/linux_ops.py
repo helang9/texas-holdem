@@ -218,6 +218,7 @@ class LinuxOps:
         self._unknown = set()  # groups a child may have been made for that nobody has the number of
         self._children = []  # every fork this object made
         self._emptied, self._again = set(), set()  # groups read as empty since a worker was last put in them; of those, with somebody in now
+        self._came_back = set()  # of those, the ones somebody was read in all the same, though nobody is by now
         self._turned = 0  # how many times somebody was read in a group seen gone
         self._asked = {}  # group -> what was last read of it from outside, where that was `said to be empty`
         self._voids = []  # what this object is held to beside itself: see `hold`
@@ -275,6 +276,7 @@ class LinuxOps:
         if there:
             if path in self._gone or path in self._emptied or path in self._again:
                 self._again.add(path)
+                self._came_back.add(path)
                 self._turned += 1  # each reading of him: whoever counts from here on was shown him too
             self._gone.discard(path)
             self._emptied.discard(path)
@@ -566,7 +568,9 @@ class LinuxOps:
             # The children the line was made of are the group's still, one for one, and are when it was read (review
             # 8216539558): one more changes what is shared - or used nothing, and is one more all the same.
             counted = self._counted.get(path, self._children_of(path))
-            if self._children_of(path) != counted:
+            if self._children_of(path) != counted or path in self._came_back:
+                # (or somebody was read in it since it was seen empty, whoever read him, and is gone again: what he used
+                # there is in no line - review 8217453495)
                 raise Blocked("changed_while_retired")
             if written(path, used) is not True:
                 raise Blocked("line_not_written")
@@ -586,7 +590,8 @@ class LinuxOps:
                 # Whoever was told the line may have asked something itself, and found something amiss (review
                 # 8200492309): the line stands as it was written, and so does the group.
                 return self.frozen
-            if any(child.path == path and self._settled(child) is not None for child in self._children) or self._children_of(path) != counted:
+            if any(child.path == path and self._settled(child) is not None for child in self._children) or self._children_of(path) != counted \
+                    or path in self._came_back:
                 raise Blocked("changed_while_retired")  # one made for it meanwhile: the line does not have what it used
             calls.rmdir(path)
         except Blocked as blocked:
@@ -603,6 +608,7 @@ class LinuxOps:
             seen.discard(path)
         del self._meters[path]
         self._counted.pop(path, None)
+        self._came_back.discard(path)
         return True
 
     # ------------------------------------------------------------- the two ways

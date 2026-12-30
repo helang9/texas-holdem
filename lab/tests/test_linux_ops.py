@@ -1184,7 +1184,7 @@ AMISS = [("procs gone", {"cgroup.procs": None}, "exit_evidence_missing"), ("even
 @pytest.mark.parametrize("what, files, code", AMISS, ids=[one[0] for one in AMISS])
 def test_what_is_amiss_as_another_run_is_begun_is_found_for_good(what, files, code):
     """The group was seen empty and its child waited for; then its files are amiss as a run of another name asks
-    for its group, and right again. Two that agree somebody is there are no gap: it may go yet, and then all is well."""
+    for its group, and right again. Two that agree somebody is there are no gap: it may go yet, and then another run may begin."""
     sim = Sim()
     ops, adapter, _system, group = started(sim)
     path = ROOT + "/run-t-1"
@@ -1204,7 +1204,9 @@ def test_what_is_amiss_as_another_run_is_begun_is_found_for_good(what, files, co
     if code is None:
         assert CgroupSystem(adapter, ROOT, "run-v", enabled=True).spawn(WORK, ("the order",)) is not None
         assert sim.names().count("mkdir") == sim.names().count("fork") == 2
-        assert ops.retire(path, lambda where, used: asked.append(used) or used == 200_000) is True and asked == [200_000]
+        # (... but the group he was in stays, and its line is not asked for: until review 8217453495 it was taken away)
+        assert ops.retire(path, lambda where, used: asked.append(used) or used == 200_000) == "changed_while_retired" and asked == []
+        assert "rmdir" not in sim.names()
         return
     with pytest.raises(Exception):  # noqa: B017
         CgroupSystem(adapter, ROOT, "run-v", enabled=True).spawn(WORK, ("the order",))

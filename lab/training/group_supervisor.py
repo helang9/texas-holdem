@@ -122,6 +122,7 @@ class GroupSupervisor:
                 # killed only if the start was tried: members that were there before it are not known to be ours
                 tried = getattr(failed, "started", False) is True
                 try:
+                    self._shares(made)
                     _, least = self._end(made, "not_started", 0, began, line, kill=tried, failing=True)
                 finally:
                     if tried:
@@ -134,6 +135,7 @@ class GroupSupervisor:
                 self._write(line, ended="not_started", cpu_us=None, least_cpu_us=0, wall_us=None, group_gone=None)
                 self._hand_out(None, None, line)
             raise
+        self._shares(group)
         # From here on there is a group, and every way out goes through `_end`: it is killed unless it
         # is known to be gone already, it is asked whether it is gone, and the call leaves its line.
         ended, value, used = "stopped", None, 0
@@ -204,11 +206,14 @@ class GroupSupervisor:
         line.update(said)
         self.records.append(dict(line))
 
-    def _shares(self):
+    def _shares(self, group=None):
         """Note whether the system says its groups answer for all their children: before a call, when nothing of it is
         there yet. True stays True. What was there and cannot be asked any more is not known - and is not taken for
-        a system that never had it (review 8216539558). None: the system does not say, and the group is gone by."""
+        a system that never had it (review 8216539558). Of a system that does not say, a group that has the question
+        as it is had is one that answers (review 8217453495)."""
         ask = getattr(self.system, "shares", None)
+        if ask is None and hasattr(group, "shared_us"):
+            self._counts = True
         if ask is None or self._counts is True:
             return
         try:
@@ -229,8 +234,13 @@ class GroupSupervisor:
             if line["group_gone"] is True and _whole(waited):
                 known = None
                 known = self._shared(group, waited)
-                if known is None and (hasattr(group, "shared_us") if self._counts is None else self._counts):
+                if known is None and self._counts:
                     known = -1  # asked, and no answer: not the same as not said
+            elif line["group_gone"] is True and waited is None and self._counts:
+                # The worker is not answered for, where all are: that nobody was waited for is not what is said (review
+                # 8217453495). They are asked for all the same - who is late is waited for by that - and it is not known.
+                known = None
+                known = NOT_YET if self._shared(group, 0) == NOT_YET else -1
             return waited if known is None else known
         finally:
             self._hand_out(group, known, line)
