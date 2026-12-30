@@ -88,6 +88,7 @@ import sqlite3
 import stat
 import struct
 import time
+from collections import Counter
 from dataclasses import dataclass
 
 CPU_LIMIT_SECONDS = 1800
@@ -282,7 +283,7 @@ def _locks(kind):
     return None if spans is None else {(file, byte) for file, _, _ in spans for byte in (_SHARED, _RESERVED, _WRITER, _KEPT) if _covers(spans, file, byte)}
 
 
-_MAPS = 4  # how often it is let to read through a map, and not
+_MAPS = 8  # how often it is let to read through a map, and not
 _TURNS = 8  # how often a connection begins to write and lets go of it again, to be told by
 
 
@@ -302,8 +303,9 @@ def _file_of(db):
     file - or the one index of a log - that is locked in all of the first, but for one look in each turn at the most,
     and in none of the second is the connection's. Whoever else writes here meanwhile does it in its own time. Two
     such files, or none, and it is not known. In the log's mode that is the index, and which file it reads with it is
-    told by its own reading (`_mapped`); or, where that says nothing, because there is no other in that mode here, all
-    of it in one look (`_only_one`). The path is not asked at all; a book somebody is writing in is not waited for."""
+    told by its own reading (`_mapped`) and by there being no other in that mode here (`_only_one`); where neither says
+    anything, by its own lock on the file (`_held_alone`); where they differ, it is not known. The path is not asked at
+    all; a book somebody is writing in is not waited for."""
     try:
         if db.in_transaction:
             return None
@@ -311,26 +313,66 @@ def _file_of(db):
         db.execute("PRAGMA busy_timeout = 0")
         try:
             log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
-            follow, file = None, None
-            for _ in range(_TURNS):
-                db.execute("BEGIN IMMEDIATE")
-                try:
-                    begun = [_writes(_WRITER if log else _RESERVED) for _ in range(_LOOKS)]
-                    seen = {one for one in set().union(*begun) if sum(one in look for look in begun) >= _LOOKS - 1}
-                    follow = seen if follow is None else follow & seen
-                    if log and file is None and len(follow) == 1:
-                        file = next(filter(None, (_only_one(*follow, _locks("READ")) for _ in range(_LOOKS))), None)
-                finally:
-                    db.execute("ROLLBACK")
-                follow -= set().union(*(_writes(_WRITER if log else _RESERVED) for _ in range(_LOOKS)))
-                if not follow:
-                    return None
-            if len(follow) != 1:
-                return None
-            return next(iter(follow)) if not log else _mapped(db) or file
+            said = []
+
+            def in_one_look(follow):
+                if log and not said and len(follow) == 1:
+                    said.extend(filter(None, (_only_one(*follow, _locks("READ")) for _ in range(_LOOKS))))
+
+            first = _follows(_WRITER if log else _RESERVED, lambda: db.execute("BEGIN IMMEDIATE"),
+                             lambda: db.execute("ROLLBACK"), in_one_look)
+            if first is None or not log:
+                return first
+            said.extend(filter(None, (_mapped(db),)))
+            if not said:
+                said.extend(filter(None, (_held_alone(db),)))
+            return said[0] if len(set(said)) == 1 else None
         finally:
             db.execute(f"PRAGMA busy_timeout = {int(waits)}")
     except Exception:  # noqa: BLE001 - a book that cannot be begun in, a system that cannot be asked: not known
+        return None
+
+
+def _follows(byte, begin, end, begun=lambda follow: None):
+    """The one file open here that this process holds the lock to write on at `byte` while this connection has begun,
+    and not after it has ended, in every one of `_TURNS` turns - or None. `begun` is told, in each, what is left."""
+    follow = None
+    for _ in range(_TURNS):
+        try:
+            begin()
+            looks = [_writes(byte) for _ in range(_LOOKS)]
+            seen = {one for one in set().union(*looks) if sum(one in look for look in looks) >= _LOOKS - 1}
+            follow = seen if follow is None else follow & seen
+            begun(follow)
+        finally:
+            end()
+        follow -= set().union(*(_writes(byte) for _ in range(_LOOKS)))
+        if not follow:
+            return None
+    return next(iter(follow)) if len(follow) == 1 else None
+
+
+def _held_alone(db):
+    """The file of a connection in the log's mode by its own lock on it: told to keep its file to itself, it takes the
+    lock to write on the file as it begins, and gives it back at its next reading once it is told not to. (The library
+    lets a connection that came into the log's mode sharing go over and back.) Nothing is written. None where anyone
+    else has the book open - the lock is refused then, and nobody is waited for or put out - or it was alone before."""
+    if db.execute("PRAGMA main.locking_mode").fetchone()[0].lower() != "normal":
+        return None
+
+    def begin():
+        db.execute("PRAGMA main.locking_mode = exclusive").fetchall()
+        db.execute("BEGIN IMMEDIATE")
+
+    def end():
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        db.execute("PRAGMA main.locking_mode = normal").fetchall()
+        db.execute("SELECT count(*) FROM main.sqlite_master").fetchall()
+
+    try:
+        return _follows(_SHARED, begin, end)
+    except sqlite3.OperationalError:  # somebody else has it open
         return None
 
 
@@ -359,64 +401,70 @@ _FLOCK = "hhqqi4x"  # `struct flock`: kind, whence, first byte, how many, whose
 def _mapped(db):
     """The file a connection reads its pages from, by its own reading: let to, it reads them through a map of the file,
     which the system lists by the file itself (`/proc/self/maps`), whatever that is called by now; not let to, it takes
-    the map away. The one file that is mapped and not mapped in turn, `_MAPS` times over - or None: it read nothing
-    from the file (all may be in its log), or it is not the only one. Nothing is opened, locked for long or written."""
+    the map away. The one file that is mapped once more and once less in turn, `_MAPS` times over and in every look at
+    each, and that is a book in the log's mode open here - or None: it read nothing from the file (all may be in its
+    log), or it is not the only one. Nothing is written."""
     allowed = db.execute("PRAGMA mmap_size").fetchone()
     if allowed is None:
         return None  # this library makes no maps
-    follow = None
+    follow = _in_the_log_s_mode()
     try:
         for _ in range(_MAPS):
             db.execute("PRAGMA mmap_size = 0")
-            before = _maps()
+            before = [_maps() for _ in range(_LOOKS // 2)]
             db.execute("PRAGMA mmap_size = 1048576")
             db.execute("PRAGMA shrink_memory")  # what it has in memory it would not read again
             db.execute("BEGIN")
             try:
                 for table in ("trial", "once", "unconfirmed"):
                     db.execute(f"SELECT count(*) FROM {table}").fetchall()
-                found = _maps()
+                found = [_maps() for _ in range(_LOOKS // 2)]
             finally:
                 db.execute("ROLLBACK")
             db.execute("PRAGMA mmap_size = 0")
-            follow = (found if follow is None else follow & found) - before - _maps()
+            without = before + [_maps() for _ in range(_LOOKS // 2)]
+            follow = {one for one in follow if min(look[one] for look in found) > max(look[one] for look in without)}
+            if not follow:
+                return None
     finally:
         db.execute(f"PRAGMA mmap_size = {int(allowed[0])}")
     return next(iter(follow)) if len(follow) == 1 else None
 
 
 def _maps():
-    """The files this process has mapped: {(device, inode)}."""
-    found = set()
+    """How often each file is mapped in this process: {(device, inode): times}."""
+    found = Counter()
     with open("/proc/self/maps") as said:
         for line in said:
             _, _, _, device, inode, *_ = line.split()
             if inode != "0":
                 major, minor = device.split(":")
-                found.add((os.makedev(int(major, 16), int(minor, 16)), int(inode)))
+                found[os.makedev(int(major, 16), int(minor, 16)), int(inode)] += 1
     return found
 
 
 def _only_one(index, held):
-    """The one file kept open here in the log's mode, if one look shows no other, and no index but this - or None. By
-    their names alone two files and two indexes are not told apart: names are exchanged (review 8204409884)."""
+    """The one book open here in the log's mode, if one look shows it kept open, no index but this, and no other such
+    book - its locks seen or not: they are dropped without it - or None. By their names alone two files and two
+    indexes are not told apart: names are exchanged (review 8204409884)."""
     if held is None or {one for one, byte in held if byte == _KEPT} != {index}:
         return None
-    now = _open_files() or {}
-    kept = [one for one in {one for one, byte in held if byte == _SHARED} if _in_the_log_s_mode(one, now) is not False]
-    return kept[0] if len(kept) == 1 else None
+    books = _in_the_log_s_mode()
+    return next(iter(books)) if len(books) == 1 and (*books, _SHARED) in held else None
 
 
-def _in_the_log_s_mode(file, now):
-    """Whether a file open here says so in its header - None: it cannot be read by any descriptor there is. (On what is
-    open: a file opened and closed takes the locks on it away.)"""
-    for number, there in now.items():
-        if there == file:
-            try:
-                return os.pread(int(number), 2, 18) == b"\2\2"
-            except OSError:
-                continue
-    return None
+def _in_the_log_s_mode():
+    """The files open here that say in their header that they are books in the log's mode. (Read on what is open: a file
+    opened and closed takes the locks on it away. The library's own descriptor of a book can be read.)"""
+    found = set()
+    for number, file in (_open_files() or {}).items():
+        try:
+            head = os.pread(int(number), 20, 0) if file not in found else b""
+        except OSError:
+            continue
+        if head.startswith(b"SQLite format 3\0") and head[18:] == b"\2\2":
+            found.add(file)
+    return found
 
 
 class TrialBook:
