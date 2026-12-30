@@ -292,7 +292,8 @@ def _called(files):
     return found
 
 
-_TURNS = 4  # how often a connection's own beginning to write is held against what another at the path is let do
+_GONE = " (deleted)"  # what the system adds to the name of a file that has none any more
+_TURNS = 8  # how often two connections are each held against what the other is let do
 
 
 def _file_of(db, path):
@@ -305,12 +306,17 @@ def _file_of(db, path):
     at its path.
 
     So the library is asked what it does know: which connections are on one file. A second connection is opened to
-    what is at the path now, and it can begin to write exactly when this one has not - let, refused, let, `_TURNS` times
-    over, at once each time and nothing written. It is refused by the library's own count for the file, whatever is
-    read of any lock. And while it is refused, in that one state, this process must be seen to hold the one lock to
-    write that it did not hold before, on that very file or on the index that goes with it (`_begun`): what must be
-    there is looked for `_LOOKS` times at the most, all of it in one look. A book somebody else is writing in is not
-    waited for: not known. Whatever does not agree is not known either, and is not asked again."""
+    what is at the path now, and each can begin to write exactly when the other has not - let, and the other refused,
+    in turn, `_TURNS` times over, at once each time and nothing written. It is refused by the library's own count for
+    the file, whatever is read of any lock; with each refused by the other, somebody who writes in one file only is
+    not taken for either. And while it is refused, in that one state, this process must be seen to hold a lock to write
+    that it did not hold before, on that very file or on the index that goes with it (`_begun`) - the path may have
+    been another file's as the second was opened: what must be there is looked for `_LOOKS` times at the most, all of
+    it in one look. A book somebody else is writing in is not waited for: not known. Whatever does not agree is not
+    known either, and is not asked again.
+
+    The second connection changes nothing. It is opened only to a file this process has open already, and as it is
+    closed it does not carry a log over into the file, or take one away: a log at the path may be another file's."""
     beside = None
     try:
         if db.in_transaction:
@@ -318,10 +324,15 @@ def _file_of(db, path):
         log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         waits = db.execute("PRAGMA busy_timeout").fetchone()[0]
         there = _at(path)
-        beside = sqlite3.connect(f"file:{quote(os.fsencode(path))}?mode=rw", uri=True, isolation_level=None, timeout=0)
+        if there not in (_open_files() or {}).values():
+            return None
+        name = os.fsencode(path)
+        beside = sqlite3.connect(f"{'file://' if name.startswith(b'/') else 'file:'}{quote(name)}?mode=rw", uri=True,
+                                 isolation_level=None, timeout=0)
+        beside.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         db.execute("PRAGMA busy_timeout = 0")
         try:
-            agreed = all(_let(beside) is True and _refused_while_begun(db, beside, there, log) for _ in range(_TURNS))
+            agreed = all(_let(beside, db) is True and _refused_while_begun(db, beside, there, log) for _ in range(_TURNS))
             return there if agreed and _let(beside) is True and _at(path) == there else None
         finally:
             db.execute(f"PRAGMA busy_timeout = {int(waits)}")
@@ -337,16 +348,19 @@ def _at(path):
     return there.st_dev, there.st_ino
 
 
-def _let(db):
-    """Whether a connection may begin to write just now: True, or False when another has. Nothing is written."""
+def _let(db, other=None):
+    """Whether a connection may begin to write just now: True, or False when another has - and, if `other` is given,
+    None when that one is let to as well while this one has. Nothing is written."""
     try:
         db.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as failed:
         if failed.sqlite_errorcode == sqlite3.SQLITE_BUSY:
             return False
         raise
-    db.execute("ROLLBACK")
-    return True
+    try:
+        return True if other is None or _let(other) is False else None
+    finally:
+        db.execute("ROLLBACK")
 
 
 def _refused_while_begun(db, beside, file, log):
@@ -361,23 +375,39 @@ def _refused_while_begun(db, beside, file, log):
 
 
 def _begun(file, log, before):
-    """Whether one look shows the one lock to write that was not there before where a connection on `file` has it:
-    outside the log's mode on the file; in it on an index that is called what the file is with `-shm`, with the file
-    and that index both kept open."""
+    """Whether one look shows a lock to write that was not there before where a connection on `file` has it: outside
+    the log's mode on the file; in it on the file's own index, the file and that index both kept open."""
     after, held = _locks("WRITE"), _locks("READ")
     if after is None or held is None:
         return False
-    taken = {one for one in after - before if one[1] == (_WRITER if log else _RESERVED)}
-    if len(taken) != 1:
-        return False
-    ((index, _),) = taken
     if not log:
-        return index == file
-    if (index, _KEPT) not in held or (file, _SHARED) not in held:
-        return False
+        return (file, _RESERVED) in after - before
+    index = _index_of(file, held)
+    return index is not None and (index, _WRITER) in after - before
+
+
+def _index_of(file, held):
+    """The index of the log of a file kept open here, by the names both have now - or None. A name alone is no proof:
+    a file may be moved and its index left at the path, for the next file there to seem its own. So all the files kept
+    open here in the log's mode and all the indexes must go together, one to one: where one has lost its own, any may
+    have another's."""
     now = _open_files() or {}
-    called = lambda one: set(_called([number for number, there in now.items() if there == one]).values())
-    return bool(called(file)) and called(index) == {name + "-shm" for name in called(file)}
+    names, indexes = {}, {one for one, byte in held if byte == _KEPT}
+    for number, name in _called(now).items():
+        names.setdefault(now[number], set()).add(name)
+    of = {}
+    for one in {one for one, byte in held if byte == _SHARED}:
+        number = next((int(number) for number, there in now.items() if there == one), None)
+        if number is None:
+            return None
+        if os.pread(number, 2, 18) == b"\2\2":  # (on what is open: a file opened and closed takes the locks on it away)
+            called = {f"{name.removesuffix(_GONE)}-shm{_GONE}" if name.endswith(_GONE) else f"{name}-shm" for name in names.get(one, ())}
+            called |= {f"{name}-shm" for name in names.get(one, ())}  # (a name may end so by itself)
+            mine = [index for index in indexes if names.get(index, set()) & called]
+            if len(mine) != 1:
+                return None
+            of[one] = mine[0]
+    return of.get(file) if len(set(of.values())) == len(of) == len(indexes) else None
 
 
 class TrialBook:
