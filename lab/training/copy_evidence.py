@@ -322,12 +322,16 @@ class Beside:
     """For the length of one entry: no yes, no start and no result once somebody was read in a group seen gone, by
     whichever of the two makers (review 8204409884). Each maker is handed the asking too, for both: with one each,
     what the first's finds while the second's yes is on its way out is known there. When the entry is over it stands
-    in nobody's way: what is begun later goes by what is found then."""
+    in nobody's way: what is begun later goes by what is found then.
 
-    def __init__(self, supervisors, made_up):
+    Made before the entry reads or asks anything outside - what its own first askings show counts too - and put in
+    `ending` before a maker is handed anything: however the entry is left, it is over (`end`)."""
+
+    def __init__(self, supervisors, made_up, ending):
         self._supervisors, self._made_up, self._over = supervisors, made_up, False
         self._taken = makers(supervisors)
         self._before = turns(self._taken)
+        ending.append(self)
         for maker in self._taken:
             hold = getattr(maker, "hold", None)
             try:

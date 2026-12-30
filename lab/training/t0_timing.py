@@ -553,6 +553,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
     # and children's each for itself. One that shows less than it showed, though it shows more again at the next
     # reading, has been back.
     measures = [{**given, "meter": counts.of(given["meter"]), "outer_meter": counts.of(given["outer_meter"])} for given in measures]
+    back = (beside := Beside(supervisors, made_up, ending)).back  # somebody in a group seen gone, since now (review 8204409884)
     start = _reading(measures[0]["outer_meter"]), walls[0]()  # arm a's start: before anything else is done
     if None in start or order.back or counts.back:
         return Timing(False, "a:quota_unknown")
@@ -599,9 +600,6 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
         return Timing(False, f"{ARMS[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
     if lacking or both is None:
         return Timing(False, f"both:{lacking or 'no_evidence'}")
-    beside = Beside(supervisors, made_up)  # what both arms' groups are made with, as it is before anything is begun
-    ending.append(beside)
-    back = beside.back  # somebody in a group seen gone, since now
     if not hold_to(evidence, supervisors) and made_up is not True:
         return Timing(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     moved = lambda: held is not None and light(evidence) != held  # the copy's files, by their marks: asked before every hand

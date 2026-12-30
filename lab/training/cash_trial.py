@@ -495,7 +495,7 @@ def simulated_first_trial(plan, book, name, *, training, expected, parent, param
 def _first_trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                  evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
                  listed, made_up, evidence=None) -> Trial:
-    waiting = {}  # once a run is registered: the runs whose account may be waiting, with the meter each is read by
+    waiting = {"ending": []}  # once a run is registered: the runs whose account may be waiting, with the meter each is read by
     try:
         found = _trial(plan, book, name, training, expected, parent, parameter, value, evaluation_plan, evaluation,
                        evaluation_expected, evaluation_budget, training_supervisor, evaluation_supervisor, measures, evaluating,
@@ -504,8 +504,8 @@ def _first_trial(plan, book, name, training, expected, parent, parameter, value,
         _close(book, waiting, None)
         raise
     finally:
-        if "beside" in waiting:
-            waiting["beside"].end()  # (what the makers of the groups were held to for this trial's length)
+        for one in waiting["ending"]:
+            one.end()  # (what the makers of the groups were held to for this trial's length)
     return found if found.valid else _close(book, waiting, found)
 
 
@@ -588,6 +588,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # The training's start: its own meter and clock as they read now, before anything else is done - read by the
     # readers that are read ever after, not reckoned back from other readings later (review 8150191362).
     outer_wall = measures.get("outer_clock", wall)
+    beside_both = Beside((training_supervisor, evaluation_supervisor), made_up, waiting["ending"])
+    back = beside_both.back  # somebody in a group seen gone, since now (review 8204409884)
     start = _first(measures["outer_meter"]), _first(outer_wall)
     # The wall clock of the whole first trial - training, update, freeze - from the one start the training's own
     # entry times it from (review 8151154716): not from a reading after it.
@@ -800,8 +802,6 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         if stage in (0, 1) and item == "share":  # as the run's own entry would have said it, registering
             return Trial(False, f"{('training', 'evaluation')[stage]}:{what}")
         return Trial(False, f"{('training', 'evaluation')[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
-    beside = waiting["beside"] = Beside((training_supervisor, evaluation_supervisor), made_up)
-    back = beside.back  # somebody in a group seen gone, since now
     if not hold_to(evidence, (training_supervisor, evaluation_supervisor)) and made_up is not True:
         return Trial(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     # The training's seats too (review 8188489259): what each of its tables really plays from - the agents made for
@@ -1064,7 +1064,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     if not stands(evidence):  # CASH-09D, last of all: a load refused since, whoever caught it (review 8200492309)
         return replace(kept, reason="training:copy_changed", evaluation=judged, pending_ms=booked[0])
     # ... and what both runs' groups were made with, after everything that reads anything (review 8203185368)
-    if (amiss := beside.frozen()) is not None:
+    if (amiss := beside_both.frozen()) is not None:
         return replace(kept, reason=f"{('training', 'evaluation')[amiss[0]]}:host_frozen:{amiss[1]}", evaluation=judged, pending_ms=booked[0])
     if (whose := back()) is not None:  # ... nor beside a group seen gone that had somebody in it again (review 8204409884)
         return replace(kept, reason=f"{('training', 'evaluation')[whose]}:group_back", evaluation=judged, pending_ms=booked[0])
