@@ -8,9 +8,9 @@ from dataclasses import FrozenInstanceError, asdict, replace
 import pytest
 
 from training.call_record import CallRecord, Handed, Unsettled, issuing
-from training.cgroup_system import CgroupSystem
+from training.cgroup_system import CgroupSystem, NotStarted
 from training.group_supervisor import WAITS, GroupSupervisor, Unsupervisable
-from training.host_adapter import HostAdapter
+from training.host_adapter import HostAdapter, StartFailed
 from training.linux_ops import Refused
 from training.trial_guard import Budget, TrialBook, _Watch, run_trial
 from training.worker_gate import WORK
@@ -1150,3 +1150,231 @@ def test_somebody_read_in_the_group_and_gone_again_keeps_it(on, when, asked):
         return
     stays(on, ONE, first, held if when.startswith("before") else lambda one: (comes(ONE), held(one))[1], "changed_while_retired")
     assert TWO in on.sim.dirs
+
+
+# ------------------------------------------------------------- review 8217881047
+
+
+class Shy(Bare):
+    """A worker that is there until it returned or was killed. As long as it is, asking the group whether it answers
+    for all the children breaks; then it says 500 ms, as it does of the wait. It used 500 ms from the start."""
+
+    breaks = OSError("not now")
+
+    def __init__(self):
+        self.alive, self.kills, self.polls, self.used, self.path = True, 0, 0, 500_000, ONE
+
+    @property
+    def shared_us(self):
+        if self.alive:
+            raise self.breaks
+        return lambda: 500_000
+
+    def waited_us(self):
+        return 0 if self.alive else 500_000
+
+    def poll(self, _us):
+        self.polls, self.alive = self.polls + 1, False
+        return ("done", "returned", 1)
+
+    def kill(self):
+        self.kills, self.alive = self.kills + 1, False
+
+    def gone(self):
+        return not self.alive
+
+
+def starting(group, failed=None, started=True):
+    """A supervisor whose system makes that group - or, given what fails, fails with it in hand."""
+    def spawn(_step, _args):
+        if failed is None:
+            return group
+        failed.group, failed.started = group, started
+        raise failed
+
+    system = Plain()
+    system.spawn = spawn
+    return GroupSupervisor(system, "task", SHA, "run-t")
+
+
+def asked_of(watcher):
+    return watcher.call(WORK, ("the order", lambda: True), LONG, LONG)
+
+
+def test_a_group_that_cannot_be_asked_yet_whether_it_answers_is_run_and_ended_as_any_other():
+    group = Shy()
+    watcher = starting(group)
+    said = asked_of(watcher)
+    assert (said.ended, said.group_gone, said.cpu_us, said.waited_us) == ("returned", True, 500_000, 500_000) and group.polls == 1
+    record = watcher.handed.records[0]
+    assert (record.cpu_us, record.overlap_us, record.amiss) == (500_000, 500_000, None) and len(watcher.records) == len(watcher.handed.records) == 1
+
+
+def test_an_interruption_as_a_group_is_first_asked_ends_it_and_leaves_its_line_and_record():
+    group = Shy()
+    group.breaks = KeyboardInterrupt()
+    watcher = starting(group)
+    with pytest.raises(KeyboardInterrupt) as failed:
+        asked_of(watcher)
+    assert failed.value is group.breaks and failed.value.least_cpu_us == 500_000 and (group.kills, group.alive, group.polls) == (1, False, 0)
+    assert [one["group_gone"] for one in watcher.records] == [True] and watcher.records[0]["least_cpu_us"] == 500_000
+    record, = watcher.handed.records
+    assert (record.ended, record.group, record.exit) == ("unknown", ONE, "waited") and record.amiss is not None
+
+
+@pytest.mark.parametrize("breaks", [OSError("not now"), KeyboardInterrupt()], ids=["fails", "interrupted"])
+@pytest.mark.parametrize("started", [True, False])
+def test_a_start_that_failed_stays_what_the_call_fails_with_when_its_group_cannot_be_asked(started, breaks):
+    group, first = Shy(), RuntimeError("the start")
+    group.breaks = breaks
+    watcher = starting(group, first, started)
+    with pytest.raises(RuntimeError) as failed:
+        asked_of(watcher)
+    assert failed.value is first and len(watcher.records) == 1
+    record, = watcher.handed.records
+    if started:
+        assert (group.kills, group.alive, first.least_cpu_us) == (1, False, 500_000)
+        assert (record.ended, record.exit, record.cpu_us, record.overlap_us, record.amiss) == ("not_started", "waited", 500_000, 500_000, None)
+    else:  # somebody was there before: not this call's to kill, to wait for or to be charged for
+        assert (group.kills, group.alive, hasattr(first, "least_cpu_us")) == (0, True, False)
+        assert (record.exit, record.cpu_us, record.amiss) == ("not_exited", None, "not_exited")
+
+
+@pytest.mark.parametrize("where", ["kill", "gone", "cpu_us", "waited_us"])
+@pytest.mark.parametrize("breaks", [OSError("later"), KeyboardInterrupt()], ids=["fails", "interrupted"])
+def test_what_goes_wrong_as_a_failed_call_is_ended_takes_the_place_of_nothing(where, breaks):
+    group, first = Bare(200_000), RuntimeError("first")
+    readings = []
+
+    def broken():
+        if where == "cpu_us" and not readings:
+            readings.append(1)
+            return 500_000
+        raise breaks
+
+    def poll(_us):
+        raise first
+
+    group.poll = poll
+    setattr(group, where, broken)
+    watcher = starting(group)
+    with pytest.raises(RuntimeError) as failed:
+        asked_of(watcher)
+    assert failed.value is first and first.least_cpu_us == 500_000
+    record, = watcher.handed.records
+    assert len(watcher.records) == 1 and record.group == ONE and record.ended == "unknown" and record.amiss is not None
+
+
+@pytest.mark.parametrize("name", ["waited_us", "shared_us"])
+@pytest.mark.parametrize("breaks", [OSError("gone"), KeyboardInterrupt()], ids=["fails", "interrupted"])
+def test_a_question_that_breaks_as_it_is_looked_for_after_a_good_call_is_unknown_and_keeps_the_least(name, breaks):
+    class Late(Bare):
+        over = False
+
+        def __getattribute__(self, asked):
+            if asked == name and object.__getattribute__(self, "over"):
+                raise breaks
+            return object.__getattribute__(self, asked)
+
+        def poll(self, _us):
+            self.over = True
+            return ("done", "returned", 1)
+
+    watcher = starting(Late(200_000))
+    if isinstance(breaks, KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt) as failed:
+            asked_of(watcher)
+        assert failed.value.least_cpu_us == 500_000
+    else:
+        assert asked_of(watcher).waited_us == -1
+    record, = watcher.handed.records
+    assert record.amiss == "wait_unknown" and len(watcher.records) == 1
+
+
+SHARES = CgroupSystem.shares
+
+
+def lost_once_there_is_a_group(on, monkeypatch, breaks):
+    """The machine's own system, which cannot be asked for `shares` any more once a directory is there."""
+    def shares(system):
+        if on.sim.dirs:
+            raise breaks
+        return SHARES.__get__(system)
+
+    monkeypatch.setattr(CgroupSystem, "shares", property(shares))
+
+
+@pytest.mark.parametrize("breaks", [OSError("not now"), KeyboardInterrupt()], ids=["fails", "interrupted"])
+def test_on_the_machine_a_system_that_cannot_be_asked_once_there_is_a_group_changes_nothing(on, monkeypatch, breaks):
+    lost_once_there_is_a_group(on, monkeypatch, breaks)
+    assert on.watcher.ready() is True
+    record = on.record()
+    assert (record.exit, record.cpu_us, record.overlap_us, record.amiss) == ("waited", 500_000, 200_000, None)
+    assert on.sim.files[ONE + "/cgroup.procs"] == "" and on.sim.names().count("wait") >= 1 and len(on.watcher.records) == 1
+
+
+@pytest.mark.parametrize("breaks", [OSError("not now"), KeyboardInterrupt()], ids=["fails", "interrupted"])
+def test_on_the_machine_a_failed_bind_and_somebody_there_before_are_what_they_were(monkeypatch, breaks):
+    on = Machine(monkeypatch)
+    lost_once_there_is_a_group(on, monkeypatch, breaks)
+    on.sim.fail.add("bind")
+    kill, on.sim.kill = on.sim.kill, lambda pid: (on.usage(ONE, 500_000), kill(pid))[1]
+    with pytest.raises(StartFailed) as failed:
+        on.call()
+    record, = on.watcher.handed.records
+    assert failed.value.least_cpu_us == 500_000 and (record.exit, record.cpu_us, record.overlap_us, record.amiss) == ("waited", 500_000, 200_000, None)
+
+    monkeypatch.setattr(CgroupSystem, "shares", SHARES)
+    on = Machine(monkeypatch)
+    lost_once_there_is_a_group(on, monkeypatch, breaks)
+    make = on.sim.mkdir
+
+    def mkdir(path):
+        make(path)
+        on.sim.files.update({path + "/cgroup.procs": "77\n", path + "/cgroup.events": "populated 1\n"})
+
+    on.sim.mkdir = mkdir
+    with pytest.raises(NotStarted):
+        on.call()
+    record, = on.watcher.handed.records
+    assert (record.exit, record.cpu_us, record.amiss) == ("not_exited", None, "not_exited") and on.sim.files[ONE + "/cgroup.procs"] == "77\n"
+    assert "kill" not in on.sim.names() and ONE in on.sim.dirs
+
+
+def test_a_system_that_said_no_before_the_group_is_not_asked_again_once_there_is_one():
+    group, asked = Bare(200_000), []
+    alone(group)
+    watcher = starting(group)
+
+    def shares():
+        asked.append(1)
+        if len(asked) > 1:
+            raise KeyboardInterrupt
+        return False
+
+    watcher.system.shares = shares
+    assert asked_of(watcher).waited_us == 200_000 and asked == [1] and watcher.handed.records[0].amiss == "wait_unknown"
+
+
+def test_no_second_permit_after_a_group_that_can_never_be_asked(tmp_path):
+    """The first group cannot be asked at any time: one hand is let through, and what it used stays booked as a least."""
+    class Mute(Asking):
+        @property
+        def shared_us(self):
+            raise OSError("never")
+
+        @shared_us.setter
+        def shared_us(self, _said):
+            pass
+
+    groups, counts, clock = [Mute(ONE), Asking(TWO)], [0.0, 0.0], [0.0]
+    system = Plain(*groups)
+    system.missing = lambda: ()
+    watcher, book = GroupSupervisor(system, "task", SHA, "run-t"), TrialBook(str(tmp_path / "trials.db"))
+    try:
+        found = run_trial(book, "T1", Budget(5, 2), ROLES, PLENTY, lambda *args: 0, supervisor=watcher, meter=lambda: tuple(counts),
+                          clock=lambda: clock.__setitem__(0, clock[0] + 0.01) or clock[0], cores=lambda: 1, chunk=1)
+        assert found.code == "usage_unknown" and book.charged() is None and found.cpu_ms >= 500
+    finally:
+        book.close()
+    assert [group.answers for group in groups] == [[True], []]

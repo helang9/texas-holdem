@@ -121,25 +121,16 @@ class GroupSupervisor:
             if made is not None:
                 # killed only if the start was tried: members that were there before it are not known to be ours
                 tried = getattr(failed, "started", False) is True
-                try:
-                    self._shares(made)
-                    _, least = self._end(made, "not_started", 0, began, line, kill=tried, failing=True)
-                finally:
-                    if tried:
-                        self._settle(made, 0, line)
-                    else:
-                        self._hand_out(made, None, line)  # not known to be ours: nobody is waited for, and none is said to be
-                if tried:  # what a group used that held someone before anything was started is not this trial's
-                    _note(failed, least)
+                self._break_off(failed, made, "not_started", 0, began, line, ours=tried)
             else:
                 self._write(line, ended="not_started", cpu_us=None, least_cpu_us=0, wall_us=None, group_gone=None)
                 self._hand_out(None, None, line)
             raise
-        self._shares(group)
         # From here on there is a group, and every way out goes through `_end`: it is killed unless it
         # is known to be gone already, it is asked whether it is gone, and the call leaves its line.
         ended, value, used = "stopped", None, 0
         try:
+            self._answers(group)  # (in here: it is an asking of the group as any other - review 8217881047)
             while True:
                 # The group's count first, and kept when it is one (review 8154846407): a clock that then fails
                 # does not take what the group is known to have used with it.
@@ -180,23 +171,21 @@ class GroupSupervisor:
                     raise Unsupervisable("bad_event")
             clean = ended != "stopped" and group.gone() is True
         except BaseException as failed:
-            try:
-                _, least = self._end(group, "unknown", used, began, line, kill=True, failing=True)
-            finally:
-                # The worker is this process's to wait for here too (review 8203185368), as after a call that did
-                # not fail: asked without waiting, after the kill. What it says is in no account - the failure
-                # is, and the least above - and one that has not ended stays the system's to answer for.
-                self._settle(group, used, line)
-            _note(failed, least)  # the least the group is known to have used goes with the failure, for the trial's account
+            self._break_off(failed, group, "unknown", used, began, line)
             raise
         if not clean and ended == "returned":  # it came back and left something running: not a return to build on
             ended, value = "raised", None
         try:
             gone, used = self._end(group, ended, used, began, line, kill=not clean)
-        except BaseException:
-            self._settle(group, used, line)  # the last reading was none: the call fails, and its worker is waited for all the same
+        except BaseException as failed:
+            # the last reading was none: the call fails, and its worker is waited for all the same
+            self._break_off(failed, group, None, used, began, line, over=True)
             raise
-        waited = self._settle(group, used, line)
+        try:
+            waited = self._settle(group, used, line)
+        except BaseException as failed:
+            _note(failed, used)
+            raise
         # (of a group that is not gone, which is said by itself, nothing has been waited for)
         return Supervised(ended, value, gone, used, waited if gone or waited != NOT_YET else 0)
 
@@ -206,20 +195,60 @@ class GroupSupervisor:
         line.update(said)
         self.records.append(dict(line))
 
-    def _shares(self, group=None):
+    def _break_off(self, failed, group, ended, used, began, line, ours=True, over=False):
+        """What is owed to a group whose call failed (review 8217881047): it is ended (unless that is `over`), its worker
+        is waited for, and the call leaves its line and its record. Each is tried whatever became of the one before, and
+        what goes wrong here takes the place of nothing: `failed` is what the call fails with, and it takes the least
+        the group is known to have used with it, for the trial's account. The worker is this process's to wait for here
+        too (review 8203185368); what it says is in no account, and one that has not ended stays the system's to answer
+        for. Of a group that is not known to be this call's (`ours`) nobody is killed, waited for or charged."""
+        if not over:
+            try:
+                if ended == "not_started":
+                    self._answers(group)
+            except BaseException:  # noqa: BLE001, S110 - noted as one that answers
+                pass
+            try:
+                self._end(group, ended, used, began, line, kill=ours, failing=True)
+            except BaseException:  # noqa: BLE001, S110 - the line is written all the same, and says what is known
+                pass
+        try:
+            if ours:
+                self._settle(group, used, line)
+            else:
+                self._hand_out(group, None, line)
+        except BaseException:  # noqa: BLE001, S110 - the record is handed out all the same, and is not a settled one
+            pass
+        if ours:
+            _note(failed, line["least_cpu_us"])
+
+    def _shares(self):
         """Note whether the system says its groups answer for all their children: before a call, when nothing of it is
         there yet. True stays True. What was there and cannot be asked any more is not known - and is not taken for
-        a system that never had it (review 8216539558). Of a system that does not say, a group that has the question
-        as it is had is one that answers (review 8217453495)."""
-        ask = getattr(self.system, "shares", None)
-        if ask is None and hasattr(group, "shared_us"):
-            self._counts = True
-        if ask is None or self._counts is True:
+        a system that never had it (review 8216539558). None: the system does not say, and the group is gone by (`_answers`)."""
+        if self._counts is True:
             return
         try:
-            self._counts = ask() is not False
+            ask = getattr(self.system, "shares", None)
+            if ask is not None:
+                self._counts = ask() is not False
         except Exception:  # noqa: BLE001 - no clear no
             self._counts = True
+
+    def _answers(self, group):
+        """Of a system that does not say, a group that has the question as it is had is one that answers (review
+        8217453495) - and so is one that cannot be asked whether it has it. The system is not asked again: it said, or
+        did not, before there was a group (review 8217881047)."""
+        if self._counts is not None:
+            return
+        there = True
+        try:
+            there = hasattr(group, "shared_us") or hasattr(type(group), "shared_us")
+        except Exception:  # noqa: BLE001, S110 - no clear no
+            pass
+        finally:
+            if there:
+                self._counts = True
 
     def _settle(self, group, used, line):
         """How much of the group's time is in the children's count, by all its children, and the call's record handed out
@@ -251,8 +280,7 @@ class GroupSupervisor:
         is the one worker's, and nought where no worker was made: a fork that made none may have left a child all the
         same. So the group is asked for all of them, and only a count that holds the worker's is one (-1 else). None
         when the group cannot answer for the others: that there are none is not known."""
-        ask = getattr(group, "shared_us", None)
-        said = None if ask is None else cls._told(ask)
+        said = cls._told(group, "shared_us")
         return -1 if _whole(said) and said < waited else said
 
     def _hand_out(self, group, waited, line):
@@ -293,13 +321,15 @@ class GroupSupervisor:
         count - not a time of nought. It is asked again here, WAITS times at the most and without waiting, before the
         call is settled: waited for later, its time would come into the children's count when some other call, or
         nobody's, is measured. Still not then, `NOT_YET` is what is passed on, and the guard ends the trial on it."""
-        ask = getattr(group, "waited_us", None)
-        return None if ask is None else GroupSupervisor._told(ask)
+        return GroupSupervisor._told(group, "waited_us")
 
     @staticmethod
-    def _told(ask):
+    def _told(group, name):
         for _ in range(WAITS):
             try:
+                ask = getattr(group, name, None)
+                if ask is None:
+                    return None
                 waited = ask()
             except Exception:  # noqa: BLE001 - asked, and no answer: not the same as not said
                 return -1
