@@ -1118,8 +1118,8 @@ def test_a_source_s_asking_is_handed_down_to_every_host_that_can_hold_to_it(tmp_
 class Two:
     """A host for each part, each on a machine of its own; to the fixtures' meters and clock they are one."""
 
-    def __init__(self, first, second, **more):
-        self.of = {first: OnLinux(**more), second: OnLinux(**more)}
+    def __init__(self, first, second, kind=OnLinux, **more):
+        self.of = {first: kind(**more), second: kind(**more)}
 
     used = property(lambda self: {path: used for one in self.of.values() for path, used in one.used.items()})
     members = property(lambda self: {path: there for one in self.of.values() for path, there in one.members.items()})
@@ -1277,3 +1277,219 @@ def test_every_maker_is_asked_and_one_that_cannot_say_is_let_by_on_a_fixture_alo
         assert frozen_among(makers(both), well, made_up) == frozen_among(makers(well), both, made_up) == expected
     none = (SimpleNamespace(system=None),)
     assert frozen_among(makers(none), none, True) is None and frozen_among(makers(none), none, False) == (0, "unsaid")
+
+
+# ------------------------- review 8204409884: a group seen gone with somebody in it again; a wait that is late
+
+
+def come_back(host, path, stays):
+    """Somebody is read in a group seen gone, by both its files; and, unless `stays`, it is read empty again at once."""
+    sim = host.sim
+    frozen = host.ops.frozen
+    for there in ([555],) if stays else ([555], []):
+        sim.members[path] = there
+        assert "populated 1" in host.ops.read_file(path + "/cgroup.events") if there else "populated 0" in host.ops.read_file(path + "/cgroup.events")
+        assert host.ops.read_file(path + "/cgroup.procs").split() == [str(one) for one in there]
+    assert host.ops.frozen is frozen is None and host.turned() == 1
+
+
+class Waited(OnLinux):
+    """The children's count is what waits really gave, and rises with nothing else. `late`: how many times the wait
+    for that worker, ended, is answered with "not yet" before it is answered."""
+
+    def __init__(self, late=None, **more):
+        super().__init__(**more)
+        self.given, self.late, self.asked, wait = [], dict(late or {}), [], self.sim.wait
+
+        def waited(pid):
+            said = wait(pid)
+            if said is not None and self.late.get(pid, 0) > 0:
+                self.late[pid] -= 1
+                said = None
+                self.asked.append(pid)
+            if said is not None:
+                self.given.append((pid, said))
+            return said
+
+        self.sim.wait = waited
+
+    members = property(lambda self: {path: [] if any(one.group == path and one.pid in dict(self.given) for one in self.sim.workers) else [1]
+                                     for path in self.sim.used})
+
+
+NEVER = 10**9
+
+
+@pytest.mark.parametrize("stays", [True, False], ids=["still there", "empty again at once"])
+@pytest.mark.parametrize("where", STARTING + ANSWERING)
+def test_no_yes_more_is_given_once_an_earlier_group_was_read_with_somebody_in_it(tmp_path, monkeypatch, where, stays):
+    host, seen = Waited(cost=S // 4, piece=4096), []
+
+    def act():
+        seen.append(what_was_done(host, "speed-a", "speed-b"))
+        come_back(host, ROOT + "/speed-a-1", stays)
+
+    At(host, monkeypatch, "speed-b", where, act)
+    found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    given = {"the clock before the second yes": 1, "the second yes not taken": 2, "the second yes taken by a byte": 2}.get(where, 0)
+    assert len(seen) == 1 and (found.valid, found.cost_ms) == (False, ()) and host.ops.frozen is None, found.reason
+    assert yeses(host, "speed-a") == [2] and sum(yeses(host, "speed-b")) == given  # a yes that was counted stays counted
+    assert host.sim.used.get(ROOT + "/speed-b-1", 0) == (S // 4 if given else 0)  # and arm b played no second hand
+    assert trials[0][5:7] == (2, 500) and written(files)[0] == (2, 26) and written(files)[1][0] <= (1 if given else 0)
+    if given:
+        assert trials[1][5:7] == (2, 250) and host.given == [(100, S // 2), (101, S // 4)]
+    elif stays:
+        assert what_was_done(host, "speed-a", "speed-b")[:3] == seen[0][:3]
+
+
+@pytest.mark.parametrize("stays", [True, False], ids=["still there", "empty again at once"])
+@pytest.mark.parametrize("where", ENDS_AT)
+@pytest.mark.parametrize("made_with, arm", [("one host", "a"), ("one host", "b"), ("a host each", "a"), ("a host each", "b")])
+def test_a_timing_beside_a_group_that_had_somebody_in_it_again_is_no_timing(tmp_path, loaded, monkeypatch, made_with, arm, where, stays):
+    Two.handed_out(monkeypatch, table_handover)
+    host = Waited(cost=S // 4, piece=4096) if made_with == "one host" else Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096)
+    fired, more = [], {}
+
+    def act():
+        if not fired:
+            fired.append(where)
+            mine = for_run(host, f"speed-{arm}")
+            if where == "the last wait" and arm == "b":  # (the call's own group: seen gone by the wait's time, and read so)
+                assert "populated 0" in mine.ops.read_file(ROOT + "/speed-b-1/cgroup.events")
+            come_back(mine, ROOT + f"/speed-{arm}-1", stays)
+
+    if where == "the last wait":
+        after_the_last_wait(host, "speed-b", S // 2, act)
+    elif where == "the meter outside":
+        path = ROOT + "/speed-b-1"
+        more["reading"] = lambda _host: act() if host.used.get(path) == S // 2 and host.members[path] == [] else None
+    else:
+        loaded.after, loaded.swap = 25, lambda: (setattr(loaded, "swapped", True), act())
+    found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded), **more)
+    assert fired == [where] and (found.valid, found.cost_ms) == (False, ()), found.reason
+    assert where != "the last light asking" or found.reason == ("a" if made_with == "one host" else arm) + ":group_back"
+    assert [row[5:7] for row in trials] == [(2, 500)] * 2 and written(files) == [(2, 26)] * 2
+    assert permits(for_run(host, "speed-a"), "speed-a") == permits(for_run(host, "speed-b"), "speed-b") == [2]
+    assert sorted(host.used.values()) == [S // 2] * 2
+
+
+@pytest.mark.parametrize("made_with, part", [("one host", "run-t"), ("one host", "run-e"), ("a host each", "run-t"), ("a host each", "run-e")])
+def test_a_trial_beside_a_group_that_had_somebody_in_it_again_has_no_report(tmp_path, monkeypatch, made_with, part):
+    from training import cash_trial
+
+    Two.handed_out(monkeypatch, trial_chain)
+    host = OnLinux(piece=4096) if made_with == "one host" else Two("run-t", "run-e", piece=4096)
+    history, real, asked = used(), cash_trial.frozen_among, []
+
+    def last(*given):  # the last thing asked but one: whatever is found from here on, nothing before it knew
+        asked.append(part)
+        come_back(for_run(host, part), ROOT + f"/{part}-1", False)
+        return real(*given)
+
+    monkeypatch.setattr(cash_trial, "frozen_among", last)
+    made = Stored(tmp_path, "DELETE", given={"principal": 40_000}).handed(host)
+    try:
+        more = {"measures": {**made.measures(4), "history": history}, "evaluating": {**made.measures(180), "history": history}}
+        found, trials = made.run(chunk=(4, 180), evidence=source(tmp_path, SHA), **more)
+        whose = "evaluation" if (made_with, part) == ("a host each", "run-e") else "training"
+        assert asked == [part] and (found.valid, found.report, found.reason) == (False, None, f"{whose}:group_back")
+        assert [row[5:7] for row in trials] == [(4, 40), (180, 1800)] and cash_left(made, history) == (True, 1_858_160)
+    finally:
+        made.close()
+
+
+def test_a_group_that_came_and_went_before_an_entry_began_does_not_count_against_it(tmp_path):
+    host = OnLinux(cost=S // 4, piece=4096)
+    host.ops.mkdir(ROOT + "/run-x-1")
+    assert "populated 0" in host.ops.read_file(ROOT + "/run-x-1/cgroup.events")
+    come_back(host, ROOT + "/run-x-1", False)
+    found, trials, _files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert (found.valid, found.reason, found.cost_ms) == (True, None, (500, 500)) and [row[5:7] for row in trials] == [(2, 500)] * 2
+
+
+@JOURNALS
+@pytest.mark.parametrize("chunk", [1, 2])
+@pytest.mark.parametrize("late", [{}, {100: 1}, {101: 1}, {100: 3, 101: 2}, {100: 63}])
+def test_a_wait_that_is_late_is_charged_once_and_to_its_own_arm(tmp_path, journal, chunk, late):
+    """Arm a's worker is waited for at the second asking: its 500 ms are arm a's and nobody else's. The first of an
+    arm's two calls the same."""
+    host = Waited(late, cost=S // 4, piece=4096)
+    found, trials, files, _path, _ = timed(tmp_path, journal, chunk, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert (found.valid, found.reason, found.cost_ms, found.used_ms) == (True, None, (500, 500), 1000)
+    assert [row[5:7] for row in trials] == [(2, 500)] * 2 and written(files) == [(2, 26)] * 2 and host.asked == [pid for pid in late for _ in range(late[pid])]
+    assert host.given == [(100 + n, chunk * S // 4) for n in range(4 // chunk)]  # each once
+
+
+@pytest.mark.parametrize("pid, arm", [(100, "a"), (101, "b")])
+def test_a_worker_that_is_not_waited_for_leaves_no_timing_and_no_second_arm(tmp_path, pid, arm):
+    host = Waited({pid: NEVER}, cost=S // 4, piece=4096)
+    found, trials, _files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert (found.valid, found.cost_ms, found.reason) == (False, (), f"{arm}:usage_unknown") and host.ops.frozen is None
+    assert len(trials) == (1 if arm == "a" else 2) == host.sim.count("fork") and trials[-1][6] == 59_000 and host.sim.used[ROOT + f"/speed-{arm}-1"] == S // 2
+    assert host.given == ([] if arm == "a" else [(100, S // 2)]) and (arm == "a" or trials[0][5:7] == (2, 500))
+
+
+def test_a_wait_that_breaks_after_it_was_late_is_an_unknown_usage_too(tmp_path):
+    host = Waited({100: 1}, cost=S // 4, piece=4096)
+    wait = host.sim.wait
+
+    def broken(pid):
+        said = wait(pid)
+        if said is not None:
+            raise ChildProcessError(pid)
+        return said
+
+    host.sim.wait = broken
+    found, trials, _files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=source(tmp_path, TIMED_AT))
+    assert (found.valid, found.reason, found.cost_ms) == (False, "a:usage_unknown", ()) and host.ops.frozen == "wait_unknown"
+    assert len(trials) == 1 == host.sim.count("fork") and trials[0][6] == 59_000
+
+
+@pytest.mark.parametrize("late, valid", [({}, True), ({100: 1}, True), ({101: 1}, True), ({101: NEVER}, False), ({100: NEVER}, False)])
+def test_a_late_wait_in_the_trial_of_the_two_rows(tmp_path, late, valid):
+    history = used()
+    host = Waited(late, piece=4096)
+    made = Stored(tmp_path, "DELETE", given={"principal": 40_000}).handed(host)
+    try:
+        more = {"measures": {**made.measures(4), "history": history}, "evaluating": {**made.measures(180), "history": history}}
+        found, trials = made.run(chunk=(4, 180), evidence=source(tmp_path, SHA), **more)
+        rows = [row[5:7] for row in trials]
+        if valid:
+            assert (found.valid, found.reason, found.report["scored"]) == (True, None, True) and host.given == [(100, 40_000), (101, 1_800_000)]
+            assert rows == [(4, 40), (180, 1800)] and cash_left(made, history) == (True, 1_858_160)
+        else:
+            whose = "training" if 100 in late else "evaluation"
+            assert (found.valid, found.report, found.reason) == (False, None, f"{whose}:usage_unknown")
+            assert len(rows) == (1 if whose == "training" else 2) == host.sim.count("fork") and rows[-1][1] > 1800
+            assert whose == "training" or rows[0] == (4, 40)
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("counts, made_up, expected", [
+    ((0, 0), True, None), ((1, 0), True, 0), ((0, 1), False, 1), ((1, 1), False, 0), (("unsaid", 0), True, None), (("unsaid", 0), False, 0),
+    ((0, ValueError()), True, 1), ((0, True), True, 1), (("moved", 0), True, 0)])
+def test_every_maker_s_count_is_held_to_what_it_was(counts, made_up, expected):
+    from types import SimpleNamespace
+
+    from training.copy_evidence import makers, turned_among, turns
+
+    now = [0, 0]
+
+    def maker(number):
+        def turned():
+            if isinstance(now[number], Exception):
+                raise now[number]
+            return now[number]
+        return SimpleNamespace() if counts[number] == "unsaid" else SimpleNamespace(turned=turned)
+
+    supervisors = [SimpleNamespace(system=SimpleNamespace(_host=maker(number))) for number in (0, 1)]
+    taken = makers(supervisors)
+    before = turns(taken)
+    assert turned_among(taken, before, supervisors, True) is None
+    for number, count in enumerate(counts):
+        if count == "moved":
+            supervisors[number].system._host = maker(number)
+        else:
+            now[number] = count
+    assert turned_among(taken, before, supervisors, made_up) == expected

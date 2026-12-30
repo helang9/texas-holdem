@@ -1340,3 +1340,240 @@ def test_the_check_agrees_with_the_entry_s_own_where_the_entry_has_a_say(path):
     finally:
         book.close()
     assert code == "balance_unknown" and states(found)["entry"] == (CONFLICT, code) and found.clear is False
+
+
+# ------------------------------------------ review 8204409884: a lock that is not seen is not one that is not held
+
+
+INDEX_KEPT, FILE_SHARED = 128, 0x40000002
+
+
+def looks_without(monkeypatch, kind, first, of, times):
+    """Each of the first `times` looks at this process's locks of `kind` leaves out the one at byte `first` of the
+    file `of()`. How many did."""
+    from training import trial_guard
+
+    real, left_out = trial_guard._locks, []
+
+    def looked(asked):
+        found = real(asked)
+        if asked == kind and found is not None and (of(), first) in found and len(left_out) < times:
+            left_out.append(first)
+            found = found - {(of(), first)}
+        return found
+
+    monkeypatch.setattr(trial_guard, "_locks", looked)
+    return left_out
+
+
+def id_of(path):
+    return (os.stat(path).st_dev, os.stat(path).st_ino)
+
+
+@pytest.mark.parametrize("times", [0, 1, 10**9], ids=["no line missed", "one line missed once", "missed every time"])
+def test_a_used_book_whose_lock_was_missed_is_not_taken_for_the_empty_one_at_its_path(tmp_path, path, monkeypatch, times):
+    """The used book, in the log's mode, held open by a reader, with a descriptor of it left to the library. As it is
+    opened again it is moved away with what lies beside it, and an empty book is put at the path, and is being read
+    by another connection until the book is made. The one line of the reader's lock on byte 128 left out of the look
+    before: `_file` was the empty book's, and both checks clear, 43200000 ms left."""
+    from tests.test_joint_prestart import pair
+    from training import trial_guard
+    from training.joint_prestart import together
+
+    spare, moved = str(tmp_path / "spare.db"), str(tmp_path / "used.db")
+    TrialBook(spare).close()
+    first_run_by_another(path, "wal")
+    used, empty = id_of(path), id_of(spare)
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute("BEGIN")
+    holder.execute("SELECT count(*) FROM once").fetchall()
+    passing = sqlite3.connect(path)
+    passing.execute("SELECT count(*) FROM sqlite_master").fetchall()
+    passing.close()
+    index = id_of(path + "-shm")
+    real, more = sqlite3.connect, []
+
+    def connect(*args, **given):
+        monkeypatch.setattr(trial_guard.sqlite3, "connect", real)  # once
+        made = real(*args, **given)
+        for side in ("", "-wal", "-shm"):
+            if os.path.exists(path + side):
+                os.rename(path + side, moved + side)
+        os.rename(spare, path)
+        more.append(real(path, isolation_level=None))
+        more[-1].execute("BEGIN")
+        more[-1].execute("SELECT count(*) FROM once").fetchall()
+        return made
+
+    left_out = looks_without(monkeypatch, "READ", INDEX_KEPT, lambda: index, times)
+    monkeypatch.setattr(trial_guard.sqlite3, "connect", connect)
+    book = TrialBook(path)
+    try:
+        assert bool(left_out) is bool(times)
+        for one in (holder, *more):
+            one.execute("ROLLBACK")
+        if os.path.exists(path + "-wal") and os.path.getsize(path + "-wal") == 0:
+            os.rename(path + "-wal", str(tmp_path / "aside-wal"))
+        assert book._db.execute("SELECT count(*) FROM once").fetchall() == [(1,)] and more[0].execute("SELECT count(*) FROM once").fetchall() == [(0,)]
+        assert id_of(path) == empty != used and book._file is None  # not known - and never the path's
+        found = checked_on(book, path, **FIRST)
+        assert found.clear is False and states(found)["book"] == (GAP, "book_mismatch")
+        both = together(pair(path)[0], book, ON_RECORD)
+        assert both.clear is False and any("book_mismatch" in gap for gap in both.gaps), both.gaps
+    finally:
+        book.close()
+        for one in (holder, *more):
+            one.close()
+    monkeypatch.undo()
+    alone = TrialBook(moved)
+    try:
+        assert alone._file == used
+        taken(checked_on(alone, moved, **FIRST))
+    finally:
+        alone.close()
+
+
+@pytest.mark.parametrize("journal, kind, first, side", [("wal", "READ", INDEX_KEPT, "-shm"), ("wal", "READ", FILE_SHARED, ""), ("wal", "WRITE", 120, "-shm"),
+                                                         ("delete", "WRITE", 0x40000001, "")])
+@pytest.mark.parametrize("times", [1, 7, 10**9])
+def test_a_line_missed_while_nothing_is_amiss_is_looked_for_again_and_a_line_never_seen_is_not_known(path, monkeypatch, journal, kind, first, side, times):
+    made = sqlite3.connect(path)
+    made.execute(f"PRAGMA journal_mode = {journal}")
+    made.close()
+    left_out = looks_without(monkeypatch, kind, first, lambda: id_of(path + side) if os.path.exists(path + side) else None, times)
+    book = TrialBook(path)
+    try:
+        assert len(left_out) == min(times, 8)  # of eight looks in the one state
+        assert book._file == (id_of(path) if times < 8 else None) and book._db.in_transaction is False
+        assert book._db.execute("PRAGMA busy_timeout").fetchone() == (5000,)
+        found = checked_on(book, path, **FIRST)
+        assert found.clear is (times < 8) and states(found).get("book") == (None if times < 8 else (GAP, "book_mismatch"))
+        assert book.trials() == [] == book.started_once()
+    finally:
+        book.close()
+
+
+def test_what_two_looks_show_between_them_is_not_what_one_shows(path, monkeypatch):
+    """Every look leaves out one of the two locks, in turn: neither shows both, and they are not put together."""
+    from training import trial_guard
+
+    made = sqlite3.connect(path)
+    made.execute("PRAGMA journal_mode = wal")
+    made.close()
+    real, looks = trial_guard._locks, []
+
+    def looked(kind):
+        found = real(kind)
+        if kind == "READ" and os.path.exists(path + "-shm"):
+            looks.append(kind)
+            found = found - {(id_of(path + "-shm"), INDEX_KEPT) if len(looks) % 2 else (id_of(path), FILE_SHARED)}
+        return found
+
+    monkeypatch.setattr(trial_guard, "_locks", looked)
+    book = TrialBook(path)
+    try:
+        assert len(looks) == 8 and book._file is None
+        assert checked_on(book, path, **FIRST).clear is False
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("times", [1, 7, 10**9])
+@pytest.mark.parametrize("which", [INDEX_KEPT, FILE_SHARED])
+def test_a_book_kept_open_here_is_known_to_be_by_a_look_that_shows_both_its_locks(path, monkeypatch, which, times):
+    from training import prestart_check
+
+    book = TrialBook(path)
+    real, looks = prestart_check._spans, []
+    try:
+        book._db.execute("PRAGMA journal_mode = wal")
+        book._db.execute("PRAGMA user_version = 1")
+
+        def looked(kind):
+            looks.append(kind)
+            return {one for one in real(kind) if one[1] != which} if len(looks) <= times else real(kind)
+
+        monkeypatch.setattr(prestart_check, "_spans", looked)
+        found = checked_on(book, path, **FIRST)
+        assert len(looks) == min(times + 1, 8) and found.clear is (times < 8)
+        assert states(found).get("book") == (None if times < 8 else (GAP, "book_being_written"))
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_a_book_this_process_is_writing_in_beside_it_is_not_taken_for_the_one_opened(tmp_path, path, monkeypatch, journal):
+    """Another database of this process is being written in all the while, and its lock was missed before; the opened
+    book's own is missed every time. It is not the other one's file - and with nothing missed it is its own."""
+    from training import trial_guard
+
+    other = str(tmp_path / "other.db")
+    for name in (path, other):
+        made = sqlite3.connect(name, isolation_level=None)
+        made.execute(f"PRAGMA journal_mode = {journal}")
+        made.execute("CREATE TABLE t (x)")
+        made.close()
+    writing = sqlite3.connect(other, isolation_level=None)
+    writing.execute("BEGIN IMMEDIATE")
+    side, first = ("-shm", 120) if journal == "wal" else ("", 0x40000001)
+    theirs, real, looks = (id_of(other + side), first), trial_guard._locks, []
+
+    def looked(kind):
+        found = real(kind)
+        if kind == "WRITE":
+            looks.append(kind)
+            found = {one for one in found if one == theirs and len(looks) > 1}
+        return found
+
+    try:
+        monkeypatch.setattr(trial_guard, "_locks", looked)
+        book = TrialBook(path)
+        assert len(looks) > 2 and book._file is None
+        book.close()
+        monkeypatch.setattr(trial_guard, "_locks", real)
+        book = TrialBook(path)
+        assert book._file in (id_of(path), None) and book._file != id_of(other)
+        book.close()
+        writing.execute("ROLLBACK")
+        book = TrialBook(path)
+        assert book._file == id_of(path)
+        book.close()
+    finally:
+        writing.close()
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+def test_a_book_someone_is_writing_in_is_not_waited_for_and_not_known(path, journal):
+    book = TrialBook(path)
+    book._db.execute(f"PRAGMA journal_mode = {journal}")
+    book.close()
+    writing = sqlite3.connect(path, isolation_level=None)
+    from training.trial_guard import _file_of, _locks, _open_files
+
+    try:
+        ours = sqlite3.connect(path, isolation_level=None)
+        writing.execute("BEGIN IMMEDIATE")
+        assert _file_of(ours, {id_of(path)}, _locks("READ"), _open_files()) is None and ours.in_transaction is False
+        writing.execute("ROLLBACK")
+        ours.close()
+    finally:
+        writing.close()
+
+
+def test_this_process_s_locks_are_read_off_its_own_descriptors_as_the_whole_table_has_them(path):
+    from training.trial_guard import _spans
+
+    book = TrialBook(path)
+    try:
+        book._db.execute("PRAGMA journal_mode = wal")
+        book._db.execute("BEGIN IMMEDIATE")
+        for kind in ("READ", "WRITE"):
+            mine = _spans(kind)
+            with open("/proc/locks") as table:
+                lines = [line.split() for line in table]
+            whole = {(int(line[5].rpartition(":")[2]), int(line[6]), line[7]) for line in lines
+                     if line[1:4] == ["POSIX", "ADVISORY", kind] and line[4] == str(os.getpid())}
+            assert mine and whole <= {(file[1], first, last) for file, first, last in mine}
+        book._db.execute("ROLLBACK")
+    finally:
+        book.close()
