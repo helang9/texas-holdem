@@ -26,6 +26,7 @@ _gate = pytest.importorskip("training.worker_gate", reason="training/worker_gate
 LinuxOps, GATE_PATH, GATE_SHA256, PYTHON_PATH = _ops.LinuxOps, _ops.GATE_PATH, _ops.GATE_SHA256, _ops.PYTHON_PATH
 LinuxReads, DEDICATED, decode, serve, WORK = _reads.LinuxReads, _reads.DEDICATED, _wire.decode, _wire.serve, _gate.WORK
 
+import copy
 import importlib
 import sqlite3
 import sys
@@ -2061,15 +2062,19 @@ def as_it_is_asked(function, times, inside, act):
     def watch(frame, event, _what):
         if event != "call" or frame.f_code is not wanted:
             return
-        frames, at = [], frame.f_back
+        frames, at, judgment = [], frame.f_back, None
         while at is not None:
             frames.append(at.f_code)
-            if at.f_code is copy_evidence.Beside._both.__code__ and all(at is not one for one in judging):
-                judging.append(at)
+            if at.f_code is copy_evidence.Beside._both.__code__:
+                judgment = at
             at = at.f_back
+        if not all(one in frames for one in within):
+            return  # (nor is a judgment counted that is made elsewhere: one without the version, before the one with it)
+        if judgment is not None and all(judgment is not one for one in judging):
+            judging.append(judgment)
         if function == "the row read again" and "row" not in frame.f_back.f_locals:
             return  # the book's rows as they were: this run's own is not made yet
-        if all(one in frames for one in within) and len(judging) <= 1:
+        if len(judging) <= 1:
             seen.append(None)
             if len(seen) == times:
                 sys.setprofile(before)
@@ -2286,8 +2291,18 @@ def test_a_maker_goes_by_both_sides_at_one_moment_with_no_version_to_ask(tmp_pat
     assert all(proc.exited for proc in mine.sim.workers)
 
 
+def copied(record, finder=False):
+    """A record with all the fields of the one that notes the loads - and nothing is noted in it."""
+    other = copy.copy(record)
+    if finder:
+        other._finder = copy.copy(record._finder)
+        other._finder._record = other
+    return other
+
+
 @pytest.mark.parametrize("entry", ["timing", "trial"])
-@pytest.mark.parametrize("form", ["a bare asking", "a void with no record", "a void with a record that is none", "as the project's own"])
+@pytest.mark.parametrize("form", ["a bare asking", "a void with no record", "a void with a record that is none", "a void with a copy of the record",
+                                  "a void with a copy whose finder is a copy", "as the project's own"])
 @pytest.mark.parametrize("arrangement", ["one host", "a host each"])
 def test_a_version_that_cannot_be_looked_at_with_the_makers_is_not_gone_by(tmp_path, monkeypatch, loaded, entry, form, arrangement):
     """What the next adversarial review found: with only its word to go by, a load refused while the makers were asked
@@ -2306,7 +2321,7 @@ def test_a_version_that_cannot_be_looked_at_with_the_makers_is_not_gone_by(tmp_p
     if form != "a bare asking":
         asks = Asks(void=lambda: loaded.void(), light=loaded.light)
         if form != "a void with no record":
-            asks.void.record = loaded.void.record if form.startswith("as") else object()
+            asks.void.record = loaded.void.record if form.startswith("as") else copied(loaded.void.record, "whose finder" in form) if "copy" in form else object()
     evidence = replace(source(tmp_path, TIMED_AT if entry == "timing" else SHA), loaded=asks)
     if entry == "timing":
         found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=evidence)
@@ -2323,3 +2338,77 @@ def test_a_version_that_cannot_be_looked_at_with_the_makers_is_not_gone_by(tmp_p
         return
     assert found.valid is False and found.reason.endswith("not_held_to"), found.reason
     assert trials == [] and sum(hands) == 0 and all(for_run(host, name).sim.log == [] for name in names)
+
+
+@pytest.mark.parametrize("what", ["the watch is stopped", "the record is another's copy", "the record is gone", "nothing"])
+@pytest.mark.parametrize("where", ["as a yes goes out", "as the result is judged"])
+@pytest.mark.parametrize("part", ["speed-b", "run-e"])
+def test_the_record_that_was_bound_is_the_one_gone_by_to_the_end(tmp_path, monkeypatch, loaded, part, where, what):
+    """Review 8215068913: b went from 250 ms to 500 and two hands, run-e from 10 to 20, and a timing was valid."""
+    from types import SimpleNamespace
+
+    from training import copy_evidence
+
+    class Asks(SimpleNamespace):
+        def __call__(self):
+            return loaded()
+
+    timing = part == "speed-b"
+    Two.handed_out(monkeypatch, table_handover if timing else trial_chain)
+    names = ("speed-a", "speed-b") if timing else ("run-t", "run-e")
+    host = Two(*names, Waited, cost=S // 4, piece=4096) if timing else Two(*names, piece=4096)
+    mine, going_out = for_run(host, part), where == "as a yes goes out"
+    asks = Asks(void=lambda: loaded.void(), light=loaded.light)
+    asks.void.record = record = loaded.void.record
+    if part == "run-e" and going_out:
+        mine.sim.crash = lambda proc: proc.group.endswith("/run-e-1")
+    done, hooks, real = [], [], copy_evidence.Beside.unfit
+
+    def act():
+        done.append(what_was_done(mine, part))
+        if what == "the watch is stopped":
+            vm.unwatch(record)
+        elif what == "the record is gone":
+            del asks.void.record
+        elif what != "nothing":
+            asks.void.record = copied(record)
+
+    def hook():
+        hooks.append(as_it_is_asked("turned", 1, [copy_evidence.Beside._version, copy_evidence.Beside._both], act))
+
+    def unfit(*given):
+        hook()
+        return real(*given)
+
+    if going_out:
+        at = At(mine, monkeypatch, part, ANSWERING[2], hook)
+    else:
+        monkeypatch.setattr(copy_evidence.Beside, "unfit", unfit)
+    evidence = replace(source(tmp_path, TIMED_AT if timing else SHA), loaded=asks)
+    try:
+        if timing:
+            found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=evidence)
+            hands = written(files)[1][0]
+        else:
+            made = Stored(tmp_path, "WAL").handed(host)
+            try:
+                found, trials = made.run(chunk=(4, 7 if going_out else 180), evidence=evidence)
+                hands = sum(len(one) for one, _ in made.booked()[TRAINED:])
+            finally:
+                made.close()
+    finally:
+        for _, undo in hooks:
+            undo()
+    assert len(done) == 1 and (at.fired is True if going_out else True)
+    assert trials[0][5:7] == ((2, 500) if timing else (4, 40))
+    # Taken from its place while it is being judged, the bound one is still looked at, and that was right as it was
+    # looked at: the next asking is refused, and nothing is asked after the last.
+    late = what in ("the record is another's copy", "the record is gone")
+    if what == "nothing" or (late and not going_out):
+        assert found.valid is (timing or not going_out), found.reason
+        assert hands > 1
+        return
+    assert found.valid is False
+    if going_out and not late:
+        assert what_was_done(mine, part)[:3] == done[0][:3] and yeses(mine, part) == [2] and hands == 0
+        assert mine.sim.used[ROOT + f"/{part}-1"] == (S // 4 if timing else S // 100)
