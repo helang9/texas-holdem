@@ -2928,3 +2928,112 @@ def test_a_page_in_use_need_not_be_the_one_that_was_asked_for(tmp_path, path, mo
     finally:
         for one in (book, keeps, *others):
             one.close()
+
+
+@pytest.mark.parametrize("what", ["to begin", "to keep it to itself", "nothing"])
+@pytest.mark.parametrize("answer", [sqlite3.SQLITE_IGNORE, sqlite3.SQLITE_DENY], ids=["passed over", "denied"])
+@pytest.mark.parametrize("times", [1, 2, "for good"])
+@pytest.mark.parametrize("beside", ["locks and lets go in step", "does nothing", "no other"])
+def test_a_lock_that_this_connection_has_not_got_is_another_s(tmp_path, path, monkeypatch, what, answer, times, beside):
+    """Review 8212551610's own: told to begin, the library passed it over; the lock that was seen each time was another
+    connection's on the empty book at the path: clear, 43200000 ms left, with the first run in this one's log."""
+    from tests.test_joint_prestart import pair
+    from training import trial_guard
+    from training.joint_prestart import together
+
+    left_in_its_log(tmp_path, path)
+    spare, moved = str(tmp_path / "spare.db"), str(tmp_path / "used.db")
+    made = TrialBook(spare)
+    made._db.execute("PRAGMA journal_mode = wal")
+    made.close()
+    used, asks, tells, real, others, looks, said = id_of(path), trial_guard._file_of, trial_guard._held_alone, trial_guard._writes, [], [], []
+
+    def leave(action, first, second, _name, _by):
+        hit = {"to begin": action == sqlite3.SQLITE_TRANSACTION and first == "BEGIN", "nothing": False,
+               "to keep it to itself": action == sqlite3.SQLITE_PRAGMA and (first, second) == ("locking_mode", "exclusive")}[what]
+        if hit:
+            said.append(None)
+        return answer if hit and (times == "for good" or len(said) <= times) else sqlite3.SQLITE_OK
+
+    def asked(db):
+        if beside != "no other":
+            hand_over(path, moved, spare)
+            others.append(sqlite3.connect(path, isolation_level=None))
+            others[0].execute("SELECT count(*) FROM once").fetchall()
+        return asks(db)
+
+    def told(db):
+        db.set_authorizer(leave)
+        try:
+            return tells(db)
+        finally:
+            db.set_authorizer(None)
+
+    def writes(byte):
+        at = len(looks) % 16
+        looks.append(None)
+        if beside == "locks and lets go in step" and at == 0:
+            others[0].execute("PRAGMA locking_mode = exclusive").fetchall()
+            others[0].execute("BEGIN IMMEDIATE")
+            others[0].execute("ROLLBACK")
+        elif beside == "locks and lets go in step" and at == 8:
+            others[0].execute("PRAGMA locking_mode = normal").fetchall()
+            others[0].execute("SELECT count(*) FROM once").fetchall()
+        return real(byte)
+
+    for name, by in (("_file_of", asked), ("_held_alone", told), ("_writes", writes)):
+        monkeypatch.setattr(trial_guard, name, by)
+    book = None
+    try:
+        book = TrialBook(path)
+        for one in others:
+            one.close()
+        assert book._db.execute("SELECT count(*) FROM once").fetchone() == (1,) and book._file in (used, None)
+        assert book._file == used or what != "nothing" or beside == "locks and lets go in step"
+        found, both = checked_on(book, path, **FIRST), together(pair(path)[0], book, ON_RECORD)
+        assert found.clear is both.clear is False
+        if beside == "no other" and book._file == used:
+            taken(found)
+        elif beside != "no other":
+            assert rows(path) == []
+        assert book._db.in_transaction is False and book._db.execute("PRAGMA locking_mode").fetchone() == ("normal",)
+    except sqlite3.DatabaseError:
+        assert answer == sqlite3.SQLITE_DENY and book is None
+    finally:
+        for one in others:
+            one.close()
+        for name in {path, moved if others else path}:
+            free = sqlite3.connect(name, isolation_level=None, timeout=0)
+            free.execute("BEGIN IMMEDIATE")
+            free.execute("ROLLBACK")
+            free.close()
+        if book is not None:
+            book.close()
+
+
+@pytest.mark.parametrize("may_write", [True, False])
+def test_a_connection_that_may_only_read_has_no_lock_to_be_known_by(tmp_path, path, monkeypatch, may_write):
+    """It is told it has begun, and has its file to itself, and has locked nothing: a lock in step is another's."""
+    from training import trial_guard
+
+    left_in_its_log(tmp_path, path)
+    db = sqlite3.connect(f"file:{path}?mode={'rw' if may_write else 'ro'}", uri=True, isolation_level=None)
+    other, looks, real = (1, 2), [], trial_guard._writes
+    try:
+        db.execute("SELECT count(*) FROM once").fetchall()
+        before = [db.execute(f"PRAGMA {name}").fetchone() for name in ("user_version", "locking_mode", "journal_mode")]
+
+        def writes(byte):
+            looks.append(None)
+            return real(byte) if may_write else {other} if (len(looks) - 1) % 16 < 8 else set()
+
+        monkeypatch.setattr(trial_guard, "_writes", writes)
+        assert trial_guard._held_alone(db) == (id_of(path) if may_write else None)
+        assert bool(looks) is may_write and db.in_transaction is False
+        assert [db.execute(f"PRAGMA {name}").fetchone() for name in ("user_version", "locking_mode", "journal_mode")] == before
+        free = sqlite3.connect(path, isolation_level=None, timeout=0)
+        free.execute("BEGIN IMMEDIATE")
+        free.execute("ROLLBACK")
+        free.close()
+    finally:
+        db.close()

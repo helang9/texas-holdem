@@ -2035,3 +2035,183 @@ def runs_of(path):
         return db.execute("SELECT run_id FROM run").fetchall() if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'run'").fetchone() else []
     finally:
         db.close()
+
+
+# ------------------------------------------------ review 8212551610: what comes to nothing while the last is being asked
+
+
+def as_it_is_asked(function, times, inside, act):
+    """`act` as `function` is entered for the `times`th time with `inside` under way - in one and the same judgment, the
+    first there is: by a hook, that is taken out first. Nothing is replaced, and nothing answered for. Whether it came
+    to that, and the hook's own undoing."""
+    from training import copy_evidence, t0_entry
+
+    wanted = {"void": vm.void, "amiss": copy_evidence.Beside.amiss, "frozen": copy_evidence.frozen_among, "back": copy_evidence.Beside.back,
+              "turned": copy_evidence.turned_among, "turns": copy_evidence.turns, "makers": copy_evidence.makers,
+              "the row read again": t0_entry._runs}[function].__code__
+    within = [one.__code__ for one in inside]
+    fired, seen, judging, before = [], [], [], sys.getprofile()
+
+    def watch(frame, event, _what):
+        if event != "call" or frame.f_code is not wanted:
+            return
+        frames, at = [], frame.f_back
+        while at is not None:
+            frames.append(at.f_code)
+            if at.f_code is copy_evidence.Beside._both.__code__ and all(at is not one for one in judging):
+                judging.append(at)
+            at = at.f_back
+        if function == "the row read again" and "row" not in frame.f_back.f_locals:
+            return  # the book's rows as they were: this run's own is not made yet
+        if all(one in frames for one in within) and len(judging) <= 1:
+            seen.append(None)
+            if len(seen) == times:
+                sys.setprofile(before)
+                fired.append(function)
+                act()
+
+    sys.setprofile(watch)
+    return fired, lambda: sys.setprofile(before)
+
+
+def comes_to_nothing(cause, theirs, group, loaded):
+    if cause == "a refused load":
+        loaded.reloads = loaded.quiet = True
+        loaded.swap()
+        assert loaded.refused is True
+    elif cause == "somebody back":
+        theirs.ops._turned += 1
+    else:
+        evidence_amiss(theirs, group)
+
+
+ASKED = [("void", 1), ("amiss", 1), ("frozen", 1), ("makers", 1), ("back", 1), ("turned", 1), ("makers", 2), ("turns", 1)]
+CAUSES = ["frozen", "a refused load", "somebody back"]
+
+
+@pytest.mark.parametrize("entry", ["timing", "trial"])
+@pytest.mark.parametrize("function, times", [*ASKED, ("the row read again", 1)])
+@pytest.mark.parametrize("cause", CAUSES)
+def test_nothing_is_registered_whichever_is_being_asked_as_it_comes_to_nothing(tmp_path, monkeypatch, entry, function, times, cause):
+    """The first run: its row, the trial's and the first start's are none of them there. (What is noted before the last
+    judgment is refused by it; there is nothing to be entered between that and the commit.)"""
+    from training import copy_evidence, t0_entry
+
+    Two.handed_out(monkeypatch, table_handover if entry == "timing" else trial_chain)
+    names = ("speed-a", "speed-b") if entry == "timing" else ("run-t", "run-e")
+    host = Two(*names, Waited, cost=S // 4, piece=4096) if entry == "timing" else Two(*names, piece=4096)
+    theirs, loaded, paths = for_run(host, names[1]), Loaded(tmp_path), []
+    group = froze_before(theirs)
+    inside = [t0_entry._run_t0] if function == "the row read again" else [t0_entry._run_t0, copy_evidence.Beside._both]
+    real = t0_entry._run_t0
+
+    def entered(plan, *given, **more):
+        paths.append(plan.book_path)
+        fired, undo = as_it_is_asked(function, times, inside, lambda: comes_to_nothing(cause, theirs, group, loaded))
+        try:
+            return real(plan, *given, **more)
+        finally:
+            undo()
+            paths.extend(fired)
+
+    inside[0] = real
+    monkeypatch.setattr(t0_entry, "_run_t0", entered)
+    evidence = replace(source(tmp_path, TIMED_AT if entry == "timing" else SHA), loaded=loaded)
+    if entry == "timing":
+        found = timed(tmp_path, "WAL", 2, host=host, evidence=evidence)[0]
+    else:
+        made = Stored(tmp_path, "DELETE").handed(host)
+        try:
+            found = made.run(chunk=(4, 180), evidence=evidence)[0]
+        finally:
+            made.close()
+    assert function in paths
+    db = sqlite3.connect(f"file:{paths[0]}?mode=ro", uri=True)
+    try:
+        counts = [db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in ("run", "trial", "once")]
+    finally:
+        db.close()
+    assert found.valid is False and counts == [0, 0, 0], (found.reason, counts)
+
+
+@pytest.mark.parametrize("function, times", ASKED)
+@pytest.mark.parametrize("cause", CAUSES)
+@pytest.mark.parametrize("part", ["speed-a", "speed-b", "run-t", "run-e"])
+def test_no_more_of_a_yes_is_written_whichever_is_being_asked_as_it_comes_to_nothing(tmp_path, monkeypatch, function, times, cause, part):
+    """One byte of the second yes is out. The rest never is: 250 ms, or 10, and not the second hand."""
+    from training import copy_evidence
+
+    timing = part.startswith("speed")
+    Two.handed_out(monkeypatch, table_handover if timing else trial_chain)
+    names = ("speed-a", "speed-b") if timing else ("run-t", "run-e")
+    host = Two(*names, Waited, cost=S // 4, piece=4096) if timing else Two(*names, piece=4096)
+    mine, theirs, loaded = for_run(host, part), for_run(host, names[1 - names.index(part)]), Loaded(tmp_path)
+    group = froze_before(theirs) if part == names[0] else ROOT + f"/{names[0]}-1"
+    if part == "run-e":
+        mine.sim.crash = lambda proc: proc.group.endswith("/run-e-1")
+    done, hooks = [], []
+
+    def act():
+        done.append(what_was_done(mine, part))
+        comes_to_nothing(cause, theirs, group, loaded)
+
+    at = At(mine, monkeypatch, part, ANSWERING[2], lambda: hooks.append(as_it_is_asked(function, times, [copy_evidence.Beside._both], act)))
+    evidence = replace(source(tmp_path, TIMED_AT if timing else SHA), loaded=loaded)
+    try:
+        if timing:
+            found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=evidence)
+            hands = written(files)[names.index(part)][0]
+        else:
+            made = Stored(tmp_path, "WAL").handed(host)
+            try:
+                found, trials = made.run(chunk=(4, 7), evidence=evidence)
+                hands = sum(len(one) for one, _ in (made.booked()[TRAINED:] if part == "run-e" else made.booked()[:TRAINED]))
+            finally:
+                made.close()
+    finally:
+        for _, undo in hooks:
+            undo()
+    assert at.fired is True and len(done) == 1 and what_was_done(mine, part)[:3] == done[0][:3] and found.valid is False, found.reason
+    assert yeses(mine, part) == [2] and mine.sim.used[ROOT + f"/{part}-1"] == (S // 4 if timing else S // 100)
+    assert hands == (1 if part == "run-t" else 0)  # (the first yes's own, which the training stores as it is had)
+    assert part != "speed-b" or trials[0][5:7] == (2, 500)
+    assert part != "run-e" or trials[0][5:7] == (4, 40)
+
+
+@pytest.mark.parametrize("entry, function, times", [*(("timing", *one) for one in ASKED),  # (a trial is long: the first asked, and the last two)
+                                                    ("trial", "void", 1), ("trial", "turned", 1), ("trial", "turns", 1)])
+@pytest.mark.parametrize("cause", CAUSES)
+@pytest.mark.parametrize("side", [0, 1])
+def test_no_result_is_given_whichever_is_being_asked_as_it_comes_to_nothing(tmp_path, monkeypatch, entry, function, times, cause, side):
+    from training import copy_evidence
+
+    Two.handed_out(monkeypatch, table_handover if entry == "timing" else trial_chain)
+    names = ("speed-a", "speed-b") if entry == "timing" else ("run-t", "run-e")
+    host = Two(*names, Waited, cost=S // 4, piece=4096) if entry == "timing" else Two(*names, piece=4096)
+    theirs, loaded, real, came = for_run(host, names[side]), Loaded(tmp_path), copy_evidence.Beside.unfit, []
+
+    def unfit(*given):
+        fired, undo = as_it_is_asked(function, times, [real], lambda: comes_to_nothing(cause, theirs, ROOT + f"/{names[side]}-1", loaded))
+        try:
+            return real(*given)
+        finally:
+            undo()
+            came.append(bool(fired))
+
+    monkeypatch.setattr(copy_evidence.Beside, "unfit", unfit)
+    evidence = replace(source(tmp_path, TIMED_AT if entry == "timing" else SHA), loaded=loaded)
+    if entry == "timing":
+        found, trials, *_ = timed(tmp_path, "WAL", 2, host=host, evidence=evidence)
+        assert [row[5:7] for row in trials] == [(2, 500), (2, 500)] and (found.valid or found.cost_ms == ())
+        said = "both:copy_changed"
+    else:
+        made = Stored(tmp_path, "DELETE").handed(host)
+        try:
+            found, trials = made.run(chunk=(4, 180), evidence=evidence)
+        finally:
+            made.close()
+        assert [row[5:7] for row in trials] == [(4, 40), (180, 1800)] and (found.report is not None) is found.valid
+        said = "training:copy_changed"
+    assert came == [True] and found.valid is False
+    which = ("a", "b")[side] if entry == "timing" else ("training", "evaluation")[side]
+    assert found.reason == {"a refused load": said, "frozen": f"{which}:host_frozen:exit_evidence_missing", "somebody back": f"{which}:group_back"}[cause]
