@@ -26,6 +26,7 @@ complete, such an answer says nothing about the project.
 """
 
 import hashlib
+import inspect
 import os
 import stat
 import sys
@@ -201,7 +202,8 @@ class Source:
     copy: Copy
     host: Seen
     # CASH-09D: what says whether the modules this process really loaded are the expectation's - called with nothing,
-    # None when they stand, else a fixed word (`version_manifest.standing`). None here: nothing is asked.
+    # None when they stand, else a fixed word (`version_manifest.standing`). None here: nothing is asked. One whose
+    # `void()` shows no record to be looked at is turned away before anything is registered (`hold_to`).
     loaded: object = None
 
 
@@ -288,8 +290,27 @@ def _words(under, count):
 
 
 def _record(void):
-    """The record a version's asking goes by (`version_manifest.standing`), or None: then there is its word alone."""
-    return getattr(void, "record", None)
+    """The record a version's asking goes by (`version_manifest.standing`), its plain fields to be looked at without
+    asking it, or None: it keeps none, or none that can be looked at so - or one that is not the watch's own. What is
+    noted from now on is noted in the record that the finder this process asks first holds, and in no other: a copy of
+    it has all its fields, and stays as it was when the watch is stopped (review 8215068913)."""
+    if "record" not in getattr(void, "__dict__", ()) or hasattr(type(void), "record"):  # kept by `void` itself, and looked up without a call
+        return None
+    record = void.record
+    names = ("odd", "ended", "_finder")
+    if not all(name in getattr(record, "__dict__", ()) for name in names) or any(hasattr(type(record), name) for name in names):
+        return None
+    finder = sys.meta_path[0] if sys.meta_path else None
+    return record if finder is record._finder and getattr(finder, "__dict__", {}).get("_record") is record else None
+
+
+def _shows(loaded, void):
+    """Whether what is asked of the version has this `void` to be looked at without anything being called."""
+    try:
+        kept = inspect.getattr_static(loaded, "void")
+        return (kept.__func__ if type(kept) is staticmethod else kept) is void and loaded.void is void
+    except AttributeError:
+        return False
 
 
 def hold_to(source, supervisors, made_up=False, beside=None):
@@ -299,13 +320,19 @@ def hold_to(source, supervisors, made_up=False, beside=None):
     may be refused at any of them. True when there is nothing to hand down or every one took it (`_took`).
 
     With an entry's `beside`: to the very makers it took, and still in their places afterwards, for as long as the
-    entry lasts. The next is held to what it is handed itself (review 8208344982)."""
-    void = getattr(getattr(source, "loaded", None), "void", None)
-    if void is None:
+    entry lasts. The next is held to what it is handed itself (review 8208344982).
+
+    An asking that has no `void()`, or whose `void()` shows no record, is not gone by at all: there is only its word,
+    from before the makers were asked, and what was refused since would be known to nobody."""
+    loaded = getattr(source, "loaded", None)
+    if loaded is None:
         return True
+    void = getattr(loaded, "void", None)
+    if _record(void) is None or not _shows(loaded, void):
+        return False
     if beside is None:
         return all(_took(maker, void, made_up) for maker in makers(supervisors))
-    return beside.takes(void)
+    return beside.takes(loaded)
 
 
 def makers(supervisors):
@@ -373,6 +400,9 @@ class Beside:
 
     def __init__(self, supervisors, made_up, ending):
         self._supervisors, self._made_up, self._over = supervisors, made_up, False
+        # What is asked of the version, its `void` and what notes the loads, once the makers are held to them (`takes`):
+        # those, to the end.
+        self._loaded = self._void = self._record = None
         self._taken = makers(supervisors)
         self._under = tuple(_under(maker) for maker in self._taken)
         self._before = turns(self._taken)
@@ -390,10 +420,19 @@ class Beside:
                 return number  # others were put under it, and took nothing: as a maker put in another's place
         return turned_among(self._taken, self._before, self._supervisors, self._made_up)
 
-    def takes(self, void):
-        """Whether each of the makers took one asking more, for the length of the entry, and is where it was."""
-        took = [_took(maker, lambda: None if self._over else self._both(void, _record(void)), self._made_up) for maker in self._taken]
-        return all(took) and all(one is now for one, now in zip(self._taken, makers(self._supervisors), strict=True)) and self.amiss() is None
+    def takes(self, loaded):
+        """Whether each of the makers took one asking more, for the length of the entry, and is where it was - and there is
+        a record to go by: the one there is now, and no other later."""
+        self._loaded, self._void = loaded, loaded.void
+        self._record = _record(self._void)
+        took = [_took(maker, lambda: None if self._over else self._version(), self._made_up) for maker in self._taken]
+        return self._record is not None and all(took) and all(one is now for one, now in zip(self._taken, makers(self._supervisors), strict=True)) and self.amiss() is None
+
+    def _version(self):
+        """`_both`, with the version: by the record it was bound to. An asking that shows another by now, or none, is not
+        taken for one that was never there - what it says is no longer what is noted. That is looked at with all the
+        rest, at the end: it may come to that while the others are asked (review 8215869520)."""
+        return "not_held" if self._record is None else self._both(self._void, self._record)
 
     def _both(self, void, record):
         """None while nothing is amiss with what was loaded and with either maker, or why not: judged as of one moment,
@@ -409,15 +448,24 @@ class Beside:
             if (why := asking()) is not None:
                 return why
         (one, had), (other, had_too) = self._words
-        if one._why is None and other._why is None and not one._owed and not other._owed and one._turned == had and other._turned == had_too \
-                and (record is None or (not record.odd and record.ended is None and sys.meta_path and sys.meta_path[0] is record._finder)):
-            return None
+        try:
+            if one._why is None and other._why is None and not one._owed and not other._owed and one._turned == had and other._turned == had_too \
+                    and (record is None or (not record.odd and record.ended is None and sys.meta_path and sys.meta_path[0] is record._finder
+                                            and record._finder._record is record and void.record is record and self._loaded.void is void)):
+                return None
+        except AttributeError:  # one of these is not there any more
+            return "not_held"
         return void() or self.void() or "not_held"
 
     def last(self, source):
         """What an entry asks last of all, after every reading: before a run's registration is committed, before a
         permit is counted, before a result is given. The same as the makers do before each thing they do."""
-        return self._both(lambda: None if stands(source) else "copy_changed", _record(getattr(getattr(source, "loaded", None), "void", None)))
+        loaded = getattr(source, "loaded", None)
+        if loaded is None and self._record is None:
+            return self._both(lambda: None, None)
+        if not stands(source):
+            return "copy_changed"
+        return self._version() if loaded is self._loaded else "not_held"
 
     def unfit(self, source, names, loaded):
         """Why a result that is made is not given, in an entry's words - `loaded`: what it says of the version - or None."""

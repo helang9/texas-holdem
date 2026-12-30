@@ -257,7 +257,8 @@ def test_the_rules_take_all_of_the_first_replace_what_is_named_and_add_only_what
         vm.MAIN: {"training/a.py": b"main a", "training/cgroup_system.py": b"main group", "database/x.py": b"main x", "tests/test_a.py": b"t",
                   "training/tests/test_b.py": b"t", "docs/a.md": b"d", "training/data.json": b"{}", "training/t0_entry.py": b"main e"},
         vm.SUPERVISOR: {"training/cgroup_system.py": b"sup group", "training/host_adapter.py": b"sup host", "training/a.py": b"sup a"},
-        vm.WIRE: {"training/wire_handover.py": b"wire", "training/group_supervisor.py": b"wire sup", "training/host_adapter.py": b"wire host", "training/a.py": b"wire a"},
+        vm.WIRE: {"training/wire_handover.py": b"wire", "training/group_supervisor.py": b"wire sup", "training/host_adapter.py": b"wire host", "training/a.py": b"wire a",
+                  "training/linux_ops.py": b"wire ops", "training/linux_reads.py": b"wire reads", "training/worker_gate.py": b"wire gate"},
         vm.BOOKING: {"database/x.py": b"booking x", "database/y.py": b"booking y"},
         vm.RESUME: {"database/y.py": b"resume y", "database/z.py": b"resume z"},
         vm.LEDGER: {"database/cash_ledger.py": b"ledger", "database/z.py": b"ledger z"},
@@ -270,7 +271,8 @@ def test_the_rules_take_all_of_the_first_replace_what_is_named_and_add_only_what
             "database/z.py": (vm.RESUME, b"resume z"), "database/cash_ledger.py": (vm.LEDGER, b"ledger"),
             "training/copy_evidence.py": (vm.ASKED, b"asked"), "training/t0_timing.py": (vm.ASKED, b"asked t"),
             "training/cash_trial.py": (vm.ASKED, b"asked c"), "training/trial_guard.py": (vm.ASKED, b"asked g"), "training/prestart_check.py": (vm.ASKED, b"asked p"),
-            "training/t0_entry.py": (vm.ASKED, b"asked e")}
+            "training/t0_entry.py": (vm.ASKED, b"asked e"),
+            "training/linux_ops.py": (vm.WIRE, b"wire ops"), "training/linux_reads.py": (vm.WIRE, b"wire reads"), "training/worker_gate.py": (vm.WIRE, b"wire gate")}
     assert said == {path: (commit, hashlib.sha256(data).hexdigest()) for path, (commit, data) in want.items()}
     with pytest.raises(KeyError):
         vm.rebuilt(lambda commit: {} if commit == vm.WIRE else trees[commit])
@@ -280,14 +282,18 @@ def test_the_rules_take_all_of_the_first_replace_what_is_named_and_add_only_what
 
 def test_the_manifest_written_out_is_whole_and_of_full_commits():
     paths = [path for path, _, _ in vm.MANIFEST]
-    assert paths == sorted(set(paths)) and len(paths) == 66 and all(vm._ours(path) for path in paths)
+    assert paths == sorted(set(paths)) and all(vm._ours(path) for path in paths)
     assert all(len(commit) == 40 and len(digest) == 64 and set(commit + digest) <= set("0123456789abcdef") for _, commit, digest in vm.MANIFEST)
     by = {path: commit for path, commit, _ in vm.MANIFEST}
     assert by["training/cgroup_system.py"] == vm.SUPERVISOR and by["training/host_adapter.py"] == by["training/wire_handover.py"] == by["training/group_supervisor.py"] == vm.WIRE
     assert by["database/cash_ledger.py"] == vm.LEDGER and by["database/hand_store.py"] == vm.BOOKING and by["training/start_evidence.py"] == vm.MAIN
     assert by["training/copy_evidence.py"] == by["training/t0_timing.py"] == by["training/cash_trial.py"] == by["training/trial_guard.py"] == by["training/prestart_check.py"] == by["training/t0_entry.py"] == vm.ASKED
     assert {path: digest for path, _, digest in vm.MANIFEST}["engine/game_engine.py"] == dict(vm.D01[1])["engine/game_engine.py"]
-    assert len(vm.NEEDED) == 2 and all(set(one) <= set(paths) and len(one) == 60 for one in vm.NEEDED)
+    assert len(vm.NEEDED) == 2 and all(set(one) <= set(paths) for one in vm.NEEDED)
+    for names, one in zip(vm.ENTRIES, vm.NEEDED, strict=True):
+        assert {name.replace(".", "/") + ".py" for name in (*names, *vm.HANDOVER)} <= set(one)
+    assert by["training/linux_ops.py"] == by["training/linux_reads.py"] == by["training/worker_gate.py"] == vm.WIRE
+    assert all({holder, gate} <= set(paths) for holder, _, gate in vm.GATES)
     assert "training/version_manifest.py" not in paths and not any("test" in path.rpartition("/")[2] for path in paths)
 
 
@@ -944,3 +950,59 @@ def test_a_listed_name_that_is_a_link_to_another_file_is_refused_as_it_is_judged
                                          ("__import__('training', None, None, ['copy_evidence'])", 1), ("__import__('training.copy_evidence')", 0)])
 def test_an_import_of_more_than_it_names_is_said(line, loose):
     assert vm.imports_of(line, "training.x", False)[2] == loose
+
+
+# ------------------------------------------------------------------------------------- CASH-10A
+
+
+GATED = dict(FILES, **{"gate.py": "WORK = 1\n"})
+
+
+@pytest.mark.parametrize("holds, why", [
+    ("the gate's", None), ("another's", "gate_differs"), ("none", "gate_not_said"), ("two", "gate_not_said"), ("worked out", "gate_not_said"),
+    ("given again inside", "gate_not_said"), ("the gate's, and the gate another", "gate_differs"),
+])
+def test_the_gate_a_worker_becomes_is_the_one_the_operations_go_by(tmp_path, monkeypatch, holds, why):
+    gate = GATED["gate.py"]
+    mine = hashlib.sha256(gate.encode()).hexdigest()
+    line = {"another's": f'GATE = "{"0" * 64}"', "none": "", "two": f'GATE = "{mine}"\nGATE = "{mine}"', "worked out": f'GATE = "{mine}" + ""',
+            "given again inside": f'GATE = "{mine}"\n\n\ndef f():\n    global GATE\n    GATE = "x"'}.get(holds, f'GATE = "{mine}"')
+    files = dict(GATED, **{"hand.py": "from .core import VALUE\n\nSEEN = VALUE\n" + line + "\n"})
+    if holds.endswith("another"):
+        files["gate.py"] = "WORK = 2\n"
+    made = Made(tmp_path, files)
+    made.handover = (*made.handover, made.pk + ".gate")
+    monkeypatch.setattr(vm, "GATES", ((made.pk + "/hand.py", "GATE", made.pk + "/gate.py"),))
+    try:
+        made.watch()
+        made.load()
+        importlib.import_module(made.pk + ".gate")
+        found = made.judged()
+        assert found.amiss == (() if why is None else (("needed", made.pk + "/gate.py", why),)) and found.clear is (why is None)
+    finally:
+        made.close()
+
+
+def test_the_watcher_s_own_digest_is_fixed_beside_it():
+    lab = os.path.dirname(os.path.dirname(os.path.abspath(vm.__file__)))
+    with open(vm.__file__, "rb") as file, open(os.path.join(lab, "training", "version_manifest.sha256"), encoding="ascii") as fixed:
+        assert fixed.read() == hashlib.sha256(file.read()).hexdigest() + "  training/version_manifest.py\n"
+
+
+def test_what_is_only_imported_where_it_is_used_is_loaded_before_the_judgment_or_changes_it(tmp_path):
+    for first in (False, True):
+        (tmp_path / str(first)).mkdir()
+        made = Made(tmp_path / str(first))
+        try:
+            made.watch()
+            entry = made.load(late=False)
+            if first:
+                assert vm.load_all(made.record, (tuple(sorted(made.texts)),)) == 1
+            asked = vm.standing(made.record, made.manifest, lambda made=made: made.versions, made.wanted, made.entries, handover=made.handover, simulated=True)
+            assert asked() is None and asked.light() is None
+            entry.late()
+            assert asked.light() == (None if first else "loaded_changed") and asked() is None and asked.void() is None
+            with pytest.raises(RuntimeError, match="sealed"):
+                vm.load_all(made.record, (tuple(sorted(made.texts)),))
+        finally:
+            made.close()
