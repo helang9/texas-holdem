@@ -170,7 +170,9 @@ def _opened(plan, book):
     except OSError:
         return None, "book_unverifiable"  # which file the path names is not known (review 8173914163)
     try:
-        if os.path.realpath(getattr(book, "_path", "")) != os.path.realpath(path) or type(book._file) is not tuple \
+        if os.path.realpath(getattr(book, "_path", "")) == os.path.realpath(path) and book._file is None and book._gap:
+            doubt = book._gap  # this system cannot say which file it is: known of no other, and of none (review 8208344982)
+        elif os.path.realpath(getattr(book, "_path", "")) != os.path.realpath(path) or type(book._file) is not tuple \
                 or book._file != (there.st_dev, there.st_ino):
             doubt = "book_mismatch"  # another path, or the path's file is not the one the caller opened
         elif book._db.in_transaction is not False:
@@ -202,7 +204,7 @@ def _opened(plan, book):
     if not live and (index is not None or (log is not None and log.st_size > 0)):
         return None, "book_being_written"
     view = object.__new__(TrialBook)  # no table is made: nothing is written by looking
-    view._path, view._file, name = path, None, f"file:{quote(real)}"
+    view._path, view._file, view._gap, name = path, None, None, f"file:{quote(real)}"
     try:
         # With nobody keeping it open: read as a file that does not change - no lock taken, no log or index made -
         # and held, below, not to have changed meanwhile.

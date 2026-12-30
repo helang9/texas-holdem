@@ -247,22 +247,26 @@ def stands(source):
         return False
 
 
-def hold_to(source, supervisors):
+def _took(maker, void, made_up):
+    """Whether what a supervisor's groups are made with took `void` to ask it before each thing it does. No, broken off
+    or no clear yes: it did not (review 8208344982) - and then a yes it is asked for goes out on what an entry saw
+    before. A stand-in on a fixture's records that has nothing to hold to anything, and says nothing of groups that
+    came back either, makes no group and lets nobody go: the entry's own askings are all there is."""
+    try:
+        if made_up is True and not hasattr(maker, "hold") and not hasattr(maker, "turned"):
+            return True
+        return maker.hold(void) is True
+    except Exception:  # noqa: BLE001 - not known to be held is not held
+        return False
+
+
+def hold_to(source, supervisors, made_up=False):
     """Hand the asking `stands` goes by down to what each supervisor's groups and workers are really made with, so that
     it is asked there too: right before each group, fork and release, and before each piece of an order or a yes
     (review 8202024399). Between an entry's own last asking and those there are readings of the machine, and a load
-    may be refused at any of them. True when there is nothing to hand down or every host took it. A host that
-    cannot hold to it - a made-up one with no such actions - is False: the entry's own askings are all there is."""
+    may be refused at any of them. True when there is nothing to hand down or every one took it (`_took`)."""
     void = getattr(getattr(source, "loaded", None), "void", None)
-    if void is None:
-        return True
-    taken = []
-    for supervisor in supervisors:
-        try:
-            taken.append(supervisor.system._host.hold(void) is True)
-        except Exception:  # noqa: BLE001 - not known to be held is not held
-            taken.append(False)
-    return all(taken)
+    return void is None or all(_took(maker, void, made_up) for maker in makers(supervisors))
 
 
 def makers(supervisors):
@@ -332,16 +336,15 @@ class Beside:
         self._taken = makers(supervisors)
         self._before = turns(self._taken)
         ending.append(self)
-        for maker in self._taken:
-            hold = getattr(maker, "hold", None)
-            try:
-                if callable(hold):
-                    hold(self.void)
-            except Exception:  # noqa: BLE001, S110 - the entry's own askings are there all the same (and see `hold_to`)
-                pass
+        self._took = [_took(maker, self.void, made_up) for maker in self._taken]
 
     def back(self):
         return turned_among(self._taken, self._before, self._supervisors, self._made_up)
+
+    def untaken(self):
+        """The number of the first supervisor whose maker did not take the asking, or None. Then nothing is begun: the
+        other may have taken it, and once this is over (`end`) that is in nobody's way."""
+        return None if all(self._took) else self._took.index(False)
 
     def frozen(self):
         return frozen_among(self._taken, self._supervisors, self._made_up)
