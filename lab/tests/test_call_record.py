@@ -1,6 +1,7 @@
 """CASH-10B: the record of each call - its exit, its group's usage, what of it was counted already. On the made-up
 machine of `test_linux_ops` only: no process is started, no group is made and nothing of this machine is touched."""
 
+import errno
 import json
 import sqlite3
 from dataclasses import FrozenInstanceError, asdict, replace
@@ -816,7 +817,7 @@ def test_a_child_that_may_have_been_made_and_has_no_number_is_not_no_child(on, h
 
 def test_a_fork_the_system_refused_made_no_child(on):
     def fork():
-        raise BlockingIOError
+        raise BlockingIOError(errno.EAGAIN, "no")
 
     real, on.sim.fork = on.sim.fork, fork
     record = on.fails()
@@ -1546,7 +1547,7 @@ def broken_at(monkeypatch, scene, at, times, after, breaks):
     return on, failed, seen["count"], seen["first"]
 
 
-@pytest.mark.parametrize("breaks", [OSError, KeyboardInterrupt])
+@pytest.mark.parametrize("breaks", [OSError, TimeoutError, InterruptedError, RuntimeError, KeyboardInterrupt])
 @pytest.mark.parametrize("after", [False, True])
 @pytest.mark.parametrize("scene", ["returns", "bind", "stopped"])
 def test_whatever_operation_of_a_call_breaks_and_how_often_the_group_the_line_and_the_least_are_kept(monkeypatch, scene, after, breaks):
@@ -1558,16 +1559,94 @@ def test_whatever_operation_of_a_call_breaks_and_how_often_the_group_the_line_an
     for times in (1, 2, 3, HUGE):
         for at in range(1, count + 1):
             on, failed, _, first = broken_at(monkeypatch, scene, at, times, after, breaks)
-            if first is not None and first[0] == "fork" and after and breaks is OSError:
-                continue  # the system's own no to a fork is one: it made no child
             what, records, lines = (at, times, first, repr(failed)), on.watcher.handed.records, on.watcher.records
             left = [one for one in on.sim.procs.values() if not one["exited"]]
             assert len(lines) == len(records) <= 1 and (records or not on.sim.dirs), what
             if left:
                 assert on.watcher.ready() is False and records[0].amiss is not None, what
+            if first is not None and first[0] == "fork":
+                assert records[0].amiss is not None and on.watcher.ready() is False, what  # nothing said that none was made
             if times == 1 and not (scene == "stopped" and first[0] == "write_text" and first[1][0].endswith("cgroup.kill")):
                 assert not [one for one in left if one["group"]], what  # (the one kill of a call at its limit is tried once)
             if any(one["group"] for one in on.sim.procs.values()):
                 assert records[0].group == ONE, what
             if failed is not None and lines and lines[0]["least_cpu_us"]:
                 assert failed.least_cpu_us == lines[0]["least_cpu_us"], what
+
+
+# ------------------------------------------------------------- review 8219135004
+
+
+def another_run(on):
+    return GroupSupervisor(CgroupSystem(on.adapter, ROOT, "run-u", enabled=True), "task", SHA, "run-u")
+
+
+@pytest.mark.parametrize("breaks", [OSError("fork"), OSError(errno.EIO, "fork"), TimeoutError("fork"), TimeoutError(errno.ETIMEDOUT, "fork"),
+                                    InterruptedError(errno.EINTR, "fork"), InterruptedError("fork"), RuntimeError("fork"), KeyboardInterrupt()], ids=repr)
+def test_a_child_that_was_made_and_whose_number_was_lost_stops_everything_under_any_name(on, breaks):
+    fork = on.sim.fork
+
+    def lost():
+        fork()
+        raise breaks
+
+    on.sim.fork = lost
+    record = on.fails()
+    on.sim.fork = fork
+    assert on.sim.procs[101] == {"exited": False, "used": 200_000, "group": None}
+    assert (record.chunk, record.group, record.overlap_us) == (1, ONE, None) and record.amiss is not None and on.ops.frozen == "child_unknown"
+    with pytest.raises(Unsettled):
+        on.watcher.handed.charged_us(record, 100_000, 0)
+    assert on.ops.retire(ONE, on.watcher.handed.written(record, ledger(record))) is not True and "rmdir" not in on.sim.names()
+    for watcher in (on.watcher, another_run(on)):
+        assert watcher.ready() is False
+        with pytest.raises(NotStarted):
+            watcher.call(WORK, ("the order", lambda: True), LONG, LONG)
+    assert on.sim.dirs == [ONE] and list(on.sim.procs) == [101] and on.sim.names().count("fork") == 1
+
+
+@pytest.mark.parametrize("number", [errno.EAGAIN, errno.ENOMEM, errno.ENOSYS])
+def test_a_fork_the_system_says_no_to_made_nobody_and_the_next_call_is_made(on, number):
+    fork = on.sim.fork
+
+    def refused():
+        raise OSError(number, "no")
+
+    on.sim.fork = refused
+    record = on.fails()
+    on.sim.fork = fork
+    assert (record.chunk, record.cpu_us, record.overlap_us, record.amiss) == (1, 0, 0, None) and on.sim.procs == {}
+    assert on.ops.retire(ONE, on.watcher.handed.written(record, ledger(record))) is True
+    assert on.watcher.ready() is True and on.record().amiss is None and list(on.sim.procs) == [101]
+
+
+@pytest.mark.parametrize("breaks", [OSError, TimeoutError, FileNotFoundError, KeyboardInterrupt])
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("times", [1, 2, HUGE])
+@pytest.mark.parametrize("at", range(1, 8))
+def test_whatever_operation_of_a_removal_breaks_it_is_no_yes_and_nothing_is_begun_or_tried_again(on, at, times, after, breaks):
+    """Seven there are: the readings of its three files, twice, and the removal."""
+    record = on.record()
+    ask, count, first, usual = on.watcher.handed.written(record, ledger(record)), [], [], (on.sim.read, on.sim.rmdir)
+
+    def watched(name, real):
+        def asked(*args):
+            count.append(name)
+            breaks_now = at <= len(count) < at + times
+            said = real(*args) if after or not breaks_now else None
+            if breaks_now:
+                first.append(name)
+                raise breaks("broken")
+            return said
+        return asked
+
+    on.sim.read, on.sim.rmdir = watched("read", on.sim.read), watched("rmdir", on.sim.rmdir)
+    try:
+        assert on.ops.retire(ONE, ask) is not True
+    except KeyboardInterrupt:
+        assert breaks is KeyboardInterrupt
+    on.sim.read, on.sim.rmdir = usual
+    assert count == (["read"] * 6 + ["rmdir"])[:len(count)] and first[0] == ("rmdir" if at == 7 else "read")
+    assert on.ops.frozen is not None and on.ops.retire(ONE, ask) == on.ops.frozen and on.watcher.ready() is False
+    taken = at == 7 and after
+    assert on.sim.names().count("rmdir") == taken and (ONE in on.sim.dirs) is not taken

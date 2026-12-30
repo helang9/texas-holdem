@@ -44,6 +44,7 @@ and the object is frozen: it makes no more groups. A new object - the same run a
 group there and makes none either.
 """
 
+import errno
 import os
 import sys
 
@@ -77,6 +78,9 @@ class Refused(Exception):
     def __init__(self, code):
         super().__init__(code)
         self.code = code
+
+
+NOT_MADE = (errno.EAGAIN, errno.ENOMEM, errno.ENOSYS)  # what a fork that made no child fails with: no room, or no such call
 
 
 class _Child:
@@ -710,9 +714,10 @@ class LinuxOps:
             calls.close(end)
             return Worker(child, gate_write)
         except BaseException as failed:  # noqa: BLE001 - no worker: what was opened is closed, and a child that is there is ended
-            if asked and child is None and not isinstance(failed, OSError):
-                # The system's own no is one: nothing was made. Broken off any other way, there may be a child whose
-                # number nobody has - to be ended by nobody, and never waited for (CASH-10B).
+            if asked and child is None and not (isinstance(failed, OSError) and failed.errno in NOT_MADE):
+                # Only a no the system has a number for is one: nothing was made. Broken off any other way - an error
+                # of the system's that says no such thing too (review 8219135004) - there may be a child whose number
+                # nobody has: to be ended by nobody, and never waited for (CASH-10B).
                 self._unknown.add(self._made[-1])
                 self._freeze("child_unknown")
             if child is not None:

@@ -1,6 +1,8 @@
 """CASH-09C: the remaining operations, on made-up calls only. No process is started and nothing of this machine is
 touched: `Sim` below is the whole machine, `SystemCalls` is never made, and `worker_gate.main` is never called."""
 
+import errno
+
 import pytest
 
 from training import worker_gate
@@ -48,6 +50,8 @@ class Sim:
     def _op(self, name, *args):
         self.log.append((name, *args))
         if name in self.fail:
+            if name == "fork":
+                raise OSError(errno.EAGAIN, name)  # the system's no, by its number: no child was made
             raise OSError(name)
 
     def names(self):
