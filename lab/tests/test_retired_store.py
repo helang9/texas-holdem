@@ -66,6 +66,7 @@ def timing(tmp_path, host, journal="WAL", chunk=2, loaded=None, **more):
 
 def asked(path, sql):
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    db.text_factory = lambda text: text.decode("utf-8", "surrogateescape")  # (a test's look: also at what is no text)
     try:
         return db.execute(sql).fetchall()
     finally:
@@ -748,18 +749,15 @@ def test_nor_do_those_a_child_or_a_group_of_which_is_not_known(tmp_path, what):
 
 
 def test_an_interruption_in_the_looking_up_leaves_them_stopped_too(tmp_path, monkeypatch):
-    host, real = machine(), t0_timing.held_lines
+    host, real = machine(), t0_entry.Accounts.amiss
 
-    def held_lines(*given):
-        def held(call):
-            raise KeyboardInterrupt
+    def amiss(accounts):
+        raise KeyboardInterrupt
 
-        return held
-
-    monkeypatch.setattr(t0_timing, "held_lines", held_lines)
+    before_the_taking(monkeypatch, lambda: monkeypatch.setattr(t0_entry.Accounts, "amiss", amiss))
     with pytest.raises(KeyboardInterrupt):
         timing(tmp_path, host)
-    monkeypatch.setattr(t0_timing, "held_lines", real)
+    monkeypatch.setattr(t0_entry.Accounts, "amiss", real)
     assert host.ops.frozen is None and taken_away(host) == []
     nothing_on_the_same_operations(tmp_path, host, trials=False)
 

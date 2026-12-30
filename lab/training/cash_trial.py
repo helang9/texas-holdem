@@ -44,11 +44,13 @@ records are the runs' own:
                all of it read: the groups their calls were made in are taken
                away - these and no others, each on its own line in the book,
                once (`copy_evidence.Beside.retire`, CASH-10C). One that
-               stays, or one line that is not there any more when they are
-               gone, and the report is not given - and the operations that
-               made them begin nothing further. A stand-in on a fixture's
-               records whose groups cannot be taken away leaves them, and
-               `Trial.taken` says so.
+               stays, or a book that does not hold both runs' accounts as
+               they were written and confirmed here (`t0_entry.Accounts`) -
+               before the first group goes, when the last is gone, at the
+               last charge or after it - and the report is not given, and
+               the operations that made them begin nothing further. A
+               stand-in on a fixture's records whose groups cannot be taken
+               away leaves them, and `Trial.taken` says so.
 
 Neither run's step is taken out of it: each goes through its own `run`, and
 that through `t0_entry.run_t0`. Nothing is opened a second time for a
@@ -133,12 +135,12 @@ from .ledger_audit import ON_RECORD, audit, names_cross, names_error
 from .paired_update import paired_update
 from .prestart_check import GAP
 from .t0_entry import (
+    Accounts,
     Plan,
     Record,
     _finite,
     _left,
     charge_after,
-    held_lines,
     precheck,
     taken,
 )
@@ -535,7 +537,18 @@ def _close(book, waiting, found):
     """On every way out that is not the report's (review 8147002392): what was spent since the last reading a run
     of this trial left is booked to that run now - the update that took too long, the evidence that did not hold -
     and the run marked over when the stop was a limit's or the use cannot be told. The record given back says what
-    the book says."""
+    the book says. A run whose rows in the book are not the ones confirmed is not charged: the book is marked, and
+    whatever makes the groups begins nothing further."""
+    accounts = waiting.get("accounts")
+    try:
+        return _charged(book, waiting, found, accounts)
+    finally:
+        if accounts is not None and accounts.wrong is not None:
+            for one in waiting["ending"]:
+                one.stays()
+
+
+def _charged(book, waiting, found, accounts):
     for field in ("evaluation", "training"):
         if field not in waiting:
             continue
@@ -544,8 +557,8 @@ def _close(book, waiting, found):
             left = _left(book._db)
         except Exception:  # noqa: BLE001
             left = None
-        if not left or run_id not in left:
-            continue  # closed by the guard in its own way, or taken over already
+        if (not left or run_id not in left) and (accounts is None or not accounts.waits(run_id)):
+            continue  # closed by the guard in its own way, or taken over already (what cannot be read is no such answer)
         # The same limit on a way out that failed: the evaluation's, less what the update and the freeze took of it.
         # And the same clock (review 8149406490): the stage's, from where the stage began - a way out that failed
         # after the wall clock ran out, or went back, is over like one that did not fail.
@@ -555,7 +568,7 @@ def _close(book, waiting, found):
             lasted = _since(clock, start)
             over = over or lasted is None or lasted > limit
         booked = charge_after(book, run_id, meter, over=over,
-                              also=waiting.get("also", 0) if field == "evaluation" else 0)
+                              also=waiting.get("also", 0) if field == "evaluation" else 0, accounts=accounts)
         if booked is not None and found is not None:
             with contextlib.suppress(Exception):  # a run with no record of its own: the book has it
                 found = replace(found, **{field: run.charged_after(*booked)})
@@ -870,6 +883,9 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         seated = False
     if not seated:
         return Trial(False, "evaluation:inputs_changed")
+    # What is written and confirmed of each run from here on: the book is held to it, whole (CASH-10C, review of ce6713f).
+    accounts = waiting["accounts"] = Accounts(book, plan.book_path)
+    otherwise = lambda: f"{_SIDES[accounts.wrong[0]]}:{accounts.wrong[1]}"
     try:
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
                                with_free=((evaluation_plan.run_id, f"cash:{later}"),),
@@ -878,6 +894,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     except FlowError as failed:
         return Trial(False, f"training:{failed.code}")
     waiting["training"] = (plan.run_id, meter, training)
+    accounts.keep(trained, training_supervisor)
     waiting["walls"] = {"training": (wall, began, budgets[0].cpu_seconds)}
     wall()  # where the wall clock stood when the training came back: it may not show less afterwards
     if trained.outcome.code in ("later_run_started_before", "later_trial_exists", "later_run_on_record", "later_trial_on_record",
@@ -921,11 +938,13 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     lasted = _since(wall, began)
     lasted = None if seen.back else lasted  # a reader went back somewhere since the entry: nothing is known by it
     waiting["over"] = lasted is None or lasted > budgets[0].cpu_seconds  # by the wall clock: training, update and freeze
-    frozen_cost = charge_after(book, plan.run_id, meter, over=waiting["over"])
+    frozen_cost = charge_after(book, plan.run_id, meter, over=waiting["over"], accounts=accounts)
     if frozen_cost is None:
-        return replace(kept, reason="freeze:usage_unknown")
+        return replace(kept, reason="freeze:usage_unknown" if accounts.wrong is None else otherwise())
     trained = training.charged_after(*frozen_cost)
     kept = replace(kept, training=trained)
+    if accounts.wrong is not None:
+        return replace(kept, reason=otherwise())
     if lasted is None or seen.back:  # the clock, or the meter as it was read just now
         return replace(kept, reason="freeze:usage_unknown")
     # The evaluation starts with what is left of its budget (review 8148416051): the guard gives no permit past
@@ -969,22 +988,28 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return replace(kept, reason="evaluation:inputs_changed")
     if held is not None and (why := reread(evidence, 1, held)) is not None:
         return replace(kept, reason=f"evaluation:{why}")
+    if accounts.last() is not None:  # the evaluation is charged from where the training's account ends: as it was confirmed
+        return replace(kept, reason=otherwise())
     waiting["over"], waiting["also"] = False, -slack
     waiting["walls"].pop("training")  # booked and judged; what follows is the evaluation's
     opened = wall_later()  # the evaluation's wall clock: its run, its records, the report
     if opened is None:
         return replace(kept, reason="freeze:usage_unknown")
     evaluation, theirs = evaluation[end], both[end]
+    accounts.entered()
     try:
         # under the registration's lock and before every permit: the same question of the flows, once more
         judged = evaluation.run(evaluation_plan, book, later, budget, supervisor=evaluation_supervisor,
-                                with_held=lambda: None if apart() is None and seats.held() and beside_both.last(evidence) is None else "not_held",
-                                **evaluating)
+                                with_held=lambda: None if apart() is None and seats.held() and accounts.taken_over(evaluation_plan.run_id) is None
+                                and beside_both.last(evidence) is None else "not_held", **evaluating)
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")
     waiting["evaluation"] = (evaluation_plan.run_id, meter_later, evaluation)
+    accounts.keep(judged, evaluation_supervisor)
     waiting["walls"]["evaluation"] = (wall_later, opened, budgets[1].cpu_seconds)
     wall_later()
+    if accounts.wrong is not None:  # the training's rows were not the ones confirmed when they were to be taken over
+        return replace(kept, reason=otherwise(), evaluation=judged)
     if (why := beside_both.frozen_side(_SIDES, "evaluation", own=judged.outcome.code != "not_held")) is not None:
         return replace(kept, reason=why, evaluation=judged)
     if not _whole(judged) or (judged.outcome.status == STOPPED and judged.outcome.code != "hand_limit"):
@@ -1073,8 +1098,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # CASH-10C: both runs are booked, their calls' lines with them, and all there is to be read of them has been: their
     # groups are taken away, here, where doing it is still counted to the evaluation. What was confirmed is asked for
     # once more just before; what comes to nothing afterwards is found below.
-    gone, why = beside_both.retire(evidence, (held_lines(book, trained, training_supervisor), held_lines(book, judged, evaluation_supervisor)),
-                                   _SIDES, "training:copy_changed", apart)
+    gone, why = beside_both.retire(evidence, accounts, _SIDES, "training:copy_changed", apart)
     if why is not None:
         return replace(kept, reason=why, evaluation=judged)
     # The last thing done here: what all of that cost since the evaluation's last reading, before anything is given out.
@@ -1082,10 +1106,12 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     lasted = None if seen.back else lasted
     late = lasted is None or lasted > budgets[1].cpu_seconds  # by the wall clock: its run, its records and the report
     waiting.pop("evaluation")  # booked here, once
-    booked = charge_after(book, evaluation_plan.run_id, meter_later, over=late, also=-slack)
+    booked = charge_after(book, evaluation_plan.run_id, meter_later, over=late, also=-slack, accounts=accounts)
     if booked is None:
-        return replace(kept, reason="report:usage_unknown", evaluation=judged)
+        return replace(kept, reason="report:usage_unknown" if accounts.wrong is None else otherwise(), evaluation=judged)
     judged = evaluation.charged_after(*booked)  # the record as the book now has the run
+    if accounts.wrong is not None:
+        return replace(kept, reason=otherwise(), evaluation=judged, pending_ms=booked[0])
     if lasted is None or seen.back:
         return replace(kept, reason="report:usage_unknown", evaluation=judged, pending_ms=booked[0])
     if booked[1] or judged.outcome.cpu_ms + judged.outside_ms + frozen_cost[0] > budgets[1].cpu_seconds * 1000:
@@ -1098,6 +1124,13 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # again would be work no one is charged for. What was used stays used.
     if stand() != (marks, True):
         return replace(kept, reason="report:files_differ", evaluation=judged, pending_ms=booked[0])
+    # ... and the book as it is now that everything is charged (CASH-10C, review of ce6713f): both runs' accounts, whole,
+    # in one state of it, by both connections. The two records given say what it holds: each was held to its account as
+    # the run was settled (`Accounts.keep`), and what was charged since was added to both. The one look at the book
+    # after the last reading, for what was written at that reading can be found no sooner: it is counted to nobody
+    # here, and to whoever takes the evaluation's run over. What is written after it nobody can see.
+    if accounts.last() is not None:
+        return replace(kept, reason=otherwise(), evaluation=judged, pending_ms=booked[0])
     # Last of all, with the result made and nothing left to be done but to give it (review 8212551610): that no load was
     # refused since, whoever caught it, and nothing found amiss with what either run's groups were made with. As of one
     # moment. What was used stays used.
