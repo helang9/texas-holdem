@@ -329,6 +329,8 @@ def _file_of(db):
             return said[0] if len(set(said)) == 1 else None
         finally:
             db.execute(f"PRAGMA busy_timeout = {int(waits)}")
+    except _KeptAlone:
+        raise
     except Exception:  # noqa: BLE001 - a book that cannot be begun in, a system that cannot be asked: not known
         return None
 
@@ -374,6 +376,28 @@ def _held_alone(db):
         return _follows(_SHARED, begin, end)
     except sqlite3.OperationalError:  # somebody else has it open
         return None
+    finally:
+        _given_back(end)
+
+
+class _KeptAlone(Exception):
+    """A connection that may still keep its file to itself: it is not to be gone on with."""
+
+
+def _given_back(end):
+    """The end once more, whatever broke off the one before: it does nothing where there is nothing to give back. Broken
+    off itself it is done again; what broke it off is passed on afterwards."""
+    broken = None
+    for _ in range(_LOOKS):
+        try:
+            end()
+            break
+        except BaseException as why:  # noqa: BLE001 - also an interrupt: the file is given back first
+            broken = why
+    else:
+        raise _KeptAlone from broken
+    if broken is not None:
+        raise broken
 
 
 def _writes(byte):
@@ -489,7 +513,11 @@ class TrialBook:
         # path may come to name another file while the connection goes on with the one it opened - also between
         # the opening and any look at the path afterwards. None when it is not known, and then nothing takes this
         # book for the file of any path.
-        self._file = _file_of(self._db)
+        try:
+            self._file = _file_of(self._db)
+        except BaseException:  # broken off: no connection is left behind that may hold a lock
+            self._db.close()
+            raise
 
     def close(self):
         self._db.close()
