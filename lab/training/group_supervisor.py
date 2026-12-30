@@ -26,6 +26,10 @@ group of its own and stays outside it:
   record     every call leaves a line in `records`: the task, the version and
              the run this supervisor was made for, how the call ended, what
              the group used, and whether it was confirmed gone.
+  handed     beside that line, one `call_record.CallRecord` of the call: whose
+             it was, its own group, whether that is gone and every child made
+             for it was waited for, what it used and how much of it is in the
+             children's count too.
 
 `ready()` is True only if the system says it lacks nothing: process groups
 of its own, a reading of a whole group's processor time, a kill that can be
@@ -39,6 +43,7 @@ system `ready()` is False and `run_trial` refuses every trial
 (`supervisor_missing`). Nothing has been started through this module.
 """
 
+from .call_record import CallRecord, Handed, numbered
 from .trial_guard import Supervised
 
 _INT64 = 2**63 - 1
@@ -72,6 +77,7 @@ class GroupSupervisor:
     def __init__(self, system, task, version, run_id, tick_us=1_000_000):
         self.system, self.task, self.version, self.run_id, self.tick_us = system, task, version, run_id, tick_us
         self.records, self._last = [], None
+        self.handed, self._line = Handed(), None  # the calls' records; the last line written
 
     def missing(self):
         """What stands in the way of supervising, by fixed names; empty when nothing does."""
@@ -112,12 +118,15 @@ class GroupSupervisor:
                     _, least = self._end(made, "not_started", 0, began, kill=tried, failing=True)
                 finally:
                     if tried:
-                        self._waited(made, 0)
+                        self._settle(made, 0)
+                    else:
+                        self._hand_out(made, None)  # not known to be ours: nobody is waited for, and none is said to be
                 if tried:  # what a group used that held someone before anything was started is not this trial's
                     _note(failed, least)
             else:
-                self.records.append({"task": self.task, "version": self.version, "run_id": self.run_id, "ended": "not_started",
-                                     "cpu_us": None, "least_cpu_us": 0, "wall_us": None, "group_gone": None})
+                self._write({"task": self.task, "version": self.version, "run_id": self.run_id, "ended": "not_started",
+                             "cpu_us": None, "least_cpu_us": 0, "wall_us": None, "group_gone": None})
+                self._hand_out(None, None)
             raise
         # From here on there is a group, and every way out goes through `_end`: it is killed unless it
         # is known to be gone already, it is asked whether it is gone, and the call leaves its line.
@@ -169,7 +178,7 @@ class GroupSupervisor:
                 # The worker is this process's to wait for here too (review 8203185368), as after a call that did
                 # not fail: asked without waiting, after the kill. What it says is in no account - the failure
                 # is, and the least above - and one that has not ended stays the system's to answer for.
-                self._waited(group, used)
+                self._settle(group, used)
             _note(failed, least)  # the least the group is known to have used goes with the failure, for the trial's account
             raise
         if not clean and ended == "returned":  # it came back and left something running: not a return to build on
@@ -177,11 +186,66 @@ class GroupSupervisor:
         try:
             gone, used = self._end(group, ended, used, began, kill=not clean)
         except BaseException:
-            self._waited(group, used)  # the last reading was none: the call fails, and its worker is waited for all the same
+            self._settle(group, used)  # the last reading was none: the call fails, and its worker is waited for all the same
             raise
-        waited = self._waited(group, used)
+        waited = self._settle(group, used)
         # (of a group that is not gone, which is said by itself, nothing has been waited for)
         return Supervised(ended, value, gone, used, waited if gone or waited != NOT_YET else 0)
+
+    def _write(self, line):
+        """The call's line - and, for its record, what it said as it was written: `records` is anybody's to change."""
+        self.records.append(line)
+        self._line = dict(line)
+
+    def _settle(self, group, used):
+        """`_waited`, and the call's record handed out with what is known of all the group's children - also when the
+        asking was cut short: then nothing is known of the wait. What is returned is of the one worker, as before."""
+        known = None
+        try:
+            waited = self._waited(group, used)
+            known = self._shared(group, waited) if self._line["group_gone"] is True else waited
+            return waited
+        finally:
+            self._hand_out(group, known)
+
+    @classmethod
+    def _shared(cls, group, waited):
+        """What of the group's time is in the children's count, by every child there was for it (CASH-10B). `waited`
+        is the one worker's, and nought where no worker was made: a fork that made none may have left a child all the
+        same. So the group is asked for all of them, and only a count that holds the worker's is one. None when the
+        group cannot answer for the others: that there are none is not known."""
+        if not _whole(waited):
+            return waited
+        ask = getattr(group, "shared_us", None)
+        said = None if ask is None else cls._told(ask)
+        return None if _whole(said) and said < waited else said
+
+    def _hand_out(self, group, waited):
+        """The record of the call whose line was written last (CASH-10B). A figure goes into it only when it is final:
+        none of a group that is not known to be gone or a call that failed as it was measured, and no overlap that
+        was not said as a count or is more than the group used. The number is the one the group is named by - the one
+        the order went across with - and not a count of the calls: a start refused before there was a group has none
+        and moves nobody else's. One group is one call's: named a second time, it has no number."""
+        line, path = self._line, None
+        try:
+            path = getattr(group, "path", None)
+        except Exception:  # noqa: BLE001, S110 - a group that cannot say which it is
+            pass
+        names = (value if type(value) is str else "" for value in (line["task"], line["version"], line["run_id"], path))
+        task, version, run_id, path = names
+        gone, counted = line["group_gone"] is True, _whole(waited)
+        if group is None:
+            seen = "no_group"
+        elif not gone:
+            seen = "not_exited"
+        else:
+            seen = "waited" if counted else "not_waited" if waited == NOT_YET else "unsaid"
+        chunk = None if group is None or any(one.group == path for one in self.handed.records) else numbered(run_id, path)
+        final = gone and line["ended"] != "unknown"
+        cpu = line["cpu_us"] if final else None
+        overlap = waited if counted and cpu is not None and waited <= cpu else None
+        self.handed.take(CallRecord(task, version, run_id, chunk, path or None, line["ended"], seen, cpu, overlap,
+                                    line["wall_us"] if final else None))
 
     @staticmethod
     def _waited(group, used):
@@ -195,8 +259,10 @@ class GroupSupervisor:
         call is settled: waited for later, its time would come into the children's count when some other call, or
         nobody's, is measured. Still not then, `NOT_YET` is what is passed on, and the guard ends the trial on it."""
         ask = getattr(group, "waited_us", None)
-        if ask is None:
-            return None
+        return None if ask is None else GroupSupervisor._told(ask)
+
+    @staticmethod
+    def _told(ask):
         for _ in range(WAITS):
             try:
                 waited = ask()
@@ -243,9 +309,9 @@ class GroupSupervisor:
             read = _whole(last) and last >= used  # the group's time, kept though the clock may have failed
             least = last if read else used
             measured = read and spent is not None  # how long it ran is part of the measure
-            self.records.append({"task": self.task, "version": self.version, "run_id": self.run_id,
-                                 "ended": ended if measured or failing else "unknown",
-                                 "cpu_us": last if read else None, "least_cpu_us": least, "wall_us": spent, "group_gone": gone})
+            self._write({"task": self.task, "version": self.version, "run_id": self.run_id,
+                         "ended": ended if measured or failing else "unknown",
+                         "cpu_us": last if read else None, "least_cpu_us": least, "wall_us": spent, "group_gone": gone})
         if not measured and not failing:
             failed = Unsupervisable("group_unmeasured")
             failed.least_cpu_us = least

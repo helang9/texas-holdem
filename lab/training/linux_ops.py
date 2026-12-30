@@ -214,6 +214,7 @@ class LinuxOps:
         self._calls, self._reads, self._root, self._mount, self._python, self._gate = calls, reads, root, mount, python, gate
         self._made, self._gone, self._meters, self._why = [], set(), {}, None
         self._retired, self._owed, self._surveyed = set(), [], None  # groups taken away; children not known gone; the survey
+        self._unknown = set()  # groups a child may have been made for that nobody has the number of
         self._children = []  # every fork this object made
         self._emptied, self._again = set(), set()  # groups read as empty since a worker was last put in them; of those, with somebody in now
         self._turned = 0  # how many times somebody was read in a group seen gone
@@ -669,14 +670,19 @@ class LinuxOps:
         if self.frozen is not None:
             return None
         gate_read = gate_write = ready_read = ready_write = pid = child = None
+        asked = False  # a child asked for, and what came of it not noted yet
         try:
             gate_read, gate_write = calls.pipe()
             ready_read, ready_write = calls.pipe(cloexec=True)
             self._held()  # after the last thing asked of the machine, and before there is a child
+            asked = True
             pid = calls.fork()
+            if type(pid) is not int or pid < 0:
+                raise Refused("child_unknown")
             if pid:
                 child = _Child(pid, self._made[-1])
                 self._children.append(child)
+            asked = False
             if pid == 0:
                 self._child(keep, gate_read, ready_write, self._made[-1].rpartition("/")[2].rpartition("-")[0])
                 return None  # (a made-up child comes back; a real one has ended)
@@ -690,7 +696,12 @@ class LinuxOps:
             end, ready_read = ready_read, None
             calls.close(end)
             return Worker(child, gate_write)
-        except BaseException:  # noqa: BLE001 - no worker: what was opened is closed, and a child that is there is ended
+        except BaseException as failed:  # noqa: BLE001 - no worker: what was opened is closed, and a child that is there is ended
+            if asked and child is None and not isinstance(failed, OSError):
+                # The system's own no is one: nothing was made. Broken off any other way, there may be a child whose
+                # number nobody has - to be ended by nobody, and never waited for (CASH-10B).
+                self._unknown.add(self._made[-1])
+                self._freeze("child_unknown")
             for end in (gate_read, gate_write, ready_read, ready_write):
                 if end is not None:
                     self._close(end)
@@ -839,6 +850,28 @@ class LinuxOps:
         if why is not None:
             raise Refused(why)  # ended, and what it used is lost, or does not agree: not the same as not ended yet
         return child.used - child.before_us if child.joined else 0
+
+    def shared(self, path):
+        """How much of a group's time is in this process's children's count too: `reap`, over every child made for the
+        group or put in it, whoever asked for it and whether or not it became a worker (CASH-10B). None while one of
+        them is not known to have ended. `Refused` for a group that is not this object's, where what one of them used
+        there cannot be made out, and where the group used something and no child is known to have been in it."""
+        self._on()
+        if path not in self._made:
+            raise Refused("not_our_group")
+        if path in self._unknown:
+            raise Refused("child_unknown")
+        made = [child for child in self._children if child.path == path]
+        for child in made:
+            why = self._settled(child)
+            if why == "child_not_settled":
+                return None
+            if why is not None:
+                raise Refused(why)
+        put = [child for child in made if child.joined]
+        if not put and self._meter(path)._last != 0:  # as last read, by whoever read it: no file is read here
+            raise Refused("overlap_unknown")
+        return sum(child.used - child.before_us for child in put)
 
 
 class _Noting(Meter):

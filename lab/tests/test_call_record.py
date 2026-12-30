@@ -1,0 +1,823 @@
+"""CASH-10B: the record of each call - its exit, its group's usage, what of it was counted already. On the made-up
+machine of `test_linux_ops` only: no process is started, no group is made and nothing of this machine is touched."""
+
+import json
+import sqlite3
+from dataclasses import FrozenInstanceError, asdict, replace
+
+import pytest
+
+from training.call_record import CallRecord, Handed, Unsettled
+from training.cgroup_system import CgroupSystem
+from training.group_supervisor import WAITS, GroupSupervisor, Unsupervisable
+from training.host_adapter import HostAdapter
+from training.linux_ops import Refused
+from training.trial_guard import _Watch
+from training.worker_gate import WORK
+
+from .test_linux_ops import ROOT, Sim, ops_on
+
+SHA = "a1b2c3d4e5" * 4
+ONE, TWO = ROOT + "/run-t-1", ROOT + "/run-t-2"
+LONG = 10**9
+HUGE = 2**63
+
+
+class Machine:
+    """A supervisor on the operations on the made-up machine. Each call's worker returns at once; its group used
+    `used` by then, and 200 ms of that are the worker's, which this process waits for."""
+
+    def __init__(self, monkeypatch, used=500_000):
+        self.sim, self.used = Sim(), used
+        self.sim.wait_once = True
+        self.ops = ops_on(self.sim)
+        self.adapter = HostAdapter(self.ops, enabled=True)
+        self.watcher = GroupSupervisor(CgroupSystem(self.adapter, ROOT, "run-t", enabled=True), "task", SHA, "run-t")
+        self.act = lambda: self.ends()
+        monkeypatch.setattr("training.host_adapter._Channel.poll", lambda _self, _us: self.act())
+
+    def usage(self, path, used):
+        self.sim.files[path + "/cpu.stat"] = f"usage_usec {used}\n"
+
+    def ends(self):
+        self.usage(self.sim.procs[self.sim.pid]["group"], self.used)
+        self.sim._gone(self.sim.pid)
+        return ("done", "returned", 1)
+
+    def call(self, cpu_left=LONG):
+        return self.watcher.call(WORK, ("the order", lambda: True), cpu_left, LONG)
+
+    def record(self):
+        self.call()
+        return self.watcher.handed.records[-1]
+
+    def fails(self, kind=Exception):
+        with pytest.raises(kind):
+            self.call()
+        return self.watcher.handed.records[-1]
+
+
+@pytest.fixture
+def on(monkeypatch):
+    return Machine(monkeypatch)
+
+
+def ledger(*records):
+    """A committed ledger, made up: the text of each line by whose it is. It notes what it was asked."""
+    lines = {(one.run_id, one.chunk): one.text() for one in records}
+
+    def held(record):
+        held.asked.append(record)
+        return lines.get((record.run_id, record.chunk))
+
+    held.asked = []
+    return held
+
+
+def stays(on, path, record, held, code="line_not_written"):
+    assert on.ops.retire(path, on.watcher.handed.written(record, held)) == code == on.ops.frozen
+    assert path in on.sim.dirs and "rmdir" not in on.sim.names()
+
+
+# ------------------------------------------------------------- a call that is settled
+
+
+def test_the_record_says_whose_the_call_was_how_it_ended_and_what_was_counted_already(on):
+    record = on.record()
+    line = on.watcher.records[-1]
+    assert record == CallRecord("task", SHA, "run-t", 1, ONE, "returned", "waited", 500_000, 200_000, line["wall_us"])
+    assert record.amiss is None and on.watcher.handed.amiss(record) is None and on.watcher.handed.records == (record,)
+    assert json.loads(record.text()) == asdict(record) and "\n" not in record.text()
+
+
+def test_parent_100_children_300_group_500_of_which_200_are_shared_are_700_and_the_guard_says_the_same(on):
+    counts, now = [0.0, 0.0], [0.0]
+    watch = _Watch(lambda: tuple(counts), lambda: now[0])
+    watch.enter()
+    said = on.call()
+    counts[:], now[0] = [0.1, 0.3], 1.0
+    record = on.watcher.handed.records[0]
+    assert watch.read(said.cpu_us, True, said.waited_us, True) is True
+    assert on.watcher.handed.charged_us(record, 100_000, 300_000) == watch.cpu == 700_000
+
+
+def test_a_healthy_group_is_taken_away_once_by_its_own_record(on):
+    record = on.record()
+    held, handed = ledger(record), on.watcher.handed
+    assert on.ops.retire(ONE, handed.written(record, held)) is True and held.asked == [record]
+    assert on.sim.names().count("rmdir") == 1 and on.ops.frozen is None
+    with pytest.raises(Refused, match="not_our_group"):
+        on.ops.retire(ONE, handed.written(record, held))
+    assert on.sim.names().count("rmdir") == 1 and len(held.asked) == 1
+
+
+def test_every_call_has_its_own_number_and_group_and_each_group_goes_by_its_own_record(on):
+    first, second = on.record(), on.record()
+    assert [(one.chunk, one.group) for one in (first, second)] == [(1, ONE), (2, TWO)]
+    held = ledger(first, second)
+    for path, record in ((TWO, second), (ONE, first)):
+        assert on.ops.retire(path, on.watcher.handed.written(record, held)) is True
+    assert on.sim.dirs == []
+
+
+@pytest.mark.parametrize("end, ended", [("raised", "raised"), ("stopped", "stopped")])
+def test_a_call_that_raised_or_was_stopped_is_settled_all_the_same(on, end, ended):
+    if end == "raised":
+        on.act = lambda: (on.ends(), ("done", "raised", None))[1]
+        on.call()
+    else:
+        on.act = lambda: (on.usage(ONE, 500_000), ("idle",))[1]
+        on.call(cpu_left=400_000)
+    record = on.watcher.handed.records[0]
+    assert (record.ended, record.exit, record.cpu_us, record.overlap_us, record.amiss) == (ended, "waited", 500_000, 200_000, None)
+    assert on.ops.retire(ONE, on.watcher.handed.written(record, ledger(record))) is True
+
+
+# ------------------------------------------------------------- two groups that used the same
+
+
+def test_two_groups_that_used_the_same_are_not_taken_for_each_other(on):
+    first, second = on.record(), on.record()
+    assert (first.cpu_us, first.overlap_us, first.wall_us) == (second.cpu_us, second.overlap_us, second.wall_us) and first != second
+    held = ledger(first, second)
+    stays(on, ONE, second, held)
+    assert held.asked == []
+    assert on.watcher.handed.written(second, held)(TWO, 500_000) is True  # the record was not spent on another's group
+
+
+@pytest.mark.parametrize("change", [{"group": TWO}, {"chunk": 2}, {"run_id": "run-u"}, {"task": "another"}, {"version": "0" * 40}, {"exit": "unsaid"},
+                                     {"ended": "raised"}, {"cpu_us": 500_001}, {"cpu_us": 500_000.0}, {"overlap_us": 199_999}, {"wall_us": None}])
+def test_a_ledger_s_line_that_differs_in_one_thing_alone_is_not_this_call_s(on, change):
+    record = on.record()
+    stays(on, ONE, record, lambda _: replace(record, **change).text())
+
+
+@pytest.mark.parametrize("change", [{"group": TWO}, {"chunk": 2}, {"run_id": "run-u"}])
+def test_a_record_whose_group_is_not_named_after_its_run_and_number_is_of_no_group(on, change):
+    assert replace(on.record(), **change).amiss == "not_its_group"
+
+
+# ------------------------------------------------------------- the number of a call
+
+
+def sent(on):
+    """The number the last call's order went across with."""
+    return on.adapter.channels[-1].end._chunk
+
+
+def refused(on):
+    """One start refused before the system makes or counts anything; the machine is as it was afterwards."""
+    groups, on.sim.groups = on.sim.groups, lambda _path: ("someone-else",)
+    record = on.fails()
+    on.sim.groups = groups
+    assert on.watcher.ready() is True
+    return record
+
+
+def test_a_start_refused_before_there_was_a_group_has_no_number_and_moves_nobody_else_s(on):
+    first = refused(on)
+    assert (first.chunk, first.group, first.exit, first.amiss) == (None, None, "no_group", "no_group")
+    for number in (1, 2, 3):
+        record = on.record()
+        assert (record.chunk, record.group, record.amiss) == (number, f"{ROOT}/run-t-{number}", None) and sent(on) == number
+    record = on.watcher.handed.records[1]
+    assert on.ops.retire(ONE, on.watcher.handed.written(record, ledger(record))) is True
+
+
+def test_a_late_call_and_a_refused_one_do_not_move_the_number_of_the_healthy_one_after_them(on):
+    on.sim.unwaited = True
+    on.call()
+    on.fails()
+    on.sim.unwaited = False
+    assert on.watcher.ready() is True
+    record = on.record()
+    assert [(one.chunk, one.amiss) for one in on.watcher.handed.records] == [(1, "not_waited"), (None, "no_group"), (2, None)]
+    assert record.group == TWO and sent(on) == 2 and on.ops.retire(TWO, on.watcher.handed.written(record, ledger(record))) is True
+
+
+def test_a_number_that_was_used_up_without_a_group_is_nobody_s(on):
+    on.sim.fail.add("mkdir")
+    assert on.fails().chunk is None
+    on.sim.fail.clear()
+    record = on.record()
+    assert (record.chunk, record.group, sent(on), record.amiss) == (2, TWO, 2, None)
+
+
+def test_a_call_made_from_within_another_does_not_change_the_other_s_number(on):
+    events = iter((("ask",), None))
+    on.act = lambda: next(events) or on.ends()
+
+    def permit():
+        with pytest.raises(Exception, match="not_ready"):
+            on.call()
+        return True
+
+    on.watcher.call(WORK, ("the order", permit), LONG, LONG)
+    assert [(one.chunk, one.group, one.amiss) for one in on.watcher.handed.records] == [(None, None, "no_group"), (1, ONE, None)]
+
+
+def test_a_group_given_to_two_calls_is_the_first_one_s_only():
+    records = recorded(Bare(200_000), Bare(200_000)).handed.records
+    assert [(one.group, one.chunk, one.amiss) for one in records] == [(ONE, 1, None), (ONE, None, "bad_chunk")]
+
+
+@pytest.mark.parametrize("name", ["run-t-01", "run-t-0", "run-t-", "run-t", "run-t-1x", "run-t--1", "run-t-+1", "run-t-\u0661", "run-u-1", "t-1", "run-t-1/a", "run-t-" + "9" * 19])
+def test_a_group_not_named_after_the_run_and_one_plain_number_is_nobody_s(name):
+    record = recorded(Bare(200_000, path=f"{ROOT}/{name}")).handed.records[0]
+    assert (record.chunk, record.amiss) == (None, "not_its_group")
+
+
+@pytest.mark.parametrize("chunk", [None, True, 1.0, 0, -1, "1", HUGE])
+def test_a_number_that_is_none_leaves_a_record_unsettled(on, chunk):
+    assert replace(on.record(), chunk=chunk).amiss == "bad_chunk"
+
+
+@pytest.mark.parametrize("line", [None, "", True, 1, b"line", {"cpu_us": 500_000}])
+def test_no_line_or_none_that_is_text_is_no_line(on, line):
+    stays(on, ONE, on.record(), lambda _: line)
+
+
+# ------------------------------------------------------------- not exited, late, in part
+
+
+def test_a_group_not_known_to_be_gone_has_no_usage_and_is_not_nought(on):
+    on.act = lambda: (on.usage(ONE, 500_000), ("done", "returned", 1))[1]
+    on.sim.lingers = True
+    said = on.call()
+    record = on.watcher.handed.records[0]
+    assert said.group_gone is False and (record.exit, record.cpu_us, record.overlap_us, record.wall_us) == ("not_exited", None, None, None)
+    assert record.amiss == "not_exited"
+    with pytest.raises(Unsettled, match="not_exited"):
+        on.watcher.handed.charged_us(record, 100_000, 300_000)
+    held = ledger(record)
+    stays(on, ONE, record, held, "members_present")
+    assert held.asked == []
+
+
+def test_a_worker_waited_for_too_late_is_late_for_good(on):
+    on.sim.unwaited = True
+    said = on.call()
+    record, before = on.watcher.handed.records[0], on.watcher.handed.records[0].text()
+    assert said.waited_us == "not_yet" and (record.exit, record.cpu_us, record.overlap_us) == ("not_waited", 500_000, None)
+    assert record.amiss == "not_waited" and on.sim.names().count("wait") >= WAITS
+    held, written = ledger(record), on.watcher.handed.written(record, ledger(record))
+    assert on.ops.retire(ONE, written) == "child_not_settled" and on.ops.frozen is None  # as before: it may be asked again
+    on.sim.unwaited = False
+    assert on.adapter.waited(ONE) == 200_000 and record.text() == before and record.amiss == "not_waited"
+    with pytest.raises(Unsettled, match="not_waited"):
+        on.watcher.handed.charged_us(record, 100_000, 300_000)
+    stays(on, ONE, record, held)
+    assert held.asked == []
+
+
+def test_a_worker_waited_for_while_the_call_is_settled_is_in_time(on):
+    real, asked = on.sim.wait, []
+
+    def wait(pid):
+        asked.append(pid)
+        return None if len(asked) < WAITS // 2 else real(pid)
+
+    on.sim.wait = wait
+    record = on.record()
+    assert record.amiss is None and record.overlap_us == 200_000 and len(asked) >= WAITS // 2
+
+
+def test_a_second_child_of_the_group_not_waited_for_keeps_it_there(on):
+    """The adapter answers for the one worker it started. Another put in the group is the operations' to know of."""
+    record = on.record()
+    other = type(on.ops._children[0])(999, ONE)
+    other.joined, other.before_us = True, 0
+    on.sim.procs[999] = {"exited": False, "used": 1, "group": ONE}
+    on.ops._children.append(other)
+    held = ledger(record)
+    assert on.ops.retire(ONE, on.watcher.handed.written(record, held)) == "child_not_settled"
+    assert held.asked == [] and ONE in on.sim.dirs
+
+
+def second(on, used=100_000):
+    """The call's worker ends, and before the call is settled another is put in its group by the operations' own fork
+    and join, and ends there too. Returns nothing; its number is `on.other`."""
+    def act():
+        done = on.ends()
+        worker = on.ops.fork((901, 902))
+        on.ops.join(ONE, worker)
+        on.sim.procs[worker.pid]["used"], on.other = used, worker.pid
+        on.sim._gone(worker.pid)
+        return done
+
+    on.act = act
+
+
+def test_a_second_child_of_the_group_that_was_waited_for_is_in_the_overlap_too(on):
+    second(on)
+    said = on.call()
+    record = on.watcher.handed.records[0]
+    assert (record.exit, record.overlap_us, record.amiss) == ("waited", 300_000, None)
+    assert said.waited_us == 200_000  # the answer to the guard is of the one worker, as before
+    assert on.watcher.handed.charged_us(record, 100_000, 300_000) == 600_000
+    assert on.ops.retire(ONE, on.watcher.handed.written(record, ledger(record))) is True
+
+
+def test_a_second_child_of_the_group_not_waited_for_in_time_leaves_the_record_unsettled_for_good(on):
+    second(on)
+    real, late = on.sim.wait, [True]
+    on.sim.wait = lambda pid: None if late and pid == getattr(on, "other", None) else real(pid)
+    record = on.record()
+    assert (record.exit, record.cpu_us, record.overlap_us, record.amiss) == ("not_waited", 500_000, None, "not_waited")
+    held, handed = ledger(record), on.watcher.handed
+    with pytest.raises(Unsettled, match="not_waited"):
+        handed.charged_us(record, 100_000, 200_000)
+    assert on.ops.retire(ONE, handed.written(record, held)) == "child_not_settled"
+    late.clear()
+    stays(on, ONE, record, held)
+    assert held.asked == []
+
+
+def test_a_second_child_whose_wait_broke_leaves_the_record_unsettled(on):
+    second(on)
+    real = on.sim.wait
+    on.sim.wait = lambda pid: "?" if pid == getattr(on, "other", None) else real(pid)
+    record = on.record()
+    assert (record.exit, record.overlap_us, record.amiss) == ("unsaid", None, "wait_unknown") and on.ops.frozen == "wait_unknown"
+
+
+def test_a_child_that_never_became_the_worker_and_whose_wait_broke_leaves_the_record_unsettled(on):
+    on.sim.ready, on.sim.said_by_wait = None, lambda _proc: "?"
+    record = on.fails()
+    assert (record.exit, record.overlap_us, record.amiss) == ("unsaid", None, "wait_unknown")
+
+
+def test_children_that_used_more_than_their_group_did_are_no_overlap(on):
+    second(on, used=300_001)
+    assert (on.record().overlap_us, on.watcher.handed.records[0].amiss) == (None, "overlap_unknown")
+
+
+@pytest.mark.parametrize("lingers", [False, True])
+def test_a_forked_child_that_never_became_the_worker_and_was_not_waited_for_is_not_waited(on, lingers):
+    on.sim.ready, on.sim.unwaited, on.sim.lingers = None, not lingers, lingers
+    record = on.fails()
+    assert on.sim.procs[101]["exited"] is not lingers and on.ops.frozen == "child_left" and on.adapter.waited(ONE) == 0
+    assert (record.chunk, record.ended, record.exit, record.overlap_us, record.amiss) == (1, "not_started", "not_waited", None, "not_waited")
+    with pytest.raises(Unsettled, match="not_waited"):
+        on.watcher.handed.charged_us(record, 100_000, 0)
+    held = ledger(record)
+    assert on.ops.retire(ONE, on.watcher.handed.written(record, held)) == "child_left"
+    on.sim.unwaited = on.sim.lingers = False
+    on.sim._gone(101)
+    stays(on, ONE, record, held)  # late for good, as a worker is
+    assert held.asked == []
+
+
+def test_a_forked_child_that_never_became_the_worker_and_was_waited_for_is_settled(on):
+    on.sim.ready = None
+    record = on.fails()
+    assert (record.exit, record.cpu_us, record.overlap_us, record.amiss) == ("waited", 0, 0, None)
+    assert on.watcher.handed.charged_us(record, 100_000, 200_000) == 300_000  # it was in no group: the children's count has it
+    assert on.ops.retire(ONE, on.watcher.handed.written(record, ledger(record))) is True
+
+
+def test_a_group_that_used_something_with_no_child_known_in_it_has_no_overlap_of_nought(on):
+    on.sim.ready = None
+    kill, on.sim.kill = on.sim.kill, lambda pid: (on.usage(ONE, 500_000), kill(pid))[1]
+    record = on.fails()
+    assert (record.exit, record.cpu_us, record.overlap_us, record.amiss) == ("unsaid", 500_000, None, "wait_unknown")
+
+
+def test_the_operations_answer_for_the_children_of_their_own_groups_only(on):
+    on.record()
+    assert on.ops.shared(ONE) == 200_000 == on.adapter.shared(ONE)
+    with pytest.raises(Refused, match="not_our_group"):
+        on.ops.shared(TWO)
+
+
+def test_operations_that_cannot_answer_for_other_children_leave_the_record_unsettled(on, monkeypatch):
+    monkeypatch.setattr(on.ops, "shared", None, raising=False)
+    said = on.call()
+    record = on.watcher.handed.records[0]
+    assert said.waited_us == 200_000 and (record.exit, record.overlap_us, record.amiss) == ("unsaid", None, "wait_unknown")
+
+
+class Bare:
+    """A group of no particular machine: gone after its call, and saying of the wait what it is made to."""
+
+    def __init__(self, waited, used=500_000, path=ONE, shared="as waited"):
+        self.waited, self.used, self.path = waited, used, path
+        self.shared_us = lambda: self.waited_us() if shared == "as waited" else shared
+
+    def cpu_us(self):
+        return self.used
+
+    def poll(self, _us):
+        return ("done", "returned", 1)
+
+    def kill(self):
+        pass
+
+    def gone(self):
+        return True
+
+    def waited_us(self):
+        if isinstance(self.waited, BaseException):
+            raise self.waited
+        return self.waited
+
+
+class Plain:
+    def __init__(self, *groups):
+        self.groups = list(groups)
+
+    def clock_us(self):
+        return 7
+
+    def spawn(self, _step, _args):
+        return self.groups.pop(0)
+
+
+def recorded(*groups, **names):
+    watcher = GroupSupervisor(Plain(*groups), **{"task": "task", "version": SHA, "run_id": "run-t", **names})
+    for _ in groups:
+        watcher.call(WORK, ("the order", lambda: True), LONG, LONG)
+    return watcher
+
+
+@pytest.mark.parametrize("waited, seen, amiss", [
+    (None, "unsaid", "wait_unknown"), (True, "unsaid", "wait_unknown"), (False, "unsaid", "wait_unknown"), (200_000.0, "unsaid", "wait_unknown"), (0.0, "unsaid", "wait_unknown"),
+    (-1, "unsaid", "wait_unknown"), (HUGE, "unsaid", "wait_unknown"), ("200000", "unsaid", "wait_unknown"), (OSError("wait"), "unsaid", "wait_unknown"),
+    (500_001, "waited", "overlap_unknown"), (HUGE - 1, "waited", "overlap_unknown"), ("not_yet", "not_waited", "not_waited"),
+])
+def test_an_overlap_that_is_not_said_or_cannot_be_is_none_and_not_nought(waited, seen, amiss):
+    handed = recorded(Bare(waited)).handed
+    record = handed.records[0]
+    assert (record.exit, record.overlap_us, record.cpu_us, record.amiss) == (seen, None, 500_000, amiss)
+    with pytest.raises(Unsettled, match=amiss):
+        handed.charged_us(record, 100_000, 300_000)
+    held = ledger(record)
+    assert handed.written(record, held)(ONE, 500_000) is False and held.asked == []
+
+
+@pytest.mark.parametrize("shared, seen, amiss", [
+    (199_999, "unsaid", "wait_unknown"), (0, "unsaid", "wait_unknown"), (None, "unsaid", "wait_unknown"), ("unsaid", "unsaid", "wait_unknown"), (True, "unsaid", "wait_unknown"),
+    ("not_yet", "not_waited", "not_waited"), (500_001, "waited", "overlap_unknown"),
+])
+def test_what_is_said_of_all_the_children_is_what_counts_and_holds_the_worker_s(shared, seen, amiss):
+    record = recorded(Bare(200_000, shared=shared)).handed.records[0]
+    assert (record.exit, record.overlap_us, record.amiss) == (seen, None, amiss)
+
+
+def test_a_group_that_can_not_be_asked_for_all_its_children_is_not_taken_to_have_had_one():
+    group = Bare(200_000)
+    del group.shared_us
+    record = recorded(group).handed.records[0]
+    assert (record.exit, record.overlap_us, record.amiss) == ("unsaid", None, "wait_unknown")
+
+
+def test_a_group_not_known_to_be_gone_is_not_asked_for_its_other_children():
+    group, asked = Bare(200_000), []
+    group.gone, group.shared_us = lambda: False, lambda: asked.append(1)
+    assert recorded(group).handed.records[0].exit == "not_exited" and asked == []
+
+
+@pytest.mark.parametrize("waited", [0, 1, 500_000])
+def test_an_overlap_that_is_said_is_taken_as_it_is_nought_too(waited):
+    handed = recorded(Bare(waited)).handed
+    assert handed.records[0].amiss is None and handed.charged_us(handed.records[0], 0, 500_000) == 1_000_000 - waited
+
+
+def test_a_group_that_does_not_say_which_it_is_is_nobody_s():
+    group = Bare(200_000)
+    del group.path
+    assert recorded(group).handed.records[0].amiss == "not_its_group"
+    assert recorded(Bare(200_000, path=1)).handed.records[0].group is None
+
+
+@pytest.mark.parametrize("names", [{"version": "a1b2c3d"}, {"version": SHA.upper()}, {"version": None}, {"task": ""}, {"task": object()}, {"run_id": 5}])
+def test_a_record_without_a_task_a_full_version_or_a_run_is_no_one_s(names):
+    record = recorded(Bare(200_000), **names).handed.records[0]
+    assert record.amiss == "unlabelled"
+
+
+# ------------------------------------------------------------- the sum
+
+
+@pytest.mark.parametrize("own, children, why", [
+    (100_000, 199_999, "overlap_unknown"), (100_000, 0, "overlap_unknown"), (True, 300_000, "usage_unknown"), (100_000, True, "usage_unknown"), (0.1, 300_000, "usage_unknown"),
+    (100_000, 300_000.0, "usage_unknown"), (-1, 300_000, "usage_unknown"), (100_000, -1, "usage_unknown"), (None, 300_000, "usage_unknown"), (100_000, None, "usage_unknown"),
+    (HUGE, 300_000, "usage_unknown"), (100_000, HUGE, "usage_unknown"), (HUGE - 1, 300_000, "usage_unknown"), (float("nan"), 300_000, "usage_unknown"),
+])
+def test_no_sum_is_made_of_counts_that_are_none_or_do_not_hold_what_is_shared(on, own, children, why):
+    record = on.record()
+    with pytest.raises(Unsettled, match=why):
+        on.watcher.handed.charged_us(record, own, children)
+
+
+@pytest.mark.parametrize("name", ["cpu_us", "overlap_us", "wall_us"])
+@pytest.mark.parametrize("value", [None, True, 1.0, -1, HUGE, "1"])
+def test_a_figure_that_is_no_count_leaves_a_record_unsettled(on, name, value):
+    assert replace(on.record(), **{name: value}).amiss == ("overlap_unknown" if name == "overlap_us" else "usage_unknown")
+
+
+def test_more_shared_than_the_group_used_is_no_overlap_whoever_made_the_record(on):
+    record = on.record()
+    assert replace(record, overlap_us=500_000).amiss is None and replace(record, overlap_us=500_001).amiss == "overlap_unknown"
+
+
+# ------------------------------------------------------------- a meter that went back
+
+
+def test_a_meter_that_went_back_in_the_call_leaves_no_usage_though_it_is_put_right(on):
+    steps = iter((500_000, 400_000))
+
+    def back():
+        on.usage(ONE, next(steps))
+        return ("idle",)
+
+    on.act = back
+    record = on.fails()
+    assert (record.ended, record.cpu_us, record.overlap_us, record.amiss) == ("unknown", None, None, "end_unknown")
+    on.usage(ONE, 500_000)
+    held = ledger(record)
+    stays(on, ONE, record, held, "usage_went_back")
+    assert held.asked == []
+
+
+def test_a_meter_that_went_back_at_the_last_reading_of_any_group_leaves_no_usage():
+    group = Bare(200_000)
+    said = iter((500_000, 400_000))
+    group.cpu_us = lambda: next(said)
+    watcher = GroupSupervisor(Plain(group), "task", SHA, "run-t")
+    with pytest.raises(Unsupervisable):
+        watcher.call(WORK, ("the order", lambda: True), LONG, LONG)
+    assert (watcher.handed.records[0].cpu_us, watcher.handed.records[0].amiss) == (None, "end_unknown")
+
+
+@pytest.mark.parametrize("after", [499_999, 0])
+def test_a_meter_that_went_back_between_the_calls_or_before_the_group_is_taken_away_keeps_it_there(on, after):
+    first, second = on.record(), on.record()
+    on.usage(ONE, after)
+    held = ledger(first, second)
+    stays(on, ONE, first, held, "usage_went_back")
+    on.usage(ONE, 500_000)  # put right: not unsaid, and nothing else is taken away on these operations either
+    for path, record in ((ONE, first), (TWO, second)):
+        stays(on, path, record, held, "usage_went_back")
+    assert held.asked == []
+
+
+def test_a_meter_that_went_on_after_the_record_was_made_is_not_what_it_says(on):
+    record = on.record()
+    on.usage(ONE, 500_001)
+    stays(on, ONE, record, ledger(record))
+
+
+@pytest.mark.parametrize("used", [499_999, 500_001, 500_000.0, True, None, 0])
+def test_told_another_usage_than_its_own_a_record_says_no(on, used):
+    record = on.record()
+    held = ledger(record)
+    assert on.watcher.handed.written(record, held)(ONE, used) is False and held.asked == []
+
+
+# ------------------------------------------------------------- a call that failed
+
+
+def test_a_start_that_made_no_group_has_a_record_of_nothing(on):
+    on.sim.fail.add("mkdir")
+    record = on.fails()
+    assert (record.chunk, record.group, record.ended, record.exit, record.cpu_us, record.overlap_us) == (None, None, "not_started", "no_group", None, None)
+    assert record.amiss == "no_group" and on.watcher.handed.written(record, ledger(record))(None, None) is False
+
+
+def test_a_directory_made_by_a_making_that_broke_off_is_in_no_record_and_nothing_is_made_beside_it(on):
+    make = on.sim.mkdir
+
+    def mkdir(path):
+        make(path)
+        raise KeyboardInterrupt
+
+    on.sim.mkdir = mkdir
+    record = on.fails(KeyboardInterrupt)
+    assert (record.chunk, record.group, record.exit, record.amiss) == (None, None, "no_group", "no_group") and on.sim.dirs == [ONE]
+    on.sim.mkdir = make
+    assert on.watcher.ready() is False and on.fails().amiss == "no_group" and on.sim.dirs == [ONE]
+
+
+def test_a_start_that_failed_with_its_worker_in_the_group_is_settled_as_any_other(on):
+    on.sim.fail.add("bind")
+    kill, on.sim.kill = on.sim.kill, lambda pid: (on.usage(ONE, 500_000), kill(pid))[1]
+    record = on.fails()
+    assert (record.ended, record.exit, record.cpu_us, record.overlap_us, record.amiss) == ("not_started", "waited", 500_000, 200_000, None)
+    assert on.ops.retire(ONE, on.watcher.handed.written(record, ledger(record))) is True
+
+
+def test_a_group_that_held_somebody_before_anything_was_started_is_not_this_call_s(on):
+    make = on.sim.mkdir
+
+    def mkdir(path):
+        make(path)
+        on.sim.files.update({path + "/cgroup.procs": "77\n", path + "/cgroup.events": "populated 1\n"})
+
+    on.sim.mkdir = mkdir
+    record = on.fails()
+    assert (record.group, record.ended, record.exit, record.cpu_us, record.amiss) == (ONE, "not_started", "not_exited", None, "not_exited")
+
+
+@pytest.mark.parametrize("breaks", [OSError("kill"), KeyboardInterrupt()])
+@pytest.mark.parametrize("where", ["gone", "cpu_us", "waited_us", "shared_us"])
+def test_an_asking_that_breaks_as_the_call_is_settled_leaves_one_record_and_that_is_not_settled(where, breaks):
+    group, usual = Bare(200_000), []
+    group.poll = lambda _us: (setattr(group, where, broken), ("lost",))[1]
+
+    def broken():
+        usual.append(where)
+        raise breaks
+
+    watcher = GroupSupervisor(Plain(group), "task", SHA, "run-t")
+    try:
+        watcher.call(WORK, ("the order", lambda: True), LONG, LONG)
+    except (Unsupervisable, OSError, KeyboardInterrupt):
+        pass
+    assert usual and len(watcher.records) == len(watcher.handed.records) == 1
+    record = watcher.handed.records[0]
+    assert record.amiss is not None and record.overlap_us is None and record.group == ONE
+    assert watcher.handed.written(record, ledger(record))(ONE, 500_000) is False
+
+
+@pytest.mark.parametrize("breaks", [None, OSError("kill"), KeyboardInterrupt()])
+@pytest.mark.parametrize("gone", [True, False])
+def test_a_kill_that_breaks_settles_nothing_by_itself_what_the_group_says_of_itself_does(gone, breaks):
+    """Stopped at its limit, so that the kill is all that can break. The group is asked whatever became of the kill."""
+    group, killed = Bare(200_000), []
+    group.gone = lambda: gone
+
+    def kill():
+        killed.append(1)
+        if breaks is not None:
+            raise breaks
+
+    group.kill = kill
+    watcher = GroupSupervisor(Plain(group), "task", SHA, "run-t")
+    if isinstance(breaks, KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            watcher.call(WORK, ("the order", lambda: True), 400_000, LONG)
+    else:
+        assert watcher.call(WORK, ("the order", lambda: True), 400_000, LONG).group_gone is gone
+    record = watcher.handed.records[0]
+    assert killed == [1] and len(watcher.records) == len(watcher.handed.records) == 1 and record.ended == "stopped"
+    assert (record.exit, record.cpu_us, record.overlap_us, record.amiss) == (("waited", 500_000, 200_000, None) if gone else ("not_exited", None, None, "not_exited"))
+
+
+def test_a_call_that_was_none_and_a_clock_that_says_nothing_leave_no_record_and_take_no_number(on):
+    with pytest.raises(Unsupervisable):
+        on.watcher.call(WORK, ("the order", lambda: True), -1, LONG)
+    real, on.sim.clock_us = on.sim.clock_us, lambda: None
+    with pytest.raises(Unsupervisable):
+        on.call()
+    assert on.watcher.handed.records == () and on.watcher.records == []
+    on.sim.clock_us = real
+    assert on.record().amiss is None
+
+
+# ------------------------------------------------------------- used twice, altered, made by hand
+
+
+def test_a_record_is_good_for_one_answer_whoever_asks_with_it(on):
+    record = on.record()
+    held, handed = ledger(record), on.watcher.handed
+    one, other = handed.written(record, held), handed.written(record, held)
+    assert [one(ONE, 500_000), one(ONE, 500_000), other(ONE, 500_000)] == [True, False, False] and len(held.asked) == 1
+
+
+def test_a_record_asked_again_while_the_ledger_is_asked_says_no(on):
+    record, handed, inner = on.record(), on.watcher.handed, []
+
+    def held(one):
+        inner.append(handed.written(record, held)(ONE, 500_000))
+        return one.text()
+
+    assert handed.written(record, held)(ONE, 500_000) is True and inner == [False]
+
+
+def test_a_ledger_that_breaks_off_spends_the_record_and_keeps_the_group(on):
+    def held(_record):
+        raise OSError("ledger")
+
+    record = on.record()
+    stays(on, ONE, record, held, "retire_failed")
+    assert on.watcher.handed.written(record, ledger(record))(ONE, 500_000) is False
+
+
+def test_a_record_cannot_be_changed_and_one_that_was_all_the_same_is_no_longer_ours(on):
+    record = on.record()
+    for name in asdict(record):
+        with pytest.raises(FrozenInstanceError):
+            setattr(record, name, 1)
+    object.__setattr__(record, "overlap_us", 0)
+    assert record.amiss is None and on.watcher.handed.amiss(record) == "not_handed_out"
+    with pytest.raises(Unsettled, match="not_handed_out"):
+        on.watcher.handed.charged_us(record, 100_000, 300_000)
+    held = ledger(record)  # ... though the ledger was written from it
+    stays(on, ONE, record, held)
+    assert held.asked == []
+
+
+@pytest.mark.parametrize("value", [500_000.0, object()])
+def test_altered_to_something_equal_or_to_no_text_is_altered(on, value):
+    record = on.record()
+    object.__setattr__(record, "cpu_us", value)
+    assert on.watcher.handed.amiss(record) == "not_handed_out"
+
+
+def test_altered_while_the_ledger_is_asked_is_a_no(on):
+    record = on.record()
+    text = record.text()
+    stays(on, ONE, record, lambda one: (object.__setattr__(one, "chunk", 2), text)[1])
+
+
+def test_a_record_made_by_hand_or_copied_is_none_of_the_supervisor_s(on):
+    record = on.record()
+    for made in (replace(record), CallRecord(**asdict(record)), None, asdict(record), record.text()):
+        assert on.watcher.handed.amiss(made) == "not_handed_out" and Handed().amiss(record) == "not_handed_out"
+        assert on.watcher.handed.written(made, lambda _: record.text())(ONE, 500_000) is False
+    stays(on, ONE, replace(record), ledger(record))
+
+
+def test_the_supervisor_s_lines_changed_afterwards_do_not_change_the_record(on):
+    record = on.record()
+    text = record.text()
+    on.watcher.records[-1].update(cpu_us=0, group_gone=False)
+    on.watcher.records.clear()
+    assert record.text() == text and on.watcher.handed.amiss(record) is None and on.record().chunk == 2
+
+
+def test_the_supervisor_s_line_changed_while_the_worker_is_waited_for_is_not_what_the_record_says():
+    group = Bare(200_000)
+    watcher = GroupSupervisor(Plain(group), "task", SHA, "run-t")
+    group.waited_us = lambda: (watcher.records[-1].update(cpu_us=200_000, run_id="run-u"), 200_000)[1]
+    watcher.call(WORK, ("the order", lambda: True), LONG, LONG)
+    record = watcher.handed.records[0]
+    assert (record.cpu_us, record.run_id, record.amiss) == (500_000, "run-t", None)
+
+
+def test_the_same_run_supervised_anew_gives_the_same_text_so_the_ledger_must_write_a_call_once(on, monkeypatch):
+    """What a record can not say, and the ledger has to hold to: see the module. The line of the first call would do
+    for the second one's group; what stands against it is that the second call's own line can not be written."""
+    book = sqlite3.connect(":memory:")
+    book.execute("CREATE TABLE line (run_id TEXT NOT NULL, chunk INTEGER NOT NULL, said TEXT NOT NULL, PRIMARY KEY (run_id, chunk)) STRICT")
+
+    def write(record):
+        book.execute("INSERT INTO line VALUES (?, ?, ?)", (record.run_id, record.chunk, record.text()))
+
+    first = on.record()
+    write(first)
+    assert on.ops.retire(ONE, on.watcher.handed.written(first, ledger(first))) is True
+    anew = Machine(monkeypatch)
+    again = anew.record()
+    assert again.text() == first.text() and again is not first
+    with pytest.raises(sqlite3.IntegrityError):
+        write(again)
+    assert anew.watcher.handed.amiss(first) == "not_handed_out" and on.watcher.handed.amiss(again) == "not_handed_out"
+    assert anew.ops.retire(ONE, anew.watcher.handed.written(again, ledger(first))) is True  # the limit, as it is
+
+
+# ------------------------------------------------------------- operations that do nothing more
+
+
+def test_frozen_operations_take_nothing_away_and_do_not_spend_the_record(on):
+    record = on.record()
+    on.ops._freeze("wait_unknown")
+    held = ledger(record)
+    stays(on, ONE, record, held, "wait_unknown")
+    assert held.asked == [] and on.watcher.handed.amiss(record) is None
+    later = on.fails()
+    assert (later.chunk, later.exit, later.amiss) == (None, "no_group", "no_group") and on.sim.dirs == [ONE]
+
+
+@pytest.mark.parametrize("how", [KeyboardInterrupt, SystemExit, RuntimeError, None, -1, True, "101"])
+def test_a_child_that_may_have_been_made_and_has_no_number_is_not_no_child(on, how):
+    """The system made it, and the call was broken off before its number was had: nought used, nought shared was said."""
+    real = on.sim.fork
+
+    def fork():
+        real()
+        if isinstance(how, type):
+            raise how
+        return how
+
+    on.sim.fork = fork
+    record = on.fails()
+    assert (record.exit, record.overlap_us, record.amiss) == ("unsaid", None, "wait_unknown") and on.ops.frozen == "child_unknown"
+    with pytest.raises(Unsettled):
+        on.watcher.handed.charged_us(record, 100_000, 0)
+    stays(on, ONE, record, ledger(record), "child_unknown")
+    on.sim.fork = real
+    again = on.fails()  # and nothing more is started on these operations
+    assert again.amiss is not None and len(on.sim.procs) == 1
+
+
+def test_a_fork_the_system_refused_made_no_child(on):
+    def fork():
+        raise BlockingIOError
+
+    real, on.sim.fork = on.sim.fork, fork
+    record = on.fails()
+    assert (record.exit, record.cpu_us, record.overlap_us, record.amiss) == ("waited", 0, 0, None) and on.ops.frozen is None
+    on.sim.fork = real
+    assert on.call() is not None and on.watcher.handed.records[-1].amiss is None

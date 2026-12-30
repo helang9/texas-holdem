@@ -58,6 +58,11 @@ class _Group:
     def __init__(self, host, path, channel):
         self._host, self._path, self._channel = host, path, channel
 
+    @property
+    def path(self):
+        """Which group this is: what a call's record names it by (CASH-10B)."""
+        return self._path
+
     def poll(self, timeout_us):
         return self._channel.poll(timeout_us)
 
@@ -74,6 +79,12 @@ class _Group:
         children's count - as the host kept it from each wait; None from a host that keeps none."""
         waited = getattr(self._host, "waited", None)
         return waited(self._path) if callable(waited) else None
+
+    def shared_us(self):
+        """As `waited_us`, of every child there was for this group and not only of the one worker that was started in
+        it (CASH-10B); None from a host that cannot answer for the others."""
+        shared = getattr(self._host, "shared", None)
+        return shared(self._path) if callable(shared) else None
 
     def kill(self):
         self._host.write(self._path + "/cgroup.kill", "1")
