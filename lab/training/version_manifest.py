@@ -72,7 +72,7 @@ WIRE = "e7654e8b8522a5e405d03c0fe8ae19b787677947"  # #81: a yes asked after last
 BOOKING = "35d3e95135d43a7db3ce63f02cd3afb09a5a3b14"  # #51
 RESUME = "7680f7e6dd01df1d9aee6d28b1c8682e9b6e6891"  # #20
 LEDGER = "57a44494012eadfd4bd75ffcf88b60c695865388"  # #4
-ASKED = "5e7ef61dd503e4462e2660e6f23683fe7cfc253f"  # 09D: the entries ask what was loaded (`copy_evidence.Source.loaded`)
+ASKED = "a1ff9091984056ce704b1085dff81392873cd7e7"  # 09D: the entries ask what was loaded (`copy_evidence.Source.loaded`)
 
 # In order. "all": every path of the commit. "missing": those of the commit no rule before it gave. A tuple: those
 # paths, replacing what a rule before gave. (Review 8132134110 for the three of the books; 8196768765 for the rest.)
@@ -147,7 +147,7 @@ MANIFEST = (
     ("training/cash_trial.py", ASKED, "00a56401c4a195da2917b9dc3c44e2a207a14125ad503e655021b944e137d5a2"),
     ("training/cgroup_system.py", SUPERVISOR, "00f7f8c370830c67fffb0448d4e4b55cc6d3e6daf7c3da18215f8a0a916b718b"),
     ("training/chunk_handover.py", MAIN, "b80c7f0b3dbe4b79526de48fa3d22935d3a5e4693cad166539f83e3563a3803f"),
-    ("training/copy_evidence.py", ASKED, "10afde5ce079ab58b1f3a4d1e4a0b4945a1eb79a3ec0b529e626572fe3beb2c1"),
+    ("training/copy_evidence.py", ASKED, "c7d0cde3878a4a4905e5b5cf15a6cb79b225fc163a6c60df1acf573bbfa18a7b"),
     ("training/evaluation_report.py", MAIN, "1375b3dc408912da3ec645e19f80895c3d70d5130603499b38bff4f34fed8360"),
     ("training/evaluation_run.py", MAIN, "ce6ed03be91ebd027d0b2bfeefe784dde72baf62c2d82fa717bd9fc72913ea72"),
     ("training/first_trial_drill.py", MAIN, "9778d39b0d3636fc0831ac119ce17abdf00be5a84d6391c1209039ee2b0a74f2"),
@@ -162,7 +162,7 @@ MANIFEST = (
     ("training/t0_entry.py", ASKED, "9ab75294bcdeb4d04c93e302a102a7326e288d4979a9468a17d4e71d86b5337e"),
     ("training/t0_timing.py", ASKED, "ce9f23b3ea11b660f6af711fbbf347a3c82dc2826c3c0941cead0fc66c799f09"),
     ("training/table_run.py", MAIN, "09bc1bcf5cfadbb0d5544d5ec35009f3fd86006e175d419377e7689c15a5c9f0"),
-    ("training/trial_guard.py", ASKED, "15fb71f1471c4192ac3cf5404ccaa72e95ea79a41d4b1614cf8caaadd50fce65"),
+    ("training/trial_guard.py", ASKED, "d1786490a24d512ecfb2b0fbbbcdb9fbcc555bea42609b61937454bd74962132"),
     ("training/wire_handover.py", WIRE, "23625ff1ddc38c1341444904a925ae91d72ba1c4786eae96e590c338db6bf521"),
 )
 # Per entry: the paths it and the handover end need - `needs` over the manifest's own sources.

@@ -255,24 +255,27 @@ def test_what_an_entry_needs_is_followed_through_the_sources_given_and_no_furthe
 def test_the_rules_take_all_of_the_first_replace_what_is_named_and_add_only_what_is_missing():
     trees = {
         vm.MAIN: {"training/a.py": b"main a", "training/cgroup_system.py": b"main group", "database/x.py": b"main x", "tests/test_a.py": b"t",
-                  "training/tests/test_b.py": b"t", "docs/a.md": b"d", "training/data.json": b"{}"},
+                  "training/tests/test_b.py": b"t", "docs/a.md": b"d", "training/data.json": b"{}", "training/t0_entry.py": b"main e"},
         vm.SUPERVISOR: {"training/cgroup_system.py": b"sup group", "training/host_adapter.py": b"sup host", "training/a.py": b"sup a"},
         vm.WIRE: {"training/wire_handover.py": b"wire", "training/group_supervisor.py": b"wire sup", "training/host_adapter.py": b"wire host", "training/a.py": b"wire a"},
         vm.BOOKING: {"database/x.py": b"booking x", "database/y.py": b"booking y"},
         vm.RESUME: {"database/y.py": b"resume y", "database/z.py": b"resume z"},
         vm.LEDGER: {"database/cash_ledger.py": b"ledger", "database/z.py": b"ledger z"},
         vm.ASKED: {"training/copy_evidence.py": b"asked", "training/t0_timing.py": b"asked t", "training/cash_trial.py": b"asked c", "training/a.py": b"asked a",
-                   "training/trial_guard.py": b"asked g", "training/prestart_check.py": b"asked p"},
+                   "training/trial_guard.py": b"asked g", "training/prestart_check.py": b"asked p", "training/t0_entry.py": b"asked e"},
     }
     said = {path: (commit, digest) for path, commit, digest in vm.rebuilt(trees.__getitem__)}
     want = {"training/a.py": (vm.MAIN, b"main a"), "training/cgroup_system.py": (vm.SUPERVISOR, b"sup group"), "training/host_adapter.py": (vm.WIRE, b"wire host"),
             "training/wire_handover.py": (vm.WIRE, b"wire"), "training/group_supervisor.py": (vm.WIRE, b"wire sup"), "database/x.py": (vm.MAIN, b"main x"), "database/y.py": (vm.BOOKING, b"booking y"),
             "database/z.py": (vm.RESUME, b"resume z"), "database/cash_ledger.py": (vm.LEDGER, b"ledger"),
             "training/copy_evidence.py": (vm.ASKED, b"asked"), "training/t0_timing.py": (vm.ASKED, b"asked t"),
-            "training/cash_trial.py": (vm.ASKED, b"asked c"), "training/trial_guard.py": (vm.ASKED, b"asked g"), "training/prestart_check.py": (vm.ASKED, b"asked p")}
+            "training/cash_trial.py": (vm.ASKED, b"asked c"), "training/trial_guard.py": (vm.ASKED, b"asked g"), "training/prestart_check.py": (vm.ASKED, b"asked p"),
+            "training/t0_entry.py": (vm.ASKED, b"asked e")}
     assert said == {path: (commit, hashlib.sha256(data).hexdigest()) for path, (commit, data) in want.items()}
     with pytest.raises(KeyError):
         vm.rebuilt(lambda commit: {} if commit == vm.WIRE else trees[commit])
+    with pytest.raises(KeyError):  # what a rule names is not taken from an earlier commit where its own lacks it
+        vm.rebuilt(lambda commit: {path: data for path, data in trees[commit].items() if (commit, path) != (vm.ASKED, "training/t0_entry.py")})
 
 
 def test_the_manifest_written_out_is_whole_and_of_full_commits():
@@ -282,7 +285,7 @@ def test_the_manifest_written_out_is_whole_and_of_full_commits():
     by = {path: commit for path, commit, _ in vm.MANIFEST}
     assert by["training/cgroup_system.py"] == vm.SUPERVISOR and by["training/host_adapter.py"] == by["training/wire_handover.py"] == by["training/group_supervisor.py"] == vm.WIRE
     assert by["database/cash_ledger.py"] == vm.LEDGER and by["database/hand_store.py"] == vm.BOOKING and by["training/start_evidence.py"] == vm.MAIN
-    assert by["training/copy_evidence.py"] == by["training/t0_timing.py"] == by["training/cash_trial.py"] == by["training/trial_guard.py"] == by["training/prestart_check.py"] == vm.ASKED
+    assert by["training/copy_evidence.py"] == by["training/t0_timing.py"] == by["training/cash_trial.py"] == by["training/trial_guard.py"] == by["training/prestart_check.py"] == by["training/t0_entry.py"] == vm.ASKED
     assert {path: digest for path, _, digest in vm.MANIFEST}["engine/game_engine.py"] == dict(vm.D01[1])["engine/game_engine.py"]
     assert len(vm.NEEDED) == 2 and all(set(one) <= set(paths) and len(one) == 60 for one in vm.NEEDED)
     assert "training/version_manifest.py" not in paths and not any("test" in path.rpartition("/")[2] for path in paths)

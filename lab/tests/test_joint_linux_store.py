@@ -1381,14 +1381,20 @@ def test_a_trial_beside_a_group_that_had_somebody_in_it_again_has_no_report(tmp_
 
     Two.handed_out(monkeypatch, trial_chain)
     host = OnLinux(piece=4096) if made_with == "one host" else Two("run-t", "run-e", piece=4096)
-    history, real, asked = used(), Beside.frozen, []
+    history, real, asked = used(), Beside.unfit, []
 
-    def last(*given):  # the last thing asked but one: whatever is found from here on, nothing before it knew
+    def act():
         asked.append(part)
         come_back(for_run(host, part), ROOT + f"/{part}-1", False)
-        return real(*given)
 
-    monkeypatch.setattr(Beside, "frozen", last)
+    def last(*given):  # as the last judgment asks for the frozen: whatever is found from here on, nothing before it knew
+        _, undo = as_it_is_asked("frozen", 1, [real], act)
+        try:
+            return real(*given)
+        finally:
+            undo()
+
+    monkeypatch.setattr(Beside, "unfit", last)
     made = Stored(tmp_path, "DELETE", given={"principal": 40_000}).handed(host)
     try:
         more = {"measures": {**made.measures(4), "history": history}, "evaluating": {**made.measures(180), "history": history}}
@@ -2215,3 +2221,66 @@ def test_no_result_is_given_whichever_is_being_asked_as_it_comes_to_nothing(tmp_
     assert came == [True] and found.valid is False
     which = ("a", "b")[side] if entry == "timing" else ("training", "evaluation")[side]
     assert found.reason == {"a refused load": said, "frozen": f"{which}:host_frozen:exit_evidence_missing", "somebody back": f"{which}:group_back"}[cause]
+
+
+# --------------------------------------------- review 8213829098: the same with nothing asked of what was loaded
+
+
+MAKERS_ASKED = [one for one in ASKED if one[0] != "void"]
+ELSEWHERE = [("frozen", 1), ("turned", 1), ("turns", 1)]
+LEFT_THERE = [*((part, ANSWERING[2], *one) for part in ("speed-a", "speed-b", "run-t", "run-e") for one in MAKERS_ASKED),
+              *((part, where, *one) for part in ("speed-a", "speed-b") for where in (*STARTING, *ANSWERING[:2]) for one in ELSEWHERE),
+              *((part, where, *one) for part in ("run-t", "run-e") for where in (STARTING[0], STARTING[2], *ANSWERING[:2]) for one in ELSEWHERE)]
+
+
+@pytest.mark.parametrize("part, where, function, times, cause", [(*one, cause) for one in LEFT_THERE for cause in ("frozen", "somebody back", "nothing")
+                                                                  if cause != "nothing" or one[2] == "turned"])
+def test_a_maker_goes_by_both_sides_at_one_moment_with_no_version_to_ask(tmp_path, monkeypatch, part, where, function, times, cause):
+    """The review's own: the source as it is given, without the asking of what was loaded. One byte of b's second yes
+    was out, and the other side was frozen as the last of the two questions was asked: 500000 us and (2, 26)."""
+    from training import copy_evidence
+
+    timing = part.startswith("speed")
+    Two.handed_out(monkeypatch, table_handover if timing else trial_chain)
+    names = ("speed-a", "speed-b") if timing else ("run-t", "run-e")
+    host = Two(*names, Waited, cost=S // 4, piece=4096) if timing else Two(*names, piece=4096)
+    mine, theirs = for_run(host, part), for_run(host, names[1 - names.index(part)])
+    group = froze_before(theirs) if part == names[0] else ROOT + f"/{names[0]}-1"
+    if part == "run-e":
+        mine.sim.crash = lambda proc: proc.group.endswith("/run-e-1")
+    done, hooks = [], []
+
+    def act():
+        done.append(what_was_done(mine, part))
+        if cause != "nothing":
+            comes_to_nothing(cause, theirs, group, None)
+
+    inside = [copy_evidence.Beside.amiss] if function != "amiss" else []
+    at = At(mine, monkeypatch, part, where, lambda: hooks.append(as_it_is_asked(function, times, inside, act)))
+    evidence = source(tmp_path, TIMED_AT if timing else SHA)
+    assert evidence.loaded is None
+    try:
+        if timing:
+            found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=evidence)
+            hands = written(files)[names.index(part)][0]
+        else:
+            made = Stored(tmp_path, "WAL").handed(host)
+            try:
+                found, trials = made.run(chunk=(4, 7), evidence=evidence)
+                hands = sum(len(one) for one, _ in (made.booked()[TRAINED:] if part == "run-e" else made.booked()[:TRAINED]))
+            finally:
+                made.close()
+    finally:
+        for _, undo in hooks:
+            undo()
+    assert at.fired is True and len(done) == 1
+    if cause == "nothing":  # it goes on, whoever looked on
+        assert yeses(mine, part)[0] >= 2 and ((found.valid, hands) == (True, 2) if timing else hands > 1), found.reason
+        return
+    given = {ANSWERING[0]: [1], ANSWERING[1]: [2], ANSWERING[2]: [2]}.get(where, [])
+    assert what_was_done(mine, part)[:3] == done[0][:3] and found.valid is False, found.reason
+    assert yeses(mine, part) == given and mine.sim.used.get(ROOT + f"/{part}-1", 0) == ((S // 4 if timing else S // 100) if given else 0)
+    assert hands == (1 if part == "run-t" and given else 0) or (hands <= 1 and where == ANSWERING[0])
+    assert part != "speed-b" or trials[0][5:7] == (2, 500)
+    assert part != "run-e" or trials[0][5:7] == (4, 40)
+    assert all(proc.exited for proc in mine.sim.workers)

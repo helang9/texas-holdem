@@ -2261,8 +2261,11 @@ def test_a_book_that_cannot_be_given_back_is_closed_and_not_handed_out(tmp_path,
     monkeypatch.setattr(trial_guard, "_mapped", lambda _db: None)
     first.close()
 
-    def broken(_byte, begin, _end):
+    told = []
+
+    def broken(_byte, begin, begun, _end):
         begin()
+        told.append(begun())
         raise OSError
 
     def never(_end):
@@ -2272,8 +2275,10 @@ def test_a_book_that_cannot_be_given_back_is_closed_and_not_handed_out(tmp_path,
     monkeypatch.setattr(trial_guard, "_follows", lambda byte, *more: real(byte, *more) if byte != FILE_SHARED else broken(byte, *more))
     monkeypatch.setattr(trial_guard, "_given_back", never)
     try:
-        with pytest.raises(trial_guard._KeptAlone):
+        with pytest.raises(trial_guard._KeptAlone) as caught:
             TrialBook(path)
+        # It had begun, had the file to itself, and broke off there: it is not the call that failed.
+        assert told == [True] and type(caught.value.__context__) is OSError
         second = sqlite3.connect(path, isolation_level=None, timeout=0)
         second.execute("INSERT INTO unconfirmed VALUES ('by another')")
         second.close()
