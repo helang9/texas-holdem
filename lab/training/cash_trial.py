@@ -134,6 +134,8 @@ from .trial_guard import (
     process_meter,
 )
 
+_SIDES = ("training", "evaluation")
+
 
 @dataclass(frozen=True)
 class Trial:
@@ -800,10 +802,10 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     if not joint.clear:
         stage, item, _, what = joint.gaps[0] if joint.gaps else ("together", "stages", GAP, "not_clear")
         if stage in (0, 1) and item == "share":  # as the run's own entry would have said it, registering
-            return Trial(False, f"{('training', 'evaluation')[stage]}:{what}")
-        return Trial(False, f"{('training', 'evaluation')[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
+            return Trial(False, f"{_SIDES[stage]}:{what}")
+        return Trial(False, f"{_SIDES[stage] if stage in (0, 1) else 'both'}:{item}:{what}")
     if (number := beside_both.untaken()) is not None:
-        return Trial(False, f"{('training', 'evaluation')[number]}:not_held_to")  # its yes would go out unasked beside the other's group
+        return Trial(False, f"{_SIDES[number]}:not_held_to")  # its yes would go out unasked beside the other's group
     if not hold_to(evidence, (training_supervisor, evaluation_supervisor), made_up, beside_both):
         return Trial(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     # The training's seats too (review 8188489259): what each of its tables really plays from - the agents made for
@@ -852,7 +854,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         trained = training.run(plan, book, name, budgets[0], supervisor=training_supervisor,
                                with_free=((evaluation_plan.run_id, f"cash:{later}"),),
                                with_reserve_ms=budgets[1].cpu_seconds * 1000,
-                               with_held=lambda: None if apart() is None and sitting.held() and stands(evidence) and back() is None else "not_held", **measures)
+                               with_held=lambda: None if apart() is None and sitting.held() and stands(evidence) and beside_both.amiss() is None else "not_held", **measures)
     except FlowError as failed:
         return Trial(False, f"training:{failed.code}")
     waiting["training"] = (plan.run_id, meter, training)
@@ -862,9 +864,11 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
                                 "later_names_cross", "later_share_short"):
         return Trial(False, "evaluation:" + trained.outcome.code[len("later_"):])
     if trained.outcome.code == "not_held" and trained.outcome.status == "refused":
-        return Trial(False, apart() or "training:not_held")  # under its registration's lock: nothing registered
+        return Trial(False, apart() or beside_both.frozen_side(_SIDES) or "training:not_held")  # under its registration's lock: nothing registered
     if (why := apart()) is not None:
         return Trial(False, why, trained)  # what it used stays used; nothing is built on it
+    if (why := beside_both.frozen_side(_SIDES, None if trained.outcome.code == "not_held" else "training")) is not None:
+        return Trial(False, why, trained)
     if not _whole(trained):
         return Trial(False, f"training:{trained.outcome.code}", trained)
     if trained.over is not False:
@@ -913,6 +917,8 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return replace(kept, reason="freeze:over_limit")  # past the first limit, or nothing left to evaluate in: none is started
     # CASH-06C: before the second run is begun, what is left of the share and what the supervisor lacks, once more -
     # as the book and the system stand now, with the training booked. What the training used stays used.
+    if (why := beside_both.frozen_side(_SIDES)) is not None:  # said of the side it is, before the other is asked anything
+        return replace(kept, reason=why)
     try:
         lacking = evaluation_supervisor.missing()
         now = audit(book, history)
@@ -952,13 +958,15 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     try:
         # under the registration's lock and before every permit: the same question of the flows, once more
         judged = evaluation.run(evaluation_plan, book, later, budget, supervisor=evaluation_supervisor,
-                                with_held=lambda: None if apart() is None and seats.held() and stands(evidence) and back() is None else "not_held",
+                                with_held=lambda: None if apart() is None and seats.held() and stands(evidence) and beside_both.amiss() is None else "not_held",
                                 **evaluating)
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")
     waiting["evaluation"] = (evaluation_plan.run_id, meter_later, evaluation)
     waiting["walls"]["evaluation"] = (wall_later, opened, budgets[1].cpu_seconds)
     wall_later()
+    if (why := beside_both.frozen_side(_SIDES, None if judged.outcome.code == "not_held" else "evaluation")) is not None:
+        return replace(kept, reason=why, evaluation=judged)
     if not _whole(judged) or (judged.outcome.status == STOPPED and judged.outcome.code != "hand_limit"):
         return replace(kept, reason=f"evaluation:{judged.outcome.code}", evaluation=judged)
     if judged.over is not False:
@@ -1067,7 +1075,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return replace(kept, reason="training:copy_changed", evaluation=judged, pending_ms=booked[0])
     # ... and what both runs' groups were made with, after everything that reads anything (review 8203185368)
     if (amiss := beside_both.frozen()) is not None:
-        return replace(kept, reason=f"{('training', 'evaluation')[amiss[0]]}:host_frozen:{amiss[1]}", evaluation=judged, pending_ms=booked[0])
+        return replace(kept, reason=f"{_SIDES[amiss[0]]}:host_frozen:{amiss[1]}", evaluation=judged, pending_ms=booked[0])
     if (whose := back()) is not None:  # ... nor beside a group seen gone that had somebody in it again (review 8204409884)
-        return replace(kept, reason=f"{('training', 'evaluation')[whose]}:group_back", evaluation=judged, pending_ms=booked[0])
+        return replace(kept, reason=f"{_SIDES[whose]}:group_back", evaluation=judged, pending_ms=booked[0])
     return replace(kept, valid=True, evaluation=judged, report=found, pending_ms=booked[0])

@@ -663,13 +663,13 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
                              for where in (apart_from(supervisors[n], plans[n]),) if where is not None]
             still = lambda marks=tuple(was for _, was in settled), loose=loose, sent=sent: _all_intact(supervisors) and not loose() \
                 and not moved() and all(_mark(books[n]) == was for n, was in enumerate(marks)) and sent.settles() and stands(evidence) \
-                and back() is None
+                and beside.amiss() is None
             if loose():
                 raise _Loose(*loose()[0])
             if moved() or (number and held is not None and reread(evidence, number, held)):
                 raise FlowError("copy_changed")  # arm b's files are read whole again before it is begun
-            if back() is not None:
-                raise FlowError("group_back")
+            if (amiss := beside.amiss()) is not None:
+                raise _Loose(ARMS[amiss[0]] if amiss[1] != "group_back" else arm, amiss[1])
             if not still():
                 raise FlowError("arm_a_differs" if _all_intact(supervisors) else "files_differ")
             watch = supervisor = _Watching(supervisors[number], still)
@@ -683,7 +683,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
             # ... and both supervisors asked whose they are once more under each arm's registration lock (review
             # 8175893470): one that became another's after the look above is refused there - nothing registered.
             given["with_held"] = lambda loose=loose, sent=sent: \
-                _LOOSE if loose() else "copy_changed" if moved() else "inputs_changed" if not sent.still() else "copy_changed" if not stands(evidence) else None if back() is None else "group_back"
+                _LOOSE if loose() else "copy_changed" if moved() else "inputs_changed" if not sent.still() else "copy_changed" if not stands(evidence) else beside.void()
             record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given)
             if record.outcome.status == "refused" and record.outcome.code == _LOOSE:
                 raise _Loose(*(loose() or [(arm, "run_id:system_of_another_run")])[0])
@@ -699,7 +699,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
             # still (review 8160613013): the entry, refusing, leaves the book as it found it.
             if number:
                 counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], order.back)
-            return Timing(False, f"{arm}:{outcome.code}", tuple(records))
+            return Timing(False, (outcome.code == "host_frozen" and beside.frozen_side(ARMS)) or f"{arm}:{outcome.code}", tuple(records))
         try:
             # Whole: ended by itself, or stopped at its limit of hands and at nothing else - the budget is the case's hands.
             ended = outcome.status == "completed" or (outcome.status, outcome.code) == ("stopped", "hand_limit")
@@ -775,7 +775,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
             whose = loose() or [(arm, "run_id:system_of_another_run")]
             return Timing(False, ":".join(whose[0]), tuple(records))  # the arm whose supervisor it is, and where
         if code is not None:
-            return Timing(False, f"{arm}:{code}", tuple(records))
+            return Timing(False, beside.frozen_side(ARMS, arm) or f"{arm}:{code}", tuple(records))
         inside.append(outcome.cpu_ms)
         whole.append(outcome.cpu_ms + tail[0] + booked[0])
     # After the last reading taken of anything (review 8176299883), and before there is a result: both arms'

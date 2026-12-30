@@ -340,7 +340,8 @@ def turned_among(taken, before, supervisors, made_up):
 
 class Beside:
     """For the length of one entry: no yes, no start and no result once somebody was read in a group seen gone, by
-    whichever of the two makers (review 8204409884). Each maker is handed the asking too, for both: with one each,
+    whichever of the two makers (review 8204409884), or once either found something it cannot make out any more and
+    does nothing further itself (review 8210249786). Each maker is handed the asking too, for both: with one each,
     what the first's finds while the second's yes is on its way out is known there. When the entry is over it stands
     in nobody's way: what is begun later goes by what is found then.
 
@@ -364,7 +365,7 @@ class Beside:
     def takes(self, void):
         """Whether each of the makers took one asking more, for the length of the entry, and is where it was."""
         took = [_took(maker, lambda: None if self._over else void(), self._made_up) for maker in self._taken]
-        return all(took) and all(one is now for one, now in zip(self._taken, makers(self._supervisors), strict=True)) and self.back() is None
+        return all(took) and all(one is now for one, now in zip(self._taken, makers(self._supervisors), strict=True)) and self.amiss() is None
 
     def untaken(self):
         """The number of the first supervisor whose maker did not take the asking, or None. Then nothing is begun: the
@@ -374,8 +375,21 @@ class Beside:
     def frozen(self):
         return frozen_among(self._taken, self._supervisors, self._made_up)
 
+    def amiss(self):
+        """(which, why) of the first of the two that nothing more may be begun or given beside, or None. From memory."""
+        if (why := frozen_among(self._taken, self._supervisors, self._made_up)) is not None:
+            return why[0], f"host_frozen:{why[1]}"
+        return None if (whose := self.back()) is None else (whose, "group_back")
+
+    def frozen_side(self, names, own=None):
+        """Whose operations are frozen and why, in an entry's own words for the two, or None: a run that was refused or
+        not gone on with for it is said to be so of that side, whichever was under way. (`own`: the one under way, that has
+        words of its own for what it found amiss in itself, and is left them.)"""
+        why = self.amiss()
+        return None if why is None or why[1] == "group_back" or names[why[0]] == own else f"{names[why[0]]}:{why[1]}"
+
     def void(self):
-        return None if self._over or self.back() is None else "group_back"
+        return None if self._over or (why := self.amiss()) is None else why[1].partition(":")[0]
 
     def end(self):
         self._over = True

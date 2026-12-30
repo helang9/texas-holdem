@@ -80,6 +80,7 @@ The answer is a status, a fixed code and what was used. An error of the
 callback is not passed on: its text may quote hands.
 """
 
+import contextlib
 import math
 import os
 import re
@@ -223,7 +224,7 @@ def _input_error(trial_id, budget, roles, allowance, chunk):
     return None
 
 
-_SHARED, _RESERVED = 0x40000002, 0x40000001  # where the library locks a database file
+_SHARED = 0x40000002  # where the library locks a database file
 _WRITER, _KEPT = 120, 128  # ... and the index of its log: the one writer, and every process that has it open
 
 
@@ -259,7 +260,6 @@ def _covers(spans, file, *asked):
     return all(any(one == file and first <= byte and (last == "EOF" or byte <= int(last)) for one, first, last in spans) for byte in asked)
 
 
-_LENGTHS = (1, 2, 2, 1, 2, 1, 1, 2)  # how much of its file a connection is let to map, turn by turn, in pages of 4096
 _TURNS = 8  # how often a connection takes a lock and lets go of it again, to be told by
 _TELLING = threading.RLock()  # one connection of this process at a time is asked which file it is on
 
@@ -281,9 +281,10 @@ def _file_of(db):
     file that is not seen or read is not one that is not there (reviews 8204409884, 8208344982), and that there is no
     other is no proof that it is this one. Nor may a second connection be made to the path to try them against each
     other: what lies beside the path may be another file's log or journal, and is written into the file there, or
-    deleted, as it is opened. So it is told by what this connection itself does to its file, and by that alone: how it
-    reads it (`_mapped`), or, where it reads nothing from it, the lock it takes on it (`_held_alone`, `_held`). No
-    other file is read, and the path is not asked at all.
+    deleted, as it is opened. And what appears in this process as this connection does something may be another's doing
+    (review 8210249786). So it is told by what the library says this connection has got hold of at that very moment -
+    a page of its file (`_mapped`), or, where all it reads is in its log, its file to itself (`_held_alone`) - and only
+    where one file alone can be the one. No other file is read, and the path is not asked at all.
 
     This is for a connection that is opened to write, as it is opened. It is not for a check that only reads."""
     if db.in_transaction or _TELLING._is_owned():
@@ -300,21 +301,41 @@ def _file_of(db):
                     db.execute("BEGIN IMMEDIATE")  # one somebody is writing in is not waited for, and not known
                 finally:
                     _over(db)
-                file = _mapped(db)
-                if file is None:
-                    log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
-                    file = _held_alone(db) if log else _held(db)
-                return file
+                log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+                try:
+                    file = _mapped(db)
+                except _Untold:
+                    if not log:
+                        raise
+                    file = None
+                return _held_alone(db) if file is None and log else file
             finally:
-                db.execute(f"PRAGMA busy_timeout = {int(waits)}")
+                _put_back(db, "busy_timeout", waits)
         except sqlite3.Error as why:  # a book that cannot be read or begun in now: not known
             _passed_on(why, outside)
             return None
 
 
 def _over(db):
+    """Whatever this connection has begun is taken back. The library may break that off too (review 8210249786): it is
+    tried again, and a connection that cannot be brought to let go is not gone on with."""
+    for _ in range(_LOOKS):
+        if not db.in_transaction:
+            return
+        with contextlib.suppress(sqlite3.Error):
+            db.execute("ROLLBACK")
     if db.in_transaction:
-        db.execute("ROLLBACK")
+        raise _KeptAlone
+
+
+def _put_back(db, what, was):
+    """A setting of this connection's as it was, or the connection is not gone on with."""
+    for _ in range(_LOOKS):
+        with contextlib.suppress(sqlite3.Error):
+            db.execute(f"PRAGMA {what} = {int(was)}").fetchall()
+            if db.execute(f"PRAGMA {what}").fetchone() == (was,):
+                return
+    raise _KeptAlone
 
 
 def _passed_on(why, outside):
@@ -327,65 +348,104 @@ def _passed_on(why, outside):
 
 
 def _mapped(db):
-    """The file a connection reads its pages from, by its own reading: let to, it reads them through a map of the file,
-    which the system lists by the file itself (`/proc/self/maps`), whatever that is called by now. It is let to map as
-    much as this says and no more, one page in one turn and two in another (`_LENGTHS`), and nothing in between: its
-    file is the one that has one more map of just that length, each time, and none more once it is let to no longer.
-    Whoever else maps a file here maps as much as suits it. None: it read nothing from the file - all may be in its log
-    - or more than one is so. Nothing is written, and nothing read through the map: what it asks for lies past it."""
+    """The file a connection has a page of in use, by a map of it - or None.
+
+    Let to, the library reads a page through a map of the file, which the system lists by the file itself
+    (`/proc/self/maps`), whatever that is called by now. While a statement of a connection's is on such a page, the
+    library will not change how much of its file that connection may map, and says what it was instead of what it was
+    told to be. That is its own word that THIS connection has a map of its file at this moment, and no other's doing
+    can bring it about (review 8210249786). Without it - all it reads is in its log - nothing is told here, whatever
+    else is mapped meanwhile.
+
+    With it, before the looks and after them, its file is among those that have a map no longer than it was let to
+    make, and no shorter than that page needs. When that is one file alone, it is this connection's. When it is more, it is not known which: none is left
+    out for having been there before, or for staying after - that may be somebody taking turns with this one. Nothing is
+    written, and the one page asked for is this connection's own."""
     allowed = db.execute("PRAGMA mmap_size").fetchone()
     if allowed is None:
-        return None  # this library makes no maps
-    follow = None
+        raise _Untold  # this library makes no maps
+    if ("MMAP_READWRITE",) in db.execute("PRAGMA compile_options").fetchall():
+        raise _Untold  # one that maps a database to be written: its maps are not what `_maps` looks for
+    log = db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    page, unit = db.execute("PRAGMA page_size").fetchone()[0], os.sysconf("SC_PAGE_SIZE")
+    limited = lambda much: db.execute(f"PRAGMA mmap_size = {much}").fetchone() == (much,)
     try:
-        for pages in _LENGTHS:
-            db.execute("PRAGMA mmap_size = 0")
-            without = [_maps(), _maps()]
-            db.execute(f"PRAGMA mmap_size = {pages * 4096}")
-            db.execute("PRAGMA shrink_memory")  # what it has in memory it would not read again
+        for table in ("trial", "once", "unconfirmed"):  # any one of them may be in the log, and the others not
+            root = db.execute("SELECT rootpage FROM main.sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
+            if root is None:
+                continue
+            least = root[0] * page  # its map holds that page to its end
+            much = -(-(least + page) // unit) * unit
+            if not (limited(0) and limited(much + unit) and limited(0) and limited(much)):
+                break  # it does not do as it is told: what it says later is no sign
+            db.execute("PRAGMA shrink_memory").fetchall()  # what it has in memory it would not read again
+            on = db.execute(f"SELECT x.rowid FROM main.sqlite_master LEFT JOIN main.{table} AS x NOT INDEXED")
             try:
-                db.execute("BEGIN")
-                for table in ("trial", "once", "unconfirmed"):
-                    db.execute(f"SELECT count(*) FROM main.{table}").fetchall()
-                found = [_maps() for _ in range(_LOOKS)]
+                if limited(much + unit):
+                    continue  # it could be changed: it has no such page
+                looks = [_maps(least, much) for _ in range(_LOOKS)]
+                if db.execute(f"PRAGMA mmap_size = {much + unit}").fetchone() != (much,):
+                    return None
             finally:
-                _over(db)
-            db.execute("PRAGMA mmap_size = 0")
-            without += [_maps(), _maps()]
-            if None in without:
-                return None  # what was there before it, or stays after it, is not known
-            most = lambda looks, file, length=pages * 4096: max(look[file, length] for look in looks)
-            found = [look for look in found if look is not None]
-            now = {file for look in found for file, _ in look if most(found, file) == most(without, file) + 1}
-            follow = now if follow is None else follow & now
-            if not follow:
+                on.close()
+            if not limited(0):
+                return None  # (it is let go of, and may be told again)
+            after = [_maps(least, much) for _ in range(_LOOKS)]
+            if not any(looks):
+                raise _Untold  # there is such a map, and the system does not show it
+            files = {file for look in looks if look for file in look}
+            if len(files) != 1:
                 return None
+            file, = files
+            here = [look[file] for look in looks if look is not None]
+            gone = [look[file] for look in after if look is not None]
+            if sum(there > 0 for there in here) < _LOOKS - 1 or len(gone) < _LOOKS - 1 or max(gone) >= max(here):
+                return None  # not seen as steadily as it was there, or no less of it once this one had let go
+            return file
     finally:
-        db.execute(f"PRAGMA mmap_size = {int(allowed[0])}")
-    return next(iter(follow)) if len(follow) == 1 else None
+        _put_back(db, "mmap_size", allowed[0])
+    if not log:
+        raise _Untold  # it reads its file, and no way was found to be told of it
+    return None
 
 
-def _maps():
-    """How often each file is mapped in this process, by length: {((device, inode), bytes): times} - or None where that
-    cannot be read."""
+def _maps(least, much):
+    """How often each file that may be a database with a page in use is mapped in this process: from its start, shared
+    and to be read alone, over no less than `least` bytes and no more than `much` - {(device, inode): times}, or None
+    where that cannot be read. The library maps a database so. (The index of a log is mapped to be written, a
+    program's own parts to be private.) A file with less than `least` bytes in it has no such page and is not one, nor
+    is one of a length no database has (`_no_book`): the language's own table of character sets, that many a process
+    maps for good."""
     found = Counter()
     try:
-        with open("/proc/self/maps", "rb") as said:  # (names are any bytes at all, and are not looked at)
+        with open("/proc/self/maps", "rb") as said:  # (names are any bytes at all)
             for line in said:
-                there, _, _, device, inode, *_ = line.split(None, 5)
-                if inode != b"0":
-                    (first, last), (major, minor) = there.split(b"-"), device.split(b":")
-                    found[(os.makedev(int(major, 16), int(minor, 16)), int(inode)), int(last, 16) - int(first, 16)] += 1
+                there, how, start, device, inode, *name = line.split(None, 5)
+                (first, last), (major, minor) = there.split(b"-"), device.split(b":")
+                if inode != b"0" and how == b"r--s" and int(start, 16) == 0 and least <= int(last, 16) - int(first, 16) <= much:
+                    file = os.makedev(int(major, 16), int(minor, 16)), int(inode)
+                    if not _no_book(file, name[0].rstrip(b"\n") if name else b"", least):
+                        found[file] += 1
     except (OSError, ValueError):
         return None
     return found
 
 
+def _no_book(file, name, least):
+    """Whether a file is known to be no database with `least` bytes in it, by its own size, where it still has the name:
+    it has fewer, or it is not of whole pages - the smallest there are have 512, and the library writes whole ones."""
+    try:
+        there = os.stat(name)
+    except (OSError, ValueError):
+        return False  # not known: it counts
+    return (there.st_dev, there.st_ino) == file and (there.st_size < least or there.st_size % 512 != 0)
+
+
 def _follows(byte, begin, end):
     """The one file on which this process holds the lock to write at `byte` while this connection has begun, and not
-    after it has ended, in every one of `_TURNS` turns - or None. A lock seen in one look of a state was there. One
-    that is not seen may have been missed, and that it is gone takes all looks but one. A second file that is locked
-    and let go of in any of the turns, and it is not known which is this connection's."""
+    after it has ended, in every one of `_TURNS` turns - or None. It has such a lock while it has begun: where one file
+    alone is so locked, in all the looks together, it is that one. A second, whenever and whosever, and it is not known
+    which is this connection's - also one that was locked before, or stays so."""
     follow = None
     for _ in range(_TURNS):
         try:
@@ -396,18 +456,11 @@ def _follows(byte, begin, end):
         ended = [_writes(byte) for _ in range(_LOOKS)]
         if not any(begun) or sum(look is not None for look in ended) < _LOOKS - 1:
             raise _Untold  # it has begun: there is such a lock, and the system does not show it
-        begun, ended = [look for look in begun if look], [look for look in ended if look]
-        now = set().union(*begun) - set().union(*ended)
-        if len(now) != 1 or sum(now <= look for look in begun) < _LOOKS - 1 or follow not in (None, now):
+        now = set().union(*(look for look in begun if look))
+        if len(now) != 1 or sum(look == now for look in begun) < _LOOKS - 1 or any(look and now & look for look in ended) or follow not in (None, now):
             return None
         follow = now
     return next(iter(follow))
-
-
-def _held(db):
-    """The file of a connection that keeps no log, by its lock on it: it begins to write and lets go of it. Nothing is
-    written, and one somebody else is writing in is not waited for."""
-    return _follows(_RESERVED, lambda: db.execute("BEGIN IMMEDIATE"), lambda: _over(db))
 
 
 def _held_alone(db):
@@ -470,6 +523,13 @@ class TrialBook:
     def __init__(self, path):
         self._path = path
         self._db = sqlite3.connect(path, isolation_level=None)
+        try:
+            self._made()
+        except BaseException:  # broken off: no connection is left behind that may hold a lock
+            self._db.close()
+            raise
+
+    def _made(self):
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS trial ("
             " trial_id TEXT PRIMARY KEY, state TEXT NOT NULL, code TEXT NOT NULL,"
@@ -491,9 +551,6 @@ class TrialBook:
             self._file = _file_of(self._db)
         except _Untold:
             self._file, self._gap = None, "book_file_untold"
-        except BaseException:  # broken off: no connection is left behind that may hold a lock
-            self._db.close()
-            raise
 
     def close(self):
         self._db.close()
