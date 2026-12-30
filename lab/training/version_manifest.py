@@ -72,7 +72,7 @@ WIRE = "e7654e8b8522a5e405d03c0fe8ae19b787677947"  # #81: a yes asked after last
 BOOKING = "35d3e95135d43a7db3ce63f02cd3afb09a5a3b14"  # #51
 RESUME = "7680f7e6dd01df1d9aee6d28b1c8682e9b6e6891"  # #20
 LEDGER = "57a44494012eadfd4bd75ffcf88b60c695865388"  # #4
-ASKED = "d934f48b7f8fe2a68c6baadc45ce3048175b9dc8"  # 09D: the entries ask what was loaded (`copy_evidence.Source.loaded`)
+ASKED = "6c7c9dcf07df789199eee36ea8cf09bcd5cf13e4"  # 09D: the entries ask what was loaded (`copy_evidence.Source.loaded`)
 
 # In order. "all": every path of the commit. "missing": those of the commit no rule before it gave. A tuple: those
 # paths, replacing what a rule before gave. (Review 8132134110 for the three of the books; 8196768765 for the rest.)
@@ -162,7 +162,7 @@ MANIFEST = (
     ("training/t0_entry.py", MAIN, "7c12c2062ab771ff35f5f314a5a509e45fbf566a5ab8cbe1b8a14ee2065f1591"),
     ("training/t0_timing.py", ASKED, "6133b877fbe5611d9c1d2517fa19e090ca7c69becd47dc73fe4b2047272a967f"),
     ("training/table_run.py", MAIN, "09bc1bcf5cfadbb0d5544d5ec35009f3fd86006e175d419377e7689c15a5c9f0"),
-    ("training/trial_guard.py", ASKED, "6ede4ac5ff55c4ebf3264793a389353e140f370f430a242c919c286a76e6f698"),
+    ("training/trial_guard.py", ASKED, "f075aa77faf9eab3ed120a8333248e0879a70bc16a2c5415bc34489bc7528a18"),
     ("training/wire_handover.py", WIRE, "23625ff1ddc38c1341444904a925ae91d72ba1c4786eae96e590c338db6bf521"),
 )
 # Per entry: the paths it and the handover end need - `needs` over the manifest's own sources.
