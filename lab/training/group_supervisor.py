@@ -289,11 +289,13 @@ class GroupSupervisor:
         was not said as a count or is more than the group used. The number is the one the group is named by - the one
         the order went across with - and not a count of the calls: a start refused before there was a group has none
         and moves nobody else's. One group is one call's: named a second time, it has no number."""
-        path = None
+        path = cut = None
         try:
             path = getattr(group, "path", None)
         except Exception:  # noqa: BLE001, S110 - a group that cannot say which it is
             pass
+        except BaseException as broke:  # noqa: BLE001 - nor one that was being asked: passed on once the record is out
+            cut = broke
         names = (value if type(value) is str else "" for value in (line["task"], line["version"], line["run_id"], path))
         task, version, run_id, path = names
         gone, counted = line["group_gone"] is True, _whole(waited)
@@ -309,6 +311,8 @@ class GroupSupervisor:
         overlap = waited if counted and cpu is not None and waited <= cpu else None
         self._issue(CallRecord(task, version, run_id, chunk, path or None, line["ended"], seen, cpu, overlap,
                                line["wall_us"] if final else None))
+        if cut is not None:
+            raise cut
 
     @staticmethod
     def _waited(group, used):

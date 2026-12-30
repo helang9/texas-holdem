@@ -178,14 +178,16 @@ class CgroupSystem:
             # whether it is gone, reads what it used and writes the line. Before the start, a member that is
             # there - or a group that cannot be read - is not known to be ours: nothing is started and
             # nothing is killed; the group still goes with the failure, to be asked, read and written down.
-            if started:
-                try:
-                    group.kill()
-                except Exception:  # noqa: BLE001, S110 - the failure that is raised is the first one
-                    pass
+            # The group is with the failure before the kill is tried, and what cuts this kill short - an
+            # interruption too - takes the place of nothing: the supervisor's own comes next (review 8218628930).
             try:
                 failed.group, failed.started = group, started
             except Exception:  # noqa: BLE001, S110 - a failure that takes no note
                 pass
+            if started:
+                try:
+                    group.kill()
+                except BaseException:  # noqa: BLE001, S110 - the failure that is raised is the first one
+                    pass
             raise
         return group

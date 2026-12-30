@@ -1378,3 +1378,126 @@ def test_no_second_permit_after_a_group_that_can_never_be_asked(tmp_path):
     finally:
         book.close()
     assert [group.answers for group in groups] == [[True], []]
+
+
+# ------------------------------------------------------------- review 8218628930
+
+
+def breaking(on, breaks, times):
+    """The group's kill breaks that many times before the file is written; it had used 500 ms by the first."""
+    write, tried = on.sim.write_text, []
+
+    def write_text(path, text):
+        if path == ONE + "/cgroup.kill":
+            on.usage(ONE, 500_000)
+            tried.append(path)
+            if len(tried) <= times:
+                raise breaks
+        return write(path, text)
+
+    on.sim.write_text = write_text
+    return tried
+
+
+BREAKS = pytest.mark.parametrize("breaks", [OSError("kill"), KeyboardInterrupt()], ids=["fails", "interrupted"])
+
+
+@BREAKS
+@pytest.mark.parametrize("times", [0, 1])
+@pytest.mark.parametrize("by_pid", [True, False])
+def test_the_first_kill_of_a_start_that_failed_may_break_and_the_group_is_the_supervisor_s_all_the_same(on, by_pid, times, breaks):
+    on.sim.fail.add("bind")
+    if not by_pid:
+        on.sim.fail.add("kill")
+    tried = breaking(on, breaks, times)
+    assert on.watcher.ready() is True
+    with pytest.raises(StartFailed) as failed:
+        on.call()
+    assert len(tried) == 2 and on.sim.files[ONE + "/cgroup.procs"] == "" and failed.value.least_cpu_us == 500_000
+    record, = on.watcher.handed.records
+    assert len(on.watcher.records) == 1 and (record.chunk, record.group, record.ended) == (1, ONE, "not_started")
+    assert (record.exit, record.cpu_us, record.overlap_us, record.amiss) == ("waited", 500_000, 200_000, None)
+
+
+@BREAKS
+def test_a_group_whose_every_kill_breaks_is_kept_known_and_nothing_is_started_or_taken_away_after_it(on, breaks):
+    on.sim.fail.update({"bind", "kill"})
+    tried = breaking(on, breaks, HUGE)
+    with pytest.raises(StartFailed) as failed:
+        on.call()
+    record, = on.watcher.handed.records
+    assert len(tried) == 2 and failed.value.least_cpu_us == 500_000 and len(on.watcher.records) == 1
+    assert (record.chunk, record.group, record.exit, record.cpu_us, record.amiss) == (1, ONE, "not_exited", None, "not_exited")
+    assert on.sim.files[ONE + "/cgroup.procs"] == "101\n" and on.watcher.ready() is False
+    with pytest.raises(NotStarted):
+        on.call()
+    assert on.sim.names().count("fork") == 1 and on.sim.dirs == [ONE]
+    assert on.ops.retire(ONE, on.watcher.handed.written(record, ledger(record))) is not True and "rmdir" not in on.sim.names()
+
+
+@BREAKS
+@pytest.mark.parametrize("times", [1, HUGE])
+def test_a_release_that_broke_after_it_was_made_and_a_kill_that_breaks_leave_the_group_to_the_supervisor(on, monkeypatch, times, breaks):
+    release = on.ops.release
+
+    def released(*args):
+        release(*args)
+        on.usage(ONE, 500_000)
+        raise OSError("release")
+
+    monkeypatch.setattr(on.ops, "release", released)
+    tried = breaking(on, breaks, times)
+    with pytest.raises(StartFailed) as failed:
+        on.call()
+    record, = on.watcher.handed.records
+    assert len(tried) == 2 and failed.value.least_cpu_us == 500_000 and (record.chunk, record.group) == (1, ONE)
+    if times == 1:
+        assert on.sim.files[ONE + "/cgroup.procs"] == "" and (record.exit, record.overlap_us, record.amiss) == ("waited", 200_000, None)
+    else:
+        assert on.sim.files[ONE + "/cgroup.procs"] == "101\n" and record.amiss == "not_exited" and on.watcher.ready() is False
+
+
+@pytest.mark.parametrize("name", ["discard", "close_fd"])
+@BREAKS
+def test_what_breaks_as_the_adapter_sees_to_a_failed_start_leaves_the_group_and_what_it_used(on, monkeypatch, breaks, name):
+    """An interruption there goes up, as it did (#81) - and the group, and the least it used, go with it."""
+    on.sim.fail.add("bind")
+    closed = []
+
+    def broken(what):
+        closed.append(what)
+        raise breaks
+
+    monkeypatch.setattr(on.ops, name, broken)
+    kill, on.sim.kill = on.sim.kill, lambda pid: (on.usage(ONE, 500_000), kill(pid))[1]
+    breaking(on, breaks, 0)
+    with pytest.raises(StartFailed if isinstance(breaks, OSError) else KeyboardInterrupt) as failed:
+        on.call()
+    record, = on.watcher.handed.records
+    assert failed.value.least_cpu_us == 500_000 and (record.group, record.ended) == (ONE, "not_started") and len(on.watcher.records) == 1
+    assert len(closed) == len(set(closed)) and on.adapter._ends[ONE] == [] and on.sim.files[ONE + "/cgroup.procs"] == ""
+
+
+@BREAKS
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_group_that_breaks_as_it_is_asked_which_it_is_leaves_one_record_that_is_nobody_s(fails, breaks):
+    class Nameless(Bare):
+        @property
+        def path(self):
+            raise breaks
+
+        @path.setter
+        def path(self, _said):
+            pass
+
+    first = RuntimeError("first")
+    watcher = starting(Nameless(200_000), first if fails else None)
+    if fails or isinstance(breaks, KeyboardInterrupt):
+        with pytest.raises((RuntimeError, KeyboardInterrupt)) as failed:
+            asked_of(watcher)
+        assert failed.value is (first if fails else breaks) and failed.value.least_cpu_us == 500_000
+    else:
+        assert asked_of(watcher).cpu_us == 500_000
+    record, = watcher.handed.records
+    assert (record.chunk, record.group) == (None, None) and record.amiss is not None and len(watcher.records) == 1
+    assert watcher.handed.written(record, ledger(record))(ONE, 500_000) is False

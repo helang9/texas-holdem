@@ -120,8 +120,14 @@ class HostAdapter:
                 raise
 
     def _shut_all(self, path):
+        cut = None
         for end in tuple(self._ends.get(path, ())):  # each for itself: one that fails does not keep the others open
-            self._shut(path, end)
+            try:
+                self._shut(path, end)
+            except BaseException as broke:  # noqa: BLE001 - nor does an interruption, which is passed on after the last
+                cut = cut or broke
+        if cut is not None:
+            raise cut
 
     def hold(self, void):
         """Hand on to the operations one asking more that every action is held to (`LinuxOps.hold`). True when they
