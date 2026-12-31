@@ -66,7 +66,10 @@ line's use and overlap, L the limit, A = L - T:
         have stopped it sooner. A sum that is at L itself stops, whatever a stretch cost
     each call took a hand for each reading it needs so - the more of what its use and its time need: by both clocks the same - and
         all of them no more than were trained
-    the time of each call is held in the same way, a microsecond less than its line says (two clocks are cut off apart)
+    the time is held in the same way. It is one clock, that never goes back, and the calls come one after the other. A line's time is the
+        whole microseconds of its end less those of its beginning, the guard's is all since its start, rounded: each is a microsecond
+        off at the most, for one call, for some that follow each other and for all of them - ONCE, not once for each. So by the guard each
+        call took its line's time less one, or more; and up to the end of any of them, all the times of the lines added up, less one
 Of a run between two readings of the meter, O and K what this process and its children rose by, U what was used after its trial:
     T + U = O + K + sum(g) - sum(w), and sum(w) <= K. Where both readings are its own, both ways; where a run had no reading of its
         own as it began - after one of another share, or a person - only that all of them together are no more
@@ -78,8 +81,12 @@ Of a run between two readings of the meter, O and K what this process and its ch
     a person who clears a run whose tail was only held may keep that: what was left of its limit, to the millisecond. It is charged and
         is no measure, and in the cleared row nothing says so. So where no run took over from a cleared one and its tail is just that,
         nothing was used after its trial for certain (`_kept_as_held`)
-Of all: ms + tail within the run's limit, or marked over - by a person too, who clears one that shows it; the limit of a run is whole
-seconds, those of its trial's budget and the reserve, or where it was refused before a trial, of the least to the most a run is given;
+Of all: ms + tail within the run's limit, or marked over - by a person too, who clears one that shows it; and the times of its lines added
+up, less one microsecond, within it too (the entry rounds nothing: it is the seconds of a clock that has gone on for months that do not
+tell so little apart any more). The limit of a run is whole seconds, those of its trial's budget and the reserve, or where it was refused
+before a trial, of the least to the most a run is given. More than whole seconds only the evaluation of a first cash trial has, that is
+given what its training's freeze left: up to 999 ms, for what is booked after it ended, and only where that training is one
+`cash_trial` goes on from (`_spare`, `_built_on`);
 and of each share, what was used before a run and all it was given no more than the share.
 
 What cannot be told is what the guard could have left as well; `test_run_material` has it leave each such book it
@@ -212,7 +219,7 @@ _WAYS = {
 # the trial's own word for it that its records were not its calls. It would have ended well: what is booked is as it is there
 _NOT_WHOLE = ("call_unrecorded", "call_on_record")
 _WELL = tuple(way for (state, _), ways in _WAYS.items() if state in (COMPLETED, STOPPED) for way in ways)
-_SLACK_MS = 999  # what an evaluation's limit may be more than its whole seconds (`cash_trial`: `also=-slack`)
+_SPARE_MS = 999  # what an evaluation's limit may be more than its whole seconds (`cash_trial`: `also=-slack`; `_spare`)
 _DOUBT, _UNSURE = "calls_in_doubt", "use_in_doubt"  # why nothing is held that rests on calls, or on a use, not made out
 _TORN = ("book_inconsistent", "book_unverifiable")  # `audit`'s words for a book that contradicts itself: not which row is wrong
 _SUMS = ("balance", "share", "entry", "reclaimed")  # of what is answered from the book, what rests on what was used
@@ -446,18 +453,24 @@ def _needs(calls, room):
     return None if any(apart > room for apart, _ in calls) else [max(-(-whole // room) - 2, 1) for _, whole in calls]
 
 
-def _reached(rule, least, most, calls, way, hands, full, limit):
+def _reached(rule, least, most, calls, way, hands, full, limit, off=0):
     """The fewest hands the calls must have been given, one number for each whose hands are counted, for one course of the
     guard's readings to end as `rule` says - with between `least` and `most` used in all, and by each of `calls` what its line
     says - or None: there is none. All that is no call's may have been used at any reading.
 
     Before each call, and at each permit, the guard found no limit reached: neither the sum, nor the sum and the dearest
     stretch so far once more. Both only grow: it is the last time it found that that counts. After it there is no bound but
-    the rule's. So all that need not have been before it is taken to have been after."""
-    which, spent = way[0], sum(whole for _, whole in calls)
+    the rule's. So all that need not have been before it is taken to have been after.
+
+    `off`: how much less than its line says a call can have been by the guard's count - and no more than that for all up to any of them
+    together. What each is less than its line then went by between two calls: there is a stretch for it."""
+    which, added = way[0], lambda some: max(sum(whole for _, whole in some) - off, 0)
+    spent = added(calls)
     least = max(least, spent)
     if (least > most and rule != UNREAD) or (which == NO_MORE and spent > limit):
         return None  # (it was looked at as the last call was back: then it would have ended there)
+    before = calls if which == UNSEEN or not calls else calls[:-1]
+    clear, calls = added(before), [(apart, max(whole - off, 0)) for apart, whole in calls]
     if rule == SPARED:  # it was so to the end. There are no more stretches than readings: one before each call and, but for
         # an idle last call, one more; one at each permit; one at a permit refused, which is not where the last hand of the
         # budget was given (`full`); one as the call is back
@@ -468,12 +481,11 @@ def _reached(rule, least, most, calls, way, hands, full, limit):
         if needs and which == IDLE:
             return None if calls[-1][1] > 2 * room else needs[:-1]
         return needs if not needs or not full else [*needs[:-1], max(-(-calls[-1][1] // room) - 1, 1)]
-    before, last = (calls, 0) if which == UNSEEN or not calls else (calls[:-1], calls[-1][1])
-    spent -= last
-    room = limit - spent
+    before, last = calls[:len(before)], sum(whole for _, whole in calls[len(before):])
+    room = limit - clear
     if rule == NEAR:  # with the most that can have been used - where it is the limit itself the least stretch will do
         most = min(most, limit)
-        short, after, dearest = limit - most + 1, most - spent, max((whole for _, whole in before), default=0)
+        short, after, dearest = limit - most + 1, most - clear, max((whole for _, whole in before), default=0)
         if after < 1:
             return None  # nothing was used since it was not so
         if short > max(after, dearest) and short - dearest > after - max(last, 1):
@@ -488,21 +500,48 @@ def _course(way, trial, hands, lines, span):
     """Whether there is ONE course of the guard's readings by which it closes a trial of so many hands on this way out with this
     row and these lines, the processor's part of it (between the `span`'s two, by the meter as the runs beside it have it) and the
     clock's by the same hands to the same calls. `lines`: of each call (what no other count shows of its use, its use, how long
-    it took). Both clocks are the machine's one (`time.monotonic`), each cut off to whole microseconds."""
+    it took). What the lines say of time and what the guard reads is one clock (`time.monotonic`): the lines by its whole microseconds
+    (`group_supervisor`), the guard by the time since its start, rounded (`_Watch.read`). The processor's counts are whole as they are."""
     _, _, books, *rules = way
     _, _, _, seconds, budget, booked, ms = trial
     limit, whole = seconds * 1_000_000, books == BUDGET and ms == seconds * 1000
     if booked != (budget if books == BUDGET else hands) or (books == BUDGET and ms < seconds * 1000):
         return False
-    of_time = [(0, max(took - 1, 0)) for *_, took in lines]
-    needs = [_reached(rule, *most, calls, way, hands, hands == budget, limit) for rule, most, calls in (
-        (rules[0], (max(0 if whole else ms * 1000 - 999, span[0]), min(ms * 1000, span[1], _MOST)), [one[:2] for one in lines]), (rules[1], (0, _MOST), of_time))]
+    needs = [_reached(rule, *most, calls, way, hands, hands == budget, limit, off) for rule, most, calls, off in (
+        (rules[0], (max(0 if whole else ms * 1000 - 999, span[0]), min(ms * 1000, span[1], _MOST)), [one[:2] for one in lines], 0), (rules[1], (0, _MOST), [(0, took) for *_, took in lines], 1))]
     return None not in needs and sum(map(max, *needs)) <= hands
 
 
 def _late(trial, tail, lines):
-    """Whether the calls alone took longer than the whole run was given, and it is not marked over for that."""
-    return tail is not None and not tail[1] and tail[2] != _HELD and sum(max(_use(said)[2] - 1, 0) for said in lines.values()) > (trial[3] + RESERVE_SECONDS) * 1_000_000
+    """Whether the calls alone took longer than the whole run was given, and it is not marked over for that. They came one after the other
+    within it, on its own clock: by whole microseconds all of them together are less than one more than what the run took."""
+    return tail is not None and not tail[1] and tail[2] != _HELD and sum(_use(said)[2] for said in lines.values()) - 1 > (trial[3] + RESERVE_SECONDS) * 1_000_000
+
+
+def _built_on(trained, run, seen):
+    """Whether `cash_trial` can have gone on from the one of these two runs to the other: from its training to that one's evaluation. It
+    asks for a first cash run of the most seconds that a run is given (`FIRST_BUDGET`), that ended well and trained all the hands it was
+    given and booked no others - two tables a schedule, so an even number - and was not over with its freeze booked to it. And both are of
+    one task, one version and what that depends on. A run of another share that came after it can have marked it over since, by what it
+    booked to it then: then it is over by its milliseconds too, and whether it was before is not known."""
+    trial, given, (ms, over, *_) = seen.trials.get(trained[7]), _given(trained), seen.tails.get(trained[0], (0, 0))
+    if trial is None or given is None or (*trained[3:5], *trained[1:3], trained[5]) != ("cash", 1, *run[1:3], run[5]):
+        return False
+    runs = list(seen.runs.values())
+    since = runs[runs.index(trained) + 1][3] != "cash" and given[3] + ms > CPU_LIMIT_SECONDS * 1000
+    return trial[1] in (COMPLETED, STOPPED) and trial[3] == CPU_LIMIT_SECONDS - RESERVE_SECONDS and given[2] == trial[4] == trial[5] and trial[4] % 2 == 0 \
+        and ms > 0 and (not over or since)
+
+
+def _spare(run, seen):
+    """How many milliseconds more than its whole seconds a run may have cost, by what is booked after it ended, and not be marked over:
+    none - but for the evaluation of a first cash trial (`cash_trial`). That is given what is left of its budget once the training's
+    freeze is booked to the training: the seconds go to the entry, and what is left of a second is let by as its end is booked. So there
+    is some only where the training is one that is gone on from (`_built_on`) and some was booked to it so, and of the most that a run is
+    given a second is gone. How much of what was booked to it was the freeze's is not written: so it is the most there can be."""
+    runs = list(seen.runs.values())
+    trained = next((one for one in runs[:runs.index(run)] if f"{one[7]}-evaluation" == run[7]), None)
+    return _SPARE_MS if (run[3], run[4]) == ("cash", 0) and trained is not None and _built_on(trained, run, seen) else 0
 
 
 def _given(run):
@@ -519,10 +558,10 @@ def _a_limit(ms):
     return ms % 1000 == 0 and (RESERVE_SECONDS + 1) * 1000 <= ms <= CPU_LIMIT_SECONDS * 1000
 
 
-def _account(run, trial, tail, left):
+def _account(run, trial, tail, left, spare=0):
     """What a run says of its trial, and what it was given and cost with it, against the trial's own row: the first that the
     entry (`t0_entry`) does not write, or None. `tail`: (milliseconds after the trial, whether it is marked over, whether that
-    is only held). What is held is what was left of the budget, or more: it is not judged until it is measured, and where it
+    is only held). `spare`: what it may be over and not be marked (`_spare`). What is held is what was left of the budget, or more: it is not judged until it is measured, and where it
     never was the book is stopped by that."""
     given = _given(run)
     if not (run[8] == _PENDING) == (run[9] == "") == (given is None):
@@ -540,7 +579,7 @@ def _account(run, trial, tail, left):
         if not (1 <= trial[3] <= CPU_LIMIT_SECONDS - RESERVE_SECONDS and 1 <= trial[4] <= HAND_LIMIT) or left not in (None, limit):
             return "not_its_budget"
     used = 0 if given is None else given[3]
-    if tail is not None and not tail[1] and tail[2] != _HELD and (used > limit or used + tail[0] > limit + _SLACK_MS):
+    if tail is not None and not tail[1] and tail[2] != _HELD and (used > limit or used + tail[0] > limit + (spare if limit < CPU_LIMIT_SECONDS * 1000 else 0)):
         return "over_not_marked"
     return None
 
@@ -731,7 +770,7 @@ def _begun_with_room(seen):
         trial, given, kind = seen.trials.get(run[7]), _given(run), run[3]
         ms, over = seen.tails.get(run_id, (0, 1))[:2]
         left = seen.left.get(run_id, (None, None))[1]  # (refused, and not written any more: the least it can have been)
-        asked = (trial[3] + RESERVE_SECONDS) * 1000 if trial else left or max(RESERVE_SECONDS + 1, 0 if over else ms // 1000) * 1000
+        asked = (trial[3] + RESERVE_SECONDS) * 1000 if trial else left or max(RESERVE_SECONDS + 1, 0 if over else -((_spare(run, seen) - ms) // 1000)) * 1000
         if kind in used and used[kind] + asked > SHARES[kind] * 1000:
             found.append((run_id, "share_exhausted"))
         used[kind] = used.get(kind, 0) + (given[3] if given else 0) + ms
@@ -749,7 +788,7 @@ def _doubts(seen):
             found.append((run_id, lost, "no_line"))
     for run_id, run in seen.runs.items():
         trial, lines = seen.trials.get(run[7]), seen.calls.get(run_id, {})
-        if word := _account(run, trial, seen.tails.get(run_id), seen.left.get(run_id, (None, None))[1]):
+        if word := _account(run, trial, seen.tails.get(run_id), seen.left.get(run_id, (None, None))[1], _spare(run, seen)):
             found.append((run_id, None, word))
             if trial is None and not lines:
                 found.append((run_id, None, "no_line"))
