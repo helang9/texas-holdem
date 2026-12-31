@@ -237,6 +237,184 @@ def test_after_a_dear_hand_the_guard_stops_as_soon_as_another_like_it_would_not_
     assert go(book, machine, chunk=1000) == Outcome("stopped", "cpu_limit", 2, 1_001_000)  # 1001 + 1000 would be over
 
 
+# ----------------------------------------- review of f0d9629: what went by before the first call is off what is left
+
+
+@pytest.mark.parametrize("waited, hands", [(0, 1000), (1000, 800), (1799, 1), (1800, 0), (1801, 0)])
+@pytest.mark.parametrize("chunk", [1, 1000])
+def test_the_time_before_the_first_call_is_taken_off_once_and_is_no_hand_s(book, waited, hands, chunk):
+    """The start is where the caller says it is. It was off twice: a wait was taken for the dearest hand so far as well."""
+    machine = Machine(own=0.001, wall=1.0)
+    first, given = [machine.now - waited], []
+    call = machine.call
+    machine.call = lambda step, args, cpu_left, wall_left: (given.append((wall_left, machine.now)), call(step, args, cpu_left, wall_left))[1]
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, machine.step, supervisor=machine, cores=lambda: 1, chunk=chunk,
+                      meter=machine.meter, clock=lambda: first.pop() if first else machine.now)
+    assert machine.trained == hands and found.code == ("hand_limit" if hands == 1000 else "wall_overrun" if waited == 1801 else "wall_limit")
+    assert [left for left, _ in given[:1]] == ([(1800 - waited) * 1_000_000] if hands else [])
+
+
+@pytest.mark.parametrize("waited, hands, code", [(1700, 100, "wall_limit"), (1800, 0, "wall_limit"), (1801, 0, "wall_overrun")])
+def test_what_is_asked_before_a_call_is_off_what_it_is_given(book, waited, hands, code):
+    machine, asked = Machine(own=0.001, wall=1.0), []
+
+    def held():
+        if not asked:
+            machine.now += waited
+        asked.append(None)
+
+    assert go(book, machine, held=held).code == code and machine.trained == hands
+    assert machine.limits[:1] == ([(1_800_000_000, (1800 - waited) * 1_000_000)] if hands else [])
+
+
+@pytest.mark.parametrize("chunk", [1, 10])
+@pytest.mark.parametrize("waited, hands", [(1794, 4), (1796, 4), (1796.000001, 3), (1797, 3)])
+def test_what_is_asked_before_a_permit_is_off_what_the_hand_is_given(book, chunk, waited, hands):
+    """Three hands of a second each; then the asking takes so long before the fourth, and it is one more only while that fits.
+    (The supervisor stops nobody here: it would hide a permit given too late.)"""
+    machine, done = Machine(own=0.001, wall=1.0, hard=False), []
+
+    def held():
+        if machine.trained == 3 and machine.calls and not done and (chunk == 10 or len(machine.calls) == 4):
+            done.append(None)
+            machine.now += waited
+
+    found = go(book, machine, held=held, chunk=chunk)
+    assert done and found.code == "wall_limit" and machine.trained == hands
+
+
+@pytest.mark.parametrize("waited, late", [(1799, False), (1800, True), (1861, True)])
+@pytest.mark.parametrize("chunk", [1, 4])
+@pytest.mark.parametrize("nth", range(1, 9))
+def test_whichever_asking_the_time_goes_in_nothing_is_begun_or_given_leave_for_after_it(book, nth, chunk, waited, late):
+    """The clock is the last that is looked at: before a call, and before a hand. Not one more, and no call either.
+    (The supervisor stops nobody here. A hand takes no time to speak of.)"""
+    machine, asked, moments = Machine(own=0.0, wall=0.0, hard=False, stop_after=4), [], []
+    began = machine.now
+
+    def held():
+        asked.append(None)
+        if len(asked) == nth:
+            machine.now += waited
+
+    call, spend = machine.call, machine.spend
+    machine.call = lambda step, args, cpu_left, wall_left: (moments.append(machine.now), call(step, args, cpu_left, wall_left))[1]
+    machine.spend = lambda *given: (moments.append(machine.now), spend(*given))[1]
+    found = go(book, machine, held=held, chunk=chunk)
+    assert all(when - began < 1800 for when in moments) and (not late or len(asked) < nth or found.code in ("wall_limit", "wall_overrun"))
+    assert late or found.status == "completed" or found.code == "wall_limit"  # (another stretch as dear would not fit)
+
+
+@pytest.mark.parametrize("chunk", [1, 3])
+def test_what_changes_at_a_reading_of_the_meter_gets_no_hand_and_at_the_last_look_at_the_clock_one_at_the_most(book, chunk):
+    """The two cannot both come last. Nothing is asked after the clock, so what changes just then is found at the next asking."""
+    seen = {}
+    for of in ("meter", "clock"):
+        for nth in range(1, 14):
+            machine, state = Machine(own=0.001), {"read": 0, "stands": True, "at": None}
+            real = getattr(machine, of)
+
+            def reader(state=state, real=real, nth=nth, machine=machine):
+                state["read"] += 1
+                if state["read"] == nth:
+                    state["stands"], state["at"] = False, machine.trained
+                return real()
+
+            setattr(machine, of, reader)
+            go(book, machine, f"{of}-{nth}", Budget(10, 9), chunk=chunk, held=lambda state=state: None if state["stands"] else "another's")
+            assert state["at"] is not None
+            seen.setdefault(of, set()).add(machine.trained - state["at"])
+    assert seen == {"meter": {0}, "clock": {0, 1}}
+
+
+def asks_what_is_left(machine, before=lambda: None):
+    """`machine`, as a supervisor that makes its call ready first and then asks the guard what is left: (what it was told)."""
+    call, told = machine.call, []
+
+    def called(step, args, cpu_left, wall_left):
+        before()
+        told.append(args[3].left())
+        return Supervised("raised", None, True, 0) if told[-1] is None else call(step, args, *told[-1])
+
+    machine.call = called
+    return told
+
+
+@pytest.mark.parametrize("own, wall, left", [(0, 0, (1_800_000_000, 1_800_000_000)), (600, 0, (1_200_000_000, 1_800_000_000)),
+                                             (0, 600, (1_800_000_000, 1_200_000_000)), (900, 900, (900_000_000, 900_000_000))])
+def test_what_is_used_to_make_a_call_ready_is_off_what_is_left_of_both(book, own, wall, left):
+    machine = Machine(own=0.001)
+
+    def ready():
+        machine.own_used, machine.now = machine.own_used + own, machine.now + wall
+
+    told = asks_what_is_left(machine, ready)
+    go(book, machine, budget=Budget(1800, 3), chunk=3)
+    assert told == [left] == machine.limits
+
+
+@pytest.mark.parametrize("own, wall, ended", [(1799, 1799, ("stopped", "cpu_limit")), (0, 1800, ("stopped", "wall_limit")), (1800, 0, ("stopped", "cpu_limit")),
+                                              (0, 1801, ("failed", "wall_overrun")), (1801, 0, ("failed", "cpu_overrun"))])
+def test_a_call_with_nothing_left_for_it_is_ended_by_that_limit_and_no_step_has_failed(book, own, wall, ended):
+    machine = Machine(own=0.001)
+
+    def ready():
+        machine.own_used, machine.now = machine.own_used + own, machine.now + wall
+
+    told = asks_what_is_left(machine, ready)
+    found = go(book, machine)
+    assert told == [None] and machine.calls == [] and (found.status, found.code) == ended and found.hands == 0
+
+
+def test_nor_when_what_it_is_held_to_does_not_stand_any_more(book):
+    machine, state = Machine(), {"stands": True}
+    told = asks_what_is_left(machine, lambda: state.update(stands=False))
+    found = go(book, machine, held=lambda: None if state["stands"] else "another's")
+    assert told == [None] and machine.calls == [] and (found.status, found.code, found.hands) == ("failed", "not_held", 0)
+
+
+def test_what_is_left_is_told_in_its_own_call_and_in_no_other(book):
+    machine, kept, told = Machine(own=1.0), [], []
+    call = machine.call
+    machine.call = lambda step, args, *left: (kept.append(args[3]), told.append([one.left() for one in kept]), call(step, args, *left))[2]
+    found = go(book, machine, budget=Budget(10, 3))
+    assert (found.code, machine.trained, len(kept)) == ("hand_limit", 3, 3) and [one.left() for one in kept] == [None] * 3
+    assert told == [[(10_000_000, 10_000_000)], [None, (9_000_000, 9_000_000)], [None, None, (8_000_000, 8_000_000)]]
+
+
+@pytest.mark.parametrize("chunk", [1, 100])
+def test_the_processor_s_time_before_the_first_call_is_no_hand_s_either(book, chunk):
+    """1000 s used from the caller's start on: 800 are left, and hands of one second fill them."""
+    machine = Machine(own=1.0)
+    machine.own_used += 1000
+    first = [(machine.own_used - 1000, machine.child_used)]
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, machine.step, supervisor=machine, cores=lambda: 1, chunk=chunk, clock=machine.clock,
+                      meter=lambda: first.pop() if first else machine.meter())
+    assert (found.code, machine.trained, machine.limits[0][0]) == ("cpu_limit", 800, 800_000_000)
+
+
+@pytest.mark.parametrize("answer, leave", [(True, True), (False, False), (None, False), (1, False)])
+def test_what_the_one_who_hands_a_call_on_asks_goes_before_the_clock_too(book, answer, leave):
+    machine, given = Machine(own=0.0), []
+
+    def step(request, seeds, opponents, permit):
+        given.append(permit(also=lambda: answer))
+        given.append(permit(also=lambda: setattr(machine, "now", machine.now + 1800) or True))  # ... and its time is seen
+        return sum(given)
+
+    run_trial(book, "T1", Budget(1800, 5), ROLES, PLENTY, step, supervisor=machine, cores=lambda: 1, chunk=5, meter=machine.meter, clock=machine.clock)
+    assert given == [leave, False]
+
+
+@pytest.mark.parametrize("shows", [-1.0, None])
+def test_a_clock_that_goes_back_as_the_call_is_about_to_be_made_begins_none(book, shows):
+    machine, asked = Machine(), []
+    real = machine.clock
+    machine.clock = lambda: real() if not asked else None if shows is None else real() + shows
+    found = go(book, machine, held=lambda: asked.append(None))
+    assert (found.status, found.code) == ("failed", "meter_failed") and machine.calls == []
+
+
 # --------------------------- review 8128712270: the hard stop is the supervisor's, and it ends the trial
 
 

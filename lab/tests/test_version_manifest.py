@@ -255,7 +255,8 @@ def test_what_an_entry_needs_is_followed_through_the_sources_given_and_no_furthe
 def test_the_rules_take_all_of_the_first_replace_what_is_named_and_add_only_what_is_missing():
     trees = {
         vm.MAIN: {"training/a.py": b"main a", "training/cgroup_system.py": b"main group", "database/x.py": b"main x", "tests/test_a.py": b"t",
-                  "training/tests/test_b.py": b"t", "docs/a.md": b"d", "training/data.json": b"{}", "training/t0_entry.py": b"main e"},
+                  "training/tests/test_b.py": b"t", "docs/a.md": b"d", "training/data.json": b"{}", "training/t0_entry.py": b"main e",
+                  "training/chunk_handover.py": b"main h"},
         vm.WIRE: {"training/wire_handover.py": b"wire", "training/group_supervisor.py": b"wire sup", "training/host_adapter.py": b"wire host", "training/a.py": b"wire a",
                   "training/linux_ops.py": b"wire ops", "training/linux_reads.py": b"wire reads", "training/worker_gate.py": b"wire gate",
                   "training/cgroup_system.py": b"wire group", "training/call_record.py": b"wire record"},
@@ -263,7 +264,8 @@ def test_the_rules_take_all_of_the_first_replace_what_is_named_and_add_only_what
         vm.RESUME: {"database/y.py": b"resume y", "database/z.py": b"resume z"},
         vm.LEDGER: {"database/cash_ledger.py": b"ledger", "database/z.py": b"ledger z"},
         vm.ASKED: {"training/copy_evidence.py": b"asked", "training/t0_timing.py": b"asked t", "training/cash_trial.py": b"asked c", "training/a.py": b"asked a",
-                   "training/trial_guard.py": b"asked g", "training/prestart_check.py": b"asked p", "training/t0_entry.py": b"asked e"},
+                   "training/trial_guard.py": b"asked g", "training/prestart_check.py": b"asked p", "training/t0_entry.py": b"asked e",
+                   "training/chunk_handover.py": b"asked h"},
     }
     said = {path: (commit, digest) for path, commit, digest in vm.rebuilt(trees.__getitem__)}
     want = {"training/a.py": (vm.MAIN, b"main a"), "training/cgroup_system.py": (vm.WIRE, b"wire group"), "training/call_record.py": (vm.WIRE, b"wire record"), "training/host_adapter.py": (vm.WIRE, b"wire host"),
@@ -271,7 +273,7 @@ def test_the_rules_take_all_of_the_first_replace_what_is_named_and_add_only_what
             "database/z.py": (vm.RESUME, b"resume z"), "database/cash_ledger.py": (vm.LEDGER, b"ledger"),
             "training/copy_evidence.py": (vm.ASKED, b"asked"), "training/t0_timing.py": (vm.ASKED, b"asked t"),
             "training/cash_trial.py": (vm.ASKED, b"asked c"), "training/trial_guard.py": (vm.ASKED, b"asked g"), "training/prestart_check.py": (vm.ASKED, b"asked p"),
-            "training/t0_entry.py": (vm.ASKED, b"asked e"),
+            "training/t0_entry.py": (vm.ASKED, b"asked e"), "training/chunk_handover.py": (vm.ASKED, b"asked h"),
             "training/linux_ops.py": (vm.WIRE, b"wire ops"), "training/linux_reads.py": (vm.WIRE, b"wire reads"), "training/worker_gate.py": (vm.WIRE, b"wire gate")}
     assert said == {path: (commit, hashlib.sha256(data).hexdigest()) for path, (commit, data) in want.items()}
     with pytest.raises(KeyError):
@@ -287,7 +289,7 @@ def test_the_manifest_written_out_is_whole_and_of_full_commits():
     by = {path: commit for path, commit, _ in vm.MANIFEST}
     assert by["training/cgroup_system.py"] == by["training/call_record.py"] == by["training/host_adapter.py"] == by["training/wire_handover.py"] == by["training/group_supervisor.py"] == vm.WIRE
     assert by["database/cash_ledger.py"] == vm.LEDGER and by["database/hand_store.py"] == vm.BOOKING and by["training/start_evidence.py"] == vm.MAIN
-    assert by["training/copy_evidence.py"] == by["training/t0_timing.py"] == by["training/cash_trial.py"] == by["training/trial_guard.py"] == by["training/prestart_check.py"] == by["training/t0_entry.py"] == vm.ASKED
+    assert by["training/copy_evidence.py"] == by["training/t0_timing.py"] == by["training/cash_trial.py"] == by["training/trial_guard.py"] == by["training/prestart_check.py"] == by["training/t0_entry.py"] == by["training/chunk_handover.py"] == vm.ASKED
     assert {path: digest for path, _, digest in vm.MANIFEST}["engine/game_engine.py"] == dict(vm.D01[1])["engine/game_engine.py"]
     assert len(vm.NEEDED) == 2 and all(set(one) <= set(paths) for one in vm.NEEDED)
     for names, one in zip(vm.ENTRIES, vm.NEEDED, strict=True):
@@ -298,7 +300,7 @@ def test_the_manifest_written_out_is_whole_and_of_full_commits():
 
 
 def test_the_files_here_that_the_manifest_takes_from_this_branch_s_base_are_those():
-    """The working tree is #78's for every path the manifest takes from it, and 09D's for the five it takes from that -
+    """The working tree is #78's for every path the manifest takes from it, and this branch's own for those it takes from that -
     or the manifest is not this version's."""
     lab = os.path.dirname(os.path.dirname(os.path.abspath(vm.__file__)))
     for path, commit, digest in vm.MANIFEST:

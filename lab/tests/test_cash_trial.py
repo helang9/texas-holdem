@@ -2452,11 +2452,14 @@ def test_the_readings_of_a_whole_trial_are_counted(tmp_path):
     assert found.valid is True and len(read) == READINGS, len(read)
 
 
-READINGS = 207  # the readings of the meter a whole trial of chunks (4, 180) takes: the last is where the cases below change
+# The readings of the meter a whole trial of chunks (4, 180) takes. The cases below change at the last, which is taken when all
+# has been looked at after the last charge (review of f0d9629), and at the one before it, by which that is charged.
+READINGS = 208
+LAST = {"as it is charged last": READINGS - 1, "at the last reading": READINGS}
 
 
 @pytest.mark.parametrize("item", ["system", "version", "task"])
-@pytest.mark.parametrize("when", ["before anything", "as the training's call comes back", "at the last reading"])
+@pytest.mark.parametrize("when", ["before anything", "as the training's call comes back", *LAST])
 def test_the_evaluation_s_supervisor_made_another_s_is_not_evaluated_under(tmp_path, item, when):
     """P1 (reviews 8175502618, 8176299883): the evaluation's supervisor given a system of `run-x` - or another whole
     version, or task - at the first reading: nothing registered. As the training's first call comes back: the
@@ -2471,7 +2474,7 @@ def test_the_evaluation_s_supervisor_made_another_s_is_not_evaluated_under(tmp_p
             setattr(made.watch[1], item, "2" * 40 if item == "version" else "another task")
         assert getattr(made.watch[1], "under" if item == "system" else item) != {"version": SHA, "task": TASK}.get(item)
 
-    at = {"before anything": 1, "at the last reading": READINGS}.get(when)
+    at = {"before anything": 1, **LAST}.get(when)
     if when == "as the training's call comes back":
         made.watch[0].back = turn
     read, more = counted(made, (4, 180), cash_used(41_340_000), at=at, then=turn)
@@ -2486,11 +2489,11 @@ def test_the_evaluation_s_supervisor_made_another_s_is_not_evaluated_under(tmp_p
         assert (found.valid, found.reason, found.report) == (False, f"evaluation:{where}", None)
         assert [(row[0], row[5]) for row in trials] == [("cash:a", 4)] and made.watch[1].calls == []
     else:
-        assert len(read) == READINGS and (found.valid, found.reason, found.report) == (False, f"evaluation:{where}", None)
+        assert len(read) == LAST[when] and (found.valid, found.reason, found.report) == (False, f"evaluation:{where}", None)
         assert [(row[0], row[5]) for row in trials] == [("cash:a", 4), ("cash:a-evaluation", 180)]  # used, and kept
 
 
-@pytest.mark.parametrize("when", ["as the training's call comes back", "at the last reading"])
+@pytest.mark.parametrize("when", ["as the training's call comes back", *LAST])
 def test_a_book_moved_away_during_the_trial_is_not_reported_on(tmp_path, when):
     """P1 (review 8177017745), for the trial: the book moved away and an empty one put at its path. What was used
     stays in the book that was moved; nothing is registered in the other, and there is no valid trial."""
@@ -2506,13 +2509,13 @@ def test_a_book_moved_away_during_the_trial_is_not_reported_on(tmp_path, when):
 
     if when == "as the training's call comes back":
         made.watch[0].back = swap
-    _, more = counted(made, (4, 180), cash_used(41_340_000), at=READINGS if when == "at the last reading" else None, then=swap)
+    _, more = counted(made, (4, 180), cash_used(41_340_000), at=LAST.get(when), then=swap)
     found, _ = made.run(chunk=(4, 180), **more)
     assert found.valid is False and found.report is None and "book" in found.reason, found.reason
     moved, empty = TrialBook(made.path + ".moved"), TrialBook(made.path)
     try:
         assert empty.trials() == [] and [row[0] for row in moved.trials()][:1] == ["cash:a"]
-        assert made.watch[1].calls == [] or when == "at the last reading"
+        assert made.watch[1].calls == [] or when in LAST
     finally:
         moved.close()
         empty.close()

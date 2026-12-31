@@ -6,6 +6,7 @@ them. Its `Machine` is every call and every reading: a group is an entry of two 
 them. No process is started, nothing is timed, no group of any machine is looked at.
 """
 
+import copy
 import json
 import os
 import shutil
@@ -66,6 +67,7 @@ def timing(tmp_path, host, journal="WAL", chunk=2, loaded=None, **more):
 
 def asked(path, sql):
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    db.text_factory = lambda text: text.decode("utf-8", "surrogateescape")  # (a test's look: also at what is no text)
     try:
         return db.execute(sql).fetchall()
     finally:
@@ -748,18 +750,15 @@ def test_nor_do_those_a_child_or_a_group_of_which_is_not_known(tmp_path, what):
 
 
 def test_an_interruption_in_the_looking_up_leaves_them_stopped_too(tmp_path, monkeypatch):
-    host, real = machine(), t0_timing.held_lines
+    host, real = machine(), t0_entry.Accounts.amiss
 
-    def held_lines(*given):
-        def held(call):
-            raise KeyboardInterrupt
+    def amiss(accounts):
+        raise KeyboardInterrupt
 
-        return held
-
-    monkeypatch.setattr(t0_timing, "held_lines", held_lines)
+    before_the_taking(monkeypatch, lambda: monkeypatch.setattr(t0_entry.Accounts, "amiss", amiss))
     with pytest.raises(KeyboardInterrupt):
         timing(tmp_path, host)
-    monkeypatch.setattr(t0_timing, "held_lines", real)
+    monkeypatch.setattr(t0_entry.Accounts, "amiss", real)
     assert host.ops.frozen is None and taken_away(host) == []
     nothing_on_the_same_operations(tmp_path, host, trials=False)
 
@@ -973,7 +972,16 @@ def test_the_first_trial_s_ledger_is_held_to_what_the_timing_s_is_before_a_group
         Two.handed_out(monkeypatch, trial_chain)
         host = Two("run-t", "run-e", piece=4096)
     hosts = list(host.of.values()) if type(host) is Two else [host]
-    paths, real, tried = opened(monkeypatch), copy_evidence.Beside.retire, []
+    paths, taking, tried = opened(monkeypatch), copy_evidence.Beside.retire, []
+
+    def real(beside, source, accounts, *given):
+        """Asked by accounts of its own each time: these would not forget (review of 717257a), nor would the book."""
+        one = copy.copy(accounts)
+        one._runs, one._marks, one._stopping = [list(run) for run in accounts._runs], [], lambda: None
+        said = taking(beside, source, one, *given)
+        changed(paths[0], ("DELETE FROM unconfirmed",))
+        assert one.wrong is not None and accounts.wrong is None and len(one._marks) == 1
+        return said
 
     def retire(beside, *given):
         assert asked(paths[0], "PRAGMA journal_mode") == [(journal.lower(),)]
@@ -988,7 +996,7 @@ def test_the_first_trial_s_ledger_is_held_to_what_the_timing_s_is_before_a_group
         assert real(beside, *given) == ((), "training:group_kept:line_not_written")
         changed(paths[0], ("INSERT INTO once SELECT * FROM kept",), ("DROP TABLE kept",))
         assert taken_away(*hosts) == [] and all(one.ops.frozen is None and one.ops.holds() is False for one in hosts)
-        return real(beside, *given)
+        return taking(beside, *given)
 
     monkeypatch.setattr(copy_evidence.Beside, "retire", retire)
     found, trials, left, path = trial(tmp_path, host, journal=journal)

@@ -14,6 +14,11 @@ may ask for less, never for more.
               binding, so the whole process tree cannot use more processor
               time than the wall clock shows - which is how children still
               running, whose time the meter does not show, are held too.
+              So is what this process uses itself while a call runs: the
+              supervisor stops the group at what was left as the call
+              began, the guard sees its own use at every permit, and their
+              sum is held to the limit as the call comes back - until then
+              by the wall clock, which is held to the same number.
   supervisor  the hard stop is not this process's to give: it cannot stop
               itself in the middle of a hand, and `os.times()` does not show
               children that still run. `run_trial` hands every call of the
@@ -46,9 +51,11 @@ may ask for less, never for more.
   hands       the callback is asked for at most `chunk` hands at a time and
               never for more than are left, and is handed `permit`. It must
               call `permit()` before every hand. Each call reads the meter
-              and the clock and answers False once a limit is reached, or
+              and the clock, asks what the caller holds the trial to, looks
+              at the clock again and answers False once a limit is reached, or
               would be passed if the next hand cost what the dearest one so
-              far did - so a large chunk is stopped inside the call, not
+              far did (what went by before the first call was no hand: it is
+              off what is left, and off nothing twice) - so a large chunk is stopped inside the call, not
               after it (review 8128229048). A permit is good for the call
               it was issued for and no other. The callback answers how many
               hands it trained, which must be the permits it was given: 0
@@ -934,7 +941,8 @@ class _Watch:
         self._settled = 0.0  # microseconds charged for the children's count and the groups over the stretches closed
         self._base = self._kids0 if self.ok else 0.0  # the children's count where the open stretch began
         self.cpu = self.wall = 0  # microseconds since the start, as last read
-        self.worst_cpu = self.worst_wall = 0  # the most one stretch between two readings has cost
+        self.worst_cpu = self.worst_wall = 0  # the most one stretch between two readings has cost, from the first call on
+        self._called, self._from = False, 0  # `_from`: the wall time at the last whole reading, where the next stretch began
 
     def _raise(self):
         known = _reading(self._seen)
@@ -943,6 +951,7 @@ class _Watch:
 
     def enter(self):
         """A supervised call begins: the stretch before it is closed, its rise of the children's count charged whole."""
+        self._called, self._from = True, self.wall
         if self.started:
             self._settled += max(self._pair[1] - self._base, 0.0) * 1_000_000
             self._base = max(self._pair[1], self._base)
@@ -1015,15 +1024,28 @@ class _Watch:
             self.cpu = max(self.cpu, round(least))
         else:
             cpu = round(least)
-            self.worst_cpu, self.cpu = max(self.worst_cpu, cpu - self.cpu), cpu
-        if now is not None:
-            wall = (now - self._wall0) * 1_000_000
-            if not wall <= _MOST:
-                self.known = False
-            else:
-                wall = round(wall)
-                self.worst_wall, self.wall, self._now = max(self.worst_wall, wall - self.wall), wall, now
+            # (Before the first call no hand was dealt: what it took to come here - the wait for the run before, the
+            # book, the registration - is not what the next hand is expected to take. It is off what is left all the same.)
+            self.worst_cpu, self.cpu = max(self.worst_cpu, cpu - self.cpu) if self._called else 0, cpu
+        self._passed(now)
+        self.worst_wall, self._from = max(self.worst_wall, self.wall - self._from) if self._called else 0, self.wall
         self.ok = self.ok and pair is not None and now is not None and self.known
+        return self.ok
+
+    def _passed(self, now):
+        if now is None:
+            return
+        wall = (now - self._wall0) * 1_000_000
+        if not wall <= _MOST:
+            self.known = False
+        else:
+            self.wall, self._now = round(wall), now
+
+    def tick(self):
+        """Read the clock alone once more, within a stretch. False as `read` is."""
+        now = _tick(self._clock, self._now)
+        self._passed(now)
+        self.ok = self.ok and now is not None and self.known
         return self.ok
 
 
@@ -1091,7 +1113,7 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
             return held() is not None
         except Exception:  # noqa: BLE001
             return True
-    call = {"granted": 0, "left": 0, "live": None}  # the call in progress; `live` is the one permit that counts
+    call = {"granted": 0, "left": 0, "live": None, "barred": None}  # the call in progress; `live` is the one permit that counts
 
     def closed(state, code, whole=False):
         """Book what is known to be used, rounded up to a millisecond - or, `whole`, the budget if that is more.
@@ -1136,32 +1158,61 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
             return "cpu_overrun"
         return "wall_overrun" if watch.wall > cpu_limit else None
 
+    def barred(also=None):
+        """Why nothing more may be begun or given leave for now, as `closed` takes it, or None.
+
+        What the caller holds the trial to is asked after a reading: it may have changed at that (review 8176299883).
+        But asking takes time, the accounts and the files (review of f0d9629), and nothing is begun in time that is gone
+        by then: so the clock comes last, read alone, and after it nothing is asked of anybody. What changes at that very
+        look is not seen by it. It is at the next one, or by the caller at the end. `also`: something more of the
+        caller's, asked with it.
+
+        The meter is not read again after the asking. On the one core all of this is bound to nothing uses the processor
+        for longer than the clock shows, and the limit is the same number for both."""
+        if not watch.read():
+            return FAILED, "meter_failed", True
+        if why := reached():
+            return why
+        if loose() or (also is not None and also() is not True):
+            return FAILED, "not_held"  # what was used is booked; nothing more is begun
+        if held is None and also is None:
+            return None
+        return reached() if watch.tick() else (FAILED, "meter_failed", True)
+
+    def reached():
+        if code := over():
+            return FAILED, code
+        return (STOPPED, code) if (code := limit()) else None
+
     def issue():
-        """A permit for one call. It answers for that call alone: kept, it is worth nothing in the next."""
-        def permit():
-            # `held` last (review 8176299883): after the reading this permit takes - what the caller holds the
-            # trial to may have changed at it - and before the hand is given leave for.
-            if call["live"] is not permit or call["left"] <= 0 or not watch.read() or limit() or loose():
+        """A permit for one call. It answers for that call alone: kept, it is worth nothing in the next.
+
+        `also`, for whoever hands the call on: what it holds the hand to itself, asked where `held` is, before the clock.
+        `permit.left()`, for the same: the microseconds of (processor, clock) that are left as it is asked - what it
+        did since it was called is off them - or None when nothing is to be begun any more."""
+        def permit(*, also=None):
+            if call["live"] is not permit or call["left"] <= 0 or barred(also) is not None:
                 if call["live"] is permit:
                     call["left"] = 0  # once refused, refused for the rest of the call
                 return False
             call["granted"], call["left"] = call["granted"] + 1, call["left"] - 1
             return True
 
+        def left():
+            if call["live"] is not permit:
+                return None
+            call["barred"] = barred()
+            return None if call["barred"] else (cpu_limit - watch.cpu, cpu_limit - watch.wall)
+
+        permit.left = left
         call["live"] = permit
         return permit
 
     while True:
-        if not watch.read():
-            return closed(FAILED, "meter_failed", whole=True)
-        if code := over():
-            return closed(FAILED, code)
-        if code := limit():
-            return closed(STOPPED, code)
-        if loose():
-            return closed(FAILED, "not_held")  # what was used is booked; nothing more is begun
+        if why := barred():
+            return closed(*why)
         request = min(chunk, budget.hands - hands)
-        call.update(granted=0, left=request)
+        call.update(granted=0, left=request, barred=None)
         args = (request, roles.train_seeds, roles.train_opponents, issue())
         try:  # the hard limits are the supervisor's: what is left of each, in microseconds
             watch.enter()
@@ -1173,7 +1224,8 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
             told, least, waited = False, getattr(failed, "least_cpu_us", 0), None  # what its group is known to have used, at least
             least = least if _whole(least) else 0
         call.update(left=0, live=None)  # no permit of this call is good any longer
-        calls.told.append(least if told else None)
+        if not call["barred"]:  # (told that nothing is left, whoever hands calls on made none: there is no record of it)
+            calls.told.append(least if told else None)
         waiting = told and waited == "not_yet"
         measured = watch.read(least, True, 0 if waiting else waited, told)
         if not told:  # whether the step ran, runs still or was stopped is not known
@@ -1201,7 +1253,8 @@ def run_trial(book, trial_id, budget, roles, allowance, step, *, supervisor=None
         if code := over():  # on every way out: a trial that is over its time has not succeeded
             return closed(FAILED, code)
         if said.ended == "raised":
-            return closed(FAILED, "step_failed")
+            # (Not begun, for the reason that was given when what is left was asked: that is why it ends, and no step failed.)
+            return closed(*call["barred"]) if done and call["barred"] else closed(FAILED, "step_failed")
         if done:
             code = limit()
             return closed(STOPPED, code) if code else closed(COMPLETED, COMPLETED)

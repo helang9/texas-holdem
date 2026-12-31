@@ -96,17 +96,18 @@ What the real thing still lacks (none of it is here): a host for
 `CgroupSystem` (fork into the group, empty environment, no network, one
 core, the channel); proof on the machine of those four; removal of a group's
 directory, which the entries of two runs ask for once both are booked
-(`copy_evidence.Beside.retire`, on the lines `held_lines` reads) of whatever
-makes the groups and can.
+(`copy_evidence.Beside.retire`, on the accounts `Accounts` holds the book to) of
+whatever makes the groups and can.
 """
 
+import contextlib
 import json
 import math
 import os
 import re
 import sqlite3
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from urllib.parse import quote
 
 from .trial_guard import (
@@ -151,6 +152,22 @@ class Plan:
 
 
 @dataclass(frozen=True)
+class Account:
+    """What the book has of one run, each of these the rows of one table with every column (CASH-10C, review of
+    ce6713f) - as it is found there (`_standing`), or as this process wrote it (`Accounts`), to be held to each other."""
+
+    run: tuple
+    trial: tuple
+    tail: tuple  # (milliseconds, over, held)
+    left: tuple  # (own, children, limit) while the run waits to be taken over
+    begun: tuple  # (own, children) it started at, when it took a run of its kind over
+    once: tuple
+    calls: tuple = ()  # (number, trial, the text of the line)
+    before_ms: int | None = None  # what its kind had used when it was registered, and ...
+    top: tuple | None = None  # ... the highest the book's meter had shown when it was settled: told, not found
+
+
+@dataclass(frozen=True)
 class Record:
     plan: Plan
     trial_id: str
@@ -162,6 +179,8 @@ class Record:
     # With `halted`: True when the stop is known to be in the book. None when only this call could not confirm what
     # it wrote - then the book may be whole all the same, and the next entry decides on what it reads there.
     stopped: bool | None = None
+    # The rows this call wrote of the run, as it left them: settled and waiting. None when it did not come to that.
+    account: Account | None = field(default=None, compare=False, repr=False)
 
 
 def _plan_error(plan):
@@ -437,7 +456,7 @@ def _ms(later, earlier):
 _MOST_AFTER = 366 * 24 * 3600.0  # seconds: a count that rose by more since a run's last reading is no reading of it
 
 
-def charge_after(book, run_id, meter, over=False, also=0):
+def charge_after(book, run_id, meter, over=False, also=0, accounts=None, whole=False):
     """Book to a settled run, now, what this process has spent since the reading it left - with no other run
     starting (review 8145994092): what is done with a run's results after its last reading is the run's cost, and
     is not left for a next entry that may never come. In one transaction the reading left is moved on to this one,
@@ -446,27 +465,58 @@ def charge_after(book, run_id, meter, over=False, also=0):
 
     What is booked is this process's own time and its children's since that reading: outside a supervised call no
     group's reading says whose the children's time was, so none of it is taken to be counted elsewhere (review
-    8147002392). `over` marks the run over whatever the sum - for a limit the meter does not show, the wall clock's.
+    8147002392). `over` marks the run over whatever the sum - for a limit the meter does not show, the wall clock's; one
+    that can be called is asked once, right after the meter: what a clock has to say is said of all that is done here.
     `also` is milliseconds booked to another run that count against this one's limit too: judged with, not added.
+
+    With `accounts` (`Accounts`) the run's own rows are held to what this process wrote and confirmed of them first, in
+    this same transaction, in which nobody else can write: from a base that is another nothing is charged, and it is
+    left as it was found. A row that cannot be read is another. If they stand the run is charged by them, once,
+    whatever the rest of the book is. A book that is altered, there or anywhere, that cannot be read or that does not take
+    what is charged - for once, whoever finds it well later - is marked and stopped, and `accounts.wrong` says of whom.
+    What is charged is read again before the commit.
+
+    With `whole` as well - something is to be built on this: the next run, a result - it is not the rows alone: the whole
+    look at the book is done here, by both connections, before the meter is read (review of 717257a). It takes as long as
+    the book is long, and is so inside what is charged, by the meter and by the clock. After the reading there is what
+    does not grow: this run's few rows written and read again, the commit - and `Accounts.last`, by which it is found
+    whether the commit is there and nobody has written since.
 
     (milliseconds added, whether the run is over its budget with them) - or None when it cannot be told or booked:
     no settled run waiting under that name, a meter that fails. A meter of which one count shows less than was
     left is booked by the other, over, with a note that stops the book. The run is then
     marked over where that can be written: a use that cannot be verified is not within a limit."""
-    db, found = book._db, None
+    db, found, own, high, undo = book._db, None, accounts is None, None, lambda: None
+    whole = whole and accounts is not None
+    other = accounts.beside() if whole else None
+    looked = not whole
     try:
         if db.in_transaction:
             return None
         db.execute("BEGIN IMMEDIATE")
-        left, runs = _left(db), _runs(db)
-        row = next((run for run in runs or () if run[0] == run_id and run[8] == _ENDED), None)
-        tail = db.execute("SELECT ms, over FROM tail WHERE run_id = ? AND held = ?", (run_id, _SETTLED)).fetchall()
-        if left and row is not None and run_id in left and len(tail) == 1:
-            since, limit = left[run_id]
+        if accounts is not None:
+            own = accounts.base(db, run_id, other, whole)
+            looked = True
+            if not db.in_transaction:  # what failed in the look has ended it: a write now would stand on its own
+                raise sqlite3.OperationalError("no transaction")
+            if not own and accounts.wrong is not None:
+                accounts.mark(db, run_id, meter)
+                db.execute("COMMIT")
+                return None
+            if accounts.passed_on(run_id):  # taken over, by this entry's next run or in it: closed, and nothing here is its
+                db.execute("ROLLBACK")
+                return None
+        waits = _waiting(db, run_id) if accounts is None else accounts.waiting(run_id) if own else None
+        if waits is not None:
+            since, limit, trial_ms, (ms, was_over) = waits
             try:
                 now = meter()
             except Exception:  # noqa: BLE001
                 now = None
+            try:
+                over = over() if callable(over) else over
+            except Exception:  # noqa: BLE001 - a limit that cannot be asked after is not known to be kept
+                over = True
             if type(now) is tuple and len(now) == 2:
                 # Each count for itself (reviews 8150191362, 8151154716): one that shows less than was left, or is
                 # no number, or one no run could have reached, does not take the other's rise with it. What rose
@@ -478,7 +528,7 @@ def charge_after(book, run_id, meter, over=False, also=0):
                 back = not all(sound)
                 high = tuple(float(x) if ok else was for x, was, ok in zip(now, since, sound))
                 gap = _ms(high[0], since[0]) + _ms(high[1], since[1])
-                over = over is True or back or bool(tail[0][1]) or json.loads(row[9])[3] + tail[0][0] + gap + also > limit
+                over = over is True or back or bool(was_over) or trial_ms + ms + gap + also > limit
                 wrote = (db.execute("UPDATE tail SET ms = ms + ?, over = ? WHERE run_id = ? AND held = ?",
                                     (gap, int(over), run_id, _SETTLED)).rowcount,
                          db.execute("UPDATE handover SET own = ?, children = ? WHERE run_id = ?", (*high, run_id)).rowcount,
@@ -486,20 +536,53 @@ def charge_after(book, run_id, meter, over=False, also=0):
                          db.execute("UPDATE anomaly SET own = max(own, ?), children = max(children, ?) WHERE run_id = ?",
                                     (*high, run_id)).rowcount
                          or db.execute("INSERT INTO anomaly (run_id, own, children) VALUES (?, ?, ?)", (run_id, *high)).rowcount)
-                if wrote == (1, 1, 1):
-                    found = (gap, over)
+                if wrote != (1, 1, 1) or accounts is None and _waiting(db, run_id) != (high, limit, trial_ms, (ms + gap, int(over))):
+                    raise ValueError("the book does not hold what was written into it")
+                found = (gap, over)
         if found is None:
             db.execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,))
+        if accounts is not None:
+            undo = accounts.charged(run_id, found, high)
+            if not accounts.stands(db, run_id):
+                raise ValueError("the book does not hold what was written into it")
+            if accounts.wrong is not None:  # something else in it: this one is charged what it cost, and the book is stopped
+                accounts.mark(db, run_id)
         db.execute("COMMIT")
     except (sqlite3.Error, ValueError, TypeError, IndexError, OverflowError):
         found = None
+        undo()
         try:
             if db.in_transaction:
                 db.execute("ROLLBACK")
-            db.execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,))  # not known to be within a limit
+            if accounts is not None:
+                accounts.stop(run_id, meter, None if looked else "line_lost")  # nothing is charged, and what is known of it is in the mark
+            else:
+                db.execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,))  # not known to be within a limit
         except sqlite3.Error:
             pass
+    except BaseException:  # broken off: the book is let go of as it was, but for what was found amiss in it
+        undo()
+        with contextlib.suppress(sqlite3.Error):
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        if accounts is not None and accounts.wrong is not None:
+            accounts.stop(run_id)
+        raise
+    finally:
+        if other is not None:
+            other.close()
+        if not looked:
+            accounts.doubt(run_id, "line_lost")  # (it could not even be begun)
     return found
+
+
+def _waiting(db, run_id):
+    """(the reading left, the limit, its trial's milliseconds, (those beside it, over)) of a settled run that waits, by
+    the book as it stands - or None: there is none, or a table of it cannot be read whole."""
+    left, runs = _left(db), _runs(db)
+    row = next((run for run in runs or () if run[0] == run_id and run[8] == _ENDED), None)
+    tail = db.execute("SELECT ms, over FROM tail WHERE run_id = ? AND held = ?", (run_id, _SETTLED)).fetchall()
+    return (*left[run_id], json.loads(row[9])[3], tail[0]) if left and row is not None and run_id in left and len(tail) == 1 else None
 
 
 def _elsewhere(book):
@@ -573,7 +656,7 @@ def _calls_amiss(db, runs, trials):
 
     What this can NOT say: that a line is missing. A trial whose supervisor hands nothing out has none, and nothing in
     the book says how many one had: lines taken out of it later, or the whole table, look like that. Whoever has the
-    records can say it (`held_lines`), and it is asked last when the groups are gone, before there is a result."""
+    records can say it (`Accounts`), and it is asked when the groups are gone, before there is a result."""
     lines = call_lines(db)
     if lines is None:
         return "book_unverifiable"
@@ -590,6 +673,12 @@ def _calls_amiss(db, runs, trials):
     return "book_inconsistent" if any(us > trials[one][6] * 1000 and trials[one][1] != _UNKNOWN for one, us in used.items()) else None
 
 
+def told_by(audit):
+    """What stops a book by an `audit` of it - and that it could not say of a kind what the book's own runs of it have used,
+    which that leaves among what is not known of the shares: a balance that is not there for that is no small balance."""
+    return (*audit.stops, *((("book_unverifiable", kind),) if (kind := next((one for one, whose in audit.unknown.items() if "" in whose), None)) else ()))
+
+
 class _Found:
     """A book as another connection finds it: what reads a book (`ledger_audit.audit`) reads by that one."""
 
@@ -603,61 +692,560 @@ class _Found:
         return self._book.charged(trials)
 
 
-def held_lines(book, record, supervisor):
-    """`held(call)` for the calls of the settled run of `record`: the line of that call as it is committed now, or None
-    (CASH-10C). It is what a group is taken away on (`copy_evidence.Beside.retire`), so nothing of it is from memory.
-    Each asking reads the book twice, each time in one view of it: by a connection of its own that can only read, on
-    the file at the plan's path, and by the connection this process wrote the run with. The two find the same, and
-    the path names the file of the second (`book._file`) - so a file that stood at the path only while the first was
-    opened says nothing: what the second reads is the book. And in either
+def _ended_whole(outcome):
+    """Whether a trial ended by itself, or at its limit of hands and at nothing else."""
+    return outcome.status == COMPLETED or (outcome.status, outcome.code) == (STOPPED, "hand_limit")
 
-        the book stands by the project's own audit of it: nothing stops it - no halt, no note of a meter, no closing
-          that waits, no trial open or of no run, no account missing, and the lines the runs' and trials' own
-        the run is there as it was planned, ended, and its trial closed whole, with the use and the hands of `record`
-        the run has as many lines as `supervisor` handed out records, and one under this call's number, of this trial
 
-    Whether the text is the record's to the letter is asked by whoever has the record (`Handed.written`). A line
-    that is not there, or not to be read, says nothing of the group: it stays."""
-    from .ledger_audit import audit
+_HAS = {  # what the book has of a run: the table, its columns by their names, and which rows of it are the run's
+    "run": ("run", "run_id, task, version, kind, first, depends_on, inputs, trial_id, state, ended", "run_id = :run"),
+    "trial": ("trial", "trial_id, state, code, budget_cpu_seconds, budget_hands, hands, cpu_ms", "trial_id = :trial"),
+    "tail": ("tail", "ms, over, held", "run_id = :run"),
+    "left": ("handover", "own, children, limit_ms", "run_id = :run"),
+    "begun": ("begun", "own, children", "run_id = :run"),
+    "once": ("once", "name, trial_id, task, version, run_id", "trial_id = :trial OR run_id = :run"),
+    "calls": ("call", "chunk, trial_id, line", "run_id = :run ORDER BY chunk"),
+}
 
-    plan, outcome = record.plan, record.outcome
 
-    def line(db, call):
-        db.execute("BEGIN")  # (in the midst of something of its own, a connection says nothing here)
+def _standing(db, run_id, trial_id, names=tuple(_HAS)):
+    """What the book has of one run and its trial, by the connection `db`: every row, and every column of it by its name.
+    None in the place of rows that cannot be read - a value that is no text, a column or a table that is another: no
+    account has that, and the others are told all the same. With `names`, of these alone; the rest is left empty."""
+
+    def rows(table, what, where):
         try:
-            runs = db.execute("SELECT * FROM run WHERE run_id = ?", (plan.run_id,)).fetchall()  # a book that is locked is waited for once
-            if audit(_Found(book, db), ()).stops:
-                return None
-            if len(runs) != 1 or runs[0][1:4] != (plan.task, plan.version, plan.kind) or runs[0][7] != record.trial_id \
-                    or runs[0][8] not in (_ENDED, _CLEARED):
-                return None
-            rows = [row for row in book._history(db)[0] if row[0] == record.trial_id]
-            whole = len(rows) == 1 and (rows[0][1] == COMPLETED or rows[0][1:3] == (STOPPED, "hand_limit"))
-            if not whole or rows[0][1:3] != (outcome.status, outcome.code) or rows[0][5:] != (outcome.hands, outcome.cpu_ms):
-                return None
-            lines = [one for one in call_lines(db) if one[0] == plan.run_id]
-            found = [one[3] for one in lines if one[1:3] == (call.chunk, record.trial_id)]
-            return found[0] if len(lines) == len(supervisor.handed.records) and len(found) == 1 else None
-        finally:
-            db.execute("ROLLBACK")
-
-    def held(call):
-        try:
-            if (call.run_id, call.task, call.version) != (plan.run_id, plan.task, plan.version):
-                return None
-            other = sqlite3.connect(f"file:{quote(plan.book_path)}?mode=ro", uri=True, isolation_level=None)
-            try:
-                found = line(other, call)
-            finally:
-                other.close()
-            if found is None or line(book._db, call) != found:
-                return None
-            there = os.stat(plan.book_path)
-            return found if type(book._file) is tuple and book._file == (there.st_dev, there.st_ino) else None
-        except Exception:  # noqa: BLE001 - not known to stand
+            if db.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchall() == [(0,)]:
+                return ()
+            return tuple(db.execute(f"SELECT {what} FROM {table} WHERE {where}", {"run": run_id, "trial": trial_id}).fetchall())
+        except sqlite3.Error:
             return None
 
-    return held
+    return Account(**{name: rows(*_HAS[name]) if name in names else () for name in _HAS})
+
+
+def _beside(db, run_id=""):
+    """Every row there is of runs, trials, costs and calls that is not of the run `run_id` or its trial, as one text - all
+    there are, of no run. A table that is not there yet has none."""
+    tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+    return repr([db.execute(f"SELECT rowid, * FROM {table} WHERE {name} IS NOT {own} ORDER BY rowid", (run_id,)).fetchall() if table in tables else []
+                 for table, name, own in (("run", "run_id", "?"), ("tail", "run_id", "?"), ("begun", "run_id", "?"), ("call", "run_id", "?"),
+                                          ("trial", "trial_id", "(SELECT trial_id FROM run WHERE run_id = ?)" if "run" in tables else "?"))])
+
+
+class _Heard:
+    """A connection to the book, or what a statement on it gave, as the entry goes on with it from when its first run is
+    settled: one that fails is `told`, and then fails as it did. Who asked may take that for an answer - for a sum that is
+    not known, a share that is not left - and may be answered well the next time: it is a doubt all the same, the first
+    time (review of the repair of 717257a). An interruption is none."""
+
+    def __init__(self, inner, told):
+        self._inner, self._told = inner, told
+
+    def __getattr__(self, name):
+        real = getattr(self._inner, name)
+        if name not in ("execute", "fetchall", "fetchone"):
+            return real
+
+        def asked(*given):
+            try:
+                found = real(*given)
+            except sqlite3.Error:
+                self._told()
+                raise
+            return _Heard(found, self._told) if name == "execute" else found
+
+        return asked
+
+
+def _version(db):
+    """SQLite's own word of whether anybody else has committed anything to the book (`PRAGMA data_version`): as long as
+    one connection is given the same number, nobody has by another - not in either journal, nor put back since. What the
+    connection commits itself does not move it, nor does a reader or a writer that gave up; another's truncating of the
+    log moves it all the same. One reading of a header, however long the book is."""
+    (number,), = db.execute("PRAGMA data_version").fetchall()
+    return number
+
+
+_BASE = ("run", "trial", "tail", "left")  # what a run is charged by
+_ROWS = (*_BASE, "begun", "once")
+
+
+def _same(one, other, names):
+    """Whether two accounts have the same rows under these names - the same values, of the same types."""
+    return all(repr(getattr(one, name)) == repr(getattr(other, name)) for name in names)
+
+
+def _taken_over(account):
+    """The account of a settled run once a later run of its kind has taken it over: cleared, with nothing added (what was
+    spent since is in the later one's own measure), and no reading left."""
+    (ms, over, _), = account.tail
+    return replace(account, run=((*account.run[0][:8], _CLEARED, account.run[0][9]),), tail=((ms, over, 0),), left=())
+
+
+class Accounts:
+    """What this process wrote and confirmed of the runs of one entry, run after run, and whether the book holds exactly
+    that (CASH-10C, review of ce6713f). A book can stand by every rule there is and not say what was written in it:
+    somebody else with a connection of his own may have altered it. What is expected is therefore kept here, and what is
+    there is read from the book each time (`amiss`): both runs' rows with every column (`Account`), the lines of
+    their calls, all of them and to the letter, the highest reading, and that the kind has used what it had used before
+    and these runs' cost, no more and no less.
+
+    It changes by what this entry does itself and by nothing else, as it does it: a run is settled (`keep`), charged
+    (`charge_after`), taken over by the entry's next one (`base`, `keep`). So these are told from a change from
+    outside. Another process that takes the last run over meanwhile is one, however properly it does.
+
+    There are two looks (review of 717257a). The whole one takes as long as the book is long, and is at every row in it:
+    these runs' as they were written, and all others as they were when the last of these was registered. It is done where it is
+    counted to a run, and always under the lock under which something is then begun or booked: before a run is registered
+    (`rests`), as a run is charged and something is to be built on that (`base`), and round the taking away of the groups
+    (`amiss`). The short one is as long for any book: that nobody has committed anything since (`unmoved`). It is asked
+    before every permit, and it is what is left to do when the last charge has been made (`last`), and when the clock has been read once more
+    after that (`rested`). Which of the two is
+    asked is said here once: where the whole is read again it is what it says that counts; where it is not, any commit of
+    anybody's is a change. While a run is on, nobody else has anything to write: an entry that comes then is turned away
+    before it has written. When the last run is settled another may come, and take it over as it should: if it gets in
+    between the last charge and `last`, there is no result, and the book is marked - under that other run - for it is not
+    known here, without reading all of it again, what was written. So it is with whoever cuts off the log of a book in WAL.
+
+    What it does NOT say: anything of what is written once it has been asked.
+
+    `wrong` is (which run, the code) from the first look on that did not come out well - the book was another, or it could
+    not be looked at, be it for a moment and whoever asked (`_Heard`). It stays so, whatever is read later (review of 717257a): `stopping` is called,
+    and a mark is put among the closings that wait - at once where the look holds the book's lock, else at the next
+    charge, and at the very end if there is still none (`end`). Not every no is one: a call's record that is another in
+    this process's memory, a group that stays for a reason of the machine's, a meter, a clock - of those the book is not
+    at fault, it holds what was used, and what is wrong is found where it is by whoever comes next."""
+
+    def __init__(self, book, path, stopping=lambda: None):
+        self._book, self._path, self._runs, self._stopping = book, path, [], stopping  # [record, account] of each
+        self._entered = False  # whether another run may have begun since the last was settled
+        self.wrong = None
+        self._marks, self._unbooked = [], None  # the marks written; what a meter showed of a use that nobody was charged
+        self._at = None  # `_version` as it was when the book was last looked at whole and was well
+        self._wrote = None  # what the entry's own connection had changed when `last` found the book well
+        self._others = None  # what the book had beside the run registered last, as that was - or in all, before the first
+        self._heard = None  # the book's own connection as the entry goes on with it from the first settled run on
+
+    def entered(self):
+        """The next run is about to be begun: until it is settled, only what is known of the last one is asked for - its
+        entry raises the highest reading, also when it turns the run away, and what it has used is not known yet."""
+        self._entered = True
+
+    def rest_on(self):
+        """What is read of the book from now on is what the entry's first run will be begun on: nothing of anybody's may be
+        another by then (`rests`). Asked before that is read."""
+        self._others = _beside(self._book._db)
+
+    def _hear(self):
+        if self._heard is None:
+            self._heard = self._book._db = _Heard(self._book._db, lambda: self.doubt(0, "line_lost"))
+
+    def doubt(self, of, code):
+        """A look that did not come out well, of the run called `of` or of that number: the first is kept, and stays."""
+        if self.wrong is None:
+            number = self._of(of) if type(of) is str else of
+            self.wrong = (max(number or 0, 0), code)
+            self._stopping()
+
+    def keep(self, record, supervisor):
+        """The run of `record` is settled, with the lines of what `supervisor` handed out. It took over the one before:
+        from where that was left, and with its kind's use as that left it, or the two are not one account. A run
+        that did not come to be settled is not kept, and nothing rests on it."""
+        account = record.account
+        if account is None:
+            return
+        handed, number = getattr(supervisor, "handed", None), len(self._runs)
+        try:
+            calls = () if handed is None else tuple(sorted((one.chunk, record.trial_id, one.text()) for one in handed.records))
+        except Exception:  # noqa: BLE001 - what was handed out cannot be said: no line is known to be a call's
+            calls = ()
+            self.doubt(number, "line_lost")
+        self._hear()
+        if self._runs:
+            before = self._runs[-1][1]
+            if account.begun != tuple(row[:2] for row in before.left) or account.before_ms != before.before_ms + self.cost_ms(number - 1):
+                self.doubt(number - 1, "account_differs")
+            self._runs[-1][1] = _taken_over(before) if before.left else before
+        self._runs.append([record, replace(account, calls=calls)])
+        self._entered = False
+        if account.trial and self.brought(number, record) != record:  # what it says is left was reckoned from a book that said otherwise
+            self.doubt(number, "account_differs")
+
+    def _of(self, run_id):
+        return next((number for number, (record, _) in enumerate(self._runs) if record.plan.run_id == run_id), None)
+
+    def _last_id(self):
+        return self._runs[-1][0].plan.run_id if self._runs else None
+
+    def waits(self, run_id):
+        """Whether this run is the one that was settled last: it waits to be taken over, unless the run begun since did that
+        - which the book says, and if it cannot be read, it is to be asked under its lock (`base`)."""
+        return self._of(run_id) == len(self._runs) - 1
+
+    def passed_on(self, run_id):
+        """Whether this run was settled and then taken over by the entry's next one, as far as it is known here (`base`)."""
+        return (number := self._of(run_id)) is not None and not self._runs[number][1].left
+
+    def cost_ms(self, number):
+        """What a run has cost, its trial and all that is booked beside it."""
+        account = self._runs[number][1]
+        return sum(row[6] for row in account.trial) + account.tail[0][0]
+
+    def brought(self, number, record):
+        """`record` with what the book has of its run by now: what was charged after it was made, and what that leaves."""
+        (ms, over, _), = self._runs[number][1].tail
+        left = SHARES[record.plan.kind] * 1000 - self._runs[number][1].before_ms - self.cost_ms(number)
+        return replace(record, outside_ms=ms, over=bool(over), kind_left_ms=left)
+
+    def lines(self, number):
+        """The texts of a run's lines, by the numbers of its calls."""
+        return tuple(text for _, _, text in self._runs[number][1].calls)
+
+    # The whole look:
+
+    def _differs(self, db, entered=False, raised=False):
+        """(which run, the code) of the first thing the book has otherwise by the connection `db`, or cannot say; or None.
+        `entered`: whether the entry's next run may have been begun by now, and its own rows alone are asked for.
+        `raised`: whether the highest reading may be more than it was left: another's entry that was turned away puts it
+        there, and by the book nobody can say that it was not one."""
+        found = [_standing(db, record.plan.run_id, record.trial_id) for record, _ in self._runs]
+        for names, code in ((_ROWS, "account_differs"), (("calls",), "line_lost")):
+            for number, (_, account) in enumerate(self._runs):
+                if not _same(found[number], account, names):
+                    return number, code
+        if entered or not self._runs:
+            return None
+        top, left = _top(db), self._runs[-1][1].top
+        kept = repr(top) == repr(left) or (raised and top is not None and all(now >= was for now, was in zip(top, left)))
+        # Every other row of the book, the first run of these among them: with these it is what the kind has used, and what
+        # every other kind has.
+        return None if kept and _beside(db, self._last_id()) == self._others else (len(self._runs) - 1, "account_differs")
+
+    def _seen(self, db, ours=(), raised=False):
+        """Why what stands by the connection `db` is not to be gone by, or None: `_differs`, and before it the project's
+        own audit of the book - nothing stops it: no halt, no note of a meter, no closing that waits, no trial open or
+        of no run, no account missing, the lines the runs' and trials' own. `ours`: what an entry has put there itself."""
+        from .ledger_audit import audit
+
+        if not self._runs or any(code not in ours for code, _ in told_by(audit(_Found(self._book, db), ()))):
+            return 0, "line_lost"
+        return self._differs(db, raised=raised)
+
+    def beside(self):
+        """A connection of its own that can only read, on the file at the plan's path - opened before the book's lock is
+        taken - or None when there is none to be had: that is a look that did not come out well."""
+        try:
+            db = sqlite3.connect(f"file:{quote(self._path)}?mode=ro", uri=True, isolation_level=None)
+        except Exception:  # noqa: BLE001
+            return None
+        return _Heard(db, lambda: self.doubt(0, "line_lost"))
+
+    def _same_file(self):
+        """Whether the path names the file this process wrote the runs into."""
+        there = os.stat(self._path)
+        return type(self._book._file) is tuple and self._book._file == (there.st_dev, there.st_ino)
+
+    def _look(self, db, other):
+        """`wrong` once the whole book has been read, by `other` and by the connection this process wrote the runs with -
+        which holds the lock to write, so nobody commits anything between the two, or between one side's rows and the
+        other's, in either journal: there is one moment at which all of it stood. And the path names the file of the
+        second: what stood there only while the first was opened says nothing. `other` is let go of before anything is
+        committed; its reading would be waited for."""
+        if self.wrong is None:
+            found = 0, "line_lost"
+            with contextlib.suppress(Exception):  # not known to stand
+                try:
+                    other.execute("BEGIN")
+                    said = self._seen(other)
+                finally:
+                    other.close()
+                said = said or self._seen(db)
+                at = _version(db)
+                found = said if said is not None or self._same_file() else found
+            if found is None:
+                self._at = at
+            else:
+                self.doubt(*found)
+        return self.wrong
+
+    def amiss(self):
+        """None when the book holds exactly these accounts, in one committed state of it (`_look`) - or (which run, the
+        code): `account_differs`, or `line_lost` for a line, and for a book that is stopped or does not say. Then it is
+        marked here and now, if it takes a mark. It writes nothing else.
+
+        A trial that did not end whole is said to be no ground for anything too, and is nobody's change."""
+        db, other, done = self._book._db, self.beside(), False
+        try:
+            with contextlib.suppress(Exception):  # not known to stand
+                if not db.in_transaction:  # (in the midst of something of its own it says nothing here)
+                    db.execute("BEGIN IMMEDIATE")  # (a book that is locked is waited for once)
+                    try:
+                        if self._look(db, other) is not None and self.mark(db, self._last_id()):
+                            db.execute("COMMIT")
+                    finally:
+                        if db.in_transaction:
+                            db.execute("ROLLBACK")
+                    done = True
+        finally:
+            if other is not None:
+                other.close()
+        if not done:
+            self.doubt(0, "line_lost")
+        short = next((number for number, (record, _) in enumerate(self._runs) if not _ended_whole(record.outcome)), None)
+        return self.wrong or (None if short is None else (short, "line_lost"))
+
+    def line(self, call):
+        """The text of `call`'s line, while the book holds these accounts (`amiss`) and it is one of theirs; or None. It is
+        what a group is taken away on."""
+        try:
+            number = self._of(call.run_id)
+            plan = self._runs[number][0].plan
+            if (call.task, call.version) != (plan.task, plan.version) or type(call.chunk) is not int or self.amiss() is not None:
+                return None
+            return next((text for chunk, _, text in self._runs[number][1].calls if chunk == call.chunk), None)
+        except Exception:  # noqa: BLE001 - a call of no run of these
+            return None
+
+    # The short one:
+
+    def unmoved(self):
+        """Whether nobody else has committed anything to the book since it was last looked at whole, and it is the file at
+        the path. The same work for any book. One that has been written to is another, whatever was written: there is no
+        reading it here to find that out."""
+        try:
+            good = self._at is not None and _version(self._book._db) == self._at and self._same_file()
+        except Exception:  # noqa: BLE001 - it cannot be asked
+            good = False
+        if not good:
+            self.doubt(0, "account_differs")
+        return self.wrong is None
+
+    def last(self):
+        """What is left to be asked of the book when the last run has been charged on a whole look at it (`charge_after`),
+        before anything is built on that - the next run, a result. It is after the reading, and counted to nobody, so it
+        is no more than has to be, and the same for any book: the rows that were written last are there, by a connection
+        of its own and by the one that wrote them - the commit did what it said - nothing is left open, and nobody else
+        has committed anything since the look (`unmoved`). (which run, the code), or None. A book that is not so is
+        stopped for a person to look at, if that can be written."""
+        if self.wrong is None:
+            good, other = False, self.beside()
+            with contextlib.suppress(Exception):
+                record, account = self._runs[-1]
+                good = not self._book._db.in_transaction and all(
+                    _same(_standing(db, record.plan.run_id, record.trial_id, _BASE), account, _BASE) for db in (other, self._book._db))
+            if other is not None:
+                other.close()
+            if not good:
+                self.doubt(len(self._runs) - 1, "account_differs")
+            elif self.unmoved():
+                self._wrote = self._book._db.total_changes
+                return None
+        self.stop(self._last_id())
+        return self.wrong
+
+    def rested(self):
+        """Whether the book is as `last` found it: nobody has committed anything since, by another connection or by this one,
+        and it is the file at the path. For after the very last reading, whose time is in nobody's figure: no connection is
+        opened and no row read, whatever the book."""
+        try:
+            db = self._book._db
+            good = self._wrote is not None and db.total_changes == self._wrote and not db.in_transaction
+        except Exception:  # noqa: BLE001 - it cannot be asked
+            good = False
+        if not good:
+            self.doubt(len(self._runs) - 1, "account_differs")
+        return self.unmoved()
+
+    # In the transaction that registers a run of this entry's:
+
+    def rests(self):
+        """For the registration of the entry's next run, under its lock and before anything is changed there: None while the
+        book is as it was confirmed, whole - the use of the kind before this entry and the runs of this entry, no more
+        and no less, the reading and the limit the last one left - or the code the run is turned away with. Beside the
+        entry's own note and the mark the book is held open by, which it has looked at itself; and the highest reading may
+        be more than it was: the run is begun by a meter that is not behind that, or not at all.
+
+        Before the first run there is no account yet to hold the book to. It is what it was when the entry began to read
+        it (`rest_on`), or that run is turned away: with nothing of this entry's in the book, and nothing amiss with it.
+        An entry that asked for nothing of the kind has judged for itself what that is begun on."""
+        db = self._book._db
+        if not db.in_transaction:
+            return "base_unknown"
+        if not self._runs:
+            if self._others not in (None, _beside(db)):
+                return "base_moved"
+            self._at = _version(db)
+            return None
+        if self.wrong is None:
+            found = 0, "line_lost"
+            with contextlib.suppress(Exception):
+                found = self._seen(db, ("meter_went_back", "settle_unconfirmed"), raised=True)
+                at = _version(db)
+                found = found if found is not None or self._same_file() else (0, "line_lost")
+            if found is None:
+                self._at = at
+                return None
+            self.doubt(*found)
+        return self.wrong[1]
+
+    def taken_over(self, run_id):
+        """... and last, when the registration of `run_id` has been written: None, or the code it is turned away with - the
+        last run's rows are not as the taking over leaves them, or it is begun from elsewhere.
+
+        The guard asks it too, of what is asked before every permit. Nobody else has anything to write in the book then:
+        whatever was written, of this run or any, it is not gone on with (`unmoved`)."""
+        db = self._book._db
+        if not db.in_transaction:
+            return None if self.unmoved() else self.wrong[1]
+        good = False
+        with contextlib.suppress(Exception):
+            if self._runs:
+                record, account = self._runs[-1]
+                found = _standing(db, record.plan.run_id, record.trial_id)
+                begun = db.execute("SELECT own, children FROM begun WHERE run_id = ?", (run_id,)).fetchall()
+                good = _same(found, _taken_over(account), (*_ROWS, "calls")) and repr(begun) == repr([row[:2] for row in account.left])
+            else:
+                good = True
+            self._others = _beside(db, run_id)
+        if not good or self._others is None:
+            self.doubt(len(self._runs) - 1, "account_differs")
+            return "account_differs"
+        return None
+
+    # In the transaction `charge_after` has open:
+
+    def base(self, db, run_id, other=None, whole=False):
+        """Whether the rows `run_id` is charged by are the ones confirmed - these alone. `wrong`, when these or any others
+        are not, or cannot be read: with `whole`, by the whole look."""
+        number = self._of(run_id)
+        if number is None:
+            return False  # never confirmed as settled: nothing is charged to it
+        record, account = self._runs[number]
+        found = _standing(db, run_id, record.trial_id)  # (rows that cannot be read are a doubt already: `_Heard`)
+        if self._entered and account.left and _same(found, _taken_over(account), _BASE):
+            self._runs[number][1] = _taken_over(account)  # by the run this entry began next: nothing waits to be charged
+            return False
+        if self.wrong is None:  # (first, for it says of what)
+            amiss = 0, "line_lost"
+            with contextlib.suppress(Exception):  # rows of others' that cannot be read keep nothing from being charged to this one
+                amiss = self._differs(db, self._entered)
+            if amiss is not None:
+                self.doubt(*amiss)
+        if whole:
+            self._look(db, other)
+        return _same(found, account, _BASE)
+
+    def waiting(self, run_id):
+        """`_waiting`, of the rows confirmed: once the book has them (`base`), nobody else's need to be read to charge it."""
+        account = self._runs[self._of(run_id)][1]
+        if not account.left or account.tail[0][2] != _SETTLED:
+            return None
+        (own, children, limit), = account.left
+        return (own, children), limit, json.loads(account.run[0][9])[3], account.tail[0][:2]
+
+    def past(self, meter, late, also=0):
+        """Whether the run charged last has gone over its limit since, with what was looked at after that charge (review of
+        f0d9629): that is as long as there may be calls, is booked to nobody, and must not be where an overrun is out of
+        sight. By the meter, from the reading that was left, and by `late()`, the caller's clock. A meter that says nothing,
+        or less, is over too. It writes nothing: who is told so has it charged. `also` as in `charge_after`."""
+        try:
+            since, limit, trial_ms, (ms, over) = self.waiting(self._last_id())
+            now = _reading(meter)
+            return bool(late() or over or now is None or now[0] < since[0] or now[1] < since[1]
+                        or trial_ms + ms + _ms(now[0], since[0]) + _ms(now[1], since[1]) + also > limit)
+        except Exception:  # noqa: BLE001 - not known to be within it
+            return True
+
+    def stands(self, db, run_id):
+        """Whether the rows `run_id` is charged by are what is expected of them now that they are written."""
+        number = self._of(run_id)
+        return number is None or _same(_standing(db, run_id, self._runs[number][0].trial_id, _BASE), self._runs[number][1], _BASE)
+
+    def charged(self, run_id, found, high):
+        """`run_id` is charged `found` (milliseconds, over) and its reading left moved to `high` - or, with None, marked
+        over. What is given back takes that back here, for a transaction that was not committed."""
+        number = self._of(run_id)
+        if number is None:
+            return lambda: None
+        was, unbooked = self._runs[number][1], self._unbooked
+        account, ((ms, _, held),) = was, was.tail
+        if found is None:
+            account = replace(account, tail=((ms, 1, held),))
+        else:
+            account = replace(account, tail=((ms + found[0], int(found[1]), held),), left=((*high, account.left[0][2]),))
+            self._unbooked = None
+        self._runs[number][1] = account
+
+        def undo():
+            self._runs[number][1], self._unbooked = was, unbooked
+
+        return undo
+
+    # The mark:
+
+    def _said(self, run_id):
+        number = self._of(run_id)
+        if number is None:
+            return json.dumps(["account_differs", run_id, None, None, None, self._unbooked])
+        account = self._runs[number][1]
+        return json.dumps(["account_differs", run_id, account.tail[0][0], *(account.left[0][:2] if account.left else (None, None)), self._unbooked])
+
+    def mark(self, db, run_id, meter=None):
+        """Stop the book with a mark among the closings that wait, for a person: that the account differs, and what is
+        known all the same - what was confirmed of `run_id` (its cost beside its trial, the reading it left) and, of a
+        run that is not charged for it, what `meter` shows now. The rows stay as they were found. There is one: another,
+        that says what is known by now, is put in its place once it is seen to be there. Whether one is."""
+        if meter is not None:
+            self._unbooked = _reading(meter) or self._unbooked
+        said = self._said(run_id)
+        try:
+            db.execute("CREATE TABLE IF NOT EXISTS unconfirmed (trial_id TEXT PRIMARY KEY) STRICT")  # (as a book is made with)
+            db.execute("INSERT OR IGNORE INTO unconfirmed VALUES (?)", (said,))
+            there = db.execute("SELECT count(*) FROM unconfirmed WHERE trial_id = ?", (said,)).fetchall() == [(1,)]
+            if there:
+                for one in self._marks:
+                    if one != said:
+                        db.execute("DELETE FROM unconfirmed WHERE trial_id = ?", (one,))
+                self._marks.append(said)
+            return there
+        except sqlite3.Error:
+            return False
+
+    def stop(self, run_id, meter=None, code=None):
+        """`mark`, in a transaction of its own, for a book that did not hold these accounts or did not take what was charged
+        to `run_id`. What this entry has begun there and could not end is ended first: nothing of it is to stay. One that
+        takes no mark either is stopped by nothing that is written here: `wrong` says it."""
+        db = self._book._db
+        self.doubt(run_id, code or "account_differs")
+        try:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            db.execute("BEGIN IMMEDIATE")
+            self.mark(db, run_id, meter)
+            db.execute("COMMIT")
+        except sqlite3.Error:
+            with contextlib.suppress(sqlite3.Error):
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+
+    def end(self):
+        """The entry is over, however it ended. What was found amiss on the way and is not in the book yet - it was locked, or
+        nothing was charged since - is put there now, if it takes it by now. And a book that another file stands in the
+        place of is one that was found amiss. Its connection is its own again."""
+        if self.wrong is None and self._runs:
+            with contextlib.suppress(Exception):
+                if not self._same_file():
+                    self.doubt(len(self._runs) - 1, "account_differs")
+        if self.wrong is not None:
+            try:
+                there = any((said,) in self._book._db.execute("SELECT trial_id FROM unconfirmed").fetchall() for said in self._marks)
+            except sqlite3.Error:
+                there = False
+            if not there:
+                self.stop(self._last_id())
+        if self._heard is not None and self._book._db is self._heard:
+            self._book._db = self._heard._inner
 
 
 def _contradiction(book, runs, waiting=None):
@@ -893,6 +1481,9 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
     # CASH-06 (review 8175893470): what the caller holds this run to, asked once more under the registration's own
     # lock - a callable that gives None, or the code this run is refused with: nothing registered, nothing started.
     held = more.pop("with_held", None)
+    # CASH-10C (review of 717257a): what the caller rests this run on, asked under the same lock before anything of the
+    # book is changed - a callable like that one.
+    base = more.pop("with_base", None)
     # What is left is the guard's, and only what a caller may set of it: a keyword that is none of these - one
     # misspelt, or one the entry sets itself - is known now, before anything is claimed or registered, and not
     # when the guard is called under a run that is already in the book (review 8141967673).
@@ -939,6 +1530,8 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         return refused("bad_with_reserve")
     if held is not None and not callable(held):
         return refused("bad_with_held")
+    if base is not None and not callable(base):
+        return refused("bad_with_base")
     if code := precheck(plan, book, name, budget, supervisor):
         return refused(code)
     note = {"seq": None, "held": False}
@@ -1143,6 +1736,15 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         # 8161661525): a text that matches is no leave to clear another run's unconfirmed closing.
         if releasing is not None and not _paired(releasing, plan, trial_id, waiting, left):
             return back("settle_unconfirmed", True)
+        # The whole of what the caller has confirmed of this book, while nobody else can write and nothing of it has been
+        # taken over yet (review of 717257a): the sum of the kind, the reading and the limit that are taken away below.
+        if base is not None:
+            try:
+                why = base()
+            except Exception:  # noqa: BLE001 - what cannot be asked is not known to stand
+                why = "base_unknown"
+            if why is not None:
+                return back(why if type(why) is str and why else "base_unknown")
         # The meter is read here, under the lock, and must be behind neither this entry's reading at the door nor
         # the reading a settled run left - each of its two numbers for itself. What it shows here is kept: no
         # later reading may be behind it either.
@@ -1174,6 +1776,7 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         if db.execute("DELETE FROM anomaly WHERE seq = ?", (note["seq"],)).rowcount != 1:
             return back("book_unverifiable", True)
         note["held"] = True
+        began_at = ()
         for run in waiting:
             run_id, (theirs, their_limit) = run[0], left[run[0]]
             if locked[0] < theirs[0] or locked[1] < theirs[1]:
@@ -1197,6 +1800,7 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
                 # Where this run starts is written down with its registration: cut off before its trial is in
                 # the book, what the meter was shown to have reached since is known to be its kind's.
                 db.execute(_BEGUN)
+                began_at = ((float(begin[0]), float(begin[1])),)
                 if db.execute("INSERT INTO begun VALUES (?, ?, ?)", (plan.run_id, float(begin[0]), float(begin[1]))).rowcount != 1:
                     return back("halted", True)
             if gap:
@@ -1397,4 +2001,11 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             back_out = _change(book, ("UPDATE tail SET held = ? WHERE run_id = ? AND held = ?", (_HELD, plan.run_id, _SETTLED)),
                                ("DELETE FROM handover WHERE run_id = ?", (plan.run_id,)))
             return replace(stop(), stopped=True if back_out else None)
-    return Record(plan, trial_id, outcome, False, share - after[0] - tail, tail, over)
+    # The rows as this call wrote them, for whoever is to hold the book to them later (`Accounts`). Of a trial that
+    # ended by itself or at its limit the hands are the ones that were done, whatever the reading above found.
+    trial = () if outcome.status == REFUSED else (
+        (trial_id, outcome.status, outcome.code, within.cpu_seconds, within.hands, outcome.hands if _ended_whole(outcome) else rows[0][5], outcome.cpu_ms),)
+    left = (float(now[0]), float(now[1]))
+    account = Account(((*row[:8], _ENDED, ended),), trial, ((tail, int(over), _SETTLED),), ((*left, limit),), began_at,
+                      ((FIRST_TRIAL, trial_id, plan.task, plan.version, plan.run_id),) if plan.first and trial else (), (), own, left)
+    return Record(plan, trial_id, outcome, False, share - after[0] - tail, tail, over, account=account)
