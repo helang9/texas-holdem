@@ -6,8 +6,10 @@ hosts here are stand-ins; the real manifest, and what both entries make of the s
 """
 
 import hashlib
+import itertools
 import json
 import os
+import random
 import sqlite3
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
@@ -509,11 +511,16 @@ def earlier(made, journal="DELETE"):
             db.execute("INSERT INTO tail VALUES (?, 7, 0, ?)", (run, held))
             for chunk in range(1, calls + 1):
                 db.execute("INSERT INTO call VALUES (?, ?, ?, ?)", (run, chunk, f"speed:{run}", their(run, chunk)))
-        db.execute("INSERT INTO handover VALUES ('late', 1.5, 0.5, 61000)")
-        db.execute("INSERT INTO highest VALUES (1, 1.5, 0.5)")
-        db.execute("INSERT INTO begun VALUES ('late', 1.5, 0.5)")  # (all of it was used by its groups)
+        db.execute("INSERT INTO handover VALUES ('late', 2.006995, 0.5, 61000)")
+        db.execute("INSERT INTO highest VALUES (1, 2.006995, 0.5)")
+        db.execute("INSERT INTO begun VALUES ('late', 1.5, 0.5)")  # (507 ms, and 5 microseconds of it a group's)
     finally:
         db.close()
+
+
+# What the meter showed says no more of `late` than that it used no more than a hundred million seconds: as where a person cleared the
+# run before it, so that it took over nothing. (What the meter says is altered further below.)
+UNSEEN = (("DELETE FROM begun", ()), ("UPDATE handover SET own = 1e8", ()), ("UPDATE highest SET own = 1e8", ()))
 
 
 def line_of(run, chunk, /, **change):
@@ -655,7 +662,7 @@ def closed_as(state, code, hands, *ends, cpu_ms=None, booked=None, budget=None, 
     return (("UPDATE trial SET state = ?, code = ?, budget_hands = ?, hands = ?, cpu_ms = ? WHERE trial_id = 'speed:late'", (state, code, budget, booked, cpu_ms)),
             ("UPDATE run SET ended = ? WHERE run_id = 'late'", (json.dumps([state, code, hands, cpu_ms, booked]),)), ("DELETE FROM call WHERE run_id = 'late'", ()),
             *(("INSERT INTO call VALUES ('late', ?, 'speed:late', ?)", (number, their("late", number, ended=ended, cpu_us=first if number == 1 else 5)))
-              for number, ended in enumerate(ends, 1)))
+              for number, ended in enumerate(ends, 1)), *UNSEEN)
 
 
 def over_marked():
@@ -827,7 +834,7 @@ def rows_of(book):
     """(the run's row, the trial's, what each call's line says) of a closed trial, as `Closed` has it."""
     trial = ("speed:late", book.state, book.code, book.seconds, book.budget, book.booked, book.ms)
     run = ("late", "earlier", OTHER, "speed", 0, "[]", "[]", "speed:late", "cleared", json.dumps([book.state, book.code, book.hands, book.ms, book.booked]))
-    return run, trial, {number: {"ended": ended, "cpu_us": used, "wall_us": took} for number, (ended, used, took) in enumerate(book.calls, 1)}
+    return run, trial, {number: {"ended": ended, "cpu_us": used, "overlap_us": shared, "wall_us": took} for number, (ended, used, took, shared) in enumerate(book.calls, 1)}
 
 
 def amiss(book):
@@ -848,7 +855,10 @@ class Closed:
     ms: int
     seconds: int
     budget: int
-    calls: tuple = ()  # of each: (how it ended, the group's microseconds, how long it took)
+    calls: tuple = ()  # of each: (how it ended, the group's microseconds, how long it took, how much is the children's count's too)
+
+    def __post_init__(self):
+        object.__setattr__(self, "calls", tuple((*one, 0, 0)[:4] for one in self.calls))
 
 
 def test_every_way_out_of_the_guard_as_its_own_tests_have_them_is_in_the_table(tmp_path):
@@ -877,6 +887,7 @@ class Turn:
     told: int | None = None  # what the guard is told of that, where it is not the same
     took: int = 0
     seen: bool = False  # what it used is in the children's count too
+    shared: int = 0  # ... or this much of it is
 
 
 class Failed(Exception):
@@ -890,10 +901,11 @@ class Script:
     clock's microseconds)}, those at which what it is held to does not stand (`loose`), at which the clock (`dumb`) or a count of
     the meter (`dead`) gives nothing."""
 
-    task, version, run_id = "earlier", OTHER, "late"
+    task, version, run_id, cores = "earlier", OTHER, "late", 1
 
-    def __init__(self, turns=(), costs=(), loose=(), dumb=None, dead=None, first=-1):
+    def __init__(self, turns=(), costs=(), loose=(), dumb=None, dead=None, first=-1, last=None):
         self.turns, self.costs, self.loose, self.dumb, self.dead, self.first = turns, dict(costs), loose, dumb, dead, first
+        self.last = last  # the last reading the guard is to take, where whoever made this knows
         self.at, self.count, self.made, self.handed, self.records, self.was = None, [5_000_000, 2_000_000], [], self, (), {}
         self.now = 1_000_000_000
 
@@ -927,11 +939,11 @@ class Script:
         self.made.append(turn)
         value, ended = step(*args), turn.how if turn.how in ("raised", "stopped") else "returned"
         if turn.how != "no_group":
-            text_, number = their(self.run_id, len(self.made), ended=turn.says or ended, cpu_us=turn.used, wall_us=turn.took), len(self.made)
+            text_, number = their(self.run_id, len(self.made), ended=turn.says or ended, cpu_us=turn.used, overlap_us=turn.used if turn.seen else turn.shared, wall_us=turn.took), len(self.made)
             self.records += (SimpleNamespace(run_id=self.run_id, chunk=number, cpu_us=turn.used, text=lambda: text_),)
         if turn.how in ("fails", "no_group"):
             raise Failed(turn.used if turn.told is None else turn.told)
-        waited = "not_yet" if turn.how == "not_yet" else turn.used if turn.seen else None
+        waited = "not_yet" if turn.how == "not_yet" else turn.used if turn.seen else turn.shared
         return None if turn.how == "mute" else Supervised(turn.says or ended, value, turn.how != "group", turn.used, waited)
 
     def amiss(self, _one):
@@ -946,7 +958,7 @@ def left_by(book, script, seconds, budget):
     found = go(book, script, budget=Budget(seconds, budget), chunk=budget, held=script.held)
     (_, state, code, *_, booked, ms), = book.trials()
     lines = [json.loads(line) for *_, line in call_lines(book._db)]
-    return Closed(state, code, found.hands, booked, ms, seconds, budget, tuple((said["ended"], said["cpu_us"], said["wall_us"]) for said in lines))
+    return Closed(state, code, found.hands, booked, ms, seconds, budget, tuple((said["ended"], said["cpu_us"], said["wall_us"], said["overlap_us"]) for said in lines))
 
 
 @pytest.fixture
@@ -1000,7 +1012,7 @@ def test_whatever_the_guard_leaves_is_in_the_table_and_every_way_of_the_table_is
         for way in run_material._WAYS[book.state, book.code]:
             span = run_material._calls(way[0], book.hands, book.budget)
             if (not lines or book.calls[-1][0] in way[1]) and span and span[0] <= len(lines) <= span[1] \
-                    and run_material._booked_so(way, trial, book.hands, [used for _, used, _ in book.calls]):
+                    and run_material._course(way, trial, book.hands, [(used - shared, used, took) for _, used, took, shared in book.calls], (0, trial_guard._MOST)):
                 came.add((book.state, book.code, way))
     of_all = {(*reason, way) for reason, ways in run_material._WAYS.items() for way in ways}
     never = of_all - came
@@ -1008,115 +1020,235 @@ def test_whatever_the_guard_leaves_is_in_the_table_and_every_way_of_the_table_is
     assert never == set(), (len(books), never)
 
 
-def spread(much, room, costs, places, which):
-    """So much of one count, laid on these readings, no more than `room` on any with what is there: whether it all went."""
+
+class Drawn(Script):
+    """A machine that draws at each reading what was used since the last, and at each call what becomes of it: nothing, a little, as
+    much as makes the sum and a stretch like it just the limit, the limit, a microsecond beside them - or anything between. What a
+    group used of the children's count comes at the readings of its call, in as many parts as it likes."""
+
+    def __init__(self, rng, seconds, budget, wild=0.1, scale=None):
+        super().__init__()
+        self.rng, self.limit, self.budget, self.wild = rng, seconds * 1_000_000, budget, wild
+        self.scale = scale or rng.choice((1, 2, 3, 4, 6, 9, 30))
+        self.owed, self.back, self.sums, self.begun = 0, False, [0, 0], None
+
+    def much(self, which):
+        """So much of one count: of the processor's (0) or the clock's (1)."""
+        rng, left = self.rng, self.limit - self.sums[which]
+        if rng.random() < 0.55:
+            return rng.choice((0, 0, 0, 1, 3, 999, 1000))
+        near = rng.choice((left // 2, left // 2 + 1, left, left + 1, left - 1, left // 3, left // self.scale, self.limit // self.scale, self.limit // self.scale, 1000, 1001))
+        return max(near + rng.choice((0, 0, 0, -1, 1)) if rng.random() < 0.6 else rng.randrange(max(self.limit // self.scale, 1)), 0)
+
+    def meter(self):
+        if self.at is not None:
+            self.at += 1
+            if self.at >= 0 and self.last is None:
+                own, children, took = (self.much(0) if self.rng.random() < 0.3 else 0), (self.much(0) if self.rng.random() < 0.1 else 0), self.rng.choice((0, 5, self.much(1)))
+                mine = self.owed if self.back else self.rng.choice((0, self.owed, self.owed // 2)) if self.begun is not None else 0
+                self.owed -= mine
+                if self.back:
+                    took = max(took, self.turns[-1].took - 1 - (self.now - self.begun))
+                    self.sums[0] += self.turns[-1].used - self.turns[-1].shared
+                self.count, self.now = [self.count[0] + own, self.count[1] + children + mine], self.now + took
+                self.sums = [self.sums[0] + own + children + mine, self.sums[1] + took]
+                if self.back:
+                    self.back, self.begun = False, None
+        return self.count[0] / 1e6, self.count[1] / 1e6
+
+    def held(self):
+        return "gone" if self.at is not None and self.at >= 0 and self.rng.random() < 0.06 else None
+
+    def call(self, *given):
+        rng, room = self.rng, max(self.limit - self.sums[0], 0)
+        used = self.much(0)
+        shared = rng.choice((0, 0, used, used // 2, rng.randint(0, used)))
+        how = rng.choice(("raised", "stopped", "bad", "more")) if rng.random() < self.wild else "stopped" if room <= used and rng.random() < 0.7 else "returned"
+        self.turns = (*self.turns, Turn(rng.choice((0, 1, 1, 1, 2, self.budget)), how, False, None, used, None, max(self.much(1), 0), shared=shared))
+        self.owed, self.begun = shared, self.now
+        said = super().call(*given)
+        self.back = True
+        return said
+
+
+def drawn(ledger, rng, seconds, budget, **more):
+    return left_by(ledger, Drawn(rng, seconds, budget, **more), seconds, budget)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_whatever_happens_between_the_readings_the_guard_leaves_no_doubt(ledger, seed):
+    """Many calls, what they used in one stretch or in many, shared or not, at the edge of every limit: a true trial is well."""
+    rng, came = random.Random(seed), {}
+    for _ in range(1500):
+        book = drawn(ledger, rng, rng.choice((1, 2, 60, 1799)), rng.choice((1, 2, 3, 5, 12)))
+        assert amiss(book) == [], (seed, book, amiss(book))
+        came[book.code] = came.get(book.code, 0) + 1
+    assert set(came) >= {"completed", "hand_limit", "cpu_limit", "wall_limit", "not_held", "step_failed", "cpu_overrun", "wall_overrun", "supervisor_stopped"}, came
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_whatever_is_altered_in_what_happened_is_told_or_can_have_happened(ledger, seed):
+    """As above for the scripts that are written out: of these too, each that is accepted the real guard leaves."""
+    rng, tried, refused = random.Random(100 + seed), set(), 0
+    for _ in range(60):
+        book = drawn(ledger, rng, rng.choice((1, 60, 1799)), rng.choice((2, 3, 5)), wild=0.03)
+        for what, other in altered(book):
+            if amiss(other):
+                refused += 1
+            elif other not in tried:
+                tried.add(other)
+                assert by_the_guard(ledger, other) == other, (what, book, other, by_the_guard(ledger, other))
+    assert len(tried) > 300 and refused > 3000
+
+
+def spread(much, room, there, places):
+    """{reading: so much of it} with no more than `room` at any, with what is `there`; or None: it does not all go in."""
+    laid = {}
     for place in places:
-        part = min(much, max(room - costs[place][3 + (which == 2)], 0))
-        costs[place][which] += part
-        costs[place][3 + (which == 2)] += part
-        much -= part
-    return much == 0
+        laid[place] = min(much, max(room - there.get(place, 0), 0))
+        much -= laid[place]
+    return None if much else laid
 
 
-def by_the_guard(ledger, book):
-    """The closed trial the real guard leaves of a script made for this very one - its last call one that trained no hand that
-    is counted, or not. Nothing of the summary's own is used: all that is asked is whether the two are the same."""
+def room_for(calls, clear, limit, total, rule):
+    """(the most one stretch may cost where the guard is to go on, what must go with the dearest call before, which that is)."""
+    room = limit - (total if rule == "spared" else sum(whole for _, whole in calls[:clear]))
+    if rule != "near":
+        return room, 0, None
+    short, dear = limit - total + 1, max(range(clear), key=lambda number: calls[number][1], default=None)
+    dearest = 0 if dear is None else calls[dear][1]
+    more = short - dearest if short > max(total - (limit - room), dearest) else 0
+    return room - more, more, dear
+
+
+def laid_out(calls, places, clear, free, limit, total, rule):
+    """One count of a trial - the processor's or the clock's - laid on the readings the guard takes, so that it goes on where it is
+    to go on and ends where it is to end: ({reading: what is no call's}, {reading: what is of a call and in the children's count too}).
+    `calls`: of each (what comes at once as it is back, its use). `places`: the readings of each, the last as it is back. `clear`: how
+    many of them went before the last time no limit was found; `free`: the reading for all that may be used after that."""
+    own, seen, there = {}, {}, {}
+
+    def put(where, laid):
+        for place, much in (laid or {}).items():
+            where[place], there[place] = where.get(place, 0) + much, there.get(place, 0) + much
+        return laid is not None
+
+    rest, (room, more, dear) = total - sum(whole for _, whole in calls), room_for(calls, clear, limit, total, rule)
+    if rest < more or room < 1 or (more and dear is None):
+        return None
+    for number, ((apart, whole), where) in enumerate(zip(calls, places, strict=True)):
+        bound = room if number < clear or rule == "spared" else 2**62
+        there[where[-1]] = there.get(where[-1], 0) + apart
+        if there[where[-1]] > bound or not put(seen, spread(whole - apart, bound, there, where[::-1])):
+            return None
+    if more and not put(own, spread(more, room, there, places[dear][-1:])):
+        return None
+    if not put(own, spread(rest - more, room, there, range(free + 1)) if rule == "spared" else {free: rest - more}):
+        return None
+    return own, seen
+
+
+def by_the_guard(ledger, book, total=None):
+    """The closed trial the real guard leaves of a script made for this very one. Nothing of the summary's own is used: all that is asked is whether the two are the same."""
     found = None
-    for idle in (False, True)[:1 + bool(book.calls)]:
-        found = made_for(ledger, book, idle) or found
+    for script in made_for(book, total):
+        try:
+            found = left_by(ledger, script, book.seconds, book.budget)
+        except (AssertionError, ValueError):
+            continue
         if found == book:
             break
     return found
 
 
-def made_for(ledger, book, idle):
+def made_for(book, total=None):
+    """Scripts by which the guard may leave this closed trial: its last call one that trained no hand that is counted, or not; with
+    as much used in all (`total`) as is said, or as little, or as much, as its milliseconds let be."""
+    whole = book.ms == book.seconds * 1000 and book.booked == book.budget
+    least = 0 if whole else book.ms * 1000 - 999
+    totals = (total,) if total is not None else (max(least, sum(one[1] for one in book.calls)), book.ms * 1000)
+    for idle in (False, True)[:1 + bool(book.calls)]:
+        for much in dict.fromkeys(totals):
+            if (script := one_for(book, idle, much)) is not None:
+                yield script
+
+
+def one_for(book, idle, total):
     code, limit, calls, last = book.code, book.seconds * 1_000_000, len(book.calls), book.calls[-1][0] if book.calls else None
-    used, took = [one[1] for one in book.calls], [max(one[2] - 1, 0) for one in book.calls]
+    told, took = [one[1] for one in book.calls], [max(one[2] - 1, 0) for one in book.calls]
     unsaid = code == "supervisor_failed" and not idle  # its last call had no group and has no line
-    short = code in ("supervisor_failed", "usage_unknown") and idle and sum(used) > book.ms * 1000  # its call failed, and not all it used was said with that
-    if short:
-        used[-1] = 0
-    spared = code in ("completed", "hand_limit", "not_held") or (code == "wall_limit" and last != "stopped")
-    least = max(book.ms * 1000 - 999, sum(used), 0)
-    if spared or code in ("step_failed", "wall_overrun") and last != "stopped":
-        cost = least
-    elif code in ("cpu_overrun", "cpu_limit"):
-        cost = book.ms * 1000
-    else:
-        cost = sum(used) if book.ms == book.seconds * 1000 else book.ms * 1000
-    room = limit - (cost if spared else sum(used if unsaid else used[:-1])), limit - (sum(took) if unsaid or (spared and code != "wall_limit") else sum(took[:-1]))
-    trained = calls - idle
-    if min(room) < 0 or (not trained and book.hands) or trained > book.hands or cost < sum(used):
+    if code in ("supervisor_failed", "usage_unknown") and idle:  # its call failed, and not all it used was said with that
+        told[-1] = 0
+    cut, fine = last == "stopped", code in ("completed", "hand_limit", "not_held")
+    rules = "spared" if fine or (code == "wall_limit" and not cut) else "near" if code == "cpu_limit" and not cut else "", "spared" if fine else "near" if code == "wall_limit" and not cut else ""
+    lasted = max(sum(took), {"wall_limit": limit, "wall_overrun": limit + 1}.get(code, 0))
+    trained, full, final = calls - idle, book.hands == book.budget, calls - 1
+    clear = calls if unsaid else max(calls - 1, 0)
+    if (total < sum(told) or trained > book.hands or (not trained and book.hands)) and not (last == "raised" and not idle and trained - 1 <= book.hands):
         return None
-    hands = [max([1] + [-(-much // max(most, 1)) - 2 + (number == calls and book.hands == book.budget) for much, most, free in ((used[number - 1], room[0], not spared), (took[number - 1], room[1], not spared or code == "wall_limit"))
-                  if number < calls or unsaid or not free])
-             for number in range(1, trained + 1)]
+    of_use = [(0 if idle and number == final and code in ("supervisor_failed", "usage_unknown") else one[1] - one[3], much) for number, (one, much) in enumerate(zip(book.calls, told, strict=True))]
+    of_time = [(0, much) for much in took]
+    # the hands each must have been given, for what it used to go in bit by bit
+    rooms = [room_for(parts, clear, limit, much, rule)[0] for rule, much, parts in ((rules[0], total, of_use), (rules[1], lasted, of_time))]
+    hands = []
+    for number in range(trained):
+        bound = [rule == "spared" or number < clear for rule in rules]
+        needs = [-(-parts[number][1] // max(room, 1)) - 2 + (number == final and full and rule == "spared") for parts, room, rule, on in zip((of_use, of_time), rooms, rules, bound, strict=True) if on]
+        hands.append(max(needs + [0 if number == final and last == "raised" and not full else 1]))
     if sum(hands) > book.hands:
         return None
     if hands:
         hands[0] += book.hands - sum(hands)
     turns, places, loose, at, done = [], [], [], 0, 0
     how = {"bad_step": "bad", "step_overran": "more", "group_not_stopped": "group", "supervisor_failed": "fails", "usage_unknown": "fails"}
-    for number, (ended, *_) in enumerate(book.calls):
-        mine, final = hands[number] if number < trained else 0, number == calls - 1
-        refused = done + mine < book.budget and (spared or unsaid or not final)
+    for number, (ended, used, lasted_, shared) in enumerate(book.calls):
+        mine = hands[number] if number < trained else 0
+        refused = done + mine < book.budget and ("spared" in rules or number < clear)
         done += mine
         at += 1 + mine + refused
         places.append(list(range(at - mine - refused, at + 1)))
         if refused:
             loose.append(at - 1)
-        turns.append(Turn(mine, how[code] if final and idle and code in how else ended, refused, ended, book.calls[number][1], used[number], book.calls[number][2],
-                          not (final and idle and code == "usage_unknown")))
+        turns.append(Turn(mine, how[code] if number == final and idle and code in how else ended, refused, ended, used, told[number], lasted_, shared=shared))
         at += 1  # the reading before the next call
     back = idle or last == "raised" or (code in ("cpu_overrun", "wall_overrun") and calls)
     end = at - bool(back)
     if unsaid:
         turns.append(Turn(how="no_group"))
         end += 1
-    costs = {number: [0, 0, 0, 0, 0] for number in range(end + 1)}
-    for number, where in enumerate(places):
-        final = number == calls - 1
-        free = final and not spared and not unsaid
-        if turns[number].seen and not spread(used[number], 2**62 if free else room[0], costs, where[-1:] if free else where, 1):
-            return None
-        if not turns[number].seen:
-            costs[where[-1]][3] += used[number]
-        free = final and not unsaid and (not spared or code == "wall_limit")
-        if not spread(took[number], 2**62 if free else room[1], costs, where[-1:] if free else where, 2):
-            return None
-    if not spread(cost - sum(used), room[0] if spared else 2**62, costs, range(end + 1) if spared else [end], 0):
+    free = [places[-1][-1] if rule == "near" and calls else end for rule in rules]
+    laid = [laid_out(parts, places, clear, one, limit, much, rule) for parts, one, much, rule in ((of_use, free[0], total, rules[0]), (of_time, free[1], lasted, rules[1]))]
+    if None in laid:
         return None
-    long = {"wall_limit": limit, "wall_overrun": max(limit + 1, sum(took) + 1)}.get(code, 0)
-    costs[end][2] += max(long - sum(took), 0)
+    (own, children), (idle_time, of_calls) = laid
     if code == "not_held":
         loose.append(end)
-    script = Script(turns, {number: tuple(one[:3]) for number, one in costs.items()}, tuple(loose), dumb=end if code == "meter_failed" else None,
-                    dead=end if code == "usage_unknown" else None)
-    try:
-        return left_by(ledger, script, book.seconds, book.budget)
-    except (AssertionError, ValueError):
-        return None
+    return Script(turns, {number: (own.get(number, 0), children.get(number, 0), idle_time.get(number, 0) + of_calls.get(number, 0)) for number in range(end + 1)}, tuple(loose),
+                  dumb=end if code == "meter_failed" else None, dead=end if code == "usage_unknown" else None, last=end)
 
 
 def altered(book):
-    """(what was altered, the closed trial with that one thing another) - where the run's row has it too, in both."""
+    """(what was altered, the closed trial with that one thing another) - where the run's row has it too, in both. A number is made
+    one more or less, nothing, the limit, half of it, and more and less by as much as each other number there is."""
     limit = book.seconds * 1000
-    figures = {
-        "hands": (book.hands - 1, book.hands + 1, 0, book.budget, book.budget - 1, book.budget + 1), "booked": (book.booked - 1, book.booked + 1, 0, book.budget, book.budget - 1, book.budget + 1),
-        "ms": (book.ms - 1, book.ms + 1, 0, limit, limit - 1, limit + 1, limit // 2, limit // 2 + 1), "budget": (book.budget - 1, book.budget + 1, 0, 1, book.hands, book.hands + 1, 1000, 1001),
-        "seconds": (book.seconds - 1, book.seconds + 1, 0, 1, 1799, 1800), "state": ("completed", "stopped", "failed", "unknown", "open", "other"),
-        "code": (*{code for _, code in run_material._WAYS}, "other"),
-    }
+    sizes = {1, *(one * by for one in (book.ms, limit) for by in (1, 1000)), *(much for call in book.calls for much in call[1:])}
+    about = lambda now, most, *more: dict.fromkeys(one for one in (0, most, most - 1, most + 1, most // 2, most // 2 + 1, *more, *(now + by * size for size in sizes for by in (1, -1))) if one != now and one >= 0)
+    hands = lambda now, *more: dict.fromkeys(one for one in (now - 1, now + 1, 0, book.budget, book.budget - 1, book.budget + 1, *more) if one != now)
+    figures = {"hands": hands(book.hands), "booked": hands(book.booked), "ms": about(book.ms, limit), "budget": hands(book.budget, 1, book.hands, book.hands + 1, 1000, 1001),
+               "seconds": (book.seconds - 1, book.seconds + 1, 0, 1, 1799, 1800), "state": ("completed", "stopped", "failed", "unknown", "open", "other"),
+               "code": (*{code for _, code in run_material._WAYS}, "other")}
     for name, values in figures.items():
-        yield from ((f"{name}: {value}", replace(book, **{name: value})) for value in dict.fromkeys(values) if value != getattr(book, name))
+        yield from ((f"{name}: {value}", replace(book, **{name: value})) for value in values if value != getattr(book, name))
     for state, code in run_material._WAYS:  # a reason goes with its state: both
         if (state, code) != (book.state, book.code):
             yield f"reason: {code}", replace(book, state=state, code=code)
-    for number, (ended, used, took) in enumerate(book.calls):
-        for what, one in [*((f"end: {word}", (word, used, took)) for word in ("returned", "raised", "stopped", "not_started", "unknown") if word != ended),
-                          *((f"used: {much}", (ended, much, took)) for much in dict.fromkeys((used - 1, used + 1, 0, book.ms * 1000, limit * 1000 - 1, limit * 1000, limit * 1000 + 1)) if much not in (used, -1)),
-                          *((f"took: {much}", (ended, used, much)) for much in dict.fromkeys((took - 1, took + 1, 0, limit * 1000 // 2, limit * 1000, limit * 2000)) if much not in (took, -1))]:
-            yield f"call {number + 1}, {what}", replace(book, calls=(*book.calls[:number], one, *book.calls[number + 1:]))
+    for number, call in enumerate(book.calls):
+        for what, place, values in (("end", 0, ("returned", "raised", "stopped", "not_started", "unknown")), ("used", 1, about(call[1], limit * 1000, book.ms * 1000)),
+                                    ("took", 2, about(call[2], limit * 1000)), ("shared", 3, about(call[3], call[1]))):
+            for value in values:
+                one = (*call[:place], value, *call[place + 1:])
+                if one != call and one[3] <= one[1]:  # (more shared than used is no count of it: `overlap_unknown`)
+                    yield f"call {number + 1}, {what}: {value}", replace(book, calls=(*book.calls[:number], one, *book.calls[number + 1:]))
     if book.calls:
         yield "the last line taken out", replace(book, calls=book.calls[:-1])
     for word in ("returned", "raised", "stopped"):
@@ -1164,7 +1296,7 @@ def entered(made, journal, script, seconds, budget):
         lines = [json.loads(line) for *_, line in call_lines(book._db)]
     finally:
         book.close()
-    return found, run_state, ended, Closed(state, code, found.outcome.hands, booked, ms, seconds, budget, tuple((said["ended"], said["cpu_us"], said["wall_us"]) for said in lines))
+    return found, run_state, ended, Closed(state, code, found.outcome.hands, booked, ms, seconds, budget, tuple((said["ended"], said["cpu_us"], said["wall_us"], said["overlap_us"]) for said in lines))
 
 
 @pytest.mark.parametrize("journal", JOURNALS)
@@ -1200,8 +1332,8 @@ def written(book):
     return (("UPDATE trial SET state = ?, code = ?, budget_cpu_seconds = ?, budget_hands = ?, hands = ?, cpu_ms = ? WHERE trial_id = 'speed:late'",
              (book.state, book.code, book.seconds, book.budget, book.booked, book.ms)), ("UPDATE run SET ended = ? WHERE run_id = 'late'", (run,)),
             ("UPDATE handover SET limit_ms = ?", ((book.seconds + 1) * 1000,)), ("DELETE FROM call WHERE run_id = 'late'", ()),
-            *(("INSERT INTO call VALUES ('late', ?, 'speed:late', ?)", (number, their("late", number, ended=ended, cpu_us=used, overlap_us=0, wall_us=took)))
-              for number, (ended, used, took) in enumerate(book.calls, 1)))
+            *(("INSERT INTO call VALUES ('late', ?, 'speed:late', ?)", (number, their("late", number, ended=ended, cpu_us=used, overlap_us=shared, wall_us=took)))
+              for number, (ended, used, took, shared) in enumerate(book.calls, 1)), *UNSEEN)
 
 
 @pytest.mark.parametrize("journal", JOURNALS)
@@ -1231,7 +1363,7 @@ def test_each_of_them_altered_is_told_in_the_book_itself(ledger, made, journal):
 def test_what_a_run_cost_after_its_trial_is_within_its_limit_or_it_is_marked_over(made, journal):
     """Its limit is a second more than its trial's, and what was left of a second where an evaluation is given what is left."""
     earlier(made, journal)
-    changed(made, ("UPDATE tail SET ms = ? WHERE run_id = 'late'", (61_000 - 500 + 999,)))
+    changed(made, ("UPDATE tail SET ms = ? WHERE run_id = 'late'", (61_000 - 500 + 999,)), *UNSEEN)
     assert made.asked().gaps == ()
     changed(made, ("UPDATE tail SET ms = ms + 1 WHERE run_id = 'late'", ()))
     assert ("call:late", "over_not_marked") in in_doubt(made.asked())
@@ -1275,7 +1407,7 @@ def test_a_start_of_no_run_is_a_name_that_may_be_used_and_nothing_of_the_book_is
         assert (f"call:{name}", "no_run") in in_doubt(made.asked())
 
 
-def in_turn(made, *runs, before=None):
+def in_turn(made, *runs, before=None, seconds=61):
     """These runs by the entry itself, one after the other, on one meter: (kind, run, script) of each."""
     book, out = TrialBook(made.path), []
     try:
@@ -1284,8 +1416,8 @@ def in_turn(made, *runs, before=None):
             if before is not None:
                 script.count, script.now = [before.count[0] + 2_000, before.count[1]], before.now + 2_000  # (what is used between two runs)
             plan = t0_entry.Plan(kind, "earlier", OTHER, run, made.path, (DEP,), ("x",), enabled=True)
-            out.append(t0_entry.run_t0(plan, book, run, Budget(61, 3), ROLES, script.step, supervisor=script, meter=script.meter, outer_meter=script.meter,
-                                       clock=script.clock, cores=lambda: 1, chunk=3, with_held=script.held))
+            out.append(t0_entry.run_t0(plan, book, run, Budget(seconds, 3), ROLES, script.step, supervisor=script, meter=script.meter, outer_meter=script.meter,
+                                       clock=script.clock, cores=lambda script=script: script.cores, chunk=3, with_held=script.held))
             before = script
     finally:
         book.close()
@@ -1349,7 +1481,8 @@ def standing(made, sql):
 @pytest.mark.parametrize("sql, word", [
     ("UPDATE run SET kind = 'cash', trial_id = 'cash:old' WHERE run_id = 'old'", "not_taken_over"),
     ("INSERT INTO begun VALUES ('old', 1.0, 0.25)", "not_taken_over"),
-    ("UPDATE begun SET own = 1.6", "not_its_reading"), ("UPDATE begun SET children = 0.6", "not_its_reading"), ("UPDATE begun SET own = -1", "not_its_reading"),
+    ("UPDATE begun SET own = 1.6", "more_than_measured"), ("UPDATE begun SET own = 2.1", "not_its_reading"), ("UPDATE highest SET own = 1.9, children = 0.6", "not_its_reading"),
+    ("UPDATE begun SET children = 0.6", "not_its_reading"), ("UPDATE begun SET own = -1", "not_its_reading"),
     ("UPDATE begun SET own = 9e999", "not_its_reading"), ("UPDATE highest SET own = 1.4", "not_its_reading"), ("DELETE FROM highest", "not_its_reading"),
     ("UPDATE handover SET own = 1.4", "not_its_reading"), ("UPDATE begun SET own = 0.992", "less_than_measured"), ("UPDATE begun SET own = 1.2, children = 0.29", "less_than_measured"),
 ])
@@ -1362,12 +1495,17 @@ def test_where_a_run_began_is_held_to_the_run_before_it_and_to_the_meter(made, j
     assert standing(made, sql) == [(f"call:{of}", word)]
 
 
-@pytest.mark.parametrize("sql", ["UPDATE begun SET own = 0.993", "UPDATE begun SET own = 0.9925", "UPDATE handover SET own = 1.6, children = 0.6"])
-def test_as_much_as_was_booked_the_meter_may_have_gone_on_by(made, sql):
-    """507 ms and what rounding makes of it; and the reading left is moved on with what is booked after (`charge_after`), which
-    does not raise the highest one."""
-    earlier(made)
-    changed(made, (sql, ()))
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_what_was_booked_is_what_the_meter_went_on_by_but_for_the_rounding(made, journal):
+    """A run booked 500 ms and 7 after, 5 microseconds of it by a group alone: each of the three is rounded up for itself. And the
+    reading left is moved on with what is booked after (`charge_after`), which does not raise the highest one."""
+    earlier(made, journal)
+    for own, word in ((1.5, None), (1.499999, "less_than_measured"), (1.507992, None), (1.507993, "more_than_measured")):
+        changed(made, ("UPDATE begun SET own = ?", (own,)))
+        assert [one[1] for one in in_doubt(made.asked()) if one[1] != "run_in_doubt"] == [word] if word else made.asked().gaps == (), own
+    changed(made, ("UPDATE begun SET own = 1.5", ()), ("UPDATE handover SET own = 2.106995", ()))
+    assert ("call:late", "not_its_reading") in in_doubt(made.asked())
+    changed(made, ("UPDATE tail SET ms = 107 WHERE run_id = 'late'", ()))
     assert made.asked().gaps == ()
 
 
@@ -1431,15 +1569,132 @@ def test_a_cost_that_was_held_and_never_measured_is_not_said_to_go_over(made, jo
     assert not found.complete and not balances(found) and not [one for one in found.gaps if one[4] in ("calls_in_doubt", "run_in_doubt", "over_not_marked")]
 
 
+def left_unread(script, last=5):
+    """The machine, but that the first reading after its trial, whose last is this, is the last its meter gives."""
+    real, seen = script.meter, []
+
+    def meter():
+        got = real()
+        if script.at is not None and script.at > last:
+            seen.append(got)
+            return (None, None) if len(seen) > 1 else got
+        return got
+
+    script.meter = meter
+    return script
+
+
+# What a person does who clears a run that is held: what is held is kept (or `ms`), and the notes go.
+def cleared_by_hand(run, over=0):
+    return (("UPDATE run SET state = 'cleared' WHERE run_id = ?", (run,)), ("UPDATE tail SET held = 0, over = ? WHERE run_id = ?", (over, run)), ("DELETE FROM handover", ()), ("DELETE FROM anomaly", ()))
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("kinds", [("speed", "speed", "speed"), ("cash", "speed", "speed"), ("cash", "cash", "speed")], ids="-".join)
+@pytest.mark.parametrize("use", [(9 * 10**6,), (0, 0, 9 * 10**6), (0,)], ids=["own", "group", "none"])
+def test_what_was_held_for_a_run_and_kept_by_the_person_who_cleared_it_is_no_measure(made, journal, kinds, use):
+    """All that was left of its limit is charged; that the meter shows less is no contradiction, whatever runs come after. By any other
+    number it was measured, and is held to that."""
+    changed_to(made, journal)
+    first, second = using(3_000_000), left_unread(using(*use))
+    _, ran = in_turn(made, ("speed", "r0", first), ("speed", "r1", second))
+    kept = 61_000 - ran.outcome.cpu_ms
+    assert ran.halted and seen_of(made).tails["r1"] == (kept, 0, 1)
+    changed(made, *cleared_by_hand("r1"))
+    assert made.asked().gaps == () and balances(made.asked())[0] == "left:7136000ms"
+    before = second
+    for number, kind in enumerate(kinds, 2):
+        script = using(500)
+        ran, = in_turn(made, (kind, f"r{number}", script), before=before)
+        found, before = made.asked(), script
+        assert not ran.halted and found.gaps == () and f"left:{ran.kind_left_ms}ms" in balances(found), in_doubt(found)
+    tail = lambda ms: (("UPDATE tail SET ms = ? WHERE run_id = 'r1'", (ms,)),)
+    for ms in (kept - 1, kept + 1):
+        assert ("call:r1", "more_than_measured") in both_ways(made, tail(ms), *tail(kept))
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_a_run_that_was_taken_over_was_measured_whatever_is_booked_for_it(made, journal):
+    changed_to(made, journal)
+    in_turn(made, ("speed", "r0", using(3_000_000)), ("speed", "r1", using(9_000_000)), ("speed", "r2", using(500)))
+    tail = lambda run, ms: (("UPDATE tail SET ms = ? WHERE run_id = ?", (ms, run)),)
+    assert made.asked().gaps == ()
+    for run, ms in (("r1", 9_002), ("r2", 3)):  # (and so was the last, by the reading it left)
+        assert both_ways(made, tail(run, 61_000 - ms), *tail(run, 0)) == [(f"call:{run}", "more_than_measured")]
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_a_run_refused_that_was_only_held_is_no_measure_either(made, journal):
+    """No trial says its limit, and no reading left does: it is whole seconds."""
+    changed_to(made, journal)
+    script = using()
+    script.cores, script.dead = None, 1
+    _, ran = in_turn(made, ("speed", "r0", using(3_000)), ("speed", "r1", script))
+    assert (ran.outcome.code, ran.halted, seen_of(made).tails["r1"]) == ("cores_unbound", True, (61_000, 0, 1))
+    changed(made, *cleared_by_hand("r1"))
+    script.dead = None
+    in_turn(made, ("cash", "r2", using(500)), ("cash", "r3", using(500)), before=script)
+    assert made.asked().gaps == () and balances(made.asked())[0] == "left:7138997ms"
+    tail = lambda ms: (("UPDATE tail SET ms = ? WHERE run_id = 'r1'", (ms,)),)
+    for ms in (60_999, 61_001, 9_999):
+        assert ("call:r1", "more_than_measured") in both_ways(made, tail(ms), *tail(61_000)), ms
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_a_run_whose_own_numbers_go_over_is_to_be_marked_so_by_who_clears_it(made, journal):
+    """Where only something is held the entry says nothing of that. In the cleared row it is said, or it is missing."""
+    changed_to(made, journal)
+    ran, = in_turn(made, ("speed", "r0", left_unread(using(62_000_000), 3)))
+    assert (ran.outcome.code, ran.outcome.cpu_ms, seen_of(made).tails["r0"]) == ("cpu_overrun", 62_000, (0, 0, 1))
+    changed(made, *cleared_by_hand("r0"))
+    assert in_doubt(made.asked()) == (("call:r0:1", "run_in_doubt"), ("call:r0", "over_not_marked"))
+    changed(made, ("UPDATE tail SET over = 1", ()))
+    assert made.asked().gaps == ()
+
+
+def refused_run(made, journal):
+    """A run of three seconds whose cores were not bound: it was refused before it had a trial, and cost two."""
+    changed_to(made, journal)
+    script = Script(costs={0: (2_000_000, 0, 5)})
+    script.cores = None
+    ran, = in_turn(made, ("speed", "r0", script), seconds=3)
+    assert (ran.outcome.code, ran.halted, seen_of(made).left["r0"][1], seen_of(made).tails["r0"]) == ("cores_unbound", False, 3_000, (2_000, 0, 2)) and made.asked().gaps == ()
+    return script
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_the_limit_a_refused_run_leaves_is_one_that_a_run_is_given(made, journal):
+    script, limit = refused_run(made, journal), lambda ms: (("UPDATE handover SET limit_ms = ?", (ms,)),)
+    for ms in (1, 1_000, 1_999, 2_001, 2_500, 3_001, 1_800_001, 1_801_000):
+        assert both_ways(made, limit(ms), *limit(3_000)) == [("call:r0", "not_its_budget"), ("call:r0", "no_line")], ms
+    for ms in (2_000, 1_800_000):  # (as many others can have been given)
+        changed(made, *limit(ms))
+        assert made.asked().gaps == ()
+    changed(made, *limit(3_000))
+    book = TrialBook(made.path)
+    try:
+        assert t0_entry.charge_after(book, "r0", lambda: ((script.count[0] + 5_000_000) / 1e6, script.count[1] / 1e6)) == (5_000, True)
+    finally:
+        book.close()
+    over = lambda now, ms: (("UPDATE tail SET over = ?", (now,)), *limit(ms))
+    assert both_ways(made, over(0, 3_000), *over(1, 3_000))[0] == ("call:r0", "over_not_marked")
+    assert both_ways(made, over(0, 7_001), *over(1, 3_000))[0] == ("call:r0", "not_its_budget")
+
+
 # (accepted, and what of it is not) - each at the edge of one rule, by itself
 def edge(state, code, hands, booked, ms, *calls):
     return Closed(state, code, hands, booked, ms, 60, 3, calls)
 
 
 EDGES = {
-    "an idle call is seen twice": (edge("completed", "completed", 0, 0, 40_000, ("returned", 40_000_000, 5)), {"calls": (("returned", 40_000_001, 5),), "ms": 40_001}, "not_its_charge"),
-    "near by what was used after": (Closed("stopped", "cpu_limit", 3, 3, 40_001, 60, 5, (("returned", 40_000_000, 5), ("returned", 0, 5))), {"ms": 40_000}, "not_its_charge"),
+    "an idle call is seen twice": (edge("completed", "completed", 0, 0, 40_000, ("returned", 40_000_000, 5, 40_000_000)), {"calls": (("returned", 40_000_001, 5, 40_000_001),), "ms": 40_001}, "not_its_charge"),
+    "near by what was used after": (Closed("stopped", "cpu_limit", 3, 3, 40_001, 60, 5, (("returned", 40_000_000, 5, 40_000_000), ("returned", 0, 5))), {"ms": 40_000}, "not_its_charge"),
+    "nothing at the last reading": (edge("stopped", "cpu_limit", 2, 2, 30_001, ("returned", 15_000_000), ("returned", 1_998), ("returned", 0)),
+                                    {"calls": (("returned", 15_000_000), ("returned", 1_999), ("returned", 0))}, "not_its_charge"),
     "a microsecond of each call": (edge("failed", "step_failed", 1, 1, 5, ("raised", 5, 60_000_001)), {"calls": (("raised", 5, 60_000_002),)}, "not_its_time"),
+    # each clock alone would do with four hands - three to the one call, one to the other - but not with the same four
+    "the same hands by both clocks": (Closed("completed", "completed", 6, 6, 50_000, 60, 10, (("returned", 50_000_000, 5, 50_000_000), ("returned", 0, 49_900_000), ("returned", 0, 5))),
+                                      {"hands": 5, "booked": 5}, "not_its_time"),
 }
 
 
@@ -1480,6 +1735,21 @@ def test_a_trial_whose_records_were_not_its_calls_is_still_charged_as_one_that_e
     for ms, wrong in ((500, False), (60_000, False), (60_001, True)):
         changed(made, *closed_as("failed", code, 2, "returned", cpu_ms=ms, budget=3, booked=3 if ms == 60_000 else 2), over_marked())
         assert (("call:late", "not_its_charge") in in_doubt(made.asked())) is wrong, ms
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("code", ["call_unrecorded", "call_on_record"])
+def test_such_a_trial_is_held_to_the_meter_and_its_lines_are_not(made, journal, code):
+    """What its records say is not known to be of its calls. What this process and its children used is: 499995 microseconds and more."""
+    earlier(made, journal)
+    closed = lambda ms: closed_as("failed", code, 2, "returned", cpu_ms=ms, budget=3, booked=2)[:-len(UNSEEN)]
+    only = {("call:late", code), ("call:late:1", code)}
+    changed(made, *closed(500))
+    assert set(in_doubt(made.asked())) == only
+    changed(made, line_of("late", 1, cpu_us=400_000, overlap_us=400_000))  # (more than the children's count rose by, were it one of its calls)
+    assert set(in_doubt(made.asked())) == only
+    changed(made, *closed(499))
+    assert set(in_doubt(made.asked())) == only | {("call:late", "not_its_charge")}
 
 
 @pytest.mark.parametrize("journal", JOURNALS)
@@ -1532,6 +1802,635 @@ def test_no_more_is_booked_than_the_guard_can_count():
     """Of what is not a number it can hold (`_MOST`) the guard makes no usage: and then it books the budget."""
     book = Closed("failed", "step_overran", 0, 3, trial_guard._MOST // 1000, 60, 3, (("returned", 3, 5),))
     assert amiss(book) == [] and amiss(replace(book, ms=book.ms + 1)) == [(None, "not_its_charge")]
+
+
+# ------------------------------------------------------ what the meter, the lines and the charge are to each other
+
+
+S = 1_000_000
+
+
+def both_ways(made, change, *back):
+    """What is said of the book with the change, and with it taken back again: a doubt, the same to both undertakings, and no
+    balance; and nothing missing."""
+    changed(made, *change)
+    found = [one for one in in_doubt(made.asked()) if one[1] != "run_in_doubt"]
+    changed(made, *back)
+    assert made.asked().gaps == ()
+    return found
+
+
+def charged(run, now):
+    """The milliseconds of a trial, in its row and in its run's word for it."""
+    return tuple((sql, (now, *((run,) if "json" in sql else (f"speed:{run}",)))) for sql in (
+        "UPDATE run SET ended = json_set(ended, '$[3]', ?) WHERE run_id = ?", "UPDATE trial SET cpu_ms = ? WHERE trial_id = ?"))
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_two_calls_that_shared_the_use_leave_no_stretch_dear_enough_for_a_stop(made, journal):
+    """39751 ms and once more the 20251 that the one stretch can have cost are more than the limit; 39750 and 20250 are not:
+    the same script with a millisecond less goes on to a third call."""
+    script = lambda first, own: Script((Turn(1, used=first, took=20 * S), Turn(1, used=19_500_000, took=20 * S)), {2: (0, 0, 20 * S), 5: (own, 0, 20 * S)})
+    ran, *_, book = entered(made, journal, script(19_500_000, 751_000), 60, 3)
+    assert (book.code, book.hands, book.ms, len(book.calls), ran.outside_ms) == ("cpu_limit", 2, 39_751, 2, 0) and made.asked().gaps == ()
+    assert balances(made.asked())[0] == "left:7160249ms"
+    for ms in (39_750, 39_000):
+        assert both_ways(made, charged("late", ms), *charged("late", 39_751)) == [("call:late", "not_its_charge")]
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_the_same_with_a_first_call_that_used_less_is_a_stop_and_its_line_alone_altered_is_told(made, journal, tmp_path, monkeypatch):
+    turns = lambda first: (Turn(1, used=first, took=20 * S), Turn(1, used=19_500_000, took=20 * S))
+    _, _, _, book = entered(made, journal, Script(turns(19_499_000), {2: (0, 0, 20 * S), 5: (751_000, 0, 20 * S)}), 60, 3)
+    assert (book.code, book.hands, book.ms) == ("cpu_limit", 2, 39_750) and made.asked().gaps == ()
+    line = lambda used: (("UPDATE call SET line = ? WHERE run_id = 'late' AND chunk = 1", (their("late", 1, cpu_us=used, wall_us=20 * S),)),)
+    assert both_ways(made, line(19_500_000), *line(19_499_000)) == [("call:late", "not_its_charge")]
+    (tmp_path / "again").mkdir()
+    made = Made(tmp_path / "again")
+    *_, book = entered(made, journal, Script(turns(19_500_000), {2: (0, 0, 20 * S), 5: (750_000, 0, 20 * S)}), 60, 3)
+    assert (book.code, book.hands, book.ms, len(book.calls)) == ("completed", 2, 39_750, 3)
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_a_use_that_reached_the_limit_stops_whatever_one_stretch_cost(made, journal):
+    """By many small ones, each of which would have gone in once more until the last: the sum itself is there."""
+    *_, book = entered(made, journal, Script((Turn(1, used=29 * S, took=5), Turn(1, used=29 * S, took=5)), {5: (2 * S, 0, 5)}), 60, 3)
+    assert (book.code, book.ms) == ("cpu_limit", 60_000) and made.asked().gaps == ()
+
+
+def handed_over(made, journal):
+    """Two runs of one share, the second by what its own process used a little and its group the most: 9000 ms, and 9002."""
+    changed_to(made, journal)
+    script = lambda own, group: Script((Turn(3, used=group, took=10 * S),), {2: (own, 0, 10 * S)})
+    first, second = in_turn(made, ("speed", "old", script(9 * S, 0)), ("speed", "late", script(S, 8 * S)))
+    assert (first.outcome.cpu_ms, second.outcome.cpu_ms, second.outside_ms, second.kind_left_ms) == (9_000, 9_002, 0, 7_181_998)
+    return second
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_what_the_meter_and_the_groups_show_together_is_what_was_charged(made, journal):
+    handed_over(made, journal)
+    assert made.asked().gaps == () and "left:7181998ms" in balances(made.asked())
+    line = lambda used: ("UPDATE call SET line = ? WHERE run_id = 'late'", (their("late", 1, cpu_us=used, wall_us=10 * S),))
+    assert both_ways(made, (line(8_001_000),), line(8 * S)) == [("call:late", "less_than_measured")]
+    for ms in (9_001, 8_000):
+        assert both_ways(made, charged("late", ms), *charged("late", 9_002)) == [("call:late", "less_than_measured")]
+    for change in ((line(7_999_000),), charged("late", 9_003)):  # and no less was charged than that either
+        assert both_ways(made, change, line(8 * S), *charged("late", 9_002)) == [("call:late", "more_than_measured")]
+
+
+def shared_out(own, children, group, shared):
+    """A run whose process used so many milliseconds of its own, its children so many, and its group so many, of which
+    so many are in the children's count too. Two of its own are gone by as it begins (`in_turn`), but for the first run."""
+    return Script((Turn(3, used=group * 1000, shared=shared * 1000, took=S),), {2: (own * 1000 - 2000, children * 1000, S)})
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("own, children, group, shared, ms", [(100, 300, 500, 200, 700), (100, 300, 500, 0, 900), (100, 500, 500, 500, 600), (2, 0, 500, 0, 502), (100, 300, 0, 0, 400)])
+def test_what_both_counts_have_is_charged_once(made, journal, own, children, group, shared, ms):
+    """None of a group's use in the children's count, a part of it, all of it: the charge is the two counts and what the line says
+    that neither shows - in the last run by what it left, and in the one before by where the last began."""
+    changed_to(made, journal)
+    part = own, children, group, shared
+    _, one, two = in_turn(made, ("speed", "old", shared_out(7, 0, 0, 0)), ("speed", "mid", shared_out(*part)), ("speed", "late", shared_out(*part)))
+    assert (one.outcome.cpu_ms, two.outcome.cpu_ms) == (ms, ms) and made.asked().gaps == () and balances(made.asked())[0] == f"left:{7_200_000 - 5 - 2 * ms}ms"
+    line = lambda run, used, over: (("UPDATE call SET line = ? WHERE run_id = ?", (their(run, 1, cpu_us=used, overlap_us=over, wall_us=S), run)),)
+    for run in ("mid", "late"):
+        was = line(run, group * 1000, shared * 1000)
+        assert both_ways(made, charged(run, ms - 1), *charged(run, ms)) == [(f"call:{run}", "less_than_measured")]
+        assert both_ways(made, charged(run, ms + 1), *charged(run, ms)) == [(f"call:{run}", "more_than_measured")]
+        assert both_ways(made, line(run, group * 1000 + 1000, shared * 1000), *was)[0][0] == f"call:{run}"
+        if shared:
+            assert both_ways(made, line(run, group * 1000, shared * 1000 - 1000), *was) == [(f"call:{run}", "less_than_measured")]
+        if shared < group and children > shared:
+            assert both_ways(made, line(run, group * 1000, shared * 1000 + 1000), *was) == [(f"call:{run}", "more_than_measured")]
+        if children < group:  # more of it than that count rose by
+            assert both_ways(made, line(run, group * 1000, children * 1000 + 1), *was) == [(f"call:{run}", "more_shared_than_measured")]
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_a_group_that_shares_more_than_the_children_s_count_rose_by_has_no_use_that_is_known(made, journal):
+    """The guard makes no sum of it: the budget is booked, the run waits for a person, and the book is stopped by its own word."""
+    changed_to(made, journal)
+    ran, = in_turn(made, ("speed", "late", shared_out(100, 300, 500, 301)))
+    assert (ran.outcome.code, ran.outcome.cpu_ms, ran.halted) == ("usage_unknown", LIMIT_MS, True)
+    found = made.asked()
+    assert found.complete is False and balances(found) == [] and not [one for one in found.gaps if one[4] in ("more_shared_than_measured", "less_than_measured", "more_than_measured")]
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_what_is_booked_after_a_trial_is_not_the_trial_s(made, journal):
+    """The meter goes on after the trial, and `charge_after` books that - each time rounded up: the trial's part is what is left. As
+    long as it is only held, or not known, or a run is not ended, nothing is worked out by it."""
+    changed_to(made, journal)
+    script = shared_out(100, 300, 500, 200)
+    in_turn(made, ("speed", "old", shared_out(7, 0, 0, 0)), ("speed", "late", script))
+    book = TrialBook(made.path)
+    try:
+        for own, children in ((1_500, 0), (0, 1), (2_000, 3_000)):  # 2 ms, 1 ms, 5 ms
+            script.count = [script.count[0] + own, script.count[1] + children]
+            assert t0_entry.charge_after(book, "late", lambda: (script.count[0] / 1e6, script.count[1] / 1e6)) is not None
+    finally:
+        book.close()
+    tail = lambda ms, held=2: (("UPDATE tail SET ms = ?, held = ? WHERE run_id = 'late'", (ms, held)),)
+    assert made.asked().gaps == () and balances(made.asked())[0] == f"left:{7_200_000 - 5 - 700 - 8}ms"
+    assert both_ways(made, tail(6), *tail(8)) == [("call:late", "not_its_reading")]  # it went on by more than that from the highest reading kept
+    changed(made, *tail(7_500))  # (it can have been that many bookings of a microsecond, and the trial's part 699001 microseconds)
+    assert made.asked().gaps == ()
+    assert both_ways(made, tail(7_501), *tail(8)) == [("call:late", "more_than_measured")]
+    changed(made, *charged("late", 699))  # (and 699 and 8 milliseconds are as much as the 706501 microseconds there are)
+    assert made.asked().gaps == ()
+    assert both_ways(made, charged("late", 698), *charged("late", 700)) == [("call:late", "less_than_measured")]
+    assert both_ways(made, charged("late", 701), *charged("late", 700)) == [("call:late", "more_than_measured")]
+    changed(made, *tail(6, 1), *charged("late", 698))  # only held: it is the book itself that says no more is known
+    assert not [one for one in made.asked().gaps if "measured" in one[4] or one[4] == "not_its_reading"] and balances(made.asked()) == []
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_runs_that_are_not_measured_each_for_itself_used_no_more_than_the_meter_shows_for_all(made, journal):
+    """Between two readings of one share a run of another that took nothing over: which of them used what is not known, but together it was
+    no more. Less is no contradiction there: what a person clears is not always booked."""
+    changed_to(made, journal)
+    part = 100, 300, 500, 200
+    in_turn(made, ("speed", "old", shared_out(102, *part[1:])), ("cash", "other", shared_out(*part)), ("cash", "late", shared_out(*part)))
+    assert made.asked().gaps == ()
+    assert whole_of(made, "SELECT own, children FROM begun") == [(5.2, 2.6)]  # (from 5 and 2 seconds: that these were there before the first is not written)
+    moved = lambda own, children: tuple((f"UPDATE {table} SET own = ?, children = ?", (own + more, children + 3 * more)) for table, more in (("begun", 0), ("handover", 0.1), ("highest", 0.1)))
+    assert both_ways(made, moved(0.2, 0.41), *moved(5.2, 2.6)) == [("call:old", "more_than_measured"), ("call:other", "more_than_measured")]
+    assert both_ways(made, moved(5.2, 0.39), *moved(5.2, 2.6)) == [("call:old", "more_shared_than_measured"), ("call:other", "more_shared_than_measured")]
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_what_was_used_before_a_last_run_that_was_cleared_is_held_to_the_highest_reading(made, journal):
+    """It left no reading of its own; but the highest was raised as it was registered."""
+    changed_to(made, journal)
+    in_turn(made, ("speed", "r0", using(3_000_000)), ("speed", "r1", using(6_000_000)), ("cash", "r2", using(1_000)))
+    changed(made, *cleared_by_hand("r2"))
+    assert made.asked().gaps == () and seen_of(made).left == {}
+    for ms in (6_006, 9_000):  # (three milliseconds can have been what was used in `r2`, and before it)
+        assert both_ways(made, charged("r1", ms), *charged("r1", 6_002)) == [("call:r1", "more_than_measured")]
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_calls_that_took_a_whole_run_s_time_by_a_clock_cut_off_apart_are_not_over_it(made, journal):
+    """Each may be a microsecond more by its line than by the clock of the run (and one more is over)."""
+    ran, state, _, book = entered(made, journal, Script((Turn(1, took=1), Turn(1, took=61 * S + 1)), {5: (0, 0, 61 * S)}), 60, 3)
+    assert (book.code, state, ran.over, [one[2] for one in book.calls]) == ("wall_overrun", "ended", False, [1, 61 * S + 1]) and made.asked().gaps == ()
+    line = lambda took: (("UPDATE call SET line = ? WHERE run_id = 'late' AND chunk = 2", (their("late", 2, cpu_us=0, wall_us=took),)),)
+    assert both_ways(made, line(61 * S + 2), *line(61 * S + 1)) == [("call:late", "over_not_marked")]
+
+
+def whole_of(made, sql):
+    db = sqlite3.connect(made.path)
+    try:
+        return db.execute(sql).fetchall()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_a_run_that_was_begun_with_less_left_of_its_share_than_it_was_given_is_none_of_the_entry_s(made, journal):
+    """And one that cost more than the whole of what it was given is marked over, by its trial alone as well."""
+    changed_to(made, journal)
+    in_turn(made, ("speed", "old", shared_out(3, 0, 0, 0)), ("speed", "late", shared_out(3, 0, 0, 0)))
+    tail = lambda ms, over: (("UPDATE tail SET ms = ?, over = ? WHERE run_id = 'old'", (ms, over)), *UNSEEN[:1])
+    assert made.asked().gaps == ()
+    changed(made, *tail(7_200_000 - 1 - 61_000, 1), *UNSEEN[1:])
+    assert not [one for one in made.asked().gaps if one[2].startswith("call:")]  # (there is no more left for those that are planned)
+    changed(made, *tail(7_200_000 - 61_000, 1))
+    assert ("call:late", "share_exhausted") in {(one[2], one[4]) for one in made.asked().gaps} and balances(made.asked()) == []
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_a_refused_run_was_given_at_least_what_it_cost_and_so_much_was_left(made, journal):
+    """Its limit is not written any more once a run came after it; but it is not marked over."""
+    changed_to(made, journal)
+    off = using()
+    off.cores = None
+    in_turn(made, ("speed", "old", using(3_000)), ("speed", "mid", off), ("cash", "late", using(3_000)))
+    tails = lambda old, mid, over: (*(("UPDATE tail SET ms = ?, over = ? WHERE run_id = ?", one) for one in ((old, 1, "old"), (mid, over, "mid"))), *UNSEEN)
+    said = lambda: {(one[2], one[4]) for one in made.asked().gaps if one[2].startswith("call:")}
+    assert made.asked().gaps == ()
+    changed(made, *tails(6_200_001 - 3, 999_999, 0))  # (`old`'s trial is 3 ms: a millisecond less than 1000 seconds were left, and 999 are certain)
+    assert not said()
+    changed(made, *tails(6_200_001 - 3, 1_000_000, 0))
+    assert ("call:mid", "share_exhausted") in said()
+    changed(made, *tails(6_200_001 - 3, 1_000_000, 1))  # (it can have been given two)
+    assert not said()
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_the_limit_a_refused_run_left_is_what_there_was_room_for(made, journal):
+    """As long as it is written, it is that and not what the run cost."""
+    changed_to(made, journal)
+    off = using()
+    off.cores = None
+    in_turn(made, ("speed", "old", using(3_000)), ("speed", "mid", off))
+    limit = lambda ms: ("UPDATE handover SET limit_ms = ?", (ms,))
+    changed(made, ("UPDATE tail SET ms = 6200000 - 2, over = 1 WHERE run_id = 'old'", ()), *UNSEEN, limit(999_000))
+    said = lambda: {(one[2], one[4]) for one in made.asked().gaps if one[2].startswith("call:")}
+    assert not said()
+    changed(made, limit(1_000_000))
+    assert ("call:mid", "share_exhausted") in said()
+
+
+# Whole books: runs of every share one after the other by the entry itself, on one meter, and what is done between them.
+
+
+class Told(TrialBook):
+    """A book that tells the machine when a trial is closed: what is used from there on is after it."""
+
+    script = None
+
+    def settle(self, *given, **more):
+        self.script.done = True
+        return super().settle(*given, **more)
+
+
+class Went(Drawn):
+    """`Drawn` for a run: and after its trial a little more, seldom at more readings than one, and seldom none that can be read."""
+
+    done = False
+
+    def meter(self):
+        if not self.done:
+            return super().meter()
+        if self.rng.random() < 0.02:
+            return None, None
+        if self.rng.random() < 0.3:
+            some = self.rng.choice((1, 2, 999, 1000, 1001, 2500, 45_000))
+            self.count = [self.count[0] + some, self.count[1]] if self.rng.random() < 0.7 else [self.count[0], self.count[1] + some]
+        return self.count[0] / 1e6, self.count[1] / 1e6
+
+    def clock(self):
+        return None if self.at is not None and self.at >= 0 and self.rng.random() < 0.01 else super().clock()
+
+
+class Clockwork:
+    """One machine's meter and clock, and what was done on it with one book: each run, what was booked to it after, an entry that was turned away
+    - which keeps what the meter showed it - and a person who cleared the run that waits."""
+
+    def __init__(self, path):
+        self.book, self.count, self.now, self.halted = Told(path), [0, 0], 1_000_000_000, False
+        for sql in ("PRAGMA synchronous = OFF", "PRAGMA journal_mode = MEMORY"):  # (nothing in it is to last)
+            self.book._db.execute(sql)
+
+    def went(self, own=0, children=0):
+        self.count = [self.count[0] + own, self.count[1] + children]
+
+    def run(self, kind, run_id, seconds, budget, script, cores=1):
+        script.run_id, script.count, script.now, self.book.script = run_id, self.count, self.now, script
+        plan = t0_entry.Plan(kind, "earlier", OTHER, run_id, self.book._path, (DEP,), ("x",), enabled=True)
+        found = t0_entry.run_t0(plan, self.book, run_id, Budget(seconds + 1, budget), ROLES, script.step, supervisor=script, meter=script.meter, outer_meter=script.meter,
+                                clock=script.clock, cores=lambda: cores, chunk=budget, with_held=script.held)
+        self.count, self.now, self.halted = script.count, script.now, self.halted or found.halted
+        return found
+
+    def charge(self, run_id, over=False, also=0):
+        assert t0_entry.charge_after(self.book, run_id, lambda: (self.count[0] / 1e6, self.count[1] / 1e6), over=over, also=also) is not None
+
+    def the_same(self, run_id, often, own, children):
+        """What the charge before leaves if it is made so many times more: a microsecond more, and a millisecond."""
+        if often > 0:
+            self.went(often * own, often * children)
+            self.book._db.execute("UPDATE tail SET ms = ms + ? WHERE run_id = ?", (often, run_id))
+            self.book._db.execute("UPDATE handover SET own = ?, children = ? WHERE run_id = ?", (self.count[0] / 1e6, self.count[1] / 1e6, run_id))
+
+    def turned_away(self, kind, run_id):
+        assert self.run(kind, run_id, 1, 1, Script()).outcome.code == "run_started_before"
+
+    def cleared(self):
+        for sql in ("UPDATE run SET state = 'cleared'", "UPDATE tail SET held = 0", "DELETE FROM handover"):
+            self.book._db.execute(sql)
+
+    def looked_into(self, ran, ms=None, over=None):
+        """A person clears a run that stopped the book: it ended as its outcome says, what is held for it is kept - or where nothing was,
+        so much is written - and it is marked over where the book shows it, or as is said."""
+        db, run_id = self.book._db, ran.plan.run_id
+        trial = db.execute("SELECT cpu_ms, hands, budget_cpu_seconds FROM trial WHERE trial_id = ?", (ran.trial_id,)).fetchone()
+        db.execute("UPDATE run SET ended = ? WHERE run_id = ? AND ended = ''", (json.dumps([ran.outcome.status, ran.outcome.code, ran.outcome.hands, trial[0], trial[1]] if trial else ["refused", ran.outcome.code, 0, 0, 0]), run_id))
+        if not db.execute("SELECT * FROM tail WHERE run_id = ?", (run_id,)).fetchall():
+            db.execute("INSERT INTO tail VALUES (?, ?, 0, 0)", (run_id, ms))
+        took = sum(max(json.loads(line)["wall_us"] - 1, 0) for one, *_, line in call_lines(db) if one == run_id)
+        if trial:
+            db.execute("UPDATE tail SET over = max(over, ms + ? > ? OR ? > ?) WHERE run_id = ?", (trial[0], (trial[2] + 1) * 1000, took, (trial[2] + 1) * S, run_id))
+        if over is not None:
+            db.execute("UPDATE tail SET over = ? WHERE run_id = ?", (over, run_id))
+        self.cleared()
+        self.halted = False
+
+    def rows(self):
+        names = {name for name, in self.book._db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+        return {table: self.book._db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() if table in names else [] for table in TABLES}
+
+
+TABLES = ("run", "trial", "call", "tail", "handover", "begun", "highest")
+
+
+def doubts_of(rows):
+    """What the summary makes of these rows, as it does of a book that has them (`_looked_at`)."""
+    calls = {}
+    for run_id, chunk, trial_id, line in rows["call"]:
+        calls.setdefault(run_id, {})[chunk] = (trial_id, *run_material._read_line(run_id, chunk, line))
+    return run_material._doubts(SimpleNamespace(
+        runs={run[0]: run for run in rows["run"]}, trials={trial[0]: trial for trial in rows["trial"]}, calls=calls, tails={run: (ms, over, held) for run, ms, over, held in rows["tail"]},
+        left={run: ((own, children), limit) for run, own, children, limit in rows["handover"]}, begun={run: (own, children) for run, own, children in rows["begun"]},
+        top=rows["highest"][0][1:] if rows["highest"] else (0.0, 0.0)))
+
+
+def lived(path, rng, most=7):
+    """A book that was written by the entry and what is done beside it, whatever the machine did."""
+    machine, runs = Clockwork(path), []
+    machine.went(rng.choice((0, 3, 5_000_000)), rng.choice((0, 0, 2_000_000)))
+    kinds = rng.choice((("speed",), ("speed", "cash"), ("speed", "cash", "mtt")))
+    for number in range(rng.randint(1, most)):
+        kind, seconds = rng.choice(kinds), rng.choice((1, 2, 60, 60, 1799))
+        budget = rng.choice((1, 2, 3, 5))
+        script = Went(rng, seconds, budget, wild=0.05)
+        ran = machine.run(kind, f"r{number}", seconds, budget, script, cores=None if rng.random() < 0.05 else 1)
+        if ran.halted:
+            had = machine.book._db.execute("SELECT state FROM trial WHERE trial_id = ?", (ran.trial_id,)).fetchone()
+            if had == ("unknown",) or not machine.book._db.execute("SELECT * FROM run WHERE run_id = ?", (f"r{number}",)).fetchall():
+                break  # (no person can say what it used)
+            machine.looked_into(ran, rng.choice((0, max((seconds + 1) * 1000 - ran.outcome.cpu_ms, 0))))
+            continue
+        if machine.book._db.execute("SELECT count(*) FROM run WHERE run_id = ?", (f"r{number}",)).fetchall() == [(0,)]:
+            continue  # its share was used up: it was turned away
+        runs.append((kind, f"r{number}"))
+        for _ in range(rng.choice((0, 0, 1, 3))):
+            done = rng.random()
+            machine.went(rng.choice((0, 0, 1, 700, 1000, 2_000_000)), rng.choice((0, 0, 0, 1, 1500)))
+            if done < 0.6:
+                machine.charge(f"r{number}", rng.random() < 0.1, rng.choice((0, 0, -999, 500)))
+            elif done < 0.8:
+                machine.turned_away(kind, runs[0][1])
+            elif done < 0.85:
+                machine.cleared()
+                break
+    return machine
+
+
+def whole(us):
+    return round(us * 1_000_000)
+
+
+def up(us):
+    return -(-us // 1000)
+
+
+def halves(much, own, children, ms, beyond):
+    """So many microseconds after a trial of the two counts, no more than there are, for no more than `ms` to be booked at once."""
+    low, high = max(beyond[0], much - children), min(own, much - beyond[1])
+    tries = {low, high, *(near // 1000 * 1000 + more for near in (low, high) for more in (0, 1000, much % 1000, much % 1000 - 1000))}
+    return next(((one, much - one) for one in sorted(tries) if low <= one <= high and up(one) + up(much - one) <= ms), None)
+
+
+def after_it(part, beyond, ms, used, limit, over):
+    """(what there was as the run ended, what was booked after it: [(how often, a pair), or None for an entry turned away], for `ms` in all) or None."""
+    for at_once in (False, True):  # as the run ended all that was before the highest reading kept - or nothing, and an entry was turned away there
+        chunks = [[0, 0] if at_once else [part[0] - beyond[0], part[1] - beyond[1]], list(part if at_once else beyond)]
+        small, booked = [[0, 0], [0, 0]], sum(up(one) for chunk in chunks for one in chunk)
+        for number in (1, 0):  # a microsecond at a time, each booked as a millisecond, for as many as are wanted
+            for place in (0, 1):
+                while booked < ms and (some := min(ms - booked, chunks[number][place])):
+                    booked += some - up(chunks[number][place]) + up(chunks[number][place] - some)
+                    chunks[number][place] -= some
+                    small[number][place] += some
+        if booked != ms or (not over and used + sum(map(up, chunks[0])) > limit):
+            continue
+        first, second = ([(count, pair) for count, pair in zip(counts, ((1, 0), (0, 1)), strict=True) if count] for counts in small)
+        if at_once:  # a reading there was between the one as it ended and the first that was booked
+            return (0, 0), [None, (1, tuple(chunks[1])), *second]
+        return tuple(chunks[0]), [*first, *([None] if first else []), *([(1, tuple(chunks[1]))] if any(chunks[1]) else []), *second]
+    return None
+
+
+def retold(path, ledger, rows):
+    """The rows a course of readings leaves that was made for these very ones - by the real entry, guard and `charge_after` - or None
+    where none was found. Nothing of the summary's own is used."""
+    runs, calls, tails = [], {}, {run: one for run, *one in rows["tail"]}
+    for run_id, _, _, line in rows["call"]:
+        calls.setdefault(run_id, []).append(json.loads(line))
+    trials, begun, left = {one[0]: one for one in rows["trial"]}, {run: one for run, *one in rows["begun"]}, {run: one for run, *one in rows["handover"]}
+    top = [whole(one) for one in rows["highest"][0][1:]]
+    for run_id, _, _, kind, *_, trial_id, _, ended in rows["run"]:
+        state, code, hands, ms, booked = json.loads(ended)
+        trial = trials.get(trial_id)
+        book = trial and Closed(state, code, hands, booked, ms, trial[3], trial[4], tuple((one["ended"], one["cpu_us"], one["wall_us"], one["overlap_us"]) for one in calls.get(run_id, ())))
+        limit = (trial[3] + 1) * 1000 if trial else left[run_id][2] if run_id in left else min(max(2000, (tails[run_id][0] + 999 * tails[run_id][1]) // 1000 * 1000), 1_800_000)
+        runs.append(SimpleNamespace(run_id=run_id, kind=kind, book=book, limit=limit, tail=tails[run_id][0], over=tails[run_id][1], ms=ms, gap=(0, 0), beyond=(0, 0), code=code, held=False,
+                                    groups=sum(one[1] for one in book.calls) if book else 0, shared=sum(one[3] for one in book.calls) if book else 0))
+    fits = lambda run, total: total == 0 if run.book is None else by_the_guard(ledger, run.book, total) == run.book
+    bounds = lambda run: (0, 0) if run.book is None else (max(run.groups, 0 if run.ms == run.book.seconds * 1000 and run.book.booked == run.book.budget else run.ms * 1000 - 999), run.ms * 1000)
+    for run, then in itertools.pairwise(runs):  # by a meter that gave nothing after the trial, and a person: just what was left of the limit; or a trial it failed in
+        run.held = then.run_id not in begun and (run.code == "meter_failed" or (run.ms + run.tail == run.limit and (run.book is not None or 2000 <= run.tail)))
+    start, known, some = (0, 0), False, []
+    for number, run in enumerate(runs):
+        some.append(run)
+        after = runs[number + 1].run_id if number + 1 < len(runs) else None
+        end = [whole(one) for one in (begun[after] if after in begun else left[run.run_id][:2] if after is None else ())]
+        if not end:
+            continue
+        own, children = end[0] - start[0], end[1] - start[1]
+        if after is None:
+            run.beyond = max(end[0] - top[0], 0), max(end[1] - top[1], 0)
+        free = children - sum(one.shared for one in some)
+        if min(own, free) < 0:
+            return None
+        apart = sum(one.groups - one.shared for one in some)
+        if known and len(some) == 1:
+            least, most = bounds(run)
+            totals = own + children + apart
+            lows = (total for total in range(max(least, totals - 1000 * run.tail, run.groups), most + 1))
+            highs = (total for total in range(min(most, totals - max(run.tail, sum(run.beyond))), least - 1, -1))
+            found = None
+            for one_way in (lows, highs):
+                tried = 0
+                for total in itertools.islice(one_way, 2100):
+                    if (part := halves(totals - total, own, free, run.tail, run.beyond)) and totals - total >= run.tail:
+                        tried += 1
+                        if fits(run, total):
+                            found = total, part
+                            break
+                        if tried == 3:
+                            break
+                if found:
+                    break
+            if not found:
+                return None
+            run.total, run.part = found
+            run.own = own - run.part[0]
+        else:
+            for one in some:
+                least, most = bounds(one)
+                if not fits(one, least):
+                    if not fits(one, most):
+                        return None
+                    while least + 1 < most:
+                        middle = (least + most) // 2
+                        least, most = (least, middle) if fits(one, middle) else (middle, most)
+                    least = most
+                one.total, one.after = least, 0 if one.held else max(one.tail, sum(one.beyond))
+            spare = own + children + apart - sum(one.total + one.after for one in some)
+            if spare < 0:
+                return None
+            own_left, free_left = own - run.beyond[0], free - run.beyond[1]
+            for one in some:
+                one.own = min(one.total - one.groups, own_left)
+                own_left, free_left = own_left - one.own, free_left - (one.total - one.groups - one.own)
+            for one in some:
+                room = (own_left + one.beyond[0], free_left + one.beyond[1])
+                needed = sum(max(two.after - sum(two.beyond), 0) for two in some[some.index(one) + 1:])
+                one.part = (0, 0) if one.held else next((part for much in (min(1000 * one.tail - 1000 * less, sum(room) - needed) for less in range(3)) if much >= one.after and (part := halves(much, *room, one.tail, one.beyond))), None) \
+                    or halves(one.after, *room, one.tail, one.beyond)
+                if one.part is None:
+                    return None
+                own_left, free_left = room[0] - one.part[0], room[1] - one.part[1]
+            place = 0 if not known else 1
+            some[place].gap, some[place].lost = (own_left, free_left), known and (own_left or free_left)
+        start, known, some = end, after in begun, []
+    if os.path.exists(path):
+        os.remove(path)
+    machine = Clockwork(path)
+    for number, run in enumerate(runs):
+        last = number + 1 == len(runs)
+        if number and ((run.kind == runs[number - 1].kind and run.run_id not in begun) or getattr(run, "lost", False)):
+            machine.cleared()
+        machine.went(*run.gap)
+        if (laid := ((0, 0), []) if run.held else after_it(run.part, run.beyond, run.tail, run.ms, run.limit, run.over)) is None:
+            return None
+        ended, later = laid
+        if run.book is None:
+            script = Script(costs={0: (*ended, 0)})
+            script.last, script.dead = -1, 0 if run.held else None
+            ran = machine.run(run.kind, run.run_id, run.limit // 1000 - 1, 1, script, cores=None)
+        else:
+            for script in made_for(run.book, run.total):
+                if left_by(ledger, script, run.book.seconds, run.book.budget) == run.book:
+                    break
+            again, own = Script(script.turns, script.costs, script.loose, script.dumb, script.dead, last=script.last), run.own
+            for place in sorted(again.costs):  # what is no call's is this process's own as far as that goes, and its children's
+                free, seen, took = again.costs[place]
+                again.costs[place] = min(free, own), seen + free - min(free, own), took
+                own -= min(free, own)
+            again.costs[again.last + 1] = (*ended, 0)
+            if run.held and again.dead is None:
+                again.dead = again.last + 1
+            ran = machine.run(run.kind, run.run_id, run.book.seconds, run.book.budget, again)
+        if run.held:
+            machine.looked_into(ran, run.tail, run.over)
+        for one in later:
+            if one is None:
+                if last:
+                    was = machine.count
+                    machine.count = list(top)
+                    machine.turned_away(run.kind, runs[0].run_id)
+                    machine.count = was
+                continue
+            often, (own, children) = one
+            for _ in range(min(often, 40)):
+                machine.went(own, children)
+                machine.charge(run.run_id, also=-999)
+            machine.the_same(run.run_id, often - 40, own, children)
+        if run.over and not machine.book._db.execute("SELECT over FROM tail WHERE run_id = ?", (run.run_id,)).fetchone()[0]:
+            machine.charge(run.run_id, over=True)
+    if tuple(top) != tuple(machine.count) and all(was >= is_ for was, is_ in zip(top, machine.count, strict=True)):
+        machine.count = list(top)
+        machine.turned_away(runs[-1].kind, runs[0].run_id)
+    found = machine.rows()
+    machine.book.close()
+    return found
+
+
+# (table, column, and where the same number is once more: table, column) of every number of a book, but for those of a line
+NUMBERS = (("trial", 6, "run"), ("trial", 5, "run"), ("trial", 3, "handover"), ("trial", 4, None), ("tail", 1, None), ("tail", 2, None), ("begun", 1, None), ("begun", 2, None),
+           ("handover", 1, None), ("handover", 2, None), ("handover", 3, None), ("handover", 1, "highest"), ("handover", 2, "highest"), ("highest", 1, None), ("highest", 2, None))
+
+
+def other_books(rows):
+    """(what was altered, the rows with one number another, or one and its copy in the other row): one more or less, nothing, the limit, and
+    more or less by as much as each other number there is, in whole milliseconds or microseconds."""
+    sizes = {1, 999, 1000, *(one * by for table, place in (("trial", 6), ("tail", 1)) for row in rows[table] for one in row[place:place + 1] for by in (1, 1000)),
+             *(json.loads(line)[key] for *_, line in rows["call"] for key in ("cpu_us", "wall_us", "overlap_us")),
+             *(abs(whole(one[place]) - whole(two[place])) for one, two in itertools.combinations([*rows["begun"], *rows["handover"], *rows["highest"]], 2) for place in (1, 2))}
+
+    def about(now, *more):
+        return sorted({one for one in (0, *more, *(now + by * size for size in sizes for by in (1, -1))) if one >= 0 and one != now})
+
+    def put(table, at, row):
+        return {**rows, table: [*rows[table][:at], tuple(row), *rows[table][at + 1:]]}
+
+    for table, place, copy in NUMBERS:
+        for at, row in enumerate(rows[table]):
+            exact = table in ("begun", "handover", "highest") and place != 3
+            was = whole(row[place]) if exact else row[place]
+            trial = next((one for one in rows["trial"] if one[0].endswith(f":{row[0]}")), None)
+            values = (1 - was,) if (table, place) == ("tail", 2) else (was - 1, was + 1, was - 1000, was + 1000, 1, 1999, 2500, 1_800_000, 1_801_000) if (table, place) == ("handover", 3) \
+                else (was - 1, was + 1, 1) if place in (3, 4, 5) else about(was, *((row[3] * 1000,) if table == "trial" else ((trial[3] + 1) * 1000 - trial[6] if trial else 2000,) if table == "tail" else ()))
+            for value in values:
+                if value < 0 or (place in (3, 4) and value == 0):
+                    continue
+                kept = value / 1e6 if exact else value
+                found = put(table, at, (*row[:place], kept, *row[place + 1:]))
+                if copy == "run":
+                    ended = json.loads(rows["run"][at_run := next(number for number, run in enumerate(rows["run"]) if run[7] == row[0])][9])
+                    ended[3 if place == 6 else 4] = value
+                    found["run"] = put("run", at_run, (*rows["run"][at_run][:9], json.dumps(ended)))["run"]
+                elif copy == "handover":
+                    found["handover"] = [(*one[:3], (value + 1) * 1000) if f":{one[0]}" in row[0] else one for one in rows["handover"]]
+                elif copy == "highest":
+                    found["highest"] = [(*one[:place], kept, *one[place + 1:]) for one in rows["highest"]]
+                yield f"{table}.{place}{copy or ''} of {at}: {was} -> {value}", found
+    for at, run in enumerate(rows["run"]):
+        ended = json.loads(run[9])
+        for value in {ended[2] - 1, ended[2] + 1, 0} - {ended[2], -1}:
+            yield f"hands of {at}: {value}", put("run", at, (*run[:9], json.dumps([*ended[:2], value, *ended[3:]])))
+    for at, (*row, line) in enumerate(rows["call"]):
+        said = json.loads(line)
+        for key in ("cpu_us", "wall_us", "overlap_us"):
+            for value in about(said[key], said["cpu_us"]):
+                if key == "wall_us" or (value if key == "overlap_us" else said["overlap_us"]) <= (said["cpu_us"] if key == "overlap_us" else value):
+                    yield f"{key} of {row[:2]}: {said[key]} -> {value}", put("call", at, (*row, json.dumps({**said, key: value}, sort_keys=True, separators=(",", ":"))))
+
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_whatever_is_run_one_after_the_other_the_entry_leaves_no_doubt(tmp_path, seed):
+    """Up to seven runs of three shares, whatever they use and share, whatever is booked after them, who is turned away, what is cleared."""
+    halted = 0
+    for number in range(120):
+        machine = lived(str(tmp_path / f"{number}.db"), random.Random(seed * 1_000_000 + number))
+        rows = machine.rows()
+        machine.book.close()
+        halted += machine.halted
+        assert doubts_of(rows) == [], (seed, number)
+    assert halted < 30
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_whatever_is_altered_in_a_whole_book_is_told_or_the_entry_leaves_it_so(ledger, tmp_path, seed):
+    """One number another, or one and its copy: what is accepted, the real entry, guard and `charge_after` leave to the letter - every
+    row of every table - for a machine that was made for it. (It is not all that is accepted: so many of each book as are drawn.)"""
+    refused, left = 0, 0
+    for number in range(12):
+        rng = random.Random(7_000_000 + seed * 1_000_000 + number)
+        machine = lived(str(tmp_path / f"{number}.db"), rng, 3)
+        rows, halted = machine.rows(), machine.halted
+        machine.book.close()
+        if halted or not rows["handover"]:
+            continue
+        accepted = [("itself", rows)]
+        for one in other_books(rows):
+            if doubts_of(one[1]):
+                refused += 1
+            else:
+                accepted.append(one)
+        for what, other in [accepted[0], *rng.sample(accepted[1:], min(12, len(accepted) - 1))]:
+            assert retold(str(tmp_path / "again.db"), ledger, other) == other, (seed, number, what)
+            left += 1
+    assert refused > 500 and left > 60
+
+
 # every column the summary could rest on, altered alone: what it is made -> (table, row, column, value)
 ROWS = {"run": "run_id", "trial": "trial_id", "tail": "run_id", "handover": "run_id", "call": "run_id"}
 COLUMNS = {

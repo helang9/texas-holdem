@@ -37,12 +37,15 @@ of groups that are to be taken away. All of it under seven headings, each gap in
                    `another_version`. Numbers begin at 1 and leave none out: the first that is not there is `no_line`, and
                    what comes after it `not_in_order`. And a closed trial is held whole - its row, its run's word for it, how
                    many lines there are, how each call ended, what it used and how long it took - to ONE table of what the
-                   guard can leave (`_WAYS`, `_closing`; review of e2595fd): `no_such_end`, `another_end`, `more_than_hands`,
-                   `not_its_hands`, `more_than_charged`, `not_its_charge`, `not_its_time`; and to what the entry writes with
-                   it (`_account`): `run_says_another`, `not_its_budget`, `over_not_marked`. A run that took over the account of
-                   the one before it says at what reading of the meter (`_taken_over`): there is such a run, right before it
-                   and of its share (`no_run`, `not_taken_over`), the meter went on from there (`not_its_reading`), and what
-                   it showed by where the account was given on is booked (`less_than_measured`). Where the trial itself was closed
+                   guard can leave (`_WAYS`, `_closing`; reviews of e2595fd and d569cdd), and by it to one course of the guard's
+                   readings that leaves all of it at once (`_course`; "What is held to what", below): `no_such_end`,
+                   `another_end`, `more_than_hands`, `not_its_hands`, `more_than_charged`, `not_its_charge`, `not_its_time`; and
+                   to what the entry writes with it (`_account`, `_late`, `_begun_with_room`): `run_says_another`,
+                   `not_its_budget`, `over_not_marked`, `share_exhausted`. A run that took over the account of the one before it
+                   says at what reading of the meter (`_taken_over`): there is such a run, right before it and of its share
+                   (`no_run`, `not_taken_over`), and the meter went on from there (`not_its_reading`). Between two such
+                   readings what the meter and the groups' lines show is what was charged (`_metered`): `less_than_measured`,
+                   `more_than_measured`, `more_shared_than_measured`. Where the trial itself was closed
                    because its records were not its calls, the run is named by that, and so is each of its lines: which of
                    them is amiss is not known (`call_unrecorded`, `call_on_record`). That the group of such a line is gone is
                    no evidence of anything, and is not said; the other lines of a run in doubt are `run_in_doubt`
@@ -53,19 +56,54 @@ there is no one view of it, all of that. Where a run and its calls are not what 
 no run, the names, the book, the entry, the share and the balance (`calls_in_doubt`) - not the calls of the other runs.
 Where only a call's exit or use is not known, what is a sum (`use_in_doubt`).
 
-What cannot be told is what the guard could have left as well; `test_run_material` has it leave each such book it meets:
-that a run's LAST lines were taken out, or lines put after them, where their number and ends would do - the book does not say
-how many calls there were, nor how many hands each was given; that a use or a time in a line was made another within its
-trial's, or the trial's milliseconds, its hands or its budget - in its row and its run's word at once - another that its
-reason allows; that a reason was made another that would have left the same; the end of a last call where the reason allows
-of more than one. Nor that a whole run was taken out with all its rows, where no other says that it was there - the one after
-it, by having taken over the account of one of its share, or the one before it, by where it began and where the next did. Of
-the last run nothing says so, nor of one that comes after a run with no such beginning. Without the last, the one before it
-stands cleared with none after it: the entry leaves none so, but a person who has looked into it does (`t0_entry`: "a person
-clears it"), and the run after that took over nothing and says nothing of it. Neither is a gap, and the balance is what the
-runs that are there leave. Nor what a run cost after its trial, within its limit, the readings that were left, what it
-depended on or was given; that records were amiss in a trial that failed anyway - it keeps the reason it failed for. And
-that nothing is wrong is not said: only that nothing is seen to be.
+What is held to what, in whole microseconds; ms is rounded up from them. Of one trial, T what it used, g and w of each call its
+line's use and overlap, L the limit, A = L - T:
+    ms * 1000 - 999 <= T <= ms * 1000 where it is what was measured, and where the budget is booked and no more, T <= L. sum(g) <= T
+    the guard goes on only while neither the sum, nor the sum and the dearest stretch between two readings once more, is past L.
+        So with nothing reached: g - w of each call at once, and all of T over the readings there can have been, by stretches of
+        no more than A >= 1. Where it stopped as another stretch would not fit: ONE stretch - what was used since it last went on, or
+        an earlier one, with what is no call's as far as that is left - of at least L - T + 1, and before it none that would
+        have stopped it sooner. A sum that is at L itself stops, whatever a stretch cost
+    each call took a hand for each reading it needs so - the more of what its use and its time need: by both clocks the same - and
+        all of them no more than were trained
+    the time of each call is held in the same way, a microsecond less than its line says (two clocks are cut off apart)
+Of a run between two readings of the meter, O and K what this process and its children rose by, U what was used after its trial:
+    T + U = O + K + sum(g) - sum(w), and sum(w) <= K. Where both readings are its own, both ways; where a run had no reading of its
+        own as it began - after one of another share, or a person - only that all of them together are no more
+    the tail's ms is each count's rise rounded up for itself, each time it was booked: at least once, and nobody wrote how often -
+        so U is no less than the tail's ms in microseconds, and no more than it in milliseconds. (What came after the highest
+        reading kept was booked after: `charge_after` moves what was left on, and not that)
+    nothing is worked out so by a tail that is only held, a run that has not ended, or a call whose use is not made out: least and
+        most are then taken as wide as they may be, and the book is stopped by the word for it
+    a person who clears a run whose tail was only held may keep that: what was left of its limit, to the millisecond. It is charged and
+        is no measure, and in the cleared row nothing says so. So where no run took over from a cleared one and its tail is just that,
+        nothing was used after its trial for certain (`_kept_as_held`)
+Of all: ms + tail within the run's limit, or marked over - by a person too, who clears one that shows it; the limit of a run is whole
+seconds, those of its trial's budget and the reserve, or where it was refused before a trial, of the least to the most a run is given;
+and of each share, what was used before a run and all it was given no more than the share.
+
+What cannot be told is what the guard could have left as well; `test_run_material` has it leave each such book it
+meets: that a run's LAST lines were taken out, or lines put after them, where their number and ends would do - the book
+does not say how many calls there were, nor how many hands each was given; that a use, an overlap or a time in a line
+was made another, or the trial's milliseconds, its hands or its budget - in its row and its run's word at once - where
+one course of readings leaves that too: so what is used between two readings, or by what no line is of, may lie
+elsewhere; that milliseconds were moved between a trial and what came after it, as far as the tail's rounding goes -
+with a tail of many milliseconds that is as many microseconds, or a thousand times that; that a reason was made another
+that would have left the same; the end of a last call where the reason allows of more than one. Nor that a whole run
+was taken out with all its rows, where no other says that it was there - the one after it, by having taken over the
+account of one of its share, or the one before it, by where it began and where the next did. Of the last run nothing
+says so, nor of one that comes after a run with no such beginning. Without the last, the one before it stands cleared
+with none after it: the entry leaves none so, but a person who has looked into it does (`t0_entry`: "a person clears
+it"), and the run after that took over nothing and says nothing of it. Neither is a gap, and the balance is what the
+runs that are there leave. Nor that a run used more than is booked, where a person cleared it or one of another share
+came between: what was lost there nobody wrote; nor what a run cleared last of all used at all; nor that a cost was made just what
+would have been held. A meter that went back, and was cleared as if it had not, is still told where the runs then used more than it
+shows. What limit a refused run was given is known as long as nobody took over from it, and
+which whole seconds they were, and why it was refused, is taken on its word. The counts are taken to
+be whole microseconds, and that a supervisor stopped a call for its limit is taken on its word. That a call or a trial used more
+processor time than it lasted, on its one core, is not judged: the guard does not judge it either. Nor what a run depended
+on or was given; that records were amiss in a trial that failed anyway - it keeps the reason it failed for. And that
+nothing is wrong is not said: only that nothing is seen to be.
 
 The book is not opened as an entry opens it, which would make tables in it: it is read as `prestart_check` reads one, by
 a connection that can only read, and one that is not there is not made. It is opened several times: by each check of a
@@ -88,6 +126,7 @@ It is no file of the manifest and no entry imports it. Where what is loaded is w
 a name outside the packages, as `version_manifest` is - so it names the modules it asks in full.
 """
 
+import bisect
 import itertools
 import json
 import os
@@ -105,6 +144,7 @@ from training.t0_entry import (
     _HELD,
     _PENDING,
     RESERVE_SECONDS,
+    SHARES,
     Plan,
     _left,
     _runs,
@@ -142,32 +182,32 @@ _NOT_ITS = ("unlabelled", "bad_chunk", "not_its_group")
 #       (Before a call is begun there are hands left: with IDLE fewer than the budget's were trained.) UNSEEN: one was, and
 #       had no group and so no line - the last line is of the one before it
 #   how that call ended - every one before it returned
-#   whether the hands booked are the whole BUDGET, or those trained (MEASURED)
-#   the milliseconds booked, against the budget's: SPARED, no more than where nothing was reached and one more stretch like the
-#       dearest would have gone in; NEAR, where it would not; WITHIN; ALL, the budget to the letter; SHORT, that too, where
-#       less was used; LEAST, that or more; OVER
-#   how long the calls took, against the same number of seconds
+#   whether what is booked, hands and milliseconds, is the BUDGET - or more, where more was used - or what was MEASURED
+#   what was used, by the meter, against the limit; and how long it took, by the clock, against the same number of seconds:
+#       SPARED, the limit is not reached, and would not be by one more stretch like the dearest there was; NEAR, it would be, or
+#       is; ALL, it is reached and not passed; WITHIN, it is not passed; SHORT, it is not reached; OVER, it is passed; ANY, that
+#       was not asked; UNREAD, and what it was is not known
 # `test_run_material` drives the guard through every one, and alters what it leaves
 NO_MORE, ALL_HANDS, NOT_ALL, IDLE, COUNTED, UNSEEN = "no_more", "all_hands", "not_all", "idle", "counted", "unseen"
 MEASURED, BUDGET = "measured", "budget"
-SPARED, NEAR, WITHIN, ALL, SHORT, LEAST, OVER = "spared", "near", "within", "all", "short", "least", "over"
+SPARED, NEAR, ALL, WITHIN, SHORT, OVER, ANY, UNREAD = "spared", "near", "all", "within", "short", "over", "any", "unread"
 _BACK, _CUT, _TOLD, _ANY = ("returned",), ("stopped",), ("returned", "raised", "stopped"), (*_ENDED, "unknown")
 _WAYS = {
     (COMPLETED, COMPLETED): ((IDLE, _BACK, MEASURED, SPARED, SPARED),),
     (STOPPED, "hand_limit"): ((ALL_HANDS, _BACK, MEASURED, SPARED, SPARED),),
     (STOPPED, "cpu_limit"): ((NO_MORE, _BACK, MEASURED, NEAR, WITHIN), (IDLE, _BACK, MEASURED, NEAR, WITHIN), (IDLE, _CUT, BUDGET, ALL, WITHIN)),
-    (STOPPED, "wall_limit"): ((NO_MORE, _BACK, MEASURED, SPARED, WITHIN), (IDLE, _BACK, MEASURED, SPARED, WITHIN), (IDLE, _CUT, BUDGET, SHORT, WITHIN)),
+    (STOPPED, "wall_limit"): ((NO_MORE, _BACK, MEASURED, SPARED, NEAR), (IDLE, _BACK, MEASURED, SPARED, NEAR), (IDLE, _CUT, BUDGET, SHORT, ALL)),
     (FAILED, "not_held"): ((NOT_ALL, _BACK, MEASURED, SPARED, SPARED),),
     (FAILED, "step_failed"): ((COUNTED, ("raised",), MEASURED, WITHIN, WITHIN),),
-    (FAILED, "step_overran"): ((IDLE, _BACK, BUDGET, LEAST, OVER),),
-    (FAILED, "bad_step"): ((IDLE, _BACK, BUDGET, LEAST, OVER),),
+    (FAILED, "step_overran"): ((IDLE, _BACK, BUDGET, ANY, ANY),),
+    (FAILED, "bad_step"): ((IDLE, _BACK, BUDGET, ANY, ANY),),
     (FAILED, "supervisor_stopped"): ((IDLE, _CUT, BUDGET, SHORT, SHORT),),
-    (FAILED, "cpu_overrun"): ((NO_MORE, _BACK, MEASURED, OVER, OVER), (COUNTED, ("returned", "raised"), MEASURED, OVER, OVER), (IDLE, _CUT, BUDGET, OVER, OVER)),
-    (FAILED, "wall_overrun"): ((NO_MORE, _BACK, MEASURED, WITHIN, OVER), (COUNTED, ("returned", "raised"), MEASURED, WITHIN, OVER), (IDLE, _CUT, BUDGET, ALL, OVER)),
-    (FAILED, "meter_failed"): ((NO_MORE, _BACK, BUDGET, LEAST, OVER), (IDLE, _TOLD, BUDGET, LEAST, OVER)),
-    (_UNKNOWN, "supervisor_failed"): ((UNSEEN, _BACK, BUDGET, LEAST, OVER), (IDLE, _ANY, BUDGET, LEAST, OVER)),
-    (_UNKNOWN, "group_not_stopped"): ((IDLE, _TOLD, BUDGET, LEAST, OVER),),
-    (_UNKNOWN, "usage_unknown"): ((NO_MORE, _BACK, BUDGET, LEAST, OVER), (IDLE, _ANY, BUDGET, LEAST, OVER)),
+    (FAILED, "cpu_overrun"): ((NO_MORE, _BACK, MEASURED, OVER, ANY), (COUNTED, ("returned", "raised"), MEASURED, OVER, ANY), (IDLE, _CUT, BUDGET, OVER, ANY)),
+    (FAILED, "wall_overrun"): ((NO_MORE, _BACK, MEASURED, WITHIN, OVER), (COUNTED, ("returned", "raised"), MEASURED, WITHIN, OVER), (IDLE, _CUT, BUDGET, WITHIN, OVER)),
+    (FAILED, "meter_failed"): ((NO_MORE, _BACK, BUDGET, ANY, UNREAD), (IDLE, _TOLD, BUDGET, ANY, UNREAD)),
+    (_UNKNOWN, "supervisor_failed"): ((UNSEEN, _BACK, BUDGET, ANY, ANY), (IDLE, _ANY, BUDGET, UNREAD, ANY)),
+    (_UNKNOWN, "group_not_stopped"): ((IDLE, _TOLD, BUDGET, ANY, ANY),),
+    (_UNKNOWN, "usage_unknown"): ((NO_MORE, _BACK, BUDGET, UNREAD, UNREAD), (IDLE, _ANY, BUDGET, UNREAD, UNREAD)),
 }
 # the trial's own word for it that its records were not its calls. It would have ended well: what is booked is as it is there
 _NOT_WHOLE = ("call_unrecorded", "call_on_record")
@@ -399,57 +439,70 @@ def _calls(which, hands, budget):
     return (1 + (hands > 0) if which == IDLE else min(hands, 1)), hands + (which == IDLE)
 
 
-def _room(spent, each, calls, hands, limit, idle=False, full=False):
-    """Whether the guard can have found no limit reached after `calls` calls of `hands` hands: `spent` in all, and `each`
-    of them what its line says (microseconds). It stops where the dearest stretch between two of its readings, once more,
-    would go over: so none was dearer than what was left, and there were no more stretches than readings - one before each
-    call and, but for an `idle` last call, one more; one at each permit; one at a permit refused, which is not where the
-    last hand of the budget was given (`full`); one as the call is back. What a call used can be seen bit by bit at those."""
-    if not spent:
-        return True
-    left, needed = limit - spent, 0
-    if left < 1 or spent > (3 * calls + hands + (not idle) - full) * left:
-        return False
-    for number, one in enumerate(each, 1):
-        parts, last = -(-one // left), number == calls
-        if idle and last and parts > 2:
-            return False
-        needed += 0 if idle and last else max(1, parts - 2 + (full and last))
-    return needed <= hands
+def _needs(calls, room):
+    """The fewest hands each of these calls can have been given with no stretch between two of the guard's readings dearer than
+    `room`, or None. Of what a call used (its line: `apart`, `whole`) what no other count shows is there as the call is back,
+    all at once. The rest may have come bit by bit: at each permit, at one that was refused, as it was back."""
+    return None if any(apart > room for apart, _ in calls) else [max(-(-whole // room) - 2, 1) for _, whole in calls]
 
 
-def _measure(rule, least, most, each, which, hands, budget, limit):
-    """Whether what a trial used, which is between `least` and `most`, can be what this rule of the table says, with what
-    `each` of its calls used."""
-    calls, full = len(each), hands == budget
-    if rule == SPARED:
-        return _room(least, each, calls, hands, limit, which == IDLE, full)
-    before = each if which == UNSEEN else each[:-1]
-    if not _room(sum(before), before, len(before), hands, limit):
-        return False  # the last call would not have been begun
-    if which == NO_MORE and sum(each) > limit:
-        return False  # nor would it have been looked at again once that was back
-    if rule == NEAR:  # and it was not so before the last call: something was used after
-        return limit < 2 * most <= 2 * limit and (not calls or sum(before) < most)
-    return {WITHIN: least <= limit, ALL: most == limit, SHORT: most == limit and sum(each) < limit, LEAST: limit <= most <= _MOST,
-            OVER: limit < most <= _MOST}[rule]
+def _reached(rule, least, most, calls, way, hands, full, limit):
+    """The fewest hands the calls must have been given, one number for each whose hands are counted, for one course of the
+    guard's readings to end as `rule` says - with between `least` and `most` used in all, and by each of `calls` what its line
+    says - or None: there is none. All that is no call's may have been used at any reading.
+
+    Before each call, and at each permit, the guard found no limit reached: neither the sum, nor the sum and the dearest
+    stretch so far once more. Both only grow: it is the last time it found that that counts. After it there is no bound but
+    the rule's. So all that need not have been before it is taken to have been after."""
+    which, spent = way[0], sum(whole for _, whole in calls)
+    least = max(least, spent)
+    if (least > most and rule != UNREAD) or (which == NO_MORE and spent > limit):
+        return None  # (it was looked at as the last call was back: then it would have ended there)
+    if rule == SPARED:  # it was so to the end. There are no more stretches than readings: one before each call and, but for
+        # an idle last call, one more; one at each permit; one at a permit refused, which is not where the last hand of the
+        # budget was given (`full`); one as the call is back
+        room = limit - least
+        if room < 1 or least > (3 * len(calls) + hands + (which != IDLE) - full) * room:
+            return None
+        needs = _needs(calls, room)
+        if needs and which == IDLE:
+            return None if calls[-1][1] > 2 * room else needs[:-1]
+        return needs if not needs or not full else [*needs[:-1], max(-(-calls[-1][1] // room) - 1, 1)]
+    before, last = (calls, 0) if which == UNSEEN or not calls else (calls[:-1], calls[-1][1])
+    spent -= last
+    room = limit - spent
+    if rule == NEAR:  # with the most that can have been used - where it is the limit itself the least stretch will do
+        most = min(most, limit)
+        short, after, dearest = limit - most + 1, most - spent, max((whole for _, whole in before), default=0)
+        if after < 1:
+            return None  # nothing was used since it was not so
+        if short > max(after, dearest) and short - dearest > after - max(last, 1):
+            return None  # neither all since then, nor a call before with as much of what is no call's as may have been used there
+    if room < 1 or not {NEAR: least <= most, ALL: least <= limit <= most, WITHIN: least <= limit, SHORT: least < limit, OVER: most > limit}.get(rule, True):
+        return None
+    needs = _needs(before, room)
+    return needs if needs is None or not calls or which in (IDLE, UNSEEN) else [*needs, 1 if which == NO_MORE else int(full)]
 
 
-def _booked_so(way, trial, hands, used):
-    """Whether the hands and the milliseconds of a trial's row are what the guard books on this way out."""
-    which, _, books, rule, _ = way
+def _course(way, trial, hands, lines, span):
+    """Whether there is ONE course of the guard's readings by which it closes a trial of so many hands on this way out with this
+    row and these lines, the processor's part of it (between the `span`'s two, by the meter as the runs beside it have it) and the
+    clock's by the same hands to the same calls. `lines`: of each call (what no other count shows of its use, its use, how long
+    it took). Both clocks are the machine's one (`time.monotonic`), each cut off to whole microseconds."""
+    _, _, books, *rules = way
     _, _, _, seconds, budget, booked, ms = trial
-    least = max(ms * 1000 - 999, sum(used), 0)  # a millisecond begun is booked whole
-    return booked == (budget if books == BUDGET else hands) and _measure(rule, least, ms * 1000, used, which, hands, budget, seconds * 1_000_000)
+    limit, whole = seconds * 1_000_000, books == BUDGET and ms == seconds * 1000
+    if booked != (budget if books == BUDGET else hands) or (books == BUDGET and ms < seconds * 1000):
+        return False
+    of_time = [(0, max(took - 1, 0)) for *_, took in lines]
+    needs = [_reached(rule, *most, calls, way, hands, hands == budget, limit) for rule, most, calls in (
+        (rules[0], (max(0 if whole else ms * 1000 - 999, span[0]), min(ms * 1000, span[1], _MOST)), [one[:2] for one in lines]), (rules[1], (0, _MOST), of_time))]
+    return None not in needs and sum(map(max, *needs)) <= hands
 
 
-def _lasted_so(way, trial, hands, took):
-    """Whether the calls can have taken as long as their lines say, one after the other within the trial: both clocks are the
-    machine's one (`time.monotonic`), each cut off to whole microseconds."""
-    which, *_, rule = way
-    limit, each = trial[3] * 1_000_000, [max(one - 1, 0) for one in took]
-    most = {SHORT: limit, OVER: limit + 1}.get(rule, sum(each))  # (OVER: it may have gone on for longer; how long is not asked)
-    return _measure(rule, sum(each), most, each, which, hands, trial[4], limit)
+def _late(trial, tail, lines):
+    """Whether the calls alone took longer than the whole run was given, and it is not marked over for that."""
+    return tail is not None and not tail[1] and tail[2] != _HELD and sum(max(_use(said)[2] - 1, 0) for said in lines.values()) > (trial[3] + RESERVE_SECONDS) * 1_000_000
 
 
 def _given(run):
@@ -459,6 +512,11 @@ def _given(run):
         return said if type(said) is list and list(map(type, said)) == [str, str, int, int, int] and all(map(_whole, said[2:])) else None
     except Exception:  # noqa: BLE001
         return None
+
+
+def _a_limit(ms):
+    """Whether a run can have been given so many milliseconds (`t0_entry.precheck`): whole seconds, and more than the reserve."""
+    return ms % 1000 == 0 and (RESERVE_SECONDS + 1) * 1000 <= ms <= CPU_LIMIT_SECONDS * 1000
 
 
 def _account(run, trial, tail, left):
@@ -472,78 +530,179 @@ def _account(run, trial, tail, left):
     if trial is None:
         if given is not None and (given[0] != REFUSED or any(given[2:])):
             return "no_trial"
-        limit = left
+        if left is not None and not _a_limit(left):
+            return "not_its_budget"
+        limit = CPU_LIMIT_SECONDS * 1000 if left is None else left  # (the most there is, where it is not written any more)
     else:
         if given is not None and [*given[:2], *given[3:]] != [trial[1], trial[2], trial[6], trial[5]]:
             return "run_says_another"
         limit = (trial[3] + RESERVE_SECONDS) * 1000
         if not (1 <= trial[3] <= CPU_LIMIT_SECONDS - RESERVE_SECONDS and 1 <= trial[4] <= HAND_LIMIT) or left not in (None, limit):
             return "not_its_budget"
-    if limit is not None and tail is not None and not tail[1] and tail[2] != _HELD and (0 if given is None else given[3]) + tail[0] > limit + _SLACK_MS:
+    used = 0 if given is None else given[3]
+    if tail is not None and not tail[1] and tail[2] != _HELD and (used > limit or used + tail[0] > limit + _SLACK_MS):
         return "over_not_marked"
     return None
 
 
-def _closing(trial, hands, lines):
-    """What of a trial's row and of its calls' lines, held to each other and to the table, the guard cannot have written:
-    [(the number of a call or None, word), ...]. `hands`: those trained, as its run says, or None where the run has not
-    ended. `lines`: {number: what it says}, from 1 and none left out, each of a call of this trial."""
+def _use(said):
+    """(what no other count shows of a call's use, its use, how long it took), of what is said."""
+    used, shared, took = (said[key] if _whole(said[key]) else 0 for key in ("cpu_us", "overlap_us", "wall_us"))
+    return max(used - shared, 0) if _whole(said["overlap_us"]) else 0, used, took
+
+
+def _closing(trial, hands, lines, span=(0, _MOST)):
+    """What of a trial's row and of its calls' lines, held to each other, to the table and to what the meter shows (`span`: the
+    least and the most microseconds), the guard cannot have written: [(the number of a call or None, word), ...]. `hands`:
+    those trained, as its run says, or None where the run has not ended. `lines`: {number: what it says}, from 1 and none left
+    out, each of a call of this trial."""
     state, code, budget, booked, ms = trial[1], trial[2], trial[4], trial[5], trial[6]
     last, ends = len(lines), [lines[number]["ended"] for number in sorted(lines)]
     if state == _OPEN:
         return [] if (code, booked, ms, last) == (_OPEN, 0, 0, 0) else [(None, "no_such_end")]
     known = range(min(booked, budget) + 1) if hands is None else (hands,)
     if state == FAILED and code in _NOT_WHOLE:  # which of its lines is amiss nobody knows: none is asked anything
-        spans = [(way, one, span[1]) for way in _WELL for one in known if (span := _calls(way[0], one, budget))]
+        spans = [(way, one, span_[1]) for way in _WELL for one in known if (span_ := _calls(way[0], one, budget))]
         found = [(number, code) for number in lines] + ([] if lines else [(None, "no_line")]) + [(None, code)]
-        return found + ([] if any(_booked_so(way, trial, one, [0] * most) for way, one, most in spans) else [(None, "not_its_charge")])
+        return found + ([] if any(_course(way, trial, one, [(0, 0, 0)] * most, span) for way, one, most in spans) else [(None, "not_its_charge")])
     ways = _WAYS.get((state, code))
     if ways is None:
         return [(None, "no_such_end")]
-    used, took = ([lines[number][key] if _whole(lines[number][key]) else 0 for number in sorted(lines)] for key in ("cpu_us", "wall_us"))
+    uses = [_use(lines[number]) for number in sorted(lines)]
     found = [(number, "another_end") for number, ended in enumerate(ends[:-1], 1) if ended != "returned"]
     # (what a call that failed is known to have used is said with the failure, if at all: the line may say more)
-    if sum(used[:-1] if state == _UNKNOWN and code != "group_not_stopped" else used) > ms * 1000:
+    if sum(used for _, used, _ in (uses[:-1] if state == _UNKNOWN and code != "group_not_stopped" else uses)) > ms * 1000:
         found += [(number, "more_than_charged") for number in lines]
     if not (ways := [way for way in ways if not ends or ends[-1] in way[1]]):
         return [*found, (last, "another_end")]
     if found:
         return found
-    if not (spans := [(way, one, span) for way in ways for one in known if (span := _calls(way[0], one, budget))]):
+    if not (spans := [(way, one, span_) for way in ways for one in known if (span_ := _calls(way[0], one, budget))]):
         return [(None, "not_its_hands")]
-    most, fewest = max(span[1] for *_, span in spans), min(span[0] for *_, span in spans)
+    most, fewest = max(span_[1] for *_, span_ in spans), min(span_[0] for *_, span_ in spans)
     if last > most:
         return [(number, "more_than_hands") for number in range(most + 1, last + 1)]
     if last < fewest:
         return [(last + 1 if last else None, "no_line")]
-    booked_so = [(way, one) for way, one, span in spans if span[0] <= last <= span[1] and _booked_so(way, trial, one, used)]
-    if not booked_so:
-        return [(None, "not_its_charge")]
-    return [] if any(_lasted_so(way, trial, one, took) for way, one in booked_so) else [(None, "not_its_time")]
+
+    def could(uses, span):
+        return any(_course(way, trial, one, uses, span) for way, one, span_ in spans if span_[0] <= last <= span_[1])
+
+    if could(uses, span):
+        return []
+    if could(uses, (0, _MOST)):  # but for the meter
+        return [(None, "less_than_measured" if span[0] > ms * 1000 else "more_than_measured" if span[1] <= ms * 1000 - 1000 else "not_its_charge")]
+    return [(None, "not_its_time" if could([(*one[:2], 0) for one in uses], span) else "not_its_charge")]
 
 
 def _taken_over(seen):
     """[(run, word), ...]: where the account of the run before was taken over, for each run that says so (`t0_entry`'s `begun`),
     and why the entry did not leave it so. It writes that with the run's own row, and only of a run that takes over one of its
-    kind, which is the last there is; from there on all that this process and its children use is the run's, until the next
-    takes over or to the reading it left. What its groups used may be booked beside that: more is no contradiction."""
-    order, found = list(seen.runs), []
-    for run_id, start in seen.begun.items():
-        if run_id not in seen.runs:
-            found.append((run_id, "no_run"))
+    kind, which is the last there is; and no reading is behind one before it, nor behind the highest there was."""
+    order, found, was = list(seen.runs), [(run_id, "no_run") for run_id in seen.begun if run_id not in seen.runs], (0.0, 0.0)
+    for number, run_id in enumerate(order):
+        if run_id not in seen.begun:
             continue
-        number, given = order.index(run_id), _given(seen.runs[run_id])
+        start = seen.begun[run_id]
         if number == 0 or seen.runs[order[number - 1]][3] != seen.runs[run_id][3]:
             found.append((run_id, "not_taken_over"))
-            continue
-        after = seen.begun.get(order[number + 1]) if number + 1 < len(order) else seen.left.get(run_id, (None,))[0]
-        if start is None or any(later < was for end in (seen.top, after or start) for later, was in zip(end, start, strict=True)):
+        elif start is None or any(not before <= now <= top for before, now, top in zip(was, start, seen.top, strict=True)):
             found.append((run_id, "not_its_reading"))
-        elif after and given and run_id in seen.tails:
-            shown = round((after[0] - start[0] + after[1] - start[1]) * 1_000_000)
-            if shown > (given[3] + seen.tails[run_id][0]) * 1000 + 999:  # (each part is rounded for itself)
-                found.append((run_id, "less_than_measured"))
+        was = start or was
+    last = order[-1] if order else None
+    if last in seen.left:  # the highest kept is a reading before what was left, or after: not each of its two for itself
+        left = seen.left[last][0]
+        if any(now < before for now, before in zip(left, was, strict=True)) or (left[0] - seen.top[0]) * (left[1] - seen.top[1]) < 0:
+            found.append((last, "not_its_reading"))
     return found
+
+
+def _stretches(seen):
+    """[(runs, whether the first began at just that reading, what this process and its children used, how much of each was
+    after the highest reading kept), ...]: the runs between each two readings of the meter that the book has - where one took
+    over the account of the one before, and what the last left - in whole microseconds. Where a run began that took nothing over
+    is not written: it was no earlier than the reading before. Of a last run that left no reading - a person cleared it, whatever
+    had become of it - nothing is known; those before it ended by the highest reading, which was raised as it was registered."""
+    found, runs, start, known = [], [], (0.0, 0.0), False
+    rise = lambda end: tuple(max(round((now - was) * 1_000_000), 0) for now, was in zip(end, start, strict=True))
+    for run_id in seen.runs:
+        if (begun := seen.begun.get(run_id)) is not None:
+            found.append((runs, known, rise(begun), (0, 0)))
+            runs, start, known = [], begun, True
+        runs.append(run_id)
+    if runs and runs[-1] in seen.left:
+        end, _ = seen.left[runs[-1]]
+        found.append((runs, known, rise(end), tuple(max(round((now - top) * 1_000_000), 0) for now, top in zip(end, seen.top, strict=True))))
+    elif runs:
+        found.append((runs[:-1], False, rise(seen.top), (0, 0)))
+    return [one for one in found if one[0]]
+
+
+def _afterwards(ms, counts, beyond):
+    """(the least, the most) microseconds for which so many milliseconds can have been booked after a trial, or None. Each time
+    it is booked (`t0_entry`: as the run ends; `charge_after`; a run of another share that comes) what each of the two counts rose by is
+    rounded up for itself, and how often is not written: at the least once, and a microsecond each time at the most. No more
+    than the `counts` rose by, and no less than what is `beyond` the reading the run had left as it ended."""
+    fewest = [-(-one // 1000) for one in beyond]
+    if sum(fewest) > ms or ms > sum(counts) or any(more > all_ for more, all_ in zip(beyond, counts, strict=True)):
+        return None
+    of_own = {min(max(part, fewest[0]), ms - fewest[1]) for part in (counts[0] // 1000, -(-counts[0] // 1000), ms - counts[1] // 1000, ms + -counts[1] // 1000)}
+    return max(ms, sum(beyond)), max(min(counts[0], one * 1000) + min(counts[1], (ms - one) * 1000) for one in of_own)
+
+
+def _groups(run_id, seen):
+    """(the least, the most) a run's groups used that the children's count does not show, and how much it does: as each call's line
+    says it. Of a call whose use is not made out no more is known than that; None for the most where there is no bound."""
+    least, most, shared = 0, 0, 0
+    whole = seen.trials.get(seen.runs[run_id][7], (None,) * 3)[2] not in _NOT_WHOLE  # (else its lines are not known to be its calls)
+    for _, said, why in seen.calls.get(run_id, {}).values() if whole else ():
+        if why is None:
+            apart, used, _ = _use(said)
+            least, most, shared = least + apart, None if most is None else most + apart, shared + used - apart
+        else:
+            most = most + said["cpu_us"] if said is not None and most is not None and _whole(said["cpu_us"]) else None
+    return least, most if whole else None, shared
+
+
+def _kept_as_held(seen, run_id):
+    """Whether what is booked after a run's trial may be what was only held for it (`t0_entry`: all that was left of its limit) when a
+    person cleared it: it is just that, and it left no reading and no run took over from it, as from one that was measured. (Where there
+    was no trial its limit is not written any more, and can have been any there is.)"""
+    order, trial, ms = list(seen.runs), seen.trials.get(seen.runs[run_id][7]), seen.tails[run_id][0]
+    after = order[order.index(run_id) + 1:][:1]
+    if run_id in seen.left or (after and after[0] in seen.begun):
+        return False
+    return _a_limit(ms) if trial is None else _given(seen.runs[run_id])[3] + ms == (trial[3] + RESERVE_SECONDS) * 1000
+
+
+def _metered(seen, well):
+    """What the meter, the lines and the charge of the runs say of each other: the guard charges a trial this process's time,
+    its children's and what its groups used, less what is in both (`_Watch.read`, `CallRecord`'s overlap), and the entry what
+    the two counts show after it. ({run: the least and the most its trial used by that}, [(run, word), ...], [(runs, what is left of
+    the microseconds for their trials), ...] of those that were not measured each for itself). Of a run that has not ended, or whose
+    cost after its trial is only held, nothing is known by it. `well`: the runs that are asked at all."""
+    spans, found, together = {}, [], []
+    for runs, exact, counts, beyond in _stretches(seen):
+        if not all(run_id in well and _given(seen.runs[run_id]) and run_id in seen.tails and seen.tails[run_id][2] != _HELD for run_id in runs):
+            continue
+        groups = [_groups(run_id, seen) for run_id in runs]
+        shared = sum(one[2] for one in groups)
+        if shared > counts[1]:  # what was waited for is in the children's count: the guard makes no sum of more
+            found += [(run_id, "more_shared_than_measured") for run_id in runs]
+            continue
+        room = counts[0], counts[1] - shared
+        if sum(-(-one // 1000) for one in beyond) > seen.tails[runs[-1]][0]:
+            found.append((runs[-1], "not_its_reading"))  # it was moved on by more than was booked for that
+            continue
+        after = [(0, _MOST) if _kept_as_held(seen, run_id) else _afterwards(seen.tails[run_id][0], room, beyond if run_id == runs[-1] else (0, 0)) for run_id in runs]
+        most = None if any(one[1] is None for one in groups) else sum(one[1] for one in groups) + sum(counts)
+        if None in after:
+            found += [(run_id, "more_than_measured") for run_id, one in zip(runs, after, strict=True) if one is None]
+        elif exact and len(runs) == 1:
+            spans[runs[0]] = sum(counts) + groups[0][0] - after[0][1], _MOST if most is None else most - after[0][0]
+        elif most is not None:
+            together.append((runs, most - sum(one[0] for one in after)))
+    return spans, found, together
 
 
 def _apart(seen, run_id, chunk, trial_id, said):
@@ -560,6 +719,25 @@ def _apart(seen, run_id, chunk, trial_id, said):
     return "not_in_order" if chunk > _missing(seen.calls[run_id]) else None
 
 
+def _least(trial, hands, lines):
+    """The least microseconds a trial that is well can have used. (With more to be had, no course is lost.)"""
+    return bisect.bisect_left(range(trial[6] * 1000 + 1), True, key=lambda most: not _closing(trial, hands, lines, (0, most)))
+
+
+def _begun_with_room(seen):
+    """[(run, word), ...] of each run that was registered though what was left of its share was less than it was given."""
+    used, found = dict.fromkeys(SHARES, 0), []
+    for run_id, run in seen.runs.items():
+        trial, given, kind = seen.trials.get(run[7]), _given(run), run[3]
+        ms, over = seen.tails.get(run_id, (0, 1))[:2]
+        left = seen.left.get(run_id, (None, None))[1]  # (refused, and not written any more: the least it can have been)
+        asked = (trial[3] + RESERVE_SECONDS) * 1000 if trial else left or max(RESERVE_SECONDS + 1, 0 if over else ms // 1000) * 1000
+        if kind in used and used[kind] + asked > SHARES[kind] * 1000:
+            found.append((run_id, "share_exhausted"))
+        used[kind] = used.get(kind, 0) + (given[3] if given else 0) + ms
+    return found
+
+
 def _doubts(seen):
     """[(run, the number of a call or None, word), ...]: each thing in which the book's own rows and lines are not what the
     guard and the entry leave. By the book alone, whatever the machine says of the groups."""
@@ -569,17 +747,32 @@ def _doubts(seen):
                   if (word := why if said is None or why in _NOT_ITS else _apart(seen, run_id, chunk, trial_id, said))]
         if (lost := _missing(lines)) < max(lines):
             found.append((run_id, lost, "no_line"))
-    amiss = {run_id for run_id, *_ in found}
     for run_id, run in seen.runs.items():
         trial, lines = seen.trials.get(run[7]), seen.calls.get(run_id, {})
         if word := _account(run, trial, seen.tails.get(run_id), seen.left.get(run_id, (None, None))[1]):
             found.append((run_id, None, word))
             if trial is None and not lines:
                 found.append((run_id, None, "no_line"))
-        elif trial is not None and run_id not in amiss:  # (of lines that are not its own nothing is asked)
-            given = _given(run)
-            found += [(run_id, *one) for one in _closing(trial, None if given is None else given[2], {chunk: said for chunk, (_, said, _) in lines.items()})]
-    return found + [(run_id, None, word) for run_id, word in _taken_over(seen)]
+    found += [(run_id, None, word) for run_id, word in (*_taken_over(seen), *_begun_with_room(seen))]
+    amiss = {run_id for run_id, *_ in found}  # (of lines that are not its own, or an account that is not, nothing more is asked)
+    spans, more, together = _metered(seen, set(seen.runs) - amiss)
+    found += [(run_id, None, word) for run_id, word in more]
+    closed = {}
+    for run_id in set(seen.runs) - amiss:
+        run, given = seen.runs[run_id], _given(seen.runs[run_id])
+        if (trial := seen.trials.get(run[7])) is not None:
+            closed[run_id] = trial, None if given is None else given[2], {chunk: said for chunk, (_, said, _) in seen.calls.get(run_id, {}).items()}
+            words = _closing(*closed[run_id], spans.get(run_id, (0, _MOST)))
+        else:  # refused before there was one: nothing was used in it
+            words = [(None, "less_than_measured")] if spans.get(run_id, (0, 0))[0] > 0 else []  # (more: `_afterwards` said so)
+        if not words and trial is not None and _late(trial, seen.tails.get(run_id), closed[run_id][2]):
+            words = [(None, "over_not_marked")]
+        found += [(run_id, *one) for one in words]
+    amiss = {run_id for run_id, *_ in found}
+    for runs, left in together:  # which of them it is is not known
+        if not amiss.intersection(runs) and sum(_least(*closed[run_id]) for run_id in runs if run_id in closed) > left:
+            found += [(run_id, None, "more_than_measured") for run_id in runs]
+    return found
 
 
 def _read_line(run_id, chunk, line):
