@@ -17,6 +17,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
+import json
 import os
 import platform
 import shutil
@@ -616,7 +617,9 @@ def test_a_line_of_the_timing_that_is_over_is_held_to_its_own_run_and_all_of_it_
 @pytest.mark.parametrize("what", ["one is lost", "one is altered", "another's line stands"])
 def test_a_timing_whose_records_were_not_its_calls_leaves_a_book_that_says_so(frozen, tmp_path, monkeypatch, journal, what):
     """As the second arm is settled one of its records is not there, or not as it was, or its name is taken: the guard
-    closes the trial by that. All its groups are gone afterwards, and that is no account of the call without a line."""
+    closes the trial by that. All its groups are gone afterwards, and that is no account of the call without a line. Where the entry has a record that
+    the book has no line of, it has marked the book as well (`t0_entry.Accounts`): that stops it for itself, and hides nothing of the
+    other. With the mark taken away, as by a person who looked no further, all is as where there was none."""
     from training import trial_guard
 
     joint, code, trials = frozen.joint_linux_store, "call_on_record" if what.startswith("another") else "call_unrecorded", []
@@ -642,6 +645,20 @@ def test_a_timing_whose_records_were_not_its_calls_leaves_a_book_that_says_so(fr
     assert (ran.valid, ran.reason, len(trials)) == (False, f"b:{code}", 2) and [row[1:3] for row in rows] == [("stopped", "hand_limit"), ("failed", code)]
     assert there == [("speed-a", 1), ("speed-a", 2), ("speed-b", 1)]
     timed, tried = the_next(frozen, path, joint.OnLinux())  # a machine on which none of the groups stands
+    db = sqlite3.connect(path)
+    marks = [json.loads(one)[:2] for one, in db.execute("SELECT trial_id FROM unconfirmed").fetchall()]
+    db.close()
+    assert marks == ([] if what == "one is lost" else [["account_differs", "speed-b"]])
+    if marks:
+        found = frozen.material.material(timed, tried, (), frozen.source, clear(frozen), made_up=True)
+        shown(f"... and with the entry's mark, {what}, {journal}", missing=found.missing("timing"))
+        assert found.complete is False and not [one for one in found.lines if "left:" in one[4]]
+        for which in ("timing", "trial"):
+            missing = found.missing(which)
+            assert missing["taking_away"] == (("book", "settle_unconfirmed"), ("call:speed-b:1", code), ("call:speed-b", code)) and set(missing) == {"run_ids", "history", "taking_away"}
+            assert set(missing["run_ids"]) == {(item, "calls_in_doubt") for item in ("0:run_id", "1:run_id", "both:state")} \
+                | {(f"{number}:{item}", word) for number in (0, 1) for item, word in (("book", "settle_unconfirmed"), ("entry", "halted:settle_unconfirmed"))}
+        committed(path, ("DELETE FROM unconfirmed", ()))
     was = untouched(path, host.sim)
     found = frozen.material.material(timed, tried, (), frozen.source, clear(frozen), made_up=True)
     shown(f"records that were not the calls, {what}, {journal}", lines=there, missing=found.missing("timing"))
@@ -654,6 +671,75 @@ def test_a_timing_whose_records_were_not_its_calls_leaves_a_book_that_says_so(fr
         assert set(missing["run_ids"]) == {(item, "calls_in_doubt") for item in ("0:run_id", "1:run_id", "0:book", "1:book", "0:entry", "1:entry", "both:state")}
         assert {(f"{number}:{kind}:balance", "not_known") for number in (0, 1)} < set(missing["history"]) and not [one for one in found.lines if "left:" in one[4]]
         assert [one[2:5] for one in found.lines if one[0] == which and one[2].startswith("call:speed-a")] == [("call:speed-a:1", "held", "gone"), ("call:speed-a:2", "held", "gone")]
+
+
+def not_taken(patched, run, number, how):
+    """What comes back of this run's call of this number is taken for no receipt, by the real handing on and the real relay before it:
+    there is none in it; it is not what the books hold; or its worker's every asking for a permit is with another word than the order's."""
+    from training import chunk_handover, group_supervisor
+
+    calls, inner, handing, word = [], group_supervisor.GroupSupervisor.call, chunk_handover.Handing.call, chunk_handover.shown
+
+    def answered(self, *given):
+        said = inner(self, *given)
+        return replace(said, value=None) if how == "lost" and (self.run_id, len(calls)) == (run, number) else said
+
+    def call(self, step, args, *left):
+        calls.extend([run] * (step.__self__._run_id == run))
+        if step.__self__._run_id != run or len(calls) != number:
+            return handing(self, step, args, *left)
+        with patched.context() as once:
+            if how == "not its books":
+                once.setattr(chunk_handover.Handing, "_written", lambda *_: False)
+            if how == "another word":  # (the first to say it is who hands the call on: it is what the permits are held to)
+                said = iter(("another",))
+                once.setattr(chunk_handover, "shown", lambda *order: next(said, None) or word(*order))
+            return handing(self, step, args, *left)
+
+    patched.setattr(group_supervisor.GroupSupervisor, "call", answered)
+    patched.setattr(chunk_handover.Handing, "call", call)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("how, chunk, number, hands", [("lost", 2, 1, 2), ("lost", 1, 1, 1), ("lost", 1, 2, 2), ("not its books", 2, 1, 2),
+                                                       ("another word", 2, 1, 0), ("another word", 1, 2, 1)])
+def test_a_call_that_returned_and_whose_receipt_was_not_taken_leaves_a_book_that_is_whole(frozen, tmp_path, monkeypatch, journal, how, chunk, number, hands):
+    """The second arm's step failed: the guard is told that the call raised, and the supervisor's line says that it returned. All its
+    hands may be trained by then, or none in that call. The entry settles it as measured and marks nothing: there is a balance."""
+    joint = frozen.joint_linux_store
+    host = joint.OnLinux(cost=joint.S // 4, piece=4096)
+    with monkeypatch.context() as patched:
+        not_taken(patched, "speed-b", number, how)
+        ran, rows, _, path = timing(frozen, tmp_path, host, journal, chunk)
+    settled_down(path)
+    lines = [(run, one, said["ended"]) for run, one, _, said in frozen.retired_store.lines(path)]
+    settled_down(path)
+    assert (ran.valid, ran.reason) == (False, "b:step_failed") and [row[1:3] + row[5:7] for row in rows] == [("stopped", "hand_limit", 2, 500), ("failed", "step_failed", hands, 250 * hands)]
+    assert lines == [*(("speed-a", one, "returned") for one in range(1, 2 // chunk + 1)), *(("speed-b", one, "returned") for one in range(1, number + 1))]
+    timed, tried = the_next(frozen, path, joint.OnLinux())  # a machine on which none of the groups stands
+    was = untouched(path, host.sim)
+    found = frozen.material.material(timed, tried, (), frozen.source, clear(frozen), made_up=True)
+    left = [(one[0], one[2], one[4]) for one in found.lines if "left:" in one[4]]
+    shown(f"a receipt not taken, {how}, {journal}", lines=lines, missing=found.missing("timing"), left=left)
+    assert untouched(path, host.sim) == was and (found.complete, found.gaps, found.registered, found.permits) == (True, (), 0, 0)
+    assert left == [("timing", f"{one}:speed:balance", f"left:{7_199_500 - 250 * hands}ms") for one in (0, 1)] + [("trial", f"{one}:cash:balance", "left:43200000ms") for one in (0, 1)]
+
+
+@pytest.mark.parametrize("run, reason, booked", [("run-t", "training", [(4, 40)]), ("run-e", "evaluation", [(4, 40), (180, 1_800)])])
+def test_so_does_a_trial_whose_training_or_whose_evaluation_ended_so(frozen, tmp_path, monkeypatch, run, reason, booked):
+    joint = frozen.joint_linux_store
+    host = joint.OnLinux(piece=4096)
+    with monkeypatch.context() as patched:
+        not_taken(patched, run, 1, "lost")
+        ran, rows, _, made = trial(frozen, tmp_path, host, (4, 180))
+    settled_down(made.path)
+    assert (ran.valid, ran.reason) == (False, f"{reason}:step_failed") and [row[5:7] for row in rows] == booked
+    timed, _ = the_next(frozen, made.path, joint.OnLinux())
+    tried = planned(frozen, made.path, joint.OnLinux(), runs={"trial": ("run-t2", "run-e2")})["trial"]
+    found = frozen.material.material(timed, tried, joint.used(), frozen.source, clear(frozen), made_up=True)
+    left = {one[4] for one in found.lines if one[2].endswith(":cash:balance")}
+    shown(f"a trial whose {reason}'s receipt was lost", missing=found.missing("trial"), left=left)
+    assert "taking_away" not in found.missing("trial") and left == {f"left:{joint.cash_left(made, joint.used())[1]}ms"}
 
 
 def test_the_lines_of_a_trial_that_is_over_are_all_of_its_two_runs(frozen, tmp_path):
