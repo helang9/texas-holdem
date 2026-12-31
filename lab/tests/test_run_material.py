@@ -5,6 +5,7 @@ hosts here are stand-ins; the real manifest, and what both entries make of the s
 `test_frozen_material_store`, which needs the joint copy.
 """
 
+import functools
 import hashlib
 import itertools
 import json
@@ -12,11 +13,20 @@ import os
 import random
 import sqlite3
 from dataclasses import dataclass, replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from training import cash_trial, copy_evidence, run_material, t0_entry, trial_guard
+from training import (
+    cash_trial,
+    copy_evidence,
+    evaluation_report,
+    evaluation_run,
+    run_material,
+    t0_entry,
+    trial_guard,
+)
 from training.cgroup_system import CgroupSystem
 from training.group_supervisor import GroupSupervisor
 from training.ledger_audit import ON_RECORD, Earlier
@@ -1822,7 +1832,7 @@ def test_what_a_run_says_is_what_its_own_state_and_its_trial_let_it_say():
     # what a refused run cost is held to the limit it left, as another's is
     for spare in (0, 999):
         assert account(run("ended", off), None, (61_000 + spare, 0, 2), 61_000, spare) is None and account(run("ended", off), None, (61_001 + spare, 0, 2), 61_000, spare) == "over_not_marked"
-        assert account(run("ended", off), None, (1_800_000, 0, 2), 1_800_000, spare) is None and account(run("ended", off), None, (1_800_001, 0, 2), 1_800_000, spare) == "over_not_marked"
+    assert account(run("ended", off), None, (1_800_000, 0, 2), 1_800_000) is None and account(run("ended", off), None, (1_800_001, 0, 2), 1_800_000) == "over_not_marked"
     assert account(run("ended", off), None, (62_000, 1, 2), 61_000) is account(run("ended", off), None, (62_000, 0, 1), 61_000) is None
     for seconds, word in ((1799, None), (1800, "not_its_budget"), (0, "not_its_budget")):  # of the most a run is given, one second is not its trial's
         assert account(run("ended", done), (*trial[:3], seconds, *trial[4:]), None, None) == word
@@ -2235,12 +2245,25 @@ TRAININGS = {  # of a run that is named as the training of an evaluation: what i
 }
 
 
+@functools.cache
+def of_a_trial():
+    """What the training and the evaluation of a first trial are given, by the names `cash_trial` has for it. (Nothing is opened.)"""
+    made = test_cash_trial.Made(Path("/nowhere"))
+    return made.plan.inputs, made.evaluation_plan.inputs
+
+
 def trained(machine, seconds, hands, script, after, over):
     """A first cash run, and so many microseconds of it that were booked after it."""
-    ran = machine.run("cash", "t0", seconds, hands, script(), first=True)
+    ran = machine.run("cash", "t0", seconds, hands, script(), first=True, inputs=of_a_trial()[0])
     machine.went(after)
     machine.charge("t0", over=over)
     return ran
+
+
+def evaluated(machine, seconds=58, hands=90, had=90, cores=1, used=5_000_000):
+    """The run that is named as its evaluation, of so many planned hands, and so many that were had: 5000 ms."""
+    turns = (Turn(had, took=5), *((Turn(0),) if had < hands else ()))
+    return machine.run("cash", "t1", seconds, hands, Script(turns, {2: (used, 0, 5)}), cores=cores, name="t0-evaluation", inputs=of_a_trial()[1])
 
 
 @pytest.mark.parametrize("journal", JOURNALS)
@@ -2254,7 +2277,7 @@ def test_only_an_evaluation_that_cash_trial_goes_on_to_is_let_go_over_its_second
     try:
         ran, after = trained(machine, **{**A_LONG_ONE, **change}), up(change.get("after", 1))
         assert (ran.outcome.status, ran.outcome.code, ran.outcome.hands) == end[:3]
-        ran = machine.run("cash", "t1", 58, 3, using(5_000_000), name="t0-evaluation")  # of a minute: 59 seconds, and 999 ms
+        ran = evaluated(machine)  # of a minute: 59 seconds, and 999 ms
         assert (ran.outcome.code, ran.outcome.cpu_ms, ran.outside_ms, ran.trial_id) == ("hand_limit", 5_000, 0, "cash:t0-evaluation")
         more = 999 if goes_on else 0
         machine.went((59_000 + more - 5_000) * 1000)
@@ -2283,7 +2306,7 @@ def test_an_evaluation_is_let_go_over_only_beside_its_own_training(made, journal
     machine = Clockwork(made.path)
     try:
         trained(machine, **A_LONG_ONE)
-        machine.run("cash", "t1", 58, 3, using(5_000_000), name="t0-evaluation")
+        evaluated(machine)
         machine.went(54_999_000)
         machine.charge("t1", also=-999)
     finally:
@@ -2302,6 +2325,420 @@ def test_an_evaluation_is_let_go_over_only_beside_its_own_training(made, journal
 
 
 @pytest.mark.parametrize("journal", JOURNALS)
+def test_an_ordinary_run_beside_a_first_one_is_over_by_a_millisecond(made, journal):
+    """Review of c6563bd. It is named as an evaluation, and its three hands and what it was given say that it is none: the entry marked it
+    over, and nothing lets it be unmarked."""
+    machine = Clockwork(made.path)
+    try:
+        trained(machine, **A_LONG_ONE)
+        machine.run("cash", "t1", 58, 3, using(5_000_000), name="t0-evaluation")
+        machine.went(54_001_000)
+        machine.charge("t1")
+        assert machine.rows()["tail"][-1] == ("t1", 54_001, 1, 2)
+    finally:
+        machine.book.close()
+    changed_to(made, journal)
+    assert seen_of(made).doubts == [] and balances(made.asked())
+    for much, told in ((0, False), (1, True), (999, True), (1_000, True)):
+        changed(made, *over_by(much))
+        there = the_book(made)
+        found = made.asked()
+        assert seen_of(made).doubts == ([("t1", None, "over_not_marked")] if told else []), much
+        assert bool(balances(found)) is not told and all((("call:t1", "over_not_marked") in found.missing(which).get("taking_away", ())) is told for which in UNDERTAKINGS)
+        assert (found.registered, found.permits) == (0, 0) and the_book(made) == there
+
+
+def over_by(much):
+    """The evaluation's cost and the reading it left, as if it was charged so much more than its 59 seconds, and not marked over for it."""
+    return ("UPDATE tail SET ms = ?, over = 0 WHERE run_id = 't1'", (54_000 + much,)), ("UPDATE handover SET own = 62.000001 + ?", (much / 1000,))
+
+
+def said_as(change):
+    """What a run was given, said in another way."""
+    return lambda names: json.dumps(change(list(names)))
+
+
+def with_another(at, text):
+    return said_as(lambda names: [text if number == at else one for number, one in enumerate(names)])
+
+
+NONE_OF_ITS = {  # what each run may be written to have been given: not what `cash_trial` names, or not the two together
+    "the other run's": lambda _: json.dumps(of_a_trial()[1]), "another thing": with_another(1, "x"), "none": lambda _: "[]", "one missing": said_as(lambda names: names[:-1]), "one more": said_as(lambda names: [*names, "x"]),
+    "another order": said_as(lambda names: [*names[:1], names[2], names[1], *names[3:]]), "the stage last": said_as(lambda names: names[1:] + names[:1]), "one twice": said_as(lambda names: [*names[:2], names[1], *names[3:]]),
+    "another stage": with_another(0, "phase:screening"), "no digest": with_another(4, "lineup:"), "a digest cut": with_another(4, "lineup:" + "a" * 15), "too long": with_another(4, "lineup:" + "a" * 17), "in capitals": with_another(6, "streams:" + "A" * 16),
+    "the rules' digest for the schedule": said_as(lambda names: [names[0], "rules:" + names[3].partition(":")[2], *names[2:]]), "the rules' digest for the streams": said_as(lambda names: [names[0], "rules:" + names[6].partition(":")[2], *names[2:]]),
+    "two of one digest": said_as(lambda names: [*names[:5], "snapshot:" + names[6].partition(":")[2], names[6]]), "written otherwise": lambda names: json.dumps(names, separators=(",", ":")),
+}
+RULED_OUT = {  # one thing of a first trial's rows made another that it cannot have left - (table, row, column, what it is made)
+    **{f"the training was given {what}": ("run", "t0", "inputs", lambda names=names: names(of_a_trial()[0])) for what, names in NONE_OF_ITS.items()},
+    **{f"the evaluation was given {what}": ("run", "t1", "inputs", lambda names=names: names(of_a_trial()[1])) for what, names in NONE_OF_ITS.items() if what != "the other run's"},
+    "the evaluation was given the training's": ("run", "t1", "inputs", lambda: json.dumps(of_a_trial()[0])),
+    "the evaluation shares a digest": ("run", "t1", "inputs", lambda: with_another(3, "schedule:" + of_a_trial()[0][1].partition(":")[2])(of_a_trial()[1])),
+    **{f"{hands} hands planned": ("trial", "cash:t0-evaluation", "budget_hands", lambda hands=hands: hands) for hands in (179, 181, 188, 1_000)},
+}
+
+
+def a_whole_trial(made, had=171):
+    """A first trial's two runs as `cash_trial` books them: the evaluation of 180 planned hands had so many, and is over its 59 seconds by the 999 ms
+    that a freeze of one leaves."""
+    machine = Clockwork(made.path)
+    try:
+        ran = trained(machine, **{**A_LONG_ONE, "hands": 4, "script": lambda: Script((Turn(4, took=5),), {2: (3_000_000, 0, 5)})})
+        ran = ran, evaluated(machine, hands=180, had=had)
+        machine.went(54_999_000)
+        machine.charge("t1", also=-999)
+        assert [one.outcome.hands for one in ran] == [4, had] and machine.rows()["tail"] == [("t0", 1, 0, 0), ("t1", 54_999, 0, 2)]
+    finally:
+        machine.book.close()
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("what", RULED_OUT)
+def test_what_is_written_of_the_two_runs_can_rule_a_first_trial_out(made, journal, what):
+    """Then the evaluation is held to its whole seconds, to the millisecond. (Of the hands it is what was planned: fewer may have been had.)"""
+    a_whole_trial(made)
+    changed_to(made, journal)
+    assert seen_of(made).doubts == [] and balances(made.asked())
+    table, row, column, value = RULED_OUT[what]
+    changed(made, (f"UPDATE {table} SET {column} = ? WHERE {ROWS[table]} = ?", (value(), row)))
+    for much, told in ((999, True), (1_000, True), (1, True), (0, False)):
+        changed(made, *over_by(much))
+        found = made.asked()
+        assert seen_of(made).doubts == ([("t1", None, "over_not_marked")] if told else []), much
+        assert bool(balances(found)) is not told and all((("call:t1", "over_not_marked") in found.missing(which).get("taking_away", ())) is told for which in UNDERTAKINGS)
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_what_is_written_that_a_first_trial_can_have_left_is_let_by(made, journal):
+    """Another digest, and another number of groups, are another trial's. And so are the names of the two runs, their hands and their marks."""
+    a_whole_trial(made, had=90)
+    changed_to(made, journal)
+    let = lambda: ("t1", None, "over_not_marked") not in seen_of(made).doubts
+    assert let()
+    for hands, fine in ((90, True), (108, True), (198, True), (990, True), (91, False), (72, False), (18, False)):
+        changed(made, ("UPDATE trial SET budget_hands = ? WHERE trial_id = 'cash:t0-evaluation'", (hands,)))
+        assert let() is fine, hands
+    changed(made, ("UPDATE trial SET budget_hands = 180 WHERE trial_id = 'cash:t0-evaluation'", ()))
+    for run, at in itertools.product((0, 1), range(1, 7)):
+        name = of_a_trial()[run][at].partition(":")[0]
+        changed(made, ("UPDATE run SET inputs = ? WHERE run_id = ?", (with_another(at, f"{name}:{'0' * 15}{run}")(of_a_trial()[run]), f"t{run}")))
+        assert let(), (run, at)
+        changed(made, ("UPDATE run SET inputs = ? WHERE run_id = ?", (json.dumps(of_a_trial()[run]), f"t{run}")))
+
+
+def test_the_rows_of_a_first_trial_are_held_each_by_itself(made):
+    """What the rest of the summary says of too: the names, that the training is cleared and nothing of it held."""
+    a_whole_trial(made)
+    rows = {table: whole_of(made, f"SELECT * FROM {table} ORDER BY rowid") for table in TABLES}
+    over = lambda rows: ("t1", None, "over_not_marked") in doubts_of(rows)
+    put = lambda table, at, place, value: {**rows, table: [(*one[:place], value, *one[place + 1:]) if number == at else one for number, one in enumerate(rows[table])]}
+    assert not over(rows) and doubts_of(rows) == []
+    assert over(put("run", 0, 8, "ended")) and over(put("tail", 0, 3, 2)) and over(put("tail", 0, 3, 1))
+    for seconds, told in ((1_798, False), (1_799, True)):  # (what the freeze left is less than all a run is given)
+        assert over({**put("trial", 1, 3, seconds), "tail": [rows["tail"][0], ("t1", (seconds + 1) * 1000 - 5_000 + 999, 0, 2)], "handover": []}) is told
+    refused = lambda ms: {**rows, "run": [rows["run"][0], (*rows["run"][1][:9], '["refused", "quota_exhausted", 0, 0, 0]')], "trial": rows["trial"][:1], "call": [one for one in rows["call"] if one[0] == "t0"],
+                          "tail": [rows["tail"][0], ("t1", ms, 0, 0)], "handover": [], "highest": [(1, 9_999.0, 9_999.0)]}
+    assert not over(refused(1_799_999)) and not over(refused(1_800_000)) and over(refused(1_800_001)) and over(refused(1_800_999))
+    named = lambda first, later: {**rows, "run": [(*run[:7], name, *run[8:]) for run, name in zip(rows["run"], (first, later), strict=True)], "trial": [(name, *one[1:]) for one, name in zip(rows["trial"], (first, later), strict=True)],
+                                  "call": [(run, chunk, first if run == "t0" else later, line) for run, chunk, _, line in rows["call"]]}
+    assert not over(named("cash:" + "a" * 53, "cash:" + "a" * 53 + "-evaluation")) and over(named("cash:" + "a" * 54, "cash:" + "a" * 54 + "-evaluation"))
+    assert over(named("cash:A", "cash:A-evaluation")) and over(named("mtt:a", "mtt:a-evaluation")) and over(named("cash:a", "cash:b-evaluation"))
+    assert over({**rows, "run": [("cash:t0-evaluation", *rows["run"][0][1:]), rows["run"][1]], "tail": [("cash:t0-evaluation", *rows["tail"][0][1:]), rows["tail"][1]]})
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("more", [0, 1])
+def test_before_a_first_trial_there_was_room_for_both_its_runs(made, journal, more):
+    """The training is registered only where all that the evaluation is planned with is left beside its own: a second more than it was given then."""
+    machine = Clockwork(made.path)
+    try:
+        machine.run("cash", "c", 60, 3, using())
+        machine.went((43_200_000 - 1_800_000 - 60_000 + more) * 1000)
+        machine.charge("c")
+        trained(machine, **A_LONG_ONE)
+        evaluated(machine)
+        machine.went(54_999_000)
+        machine.charge("t1", also=-999)
+    finally:
+        machine.book.close()
+    changed_to(made, journal)
+    assert seen_of(made).doubts == ([("t1", None, "over_not_marked")] if more else [])
+
+
+def test_what_other_shares_used_before_a_first_trial_leaves_it_the_room_it_had(made):
+    """Each share is counted for itself: the one of cash was full to the millisecond with both its runs, and what speed had used is no part of it."""
+    machine = Clockwork(made.path)
+    try:
+        for kind, used in (("speed", 2_000_000), ("cash", 43_200_000 - 1_800_000 - 60_000)):
+            machine.run(kind, f"{kind}-before", 60, 3, using())
+            machine.went(used * 1000)
+            machine.charge(f"{kind}-before")
+        trained(machine, **A_LONG_ONE)
+        evaluated(machine)
+        machine.went(54_999_000)
+        machine.charge("t1", also=-999)
+    finally:
+        machine.book.close()
+    assert seen_of(made).doubts == []
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_an_evaluation_that_stopped_the_book_was_never_let_go_over(made, journal):
+    """It did not settle: what was left of its limit is held for it until a person has looked into it, and nobody books its end."""
+    machine = Clockwork(made.path)
+    try:
+        trained(machine, **A_LONG_ONE)
+        ran = machine.run("cash", "t1", 58, 90, Script((Turn(90, took=5),), {2: (5_000_000, 0, 5)}, dumb=91), name="t0-evaluation", inputs=of_a_trial()[1])
+        assert (ran.halted, ran.outcome.code, ran.outcome.cpu_ms) == (True, "meter_failed", 58_000)
+        machine.looked_into(ran, 1_000)
+        assert machine.rows()["tail"][-1] == ("t1", 1_000, 0, 0)
+    finally:
+        machine.book.close()
+    changed_to(made, journal)
+    told = lambda: ("t1", None, "over_not_marked") in seen_of(made).doubts
+    assert not told()
+    for much in (1, 999, 1_000):
+        changed(made, ("UPDATE tail SET ms = ? WHERE run_id = 't1'", (1_000 + much,)))
+        assert told(), much
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("which, own, children, over, stands", [("t0", 3, 0, 999, True), ("t0", 4, 0, 1, False), ("t0", 3, 2, 998, True), ("t0", 3, 2, 999, False), ("t0", 4, 2, 1, False),
+                                                                 ("t1", 1, 0, 999, True), ("t1", 1, 2, 999, True), ("t1", 1, 3, 999, False), ("t1", 6, 0, 1, False)])
+def test_a_first_trial_books_to_each_of_its_runs_twice_and_no_more(made, journal, which, own, children, over, stands):
+    """As it ended, and what came after in one: so by the meter there are no more milliseconds than each of two counts is rounded up by twice.
+    And over by all of the 999 only where the freeze was of one, that one count alone shows. Here they are booked one by one, a microsecond each."""
+    machine = Clockwork(made.path)
+
+    def one_by_one(run):
+        machine.the_same(run, own - 1, 1, 0)
+        machine.the_same(run, children, 0, 1)
+
+    try:
+        machine.run("cash", "c", 60, 3, using(3_000))  # (from it the training takes over: so what the meter shows is its own)
+        trained(machine, **A_LONG_ONE)
+        if which == "t0":
+            one_by_one("t0")
+        evaluated(machine)
+        machine.went((54_000 + over) * 1000 if which == "t0" else (54_000 + over - own - children) * 1000 + 1)
+        machine.charge("t1", also=-over)
+        if which == "t1":
+            one_by_one("t1")
+        assert [one[1:3] for one in machine.rows()["tail"]] == [(0, 0), (own + children if which == "t0" else 1, 0), (54_000 + over, 0)]
+    finally:
+        machine.book.close()
+    changed_to(made, journal)
+    assert seen_of(made).doubts == ([] if stands else [("t1", None, "over_not_marked")])
+    assert bool(balances(made.asked())) is stands
+    changed(made, ("UPDATE tail SET over = 1 WHERE run_id = 't1'", ()))
+    assert seen_of(made).doubts == []
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("freeze, over, between, ms", [((999_001, 1), 999, None, 1_003), ((1, 1), 998, "speed", 6)])
+def test_all_that_is_rounded_up_of_a_training_is_let_by(made, journal, freeze, over, between, ms):
+    """Each time two counts rose by a microsecond of a millisecond: as it ended, by its freeze - one of whole seconds and a millisecond leaves 999
+    too - and as a run of another share came. And its trial used no more than its last millisecond had to be begun."""
+    machine = Clockwork(made.path)
+    try:
+        machine.run("cash", "c", 60, 3, using(3_000))
+        ran = machine.run("cash", "t0", 1799, 2, Script((Turn(2, took=5),), {2: (2_999_001, 0, 5), 5: (1, 1, 0)}), first=True, inputs=of_a_trial()[0])
+        assert (ran.outcome.cpu_ms, ran.outside_ms) == (3_000, 2)
+        machine.went(*freeze)
+        machine.charge("t0")
+        if between:
+            machine.went(1, 1)
+            machine.run(between, "s", 60, 3, using())
+        evaluated(machine)
+        machine.went((54_000 + over) * 1000)
+        machine.charge("t1", also=-over)
+        assert [one[1:3] for one in machine.rows()["tail"]] == [(0, 0), (ms, 0), *([(0, 0)] if between else []), (54_000 + over, 0)]
+    finally:
+        machine.book.close()
+    changed_to(made, journal)
+    assert seen_of(made).doubts == [] and balances(made.asked())
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("own, children, ms, seconds, room, stands", [
+    (999_001, 1, 1_001, 59, 60, True), (998_002, 2, 1_002, 59, 61, False), (998_002, 3, 1_002, 59, 61, False),
+    (999_002, 2, 1_003, 59, 61, True), (999_002, 2, 1_003, 59, 60, False), (999_002, 2, 1_003, 1_798, 1_801, True), (999_002, 2, 1_003, 1_799, 1_801, False)])
+def test_a_freeze_left_so_much_of_a_second_however_much_it_was(made, journal, own, children, ms, seconds, room, stands):
+    """Over by 999 ms: so the freeze was one millisecond, of one count, or a second and one, of both - and that only where the evaluation
+    was planned with two seconds more than it was given then, which is no more than a run is given and than there was room for."""
+    machine = Clockwork(made.path)
+    try:
+        machine.run("cash", "c", 60, 3, using())
+        machine.went((43_200 - 1_800 - room) * S)
+        machine.charge("c")
+        machine.run("cash", "t0", 1_799, 2, Script((Turn(2, took=5),), {2: (2_999_001, 0, 5)}), first=True, inputs=of_a_trial()[0])
+        machine.went(own, children)
+        machine.charge("t0")
+        evaluated(machine, seconds - 1)
+        machine.went((seconds * 1000 - 5_000 + 999) * 1000)
+        machine.charge("t1", also=-999)
+    finally:
+        machine.book.close()
+    changed_to(made, journal)
+    changed(made, ("UPDATE tail SET ms = ? WHERE run_id = 't0'", (ms,)))
+    assert seen_of(made).doubts == ([] if stands else [("t1", None, "over_not_marked")])
+    assert bool(balances(made.asked())) is stands
+
+
+AS_IT_WAS_LEFT = ("UPDATE highest SET (own, children) = (SELECT own, children FROM handover)", ())  # (an entry that was turned away had seen the meter there: so nothing says what came after the evaluation had ended)
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("own, training, other, evaluation, stands", [(5, 3, 0, 2, True), (5, 4, 0, 1, True), (5, 4, 0, 2, False), (5, 3, 1, 2, True), (1_004, 5, 0, 1, True), (1_004, 5, 1, 1, False), (1_005, 5, 1, 1, True)])
+def test_no_two_runs_of_a_stretch_rounded_up_the_same_microsecond(made, journal, own, training, other, evaluation, stands):
+    """Between the two came a run of another share, so the evaluation wrote no reading as it began and the three are one stretch of the meter.
+    What it shows beside the least the trials used is five microseconds, and one of the children's. The training was booked to three times and
+    the evaluation, whose trial took all its seconds, once: four milliseconds of the one need that one, and two of the other need it too. A
+    fifth of the training's is a thousand microseconds more, and each of the run between them takes one of what is there."""
+    machine = Clockwork(made.path)
+    try:
+        machine.run("cash", "c", 60, 3, using(3_000))
+        trained(machine, **{**A_LONG_ONE, "script": lambda: Script((Turn(2, took=5),), {2: (3_000_001, 0, 5)}), "after": 0})
+        machine.run("speed", "s", 60, 3, using(2_001))
+        ran = evaluated(machine, 1, used=1_999_001)
+        assert (ran.outcome.cpu_ms, ran.outside_ms) == (2_000, 0)
+        machine.went(own, 1)
+        machine.charge("t1", also=-999)
+        assert [one[0] for one in machine.rows()["begun"]] == ["t0"]
+    finally:
+        machine.book.close()
+    changed_to(made, journal)
+    changed(made, ("UPDATE tail SET ms = ? WHERE run_id = 't0'", (training,)), ("UPDATE tail SET ms = ? WHERE run_id = 's'", (other,)), ("UPDATE tail SET ms = ? WHERE run_id = 't1'", (evaluation,)), AS_IT_WAS_LEFT)
+    assert seen_of(made).doubts == ([] if stands else [("t1", None, "over_not_marked")])
+    assert bool(balances(made.asked())) is stands
+
+
+@pytest.mark.parametrize("trial, stands", [(1_798_997, True), (1_798_998, False)])
+def test_what_made_a_training_go_over_after_its_freeze_was_no_part_of_the_freeze(made, trial, stands):
+    """1005 ms with the least each of six roundings needs: two as it ended, a freeze of 1001 and two as a run of another share came. With the
+    first two and those of the freeze it was at its limit to the millisecond, or it was over it by one: then nothing was begun on it. (The
+    evaluation's two times are at their least as well: there is no rounding to spare for the other in it.)"""
+    machine = Clockwork(made.path)
+    try:
+        machine.run("cash", "c", 60, 3, using(3_000))
+        ran = machine.run("cash", "t0", 1_799, 2, Script((Turn(2, used=trial * 1000 - 999, took=5),), {2: (0, 0, 5)}), first=True, inputs=of_a_trial()[0])
+        assert (ran.outcome.code, ran.outcome.cpu_ms, ran.outside_ms) == ("cpu_limit", trial, 0)
+        machine.went(3, 999_003)
+        machine.charge("t0")
+        machine.run("speed", "s", 60, 3, using())
+        evaluated(machine, used=4_999_001)
+        machine.went(54_997_000 - 1_998, 2)
+        machine.charge("t1", also=-999)
+    finally:
+        machine.book.close()
+    changed(made, ("UPDATE tail SET ms = 1005, over = 1 WHERE run_id = 't0'", ()), ("UPDATE tail SET ms = 54999 WHERE run_id = 't1'", ()), AS_IT_WAS_LEFT)
+    assert seen_of(made).doubts == ([] if stands else [("t1", None, "over_not_marked")])
+
+
+def bookings(ms, beyond, most, short, others, late):
+    """{(this process's milliseconds, the fewest microseconds of it, and of its children)} of all the ways to book so many, one booking after the other."""
+    least, found = lambda part, floor=0: max(part * 1000 - 999 if part else 0, floor), set()
+    for each in itertools.product(range(ms + 1), repeat=2 * (1 + others)):
+        (own, theirs), *_, last = pairs = list(zip(each[::2], each[1::2], strict=True))
+        if sum(each) == ms and own + theirs <= most and -(own + theirs) % 1000 >= short and sum(last) >= late and all(part * 1000 >= one for part, one in zip(last, beyond, strict=True)):
+            found.add((sum(each[::2]), *(sum(least(part, beyond[which] if number == others else 0) for number, part in enumerate(one)) for which, one in enumerate(zip(*pairs, strict=True)))))
+    return found
+
+
+@pytest.mark.parametrize("others, late, beyond", [(1, 0, (0, 0)), (1, 0, (1, 0)), (1, 0, (1_500, 1_000)), (2, 0, (0, 0)), (2, 2, (0, 0))])
+def test_the_ways_a_tail_is_booked_are_all_there_are(others, late, beyond):
+    """The fewest microseconds of the two counts by which so many milliseconds are come by, and none by which they are not."""
+    for ms, most, short in itertools.product(range(4 if others == 2 else 6), (0, 2, 5), (0, 997, 998, 999)):
+        there = {one[1:] for one in bookings(ms, beyond, most, short, others, late)}
+        found = {(own * 1000 - less, (ms - own) * 1000 - fewer) for low, high, less, fewer in run_material._booked_so(ms, beyond, most, short, others, late) for own in range(low, high + 1)}
+        front = {one for one in there if not any(other != one and other[0] <= one[0] and other[1] <= one[1] for other in there)}
+        assert front <= found <= there, (ms, most, short)
+
+
+def test_a_freeze_of_one_count_is_of_one_second_or_another_and_not_of_what_lies_between():
+    """2002 ms, of which the freeze rounded one count up and the end of the run the other: so the one has the freeze, a millisecond over whole seconds."""
+    ways = run_material._booked_so(2_002, (0, 0), 5_000, 999, 1, 0)
+    assert {own for low, high, *less in ways if less == [999, 999] for own in range(low, high + 1)} == {1, 1_001, 2_001}
+
+
+@pytest.mark.parametrize("loose, held", [(0, (0, 0)), (2, (0, 0)), (0, (1, 2)), (1, (2, 0))])
+def test_what_two_runs_can_have_been_booked_at_once_is_all_there_is(loose, held):
+    """The fewest microseconds after the two, for each that the counts can have risen by: by all the ways there are for both, or there is none."""
+    runs = (3, (0, 0), 5, 998, 2, 0), (2, (0, 0), 1, 0, 1, 0)
+    ways, pairs = [run_material._booked_so(*run) for run in runs], [{one[1:] for one in bookings(*run)} for run in runs]
+    needs = {(one[0] + other[0] + held[0], one[1] + other[1] + held[1]) for one, other in itertools.product(*pairs)}
+    for counts in itertools.product((*range(8), 1_000, 1_003, 2_005, 6_000), repeat=2):
+        there = [own + theirs + loose for own, theirs in needs if own <= counts[0] and theirs <= counts[1] and own + theirs + loose <= sum(counts)]
+        found = run_material._at_once(ways, 5, loose, held, counts)
+        assert (found and found[0]) == (min(there) if there else None), counts
+
+
+@pytest.mark.parametrize("times, stands", [(1, True), (2, True), (3, False)])
+def test_an_evaluation_that_used_all_its_seconds_in_its_trial_was_booked_to_once(made, times, stands):
+    """More as it ended, and the entry would have marked it over. (Two milliseconds are one booking of 1001 microseconds: it can have used so much less in its trial.)"""
+    machine = Clockwork(made.path)
+    try:
+        trained(machine, **A_LONG_ONE)
+        ran = machine.run("cash", "t1", 58, 90, Script((Turn(90, took=5),), {91: (59_000_000, 0, 5)}), name="t0-evaluation", inputs=of_a_trial()[1])
+        assert (ran.outcome.code, ran.outcome.cpu_ms, ran.outside_ms, ran.over) == ("cpu_overrun", 59_000, 0, False)
+        machine.went(1)
+        machine.charge("t1", also=-999)
+        machine.the_same("t1", times - 1, 1, 0)
+        assert machine.rows()["tail"][-1] == ("t1", times, 0, 2)
+    finally:
+        machine.book.close()
+    assert seen_of(made).doubts == ([] if stands else [("t1", None, "over_not_marked")])
+
+
+@pytest.mark.parametrize("more, stands", [(0, True), (1, True), (2, True), (3, False)])
+def test_what_a_run_that_came_next_used_since_its_end_is_not_an_evaluation_s(made, more, stands):
+    """The only two microseconds of the children's there are came after the last reading of the run that came next: they rounded nothing up before."""
+    machine = Clockwork(made.path)
+    try:
+        trained(machine, **A_LONG_ONE)
+        evaluated(machine)
+        machine.went(54_000_001)
+        machine.charge("t1", also=-990)
+        assert machine.rows()["tail"][1:] == [("t1", 54_001, 0, 2)]
+        machine.run("speed", "s", 60, 3, using(3_000))
+        machine.went(0, 2)
+        machine.charge("s")
+    finally:
+        machine.book.close()
+    changed(made, ("UPDATE tail SET ms = ms + ? WHERE run_id = 't1'", (more,)))  # (of two trials each a millisecond can be less by 999: so one, and one for what was rounded up twice)
+    assert seen_of(made).doubts == ([] if stands else [("t1", None, "over_not_marked")])
+
+
+def test_a_training_that_was_gone_on_from_was_measured(made):
+    """What is booked to it is not taken to be what was only held for it, though it is just what was left of its limit."""
+    machine = Clockwork(made.path)
+    try:
+        trained(machine, **A_LONG_ONE)
+        machine.run("speed", "s", 60, 3, using())
+        evaluated(machine)
+        machine.went(54_000_000)
+        machine.charge("t1")
+    finally:
+        machine.book.close()
+    changed(made, ("UPDATE tail SET ms = 1797000 WHERE run_id = 't0'", ()))  # (as a person might have left it)
+    assert seen_of(made).doubts == []
+    changed(made, *over_by(1))
+    assert seen_of(made).doubts == [("t1", None, "over_not_marked")]
+
+
+def test_what_is_repeated_of_a_first_trial_is_as_its_entry_has_it():
+    """`run_material` imports no entry for it. How many hands an evaluation is planned with is what its own tables come to."""
+    for form, names, stage in zip(run_material._GIVEN, of_a_trial(), ("training", "evaluation"), strict=True):
+        assert form.fullmatch(json.dumps(names)) and names[0] == f"phase:{stage}" and len(names) == 7
+    assert len({name.partition(":")[2] for names in of_a_trial() for name in names}) == 14  # (each of another thing)
+    assert (run_material._A_GROUP, run_material._LINEUPS) == (evaluation_report.SEATS * len(evaluation_report.ARMS), len(evaluation_report.LINEUPS))
+    assert cash_trial.FIRST_BUDGET == Budget(trial_guard.CPU_LIMIT_SECONDS, trial_guard.HAND_LIMIT)
+    manifest, snapshots = test_cash_trial.locked(planned_hands=1, groups={name: [1] for name in evaluation_report.LINEUPS})
+    laid = evaluation_run.tables(manifest, snapshots, test_cash_trial.RULES, [SimpleNamespace()] * 90)
+    assert sum(len(one["seeds"]) for one in laid) == run_material._A_GROUP * run_material._LINEUPS
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
 @pytest.mark.parametrize("between, much, stands", [("speed", 1_797_000_000, True), ("speed", 1_796_998_000, False), ("cash", 1_797_000_000, False)])
 def test_a_training_that_went_over_only_after_its_freeze_was_gone_on_from(made, journal, between, much, stands):
     """A run of another share that comes between the freeze and the evaluation books to the training what the meter shows since, and marks it
@@ -2312,7 +2749,7 @@ def test_a_training_that_went_over_only_after_its_freeze_was_gone_on_from(made, 
         trained(machine, **A_LONG_ONE)  # 3000 ms, and one
         machine.went(much)
         machine.run(between, "s", 1799, 3, using())
-        machine.run("cash", "t1", 58, 3, using(5_000_000), name="t0-evaluation")
+        evaluated(machine)
         machine.went(54_999_000)
         machine.charge("t1", also=-999)
         over = machine.rows()["tail"][0][2]
@@ -2336,8 +2773,8 @@ def test_a_refused_evaluation_was_given_the_seconds_its_cost_shows_but_for_the_p
         assert machine.run("cash", "much", 1799, 3, using()).outcome.cpu_ms == 0
         machine.went((43_200_000 - 3_001 - 59_000) * 1000)
         machine.charge("much")
-        assert machine.run("cash", "t1", 59, 3, using(), name="t0-evaluation").outcome.code == "share_exhausted"  # (nothing of it is kept)
-        assert machine.run("cash", "t1", 58, 3, using(), cores=None, name="t0-evaluation").outcome.code == "cores_unbound"
+        assert evaluated(machine, 59, used=0).outcome.code == "share_exhausted"  # (nothing of it is kept)
+        assert evaluated(machine, cores=None, used=0).outcome.code == "cores_unbound"
         machine.went(59_999_000)
         machine.charge("t1", also=-999)
         assert machine.rows()["tail"][-1] == ("t1", 59_999, 0, 2)
@@ -2365,26 +2802,32 @@ def costing(clock, much, real):
 
 
 @pytest.mark.usefixtures("stand_in_books")
-@pytest.mark.parametrize("seen", [999, 1_000])
-def test_cash_trial_itself_lets_an_evaluation_go_over_by_999_milliseconds_and_no_more(tmp_path, monkeypatch, seen):
-    """The first small trial as it is, on the made-up machine of its own tests: a millisecond for the freeze, and so much for the evidence
-    that its evaluation comes to 59 seconds and 999 ms of its minute, or a millisecond more."""
+@pytest.mark.parametrize("freeze, left, spare", [(1, 59, 999), (250, 59, 750), (999, 59, 1), (1_000, 59, 0), (1_001, 58, 999)])
+@pytest.mark.parametrize("more", [0, 1])
+def test_cash_trial_itself_lets_an_evaluation_go_over_by_what_the_freeze_left_of_a_second(tmp_path, monkeypatch, freeze, left, spare, more):
+    """The first small trial as it is, on the made-up machine of its own tests: so many milliseconds for the freeze, and so much for the evidence
+    that its evaluation comes to its whole seconds and the rest of one, or a millisecond more. What it leaves is let by; and one thing of
+    its rows another, it is not. That the freeze left less than 999 ms is not written, and cannot be told."""
     whole_trial = test_cash_trial.Made(tmp_path)
-    for name, much in (("paired_update", 0.0005), ("evaluated", 59 + seen / 1000 - 26 * 0.25 - 0.0005)):  # (26 calls of its own)
+    for name, much in (("paired_update", freeze / 1000 - 0.0005), ("evaluated", left + (spare + more) / 1000 - 26 * 0.25 - 0.0005)):  # (26 calls of its own)
         monkeypatch.setattr(cash_trial, name, costing(whole_trial.clock, much, getattr(cash_trial, name)))
     found, _ = whole_trial.run()
-    assert (found.valid, found.reason) == ((True, None) if seen == 999 else (False, "report:over_limit"))
+    assert (found.valid, found.reason) == ((False, "report:over_limit") if more else (True, None))
     book = TrialBook(whole_trial.path)
     try:
         rows = {table: book._db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() for table in TABLES if table != "call"}
     finally:
         book.close()
     (_, frozen, *_), (_, ms, over, _) = rows["tail"]
-    assert (frozen, rows["trial"][1][3], rows["trial"][1][6] + ms, over) == (1, 58, 59_000 + seen, seen - 999)
-    marked = lambda rows: ("run-e", None, "over_not_marked") in doubts_of({**rows, "call": []})
-    assert not marked(rows)
-    rows["tail"][1] = ("run-e", 60_000 - rows["trial"][1][6], 0, 2)
-    assert marked(rows)
+    assert (frozen, rows["trial"][1][3:5], rows["trial"][1][6] + ms, over) == (freeze, (left - 1, 180), left * 1000 + spare + more, more)
+    marked = lambda **change: ("run-e", None, "over_not_marked") in doubts_of({**rows, "call": [], **change})
+    assert not marked() and let_by(rows, "run-e") == 999
+    at = lambda much: {"tail": [rows["tail"][0], ("run-e", left * 1000 + much - rows["trial"][1][6], 0, 2)]}
+    assert [marked(**at(much)) for much in (0, 1, 999, 1_000)] == [False, False, False, True]
+    first, later = rows["run"]
+    for change in ({"run": [first, (*later[:6], first[6], *later[7:])]}, {"run": [(*first[:6], later[6], *first[7:]), later]}, {"run": [first, (*later[:6], '["x"]', *later[7:])]},
+                   {"trial": [rows["trial"][0], (*rows["trial"][1][:4], 179, *rows["trial"][1][5:])]}):
+        assert [marked(**at(much), **change) for much in (0, 1, 999, 1_000)] == [False, True, True, True]
 
 
 def whole_of(made, sql):
@@ -2485,10 +2928,10 @@ class Clockwork:
     def went(self, own=0, children=0):
         self.count = [self.count[0] + own, self.count[1] + children]
 
-    def run(self, kind, run_id, seconds, budget, script, cores=1, first=False, name=None):
+    def run(self, kind, run_id, seconds, budget, script, cores=1, first=False, name=None, inputs=("x",)):
         self.now += (script.phase - self.now) % 1000 if script.phase else 0
         script.run_id, script.count, script.now, self.book.script = run_id, self.count, self.now, script
-        plan = t0_entry.Plan(kind, "earlier", OTHER, run_id, self.book._path, (DEP,), ("x",), first=first, enabled=True)
+        plan = t0_entry.Plan(kind, "earlier", OTHER, run_id, self.book._path, (DEP,), inputs, first=first, enabled=True)
         found = t0_entry.run_t0(plan, self.book, name or run_id, Budget(seconds + 1, budget), ROLES, script.step, supervisor=script, meter=script.meter, outer_meter=script.meter,
                                 clock=script.clock, cores=lambda: cores, chunk=budget, with_held=script.held)
         assert script.torn == []
@@ -2552,27 +2995,47 @@ def doubts_of(rows):
 def let_by(rows, run_id):
     """How many milliseconds `cash_trial` can let a run go over its whole seconds: the evaluation of a first trial, by whose freeze
     something was booked to the training - all but those of a second - where that and its own seconds are no more than a run is given.
-    What it asks of the training before it goes on, one after the other as it does."""
+    What it asks of the training before it goes on, one after the other as it does; what it and the entry ask of both before; and how the
+    entry writes down what each was given. (How often each was booked to: `retold`.)"""
     at = next(number for number, one in enumerate(rows["run"]) if one[0] == run_id)
     run, before = rows["run"][at], [one for one in rows["run"][:at] if f"{one[7]}-evaluation" == rows["run"][at][7]]
     if run[3:5] != ("cash", 0) or not before:
         return 0
-    (name, task, version, kind, first, depends_on, _, trial_id, _, ended), = before
+    (name, task, version, kind, first, depends_on, _, trial_id, state, ended), = before
+    digests = []
+    for stage, text in (("training", before[0][6]), ("evaluation", run[6])):
+        names = json.loads(text)
+        if json.dumps(names) != text or [one.partition(":")[0] for one in names] != ["phase", "rules", "feed", "schedule", "lineup", "snapshot", "streams"] or names[0] != f"phase:{stage}":
+            return 0
+        digests += [one.partition(":")[2] for one in names[1:]]
+    if not all(len(one) == 16 and set(one) <= set("0123456789abcdef") for one in digests) or len(set(digests)) < 12:
+        return 0  # (no two of these tests' are of the same thing)
+    mine = [one for one in rows["trial"] if one[0] == run[7]]
+    if mine and mine[0][4] not in [6 * 3 * groups * hands for groups in range(5, 56) for hands in range(1, 12)]:
+        return 0
+    if run[9] and json.loads(run[9])[1] in ("meter_failed", "usage_unknown", "supervisor_failed", "group_not_stopped"):  # never settled
+        return 0
+    costs = {one[0]: json.loads(one[9] or "[0, 0, 0, 0]")[3] + sum(tail[1] for tail in rows["tail"] if tail[0] == one[0]) for one in rows["run"]}
+    cost, marked, limits = costs[run_id], [one[2] for one in rows["tail"] if one[0] == run_id] == [1], [one[3] for one in rows["handover"] if one[0] == run_id]
+    seconds = mine[0][3] + 1 if mine else limits[0] // 1000 if limits else max(2, up(cost - 999) if not marked else 0)
+    earlier_ = sum(costs[one[0]] for one in rows["run"][:rows["run"].index(before[0])] if one[3] == "cash")
+    if seconds > 1799 or earlier_ + 1_800_000 + (seconds + 1) * 1000 > 43_200_000 or state != "cleared" or not run[7].startswith("cash:"):
+        return 0  # (of the evaluation's budget the freeze took a millisecond at the least: it was a second more)
     trials, tails = [one for one in rows["trial"] if one[0] == trial_id], [one for one in rows["tail"] if one[0] == name]
     if (kind, first) != ("cash", 1) or (task, version, depends_on) != (run[1], run[2], run[5]) or not trials or not tails:
         return 0
-    (status, _, hands, ms, booked), (_, _, _, seconds, wanted, *_), (_, after, over, _) = json.loads(ended), *trials, *tails
+    (status, _, hands, ms, booked), (_, _, _, seconds, wanted, *_), (_, after, over, held) = json.loads(ended), *trials, *tails
     if seconds + 1 != cash_trial.FIRST_BUDGET.cpu_seconds or wanted % 2 or status not in ("completed", "stopped"):
         return 0
     then = rows["run"][rows["run"].index(before[0]) + 1]
     if over and (then[3] == "cash" or ms + after <= 1_800_000):  # (else the run that came then may have marked it)
         return 0
-    return 999 if hands == wanted == booked and after else 0
+    return 999 if hands == wanted == booked and after and not held else 0
 
 
 def lived(path, rng, most=7):
     """A book that was written by the entry and what is done beside it, whatever the machine did."""
-    machine, runs, first = Clockwork(path), [], None
+    machine, runs, first, freeze = Clockwork(path), [], None, None
     machine.went(rng.choice((0, 3, 5_000_000)), rng.choice((0, 0, 2_000_000)))
     kinds = rng.choice((("speed",), ("speed", "cash"), ("speed", "cash", "mtt")))
     for number in range(rng.randint(1, most)):
@@ -2581,12 +3044,16 @@ def lived(path, rng, most=7):
         script = Went(rng, seconds, budget, wild=0.05)
         named = {}
         if kind == "cash" and first is None and rng.random() < 0.7:  # a first trial's training, and later its evaluation
-            first, named = f"r{number}", {"first": True}
+            first, named = f"r{number}", {"first": True, "inputs": of_a_trial()[0] if rng.random() < 0.9 else ("x",)}
             if rng.random() < 0.8:  # as `cash_trial` trains, and well more often than not
                 seconds, budget = 1799, 2
                 script = Went(rng, seconds, budget, wild=0.05) if rng.random() < 0.4 else Script((Turn(2, took=5),), {2: (rng.choice((1, 999, 3_000_000)), 0, 5)})
         elif kind == "cash" and first and rng.random() < 0.8:
-            first, named = "", {"name": f"{first}-evaluation"}
+            named = {"name": f"{first}-evaluation", "inputs": of_a_trial()[1] if rng.random() < 0.9 else ("x",)}
+            first = ""
+            if rng.random() < 0.9:
+                budget = rng.choice((90, 90, 108, 180))
+                script = Went(rng, seconds, budget, wild=0.05) if rng.random() < 0.6 else Script((Turn(budget, took=5),), {2: (rng.choice((0, 1, 700_000)), rng.choice((0, 0, 1000)), 5)})
         ran = machine.run(kind, f"r{number}", seconds, budget, script, cores=None if rng.random() < 0.05 else 1, **named)
         if ran.halted:
             had = machine.book._db.execute("SELECT state FROM trial WHERE trial_id = ?", (ran.trial_id,)).fetchone()
@@ -2597,15 +3064,23 @@ def lived(path, rng, most=7):
         if machine.book._db.execute("SELECT count(*) FROM run WHERE run_id = ?", (f"r{number}",)).fetchall() == [(0,)]:
             continue  # its share was used up: it was turned away
         runs.append((kind, f"r{number}"))
-        if (spare := let_by(machine.rows(), f"r{number}") * (seconds < 1799)) and rng.random() < 0.6:  # as `cash_trial` books its end
+        if named.get("first") and rng.random() < 0.8:  # as `cash_trial` books its freeze: once
+            was, = machine.book._db.execute("SELECT ms FROM tail WHERE run_id = ?", (f"r{number}",)).fetchone()
+            machine.went(rng.choice((1, 1, 700, 1000, 1001, 2000, 2_345_678)), rng.choice((0, 0, 0, 1, 1500)))
+            machine.charge(f"r{number}", over=rng.random() < 0.1)
+            freeze = machine.book._db.execute("SELECT ms FROM tail WHERE run_id = ?", (f"r{number}",)).fetchone()[0] - was
+            continue
+        spare = -freeze % 1000 if freeze is not None and seconds < 1799 and let_by(machine.rows(), f"r{number}") else 0
+        if spare and rng.random() < 0.8:  # ... and the evaluation's end
             cost = ran.outcome.cpu_ms + ran.outside_ms
-            machine.went(max((seconds + 1) * 1000 - cost + rng.choice((0, 1, 500, 998, 999, 1000)), 1) * 1000 - rng.choice((0, 0, 999)))
+            machine.went(max((seconds + 1) * 1000 - cost + rng.choice((0, 1, spare // 2, spare - 1, spare, spare + 1)), 1) * 1000 - rng.choice((0, 0, 999)), rng.choice((0, 0, 0, 1)))
             machine.charge(f"r{number}", also=-spare)
+            continue
         for _ in range(rng.choice((0, 0, 1, 3))):
             done = rng.random()
             machine.went(rng.choice((0, 0, 1, 700, 1000, 2_000_000)), rng.choice((0, 0, 0, 1, 1500)))
             if done < 0.6:
-                machine.charge(f"r{number}", rng.random() < 0.1, rng.choice((0, 0, -spare, 500)))
+                machine.charge(f"r{number}", rng.random() < 0.1, rng.choice((0, 0, 500)))
             elif done < 0.8:
                 machine.turned_away(kind, runs[0][1])
             elif done < 0.85:
@@ -2622,11 +3097,18 @@ def up(us):
     return -(-us // 1000)
 
 
-def halves(much, own, children, ms, beyond):
-    """So many microseconds after a trial of the two counts, no more than there are, for no more than `ms` to be booked at once."""
+def turned_about(all_, turned):
+    """As they are; or the other way around, or in any order."""
+    all_ = list(all_)
+    return all_ if turned is None else all_[::-1] if turned == 0 else random.Random(turned).sample(all_, len(all_))
+
+
+def halves(much, own, children, ms, beyond, fine=lambda part: True, turned=None):
+    """So many microseconds after a trial of the two counts, no more than there are, for no more than `ms` to be booked at once:
+    as many of its children's as there can be, or as `turned` has it."""
     low, high = max(beyond[0], much - children), min(own, much - beyond[1])
-    tries = {low, high, *(near // 1000 * 1000 + more for near in (low, high) for more in (0, 1000, much % 1000, much % 1000 - 1000))}
-    return next(((one, much - one) for one in sorted(tries) if low <= one <= high and up(one) + up(much - one) <= ms), None)
+    tries = {low, high, *(near // 1000 * 1000 + more for near in (low, high) for more in (0, 1, 2, 3, 1000, *(much % 1000 - less for less in (0, 1, 2, 3, 1000))))}
+    return next(((one, much - one) for one in turned_about(sorted(tries), turned) if low <= one <= high and up(one) + up(much - one) <= ms and fine((one, much - one))), None)
 
 
 def after_it(part, beyond, ms, used, limit, over):
@@ -2649,7 +3131,45 @@ def after_it(part, beyond, ms, used, limit, over):
     return None
 
 
+def in_two(part, ms, times, first, fine):
+    """([(own, children) microseconds of each booking], the milliseconds of the second) for so many bookings to be so many milliseconds and all of
+    the microseconds, where the second is one that is `fine` - or None. The first is no more than `first`, and as much of that as there can be."""
+    def split(much, each, most):
+        low, high = [max((one - 1) * 1000 + 1, 0) for one in each], [one * 1000 for one in each]
+        high[0] = min(high[0], most)
+        if not sum(low) <= much <= sum(high) or low[0] > high[0]:
+            return None
+        for at in range(len(each)):
+            low[at] += (some := min(high[at] - low[at], much - sum(low)))
+            assert some >= 0
+        return low
+
+    def ways(all_, much):
+        near = {0, 1, 2, all_, all_ - 1, all_ - 2, up(much), up(much) + 1}
+        for one in sorted(one for one in near if 0 <= one <= all_):
+            rest = all_ - one
+            yield from ((one, rest),) if times == 2 else {(one, two, rest - two) for two in (0, 1, 2, rest, rest - 1, rest - 2) if 0 <= two <= rest}
+
+    if not ms * 1000 - 999 * 2 * times <= sum(part) <= ms * 1000:
+        return None
+    for own in range(up(part[0]), min(up(part[0]) + times, ms + 1)):
+        mine = [(one, laid) for one in ways(own, first[0]) if (laid := split(part[0], one, first[0]))]
+        theirs = [(one, laid) for one in ways(ms - own, first[1]) if (laid := split(part[1], one, first[1]))]
+        for (one, laid), (two, beside) in itertools.product(mine, theirs):
+            if fine(*(a + b for a, b in zip(one, two, strict=True))):
+                return list(zip(laid, beside, strict=True)), one[1] + two[1]
+    return None
+
+
 def retold(path, ledger, rows):
+    """`told_by`, where an evaluation used what it is let of a second, or where none did: what is shared by several runs is laid out in some ways."""
+    for let, turned in ((True, None), (False, None), *((True, number) for number in range(60))):
+        if (found := told_by(path, ledger, rows, let, turned)) == rows:
+            break
+    return found
+
+
+def told_by(path, ledger, rows, let, turned):
     """The rows a course of readings leaves that was made for these very ones - by the real entry, guard and `charge_after` - or None
     where none was found. Nothing of the summary's own is used."""
     runs, calls, tails = [], {}, {run: one for run, *one in rows["tail"]}
@@ -2661,15 +3181,24 @@ def retold(path, ledger, rows):
         state, code, hands, ms, booked = json.loads(ended)
         trial = trials.get(trial_id)
         book = trial and Closed(state, code, hands, booked, ms, trial[3], trial[4], tuple((one["ended"], one["cpu_us"], one["wall_us"], one["overlap_us"]) for one in calls.get(run_id, ())))
-        spare = let_by(rows, run_id)
+        spare = let_by(rows, run_id) if let else 0
         limit = (trial[3] + 1) * 1000 if trial else left[run_id][2] if run_id in left else min(max(2000, up(tails[run_id][0] - spare * (not tails[run_id][1])) * 1000), 1_800_000)
-        named = {"first": rows["run"][len(runs)][4] == 1, "name": trial_id.partition(":")[2]}
+        named = {"first": rows["run"][len(runs)][4] == 1, "name": trial_id.partition(":")[2], "inputs": tuple(json.loads(rows["run"][len(runs)][6]))}
         runs.append(SimpleNamespace(run_id=run_id, named=named, spare=spare if limit < 1_800_000 else 0, kind=kind, book=book, limit=limit, tail=tails[run_id][0], over=tails[run_id][1], ms=ms, gap=(0, 0), beyond=(0, 0), code=code, held=False,
                                     groups=sum(one[1] for one in book.calls) if book else 0, shared=sum(one[3] for one in book.calls) if book else 0))
     fits = lambda run, total: total == 0 if run.book is None else by_the_guard(ledger, run.book, total) == run.book
     bounds = lambda run: (0, 0) if run.book is None else (max(run.groups, 0 if run.ms == run.book.seconds * 1000 and run.book.booked == run.book.budget else run.ms * 1000 - 999), run.ms * 1000)
+    for at, run in enumerate(runs):  # an evaluation that is over by what it is let, and its training: each is booked to twice, and once more as another comes
+        run.twice = None
+        if run.spare and not run.over and (more := run.ms + run.tail - run.limit) > 0:
+            first = next(one for one in runs if f"{one.named['name']}-evaluation" == run.named["name"])
+            run.twice = 2, lambda end, _, run=run: run.ms + end <= run.limit
+            first.twice = 2 + (runs[runs.index(first) + 1].kind != "cash"), lambda end, freeze, gap=0, first=first, more=more: \
+                -freeze % 1000 >= more and first.ms + end + freeze <= 1_800_000 and (gap > 0 or not first.over)
+            run.of = first
+    laid_so = lambda run, part: in_two(part, run.tail, run.twice[0], tuple(one - more for one, more in zip(part, run.beyond, strict=True)), run.twice[1])
     for run, then in itertools.pairwise(runs):  # by a meter that gave nothing after the trial, and a person: just what was left of the limit; or a trial it failed in
-        run.held = then.run_id not in begun and (run.code == "meter_failed" or (run.ms + run.tail == run.limit and (run.book is not None or 2000 <= run.tail)))
+        run.held = run.twice is None and then.run_id not in begun and (run.code == "meter_failed" or (run.ms + run.tail == run.limit and (run.book is not None or 2000 <= run.tail)))
     start, known, some = (0, 0), False, []
     for number, run in enumerate(runs):
         some.append(run)
@@ -2693,7 +3222,7 @@ def retold(path, ledger, rows):
             for one_way in (lows, highs):
                 tried = 0
                 for total in itertools.islice(one_way, 2100):
-                    if (part := halves(totals - total, own, free, run.tail, run.beyond)) and totals - total >= run.tail:
+                    if (part := halves(totals - total, own, free, run.tail, run.beyond, lambda part, run=run: run.twice is None or laid_so(run, part))) and totals - total >= run.tail:
                         tried += 1
                         if fits(run, total):
                             found = total, part
@@ -2717,18 +3246,24 @@ def retold(path, ledger, rows):
                         least, most = (least, middle) if fits(one, middle) else (middle, most)
                     least = most
                 one.total, one.after = least, 0 if one.held else max(one.tail, sum(one.beyond))
+                if one.twice:  # the least that is so many milliseconds in so few bookings
+                    lows = sorted({max(one.after, one.tail * 1000 - 999 * rounds) + more for rounds in range(2 * one.twice[0] + 1) for more in range(4)})
+                    one.after = next((much for much in lows if halves(much, own, free, one.tail, one.beyond, lambda part, one=one: laid_so(one, part), turned)), None)
+                    if one.after is None:
+                        return None
             spare = own + children + apart - sum(one.total + one.after for one in some)
             if spare < 0:
                 return None
             own_left, free_left = own - run.beyond[0], free - run.beyond[1]
             for one in some:
-                one.own = min(one.total - one.groups, own_left)
+                its = one.total - one.groups
+                one.own = turned_about([most := min(its, own_left), *range(least := min(max(its - free_left, 0), most), most, (most - least) // 16 + 1)], turned)[0]
                 own_left, free_left = own_left - one.own, free_left - (one.total - one.groups - one.own)
             for one in some:
                 room = (own_left + one.beyond[0], free_left + one.beyond[1])
                 needed = sum(max(two.after - sum(two.beyond), 0) for two in some[some.index(one) + 1:])
-                one.part = (0, 0) if one.held else next((part for much in (min(1000 * one.tail - 1000 * less, sum(room) - needed) for less in range(3)) if much >= one.after and (part := halves(much, *room, one.tail, one.beyond))), None) \
-                    or halves(one.after, *room, one.tail, one.beyond)
+                one.part = (0, 0) if one.held else next((part for much in (min(some, sum(room) - needed) for some in turned_about((*(1000 * one.tail - 1000 * less for less in range(3)), *((one.after + near + more for near in (999, 1998, 2997, 0) for more in range(4)) if one.twice or turned else ())), turned)) if much >= one.after and (part := halves(much, *room, one.tail, one.beyond, lambda part, one=one: one.twice is None or laid_so(one, part), turned))), None) \
+                    or (None if one.twice else halves(one.after, *room, one.tail, one.beyond, turned=turned))
                 if one.part is None:
                     return None
                 own_left, free_left = room[0] - one.part[0], room[1] - one.part[1]
@@ -2743,7 +3278,13 @@ def retold(path, ledger, rows):
         if number and ((run.kind == runs[number - 1].kind and run.run_id not in begun) or getattr(run, "lost", False)):
             machine.cleared()
         machine.went(*run.gap)
-        if (laid := ((0, 0), []) if run.held else after_it(run.part, run.beyond, run.tail, run.ms, run.limit, run.over)) is None:
+        if run.twice:
+            if (so := laid_so(run, run.part)) is None:
+                return None
+            (end, once, *then), run.freeze = so
+            before = tuple(one - more for one, more in zip(run.part, run.beyond, strict=True))
+            laid = end, [*([None] if end != before else []), (1, once)]
+        elif (laid := ((0, 0), []) if run.held else after_it(run.part, run.beyond, run.tail, run.ms, run.limit, run.over)) is None:
             return None
         ended, later = laid
         if run.book is None:
@@ -2778,10 +3319,15 @@ def retold(path, ledger, rows):
             often, (own, children) = one
             for _ in range(min(often, 40)):
                 machine.went(own, children)
-                machine.charge(run.run_id, also=-run.spare)
+                machine.charge(run.run_id, also=-(-run.of.freeze % 1000) if run.twice and hasattr(run, "of") else 0)
             machine.the_same(run.run_id, often - 40, own, children)
         if run.over and not machine.book._db.execute("SELECT over FROM tail WHERE run_id = ?", (run.run_id,)).fetchone()[0]:
-            machine.charge(run.run_id, over=True)
+            if run.twice and any(sum(one) for one in then):
+                pass  # (by what is used before the next run)
+            else:
+                machine.charge(run.run_id, over=True)
+        if run.twice and then:
+            machine.went(*then[0])
     if tuple(top) != tuple(machine.count) and all(was >= is_ for was, is_ in zip(top, machine.count, strict=True)):
         machine.count = list(top)
         machine.turned_away(runs[-1].kind, runs[0].run_id)
@@ -2816,7 +3362,7 @@ def other_books(rows):
             was = whole(row[place]) if exact else row[place]
             trial = next((one for one in rows["trial"] if one[0] == of.get(row[0])), None)
             values = (1 - was,) if (table, place) == ("tail", 2) else (was - 1, was + 1, was - 1000, was + 1000, 1, 1999, 2500, 1_800_000, 1_801_000) if (table, place) == ("handover", 3) \
-                else (was - 1, was + 1, 1) if place in (3, 4, 5) else about(was, *((row[3] * 1000,) if table == "trial" else ((trial[3] + 1) * 1000 - trial[6] if trial else 2000,) if table == "tail" else ()))
+                else (was - 1, was + 1, 1, was + 18, was - 18, 90) if place == 4 else (was - 1, was + 1, 1) if place in (3, 5) else about(was, *((row[3] * 1000,) if table == "trial" else ((trial[3] + 1) * 1000 - trial[6] if trial else 2000,) if table == "tail" else ()))
             for value in values:
                 if value < 0 or (place in (3, 4) and value == 0):
                     continue
@@ -2832,6 +3378,8 @@ def other_books(rows):
                     found["highest"] = [(*one[:place], kept, *one[place + 1:]) for one in rows["highest"]]
                 yield f"{table}.{place}{copy or ''} of {at}: {was} -> {value}", found
     for at, run in enumerate(rows["run"]):
+        for value in {'["x"]', *map(json.dumps, of_a_trial())} - {run[6]}:
+            yield f"inputs of {at}: {value[:20]}", put("run", at, (*run[:6], value, *run[7:]))
         ended = json.loads(run[9])
         for value in {ended[2] - 1, ended[2] + 1, 0} - {ended[2], -1}:
             yield f"hands of {at}: {value}", put("run", at, (*run[:9], json.dumps([*ended[:2], value, *ended[3:]])))
