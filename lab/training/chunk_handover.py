@@ -58,7 +58,7 @@ from .group_supervisor import Unsupervisable
 from .t0_entry import run_in_progress
 from .table_run import MADE as _TABLE_MADE
 from .table_run import TableRun
-from .trial_guard import Roles, Supervised
+from .trial_guard import HAND_LIMIT, Roles, Supervised
 
 FORMAT = "cash-chunk/1"
 WORK = "training.chunk_handover:work"  # the one entry a host may start for an order
@@ -528,6 +528,39 @@ def _to_the_letter(records):
     return [tuple(sorted((repr(name), type(value).__qualname__, repr(value)) for name, value in dict(one).items())) for one in records]
 
 
+_MOST_CALLS = HAND_LIMIT + 1  # of one run: every call but the last has a permit or ends the trial
+
+
+def _pinned(inner):
+    """What there is of a supervisor's calls, taken down word for word: its lines (`records`) and, where it hands any out,
+    its records of them (`handed`, CASH-10B). Plain values, and names that are looked up without a call."""
+    handed = getattr(inner, "handed", None)
+    return (tuple(tuple(dict(one).items()) for one in inner.records),
+            () if handed is None else tuple((type(one), tuple((name.name, getattr(one, name.name)) for name in dataclasses.fields(one)))
+                                            for one in handed.records))
+
+
+def _alike(now, was):
+    return now is was or (type(now) is type(was) and now == was)  # 1 is not True
+
+
+def _as_pinned(inner, held):
+    """Whether that is what there is now: as many, in that order, each with those words and no other, each word the same and of
+    the same kind - whoever changed it, and whatever object stands there. It reads memory and nothing else, and has an end
+    that is known beforehand: no more than `_MOST_CALLS` calls, each word of each compared once, and none when there is
+    another number of them."""
+    lines, records = held
+    if max(len(lines), len(records)) > _MOST_CALLS or type(inner.records) is not list or len(inner.records) != len(lines):
+        return False
+    for one, was in zip(inner.records, lines, strict=True):
+        if type(one) is not dict or len(one) != len(was) or any(name not in one or not _alike(one[name], value) for name, value in was):
+            return False
+    handed = getattr(inner, "handed", None)
+    there = () if handed is None else handed.records
+    return len(there) == len(records) and all(
+        type(one) is kind and all(_alike(getattr(one, name), value) for name, value in words) for one, (kind, words) in zip(there, records, strict=True))
+
+
 class Handing:
     """The supervisor a run is given: each call of its step is an order to a worker started by name.
 
@@ -551,6 +584,7 @@ class Handing:
         # ... and what it is held to from its first call on (review 8164316715): the files its paths were when that
         # call was handed on, and every record its supervisor has made of a call of this run, each as it was made.
         self._pinned, self._seen, self._spare = None, [], None
+        self._held = ((), ())  # ... and the same word for word, to be asked after when nothing may take long (`still`)
         self._made = None  # what the first order said the run is made with, to the letter
         try:
             # ... the files, from here: what the paths are as this supervisor is made, before any check of them
@@ -574,10 +608,13 @@ class Handing:
             return False
 
     def still(self):
-        """What there is to be asked of it when what is done is counted to nobody: that it has as many records as when
-        they were gone through (`intact`). It takes no longer for more calls, and says nothing of what is in them."""
+        """Whether the records of its calls are the ones that were made of them, asked when what is done is counted to nobody
+        (review of f0d9629): that there are as many says nothing of one that was altered, replaced, moved, or taken out
+        for another. `intact` writes every word of every record down and looks at the files, and is asked where that is
+        counted. This only compares what is in memory, and there is a most to it (`_as_pinned`). Whose supervisor it is, is
+        in memory too: its task, version and run, and the run of the system that makes its groups."""
         try:
-            return self._pinned is not False and len(self._inner.records) == len(self._seen)
+            return self._pinned is not False and self._named is not None and self._names() == self._named and _as_pinned(self._inner, self._held)
         except Exception:  # noqa: BLE001
             return False
 
@@ -622,18 +659,29 @@ class Handing:
         except Exception:  # noqa: BLE001 - records that cannot be read at all
             return "unmeasured"
         try:
-            letters = _to_the_letter(records)
+            letters, held = _to_the_letter(records), _pinned(self._inner)
+            if held[0] != tuple(tuple(line.items()) for line in records):
+                return False  # changed as it was read
             if tuple(one[name] for name in ("task", "version", "run_id")) != self._named or letters[:len(self._seen)] != self._seen \
                     or self._pinned is False or self._on_disk() != self._pinned:
                 return False
         except Exception:  # noqa: BLE001 - files that cannot be told
             return False
-        self._seen = letters
+        self._seen, self._held = letters, held
         if type(said) is Supervised:
             # What the next call can at most be given to last (review 8167931720): the calls of a run come one
             # after another, and the time one lasted is gone from what the run has.
             self._spare = wall_left - one["wall_us"]
         return True
+
+    def _clock(self):
+        """What the clock shows that the supervisor measures its calls by, or None where it has none to be read here: then the
+        call is given what it was given, and the supervisor finds out for itself."""
+        try:
+            now = self._inner.system.clock_us()
+        except Exception:  # noqa: BLE001
+            return None
+        return now if type(now) is int else None
 
     def _same(self, run):
         """Whether the supervisor is still the one of this run, task and version."""
@@ -644,7 +692,7 @@ class Handing:
         return getattr(self._inner, name)
 
     def call(self, step, args, cpu_left, wall_left):
-        run = getattr(step, "__self__", None)
+        run, began = getattr(step, "__self__", None), self._clock()
         if self._run is None:
             self._run = run  # the one run this supervisor hands on: its receipts are that run's
         if run is None or run is not self._run or len(args) != 4 or not callable(args[3]):
@@ -711,6 +759,21 @@ class Handing:
                 return False
             return real()
 
+        # The supervisor measures from when it is called. What it took to come to that - the files looked at, the order
+        # written - is off what the call was given (review of f0d9629), by the supervisor's own clock and by what the guard
+        # says is left when it is asked now, of the processor and of the clock; with nothing left there is no group.
+        left = None
+        if (ask := getattr(real, "left", None)) is not None:
+            left = ask()
+            if left is None or not self._same(run):
+                return Supervised("raised", None, True, 0)
+        if began is not None:
+            now = self._clock()
+            if now is None or now < began or type(wall_left) is not int or now - began >= wall_left:
+                return Supervised("raised", None, True, 0)
+            wall_left -= now - began
+        if left is not None:
+            cpu_left, wall_left = min(cpu_left, left[0]), min(wall_left, left[1])
         said = self._inner.call(WORK, (text, permit), cpu_left, wall_left)
         recorded = self._recorded(said, wall_left)  # its measure first: a supervisor under another name has still run it
         if recorded is True and not self._same(run):

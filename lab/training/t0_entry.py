@@ -800,7 +800,8 @@ class Accounts:
     counted to a run, and always under the lock under which something is then begun or booked: before a run is registered
     (`rests`), as a run is charged and something is to be built on that (`base`), and round the taking away of the groups
     (`amiss`). The short one is as long for any book: that nobody has committed anything since (`unmoved`). It is asked
-    before every permit, and it is what is left to do when the last reading has been taken (`last`). Which of the two is
+    before every permit, and it is what is left to do when the last charge has been made (`last`), and when the clock has been read once more
+    after that (`rested`). Which of the two is
     asked is said here once: where the whole is read again it is what it says that counts; where it is not, any commit of
     anybody's is a change. While a run is on, nobody else has anything to write: an entry that comes then is turned away
     before it has written. When the last run is settled another may come, and take it over as it should: if it gets in
@@ -822,6 +823,7 @@ class Accounts:
         self.wrong = None
         self._marks, self._unbooked = [], None  # the marks written; what a meter showed of a use that nobody was charged
         self._at = None  # `_version` as it was when the book was last looked at whole and was well
+        self._wrote = None  # what the entry's own connection had changed when `last` found the book well
         self._others = None  # what the book had beside the run registered last, as that was - or in all, before the first
         self._heard = None  # the book's own connection as the entry goes on with it from the first settled run on
 
@@ -1037,9 +1039,23 @@ class Accounts:
             if not good:
                 self.doubt(len(self._runs) - 1, "account_differs")
             elif self.unmoved():
+                self._wrote = self._book._db.total_changes
                 return None
         self.stop(self._last_id())
         return self.wrong
+
+    def rested(self):
+        """Whether the book is as `last` found it: nobody has committed anything since, by another connection or by this one,
+        and it is the file at the path. For after the very last reading, whose time is in nobody's figure: no connection is
+        opened and no row read, whatever the book."""
+        try:
+            db = self._book._db
+            good = self._wrote is not None and db.total_changes == self._wrote and not db.in_transaction
+        except Exception:  # noqa: BLE001 - it cannot be asked
+            good = False
+        if not good:
+            self.doubt(len(self._runs) - 1, "account_differs")
+        return self.unmoved()
 
     # In the transaction that registers a run of this entry's:
 
@@ -1127,6 +1143,19 @@ class Accounts:
             return None
         (own, children, limit), = account.left
         return (own, children), limit, json.loads(account.run[0][9])[3], account.tail[0][:2]
+
+    def past(self, meter, late, also=0):
+        """Whether the run charged last has gone over its limit since, with what was looked at after that charge (review of
+        f0d9629): that is as long as there may be calls, is booked to nobody, and must not be where an overrun is out of
+        sight. By the meter, from the reading that was left, and by `late()`, the caller's clock. A meter that says nothing,
+        or less, is over too. It writes nothing: who is told so has it charged. `also` as in `charge_after`."""
+        try:
+            since, limit, trial_ms, (ms, over) = self.waiting(self._last_id())
+            now = _reading(meter)
+            return bool(late() or over or now is None or now[0] < since[0] or now[1] < since[1]
+                        or trial_ms + ms + _ms(now[0], since[0]) + _ms(now[1], since[1]) + also > limit)
+        except Exception:  # noqa: BLE001 - not known to be within it
+            return True
 
     def stands(self, db, run_id):
         """Whether the rows `run_id` is charged by are what is expected of them now that they are written."""

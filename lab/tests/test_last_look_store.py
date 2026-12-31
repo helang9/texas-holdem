@@ -1035,7 +1035,8 @@ def test_the_time_the_training_s_last_charge_is_written_in_is_the_evaluation_s(t
 
 @pytest.mark.parametrize("entry, chunk", [("the timing", 1), ("the timing", 2), ("the trial", (4, 180))])
 def test_the_calls_records_are_gone_through_before_the_last_reading_and_not_after_it(tmp_path, monkeypatch, entry, chunk):
-    """125 ms used as they are: the last run's. And afterwards only how many there are is asked."""
+    """125 ms used as they are: the last run's. Afterwards none is written down again: they are compared in memory, with a most
+    to it (`test_last_moment_store`)."""
     host, module = machine() if entry == "the timing" else OnLinux(piece=4096), t0_timing if entry == "the timing" else cash_trial
     last, state, real, letters = "speed-b" if entry == "the timing" else "run-e", {"gone": False, "read": False}, module.charge_after, chunk_handover._to_the_letter
     retire, after = copy_evidence.Beside.retire, []

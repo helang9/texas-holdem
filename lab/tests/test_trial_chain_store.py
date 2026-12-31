@@ -365,16 +365,18 @@ def test_a_whole_trial_on_stores_takes_this_many_readings_of_the_evaluation_s_me
         made.close()
 
 
-LAST = 191  # the evaluation's readings in a whole trial: its last comes after all 180 permits (`charge_after`)
+CLOSING = 192  # the evaluation's readings in a whole trial: that by which it is charged last, after all 180 permits (`charge_after`)
+LAST = 193  # ... and one more when all has been looked at after that (review of f0d9629)
 
 
+@pytest.mark.parametrize("at", [CLOSING, LAST])
 @pytest.mark.parametrize("journal, table, whole", [("DELETE", 0, False), ("WAL", TRAINED, True), ("DELETE", TRAINED, False),
                                                    ("WAL", 0, True)],
                          ids=["a training table's hands", "the first evaluation table's folder", "an evaluation table's hands",
                               "a training table's folder"])
-def test_files_put_in_the_place_of_a_run_s_after_its_hands_are_no_report(tmp_path, journal, table, whole):
+def test_files_put_in_the_place_of_a_run_s_after_its_hands_are_no_report(tmp_path, journal, table, whole, at):
     """P1 (review 8177947356): everything as it should be, 4 + 180 permits given; then, as the evaluation's meter is
-    read for the 191st and last time, one table's hands are moved away and an empty store put in their place.
+    read for the 192nd time, the last it is charged by, one table's hands are moved away and an empty store put in their place.
     It was valid, with a report: only the supervisors' names and the book were looked at again. Now both runs'
     files and records are: no result, no report; both trials stay as booked, the first start stays taken, and
     nothing is played again."""
@@ -382,7 +384,7 @@ def test_files_put_in_the_place_of_a_run_s_after_its_hands_are_no_report(tmp_pat
 
     made = Stored(tmp_path, journal).handed()
     try:
-        _, more = to_the_end(made, LAST, lambda: aside(tmp_path, table, journal, whole))
+        _, more = to_the_end(made, at, lambda: aside(tmp_path, table, journal, whole))
         found, trials = made.run(chunk=(4, 180), **more)
         assert (found.valid, found.report) == (False, None) and "files_differ" in found.reason, found.reason
         assert [(row[0], row[5]) for row in trials] == [("cash:a", 4), ("cash:a-evaluation", 180)]
@@ -423,13 +425,13 @@ def hand_out(path):
 
 @pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 @pytest.mark.parametrize("table", [0, TRAINED], ids=["a training table", "the first evaluation table"])
-@pytest.mark.parametrize("at", [190, 191])
+@pytest.mark.parametrize("at", [CLOSING - 1, CLOSING, LAST])
 def test_a_hand_taken_out_of_a_run_s_store_is_no_report(tmp_path, journal, table, at):
     """P1 (review 8178729259): all 4 + 180 permits given; at the evaluation's 190th reading another connection
     takes hand 1 out of a table's store and commits. The file is the file it was, both supervisors' records the
     records they were, and the marks taken before the report were of the store as it then stood: valid, with a
     report of a hand no file holds. Every table of both runs is read again, from its files, against the evidence
-    the report is made of - where that is counted. At the 191st, the last: the files were written to since."""
+    the report is made of - where that is counted. At the 192nd, by which it is charged last, or the one after it: the files were written to since."""
     made = Stored(tmp_path, journal).handed()
     try:
         _, more = to_the_end(made, at, lambda: hand_out(made.files[table][0]))
@@ -479,7 +481,7 @@ def test_no_file_is_read_after_the_evaluation_s_last_reading(tmp_path, journal, 
         found, _ = made.run(chunk=(4, 180), **more)
         assert found.valid is True and len(read) == LAST
         tables = [before for kind, before in calls if kind == "table"]
-        assert len(tables) == TRAINED + EVALUATED and max(before for _, before in calls) < LAST
+        assert len(tables) == TRAINED + EVALUATED and max(before for _, before in calls) < CLOSING
         assert cash_left(made, more["measures"]["history"]) == (True, 1_858_160)
     finally:
         made.close()

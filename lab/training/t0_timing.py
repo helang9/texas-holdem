@@ -224,7 +224,8 @@ def _intact(supervisor):
 
 
 def _still(supervisor):
-    """`_intact`, for after the last reading: without going through the records again (review of the repair of 717257a)."""
+    """`_intact`, for after the last reading: the records as they are in memory against what was taken down of them, word for
+    word, which has a most to it (`Handing.still`), and no file looked at (reviews of the repair of 717257a and of f0d9629)."""
     asked = getattr(supervisor, "still", None) or getattr(supervisor, "intact", None)
     try:
         return asked is None or asked() is True
@@ -356,18 +357,17 @@ class _Watching:
         if type(args) is tuple and len(args) == 4 and callable(args[3]):
             real = args[3]
 
-            def permit(*said):
-                if self.broke or not self._still():
-                    self.broke = True
-                    return False
-                leave = real(*said)
-                # ... and once more when the guard has answered (review 8176299883): it reads the meter to, and
-                # what was confirmed may have changed at that reading. A leave is given on what stands after it.
-                if leave and not self._still():
-                    self.broke = True
-                    return False
-                return leave
+            def stands():
+                self.broke = self.broke or not self._still()
+                return not self.broke
 
+            def permit():
+                # ... and once more when the guard has read its meter (review 8176299883): what was confirmed may have
+                # changed at that reading. The guard asks, for the clock is to be looked at after it (review of f0d9629):
+                # this takes time, and no leave is given in time that is gone.
+                return stands() and real(also=stands)
+
+            permit.left = real.left
             args = (*args[:3], permit)
         return self._inner.call(step, args, cpu_left, wall_left)
 
@@ -726,7 +726,8 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
                 else accounts.taken_over(run_id) or beside.last(evidence)
             given["with_base"] = accounts.rests  # before anything of the book is changed there
             accounts.entered()
-            record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given)
+            # (a copy of this entry's own: what is given out is this, whatever is made of the run's own object afterwards)
+            record = copy.deepcopy(table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given))
             if record.outcome.status == "refused" and record.outcome.code == _LOOSE:
                 raise _Loose(*(loose() or [(arm, "run_id:system_of_another_run")])[0])
         except FlowError as failed:
@@ -833,33 +834,38 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
             return Timing(False, kept or beside.frozen_side(ARMS, arm, own=True) or f"{arm}:{code}", tuple(records))
         inside.append(outcome.cpu_ms)
         whole.append(accounts.cost_ms(number))
-    # After the last reading taken of anything (review 8176299883), and before there is a result: both arms'
-    # supervisors asked whose they are. What was used stays used; it is no timing.
-    if loose():
-        return Timing(False, ":".join(loose()[0]), tuple(records))
-    # ... and the book (review 8177017745): the file this connection wrote both arms to is the one the plans' path
-    # names now. A book moved away at the last reading holds what was used; the one at the path holds nothing of it.
-    try:
-        there = os.stat(plans[0].book_path)
-        same = type(book._file) is tuple and book._file == (there.st_dev, there.st_ino)
-    except Exception:  # noqa: BLE001
-        same = False
-    if not same:
-        return Timing(False, "book_mismatch", tuple(records))
-    # ... and both arms' own files (review 8177432439): the look at them above came before arm b was closed, and
-    # readings were taken since. Each arm's hands and ledger are still the files that were confirmed, and untouched,
-    # and its supervisor's records the ones confirmed - or there is no timing. What was used stays used.
-    # No more than that (reviews 8177947356, 8178472751): reading both arms again, hand for hand, and every page
-    # of their files, is work, and was done above, where it is counted to arm b; what is done after the last
-    # reading is counted to no one - which files they are, when each was last written, and how many records are held:
-    # not what is in them, which was gone through before that reading, for as long as there are calls.
-    try:
-        changed = len(settled) != 2 or len(lights) != 2 or [n for n, was in enumerate(lights) if _light_mark(books[n]) != was
-                                                           or not _still(supervisors[n])]
-    except Exception:  # noqa: BLE001
-        changed = True
-    if changed:
-        return Timing(False, f"{ARMS[changed[0]] if type(changed) is list else 'a'}:files_differ", tuple(records))
+
+    def altered():
+        """What of the arms is not as it was when arm b was charged, in this entry's words, or None."""
+        # After the last reading taken of anything (review 8176299883), and before there is a result: both arms'
+        # supervisors asked whose they are. What was used stays used; it is no timing.
+        if whose := loose():
+            return ":".join(whose[0])
+        # ... and the book (review 8177017745): the file this connection wrote both arms to is the one the plans' path
+        # names now. A book moved away at the last reading holds what was used; the one at the path holds nothing of it.
+        try:
+            there = os.stat(plans[0].book_path)
+            same = type(book._file) is tuple and book._file == (there.st_dev, there.st_ino)
+        except Exception:  # noqa: BLE001
+            same = False
+        if not same:
+            return "book_mismatch"
+        # ... and both arms' own files (review 8177432439): the look at them above came before arm b was closed, and
+        # readings were taken since. Each arm's hands and ledger are still the files that were confirmed, and untouched,
+        # and its supervisor's records the ones confirmed - or there is no timing. What was used stays used.
+        # No more than that (reviews 8177947356, 8178472751): reading both arms again, hand for hand, and every page
+        # of their files, is work, and was done above, where it is counted to arm b; what is done after the last
+        # reading is counted to no one - which files they are, when each was last written, and that every record in
+        # memory is word for word the one that was gone through, of which there are no more than hands and one (`_still`).
+        try:
+            changed = len(settled) != 2 or len(lights) != 2 or [n for n, was in enumerate(lights) if _light_mark(books[n]) != was
+                                                               or not _still(supervisors[n])]
+        except Exception:  # noqa: BLE001
+            changed = True
+        return f"{ARMS[changed[0]] if type(changed) is list else 'a'}:files_differ" if changed else None
+
+    if (why := altered()) is not None:
+        return Timing(False, why, tuple(records))
     difference = tuple(b - a for a, b in zip(*wanted, strict=True))
     if any(difference):
         return Timing(False, "b:arms_differ", tuple(records), tuple(wanted), difference)
@@ -879,10 +885,27 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
     done = tuple(record.outcome.hands for record in records)
     timing = Timing(True, None, tuple(records), tuple(wanted), difference, done, tuple(whole), tuple(inside),
                     tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole), taken=taken)
-    # Last of all, with the result made and nothing left to be done but to give it (review 8212551610): that no load was
-    # refused since, whoever caught it, and nothing found amiss with what either arm's groups were made with - an exit
-    # or a usage that could not be read, be it put right since, somebody in a group seen gone. As of one moment. The
-    # accounts stay as they are.
+    # All of that was looked at since the last charge and is in nobody's figure. So the meter and the clock are asked once
+    # more (review of f0d9629): past arm b's limit by now there is no timing, and what was used is booked to it, over.
+    if accounts.past(measures[1]["meter"], late):
+        counts.keep(book, plans[1].run_id, "speed:t0-b", measures[1]["meter"], True, accounts)
+        return Timing(False, "b:over" if accounts.wrong is None else otherwise(), tuple(records))
+    # As these are readings too, at which anything may have become another (reviews 8176299883, 8177017745, 8177432439), it
+    # is looked at once more whether anything has - and what that takes nobody sees: whatever comes last, a look or a
+    # reading, the other is not after it. So it is only what has a fixed most to it and has just been seen to fit in
+    # there: the marks of a fixed number of files, the book's own word of whether anybody wrote to it, and what is in
+    # memory. Nothing is opened and nothing read through. The timing says what stood at that reading.
+    if (why := altered() or ("both:copy_changed" if moved() else None)) is not None:
+        return Timing(False, why, tuple(records))
+    if not accounts.rested():
+        return Timing(False, otherwise(), tuple(records))
+    # Last of all, with the result made and nothing left to be done but to give it (review 8212551610), what is in memory:
+    # that no load was refused since, whoever caught it, and nothing found amiss with what either arm's groups were made
+    # with - an exit or a usage that could not be read, be it put right since, somebody in a group seen gone. As of one
+    # moment. The accounts stay as they are.
     if (why := beside.unfit(evidence, ARMS, "both:copy_changed")) is not None:
         return Timing(False, why, tuple(records), tuple(wanted), difference)
+    # ... and whose the supervisors are and their calls' records, which anybody may alter who has them.
+    if left := [n for n in (0, 1) if not _still(supervisors[n])]:
+        return Timing(False, f"{ARMS[left[0]]}:files_differ", tuple(records))
     return timing

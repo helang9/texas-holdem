@@ -659,23 +659,24 @@ def test_a_timing_gives_no_permit_after_a_module_was_loaded_from_elsewhere_whene
         assert trials[0][5:7] == (2, 500) and hands[0] == (2, 26)  # arm a's own account stays
 
 
-@pytest.mark.parametrize("journal, chunk, after", [("WAL", 2, 24), ("WAL", 2, 25), ("WAL", 2, 26), ("DELETE", 1, 26), ("DELETE", 1, 27),
-                                                   ("DELETE", 1, 28)])
+@pytest.mark.parametrize("journal, chunk, after", [("WAL", 2, 26), ("WAL", 2, 27), ("WAL", 2, 28), ("WAL", 2, 29),
+                                                   ("DELETE", 1, 30), ("DELETE", 1, 31), ("DELETE", 1, 32), ("DELETE", 1, 33)])
 def test_the_result_is_held_to_what_is_loaded_as_the_last_permit_is(tmp_path, loaded, journal, chunk, after):
-    """Review 8199644533: at 25 and 27 all the hands are done and only the result is still to be confirmed - that is the
-    asking before the groups are taken away (CASH-10C), and the one after it is the last."""
+    """Review 8199644533: at 27 and 31 all the hands are done and only the result is still to be confirmed - that is the
+    asking before the groups are taken away (CASH-10C); then there is one when they are gone, and one, the last, after
+    the clock was read once more (review of f0d9629)."""
     host, found, trials, files = timing_swapped_after(tmp_path, loaded, journal, chunk, after)
     assert loaded.swapped is True and (found.valid, found.cost_ms) == (False, ()), found.reason
     assert all_that_was_done(host, "speed-a", "speed-b") == loaded.seen
-    last = {"WAL": 26, "DELETE": 28}[journal]
+    last = {"WAL": 29, "DELETE": 33}[journal]
     assert loaded.lights == last or after < last
-    assert host.sim.count("rmdir") == (4 // chunk if after == last else 0)
-    if after >= last - 1:
+    assert host.sim.count("rmdir") == (4 // chunk if after >= last - 1 else 0)
+    if after >= last - 2:
         assert sum(loaded.seen[2]) == sum(loaded.seen[3]) == 2 and [row[5:7] for row in trials] == [(2, 500)] * 2 and written(files) == [(2, 26)] * 2
 
 
 @pytest.mark.parametrize("caught", [True, False])
-@pytest.mark.parametrize("after", [23, 24, 25, 26])
+@pytest.mark.parametrize("after", [25, 26, 27, 28, 29])
 def test_a_plain_reload_that_was_refused_ends_it_whoever_caught_it(tmp_path, loaded, after, caught):
     """Review 8200492309: the module that is there, by `importlib.reload`, and `Sealed` caught or passed on. It is
     still the module that was judged - and the record is void from there on: at the last permit, and at the result."""
@@ -686,7 +687,7 @@ def test_a_plain_reload_that_was_refused_ends_it_whoever_caught_it(tmp_path, loa
     assert loaded.made.record.odd == {loaded.made.pk + ".core": "refused_sealed"} and loaded.void() == "refused_sealed"
     assert all_that_was_done(host, "speed-a", "speed-b") == loaded.seen and (found.valid, found.cost_ms) == (False, ())
     assert trials[0][5:7] == (2, 500) and written(files)[0] == (2, 26)
-    if after >= 25:
+    if after >= 27:
         assert trials[1][5:7] == (2, 500) and written(files)[1] == (2, 26)
 
 
@@ -771,7 +772,7 @@ def test_with_the_first_receipt_lost_too_what_was_used_before_the_swap_stays_and
     if loaded.swapped:
         assert loaded.refused is True and all_that_was_done(host, "run-t", "run-e") == loaded.seen, (after, found.reason)
         t, e = loaded.seen[2:]
-        assert hands <= sum(e) and [row[5] for row in trials][:1] == ([4] if sum(t) else [])
+        assert hands <= sum(e) and [row[5] for row in trials][:1] == ([sum(t)] if sum(t) else [])  # (the training's, whole or not)
 
 
 @pytest.mark.parametrize("caught", [True, False])
@@ -1164,9 +1165,11 @@ def after_the_last_wait(host, run, used, act):
     return told
 
 
-# (CASH-10C: the last but one is asked before the groups are taken away, and the last when they are gone: what is found
-# then is of a group that stood before, for theirs are not there any more)
-ENDS_AT = ["the last wait", "the meter outside", "the last light asking but one", "the last light asking"]
+# (CASH-10C: the last but two is asked before the groups are taken away, and the others when they are gone: what is found
+# then is of a group that stood before, for theirs are not there any more. The last of all comes after the clock was
+# read once more - review of f0d9629)
+ENDS_AT = ["the last wait", "the meter outside", "the last light asking but two", "the last light asking but one", "the last light asking"]
+LIGHT_AT = dict(zip(ENDS_AT[2:], (27, 28, 29), strict=True))
 
 
 @pytest.mark.parametrize("where", ENDS_AT)
@@ -1177,7 +1180,7 @@ def test_a_timing_whose_groups_were_made_by_what_is_frozen_since_is_no_timing(tm
     Two.handed_out(monkeypatch, table_handover)
     host = OnLinux(cost=S // 4, piece=4096) if made_with == "one host" else Two("speed-a", "speed-b", cost=S // 4, piece=4096)
     fired, group = [], ROOT + f"/speed-{arm}-1"
-    if where == ENDS_AT[-1]:
+    if where in ENDS_AT[-2:]:
         group = froze_before(for_run(host, f"speed-{arm}"))
 
     def act():
@@ -1192,7 +1195,7 @@ def test_a_timing_whose_groups_were_made_by_what_is_frozen_since_is_no_timing(tm
         path = ROOT + "/speed-b-1"
         more["reading"] = lambda _host: act() if host.used.get(path) == S // 2 and host.members[path] == [] else None
     else:
-        loaded.after, loaded.swap = 26 if where == ENDS_AT[-1] else 25, lambda: (setattr(loaded, "swapped", True), act())
+        loaded.after, loaded.swap = LIGHT_AT[where], lambda: (setattr(loaded, "swapped", True), act())
     found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded), **more)
     whose = "a" if made_with == "one host" else arm
     assert fired == [where] and (found.valid, found.cost_ms, found.reason) == (False, (), f"{whose}:host_frozen:exit_evidence_missing")
@@ -1365,7 +1368,7 @@ def test_a_timing_beside_a_group_that_had_somebody_in_it_again_is_no_timing(tmp_
     Two.handed_out(monkeypatch, table_handover)
     host = Waited(cost=S // 4, piece=4096) if made_with == "one host" else Two("speed-a", "speed-b", Waited, cost=S // 4, piece=4096)
     fired, more, group = [], {}, ROOT + f"/speed-{arm}-1"
-    if where == ENDS_AT[-1]:
+    if where in ENDS_AT[-2:]:
         group = froze_before(for_run(host, f"speed-{arm}"))
 
     def act():
@@ -1382,7 +1385,7 @@ def test_a_timing_beside_a_group_that_had_somebody_in_it_again_is_no_timing(tmp_
         path = ROOT + "/speed-b-1"
         more["reading"] = lambda _host: act() if host.used.get(path) == S // 2 and host.members[path] == [] else None
     else:
-        loaded.after, loaded.swap = 26 if where == ENDS_AT[-1] else 25, lambda: (setattr(loaded, "swapped", True), act())
+        loaded.after, loaded.swap = LIGHT_AT[where], lambda: (setattr(loaded, "swapped", True), act())
     found, trials, files, _path, _ = timed(tmp_path, "WAL", 2, host=host, evidence=replace(source(tmp_path, TIMED_AT), loaded=loaded), **more)
     assert fired == [where] and (found.valid, found.cost_ms) == (False, ()), found.reason
     assert where not in ENDS_AT[2:] or found.reason == ("a" if made_with == "one host" else arm) + ":group_back"

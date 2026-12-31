@@ -1363,7 +1363,7 @@ def test_a_book_put_in_the_path_s_place_after_both_arms_were_checked_is_not_regi
         empty.close()
 
 
-@pytest.mark.parametrize("chunk, last, used", [(1, 31, 1000), (2, 27, 500)])
+@pytest.mark.parametrize("chunk, last, used", [(1, 31, 1000), (1, 32, 1000), (2, 27, 500), (2, 28, 500)])
 def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(path, chunk, last, used):
     """P1 (review 8177017745): as the last reading was taken - arm b's closing - the book was moved away and an empty
     one made at its path. Valid, with what was used: in a book the path no longer names."""
@@ -1379,7 +1379,9 @@ def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(path, chunk, l
         clock.shown[last] = now
 
     found, _, _, clock = ran(path, chunk=chunk, history=spent(120_000), before=swap)
-    assert last not in clock.shown and clock.counted == last  # the change was made, at the last reading
+    # The change was made, and nothing is read after it: at the reading arm b was closed by, or - since the review of
+    # f0d9629 - at the one that is taken when all has been looked at after that.
+    assert last not in clock.shown and clock.counted == last
     assert (found.valid, found.reason) == (False, "book_mismatch") and len(found.records) == 2
     moved = TrialBook(path + ".moved")
     try:
@@ -1393,7 +1395,7 @@ def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(path, chunk, l
         empty.close()
 
 
-@pytest.mark.parametrize("chunk, readings", [(1, 31), (2, 27)])
+@pytest.mark.parametrize("chunk, readings", [(1, 32), (2, 28)])
 def test_the_last_reading_of_a_timing_is_the_one_these_cases_change_at(path, chunk, readings):
     found, _, _, clock = ran(path, chunk=chunk, history=spent(120_000))
     assert found.valid is True and clock.counted == readings
