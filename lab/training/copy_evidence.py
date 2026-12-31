@@ -524,7 +524,9 @@ class Beside:
         line's). Each is asked for once. At the first no it ends there: that group and those after it stay as they
         are, and what was taken away before stays booked. When all are gone both accounts are looked up once more, in
         one state of the book and not one after the other: what the groups went on is still in it, or there is no
-        result (`line_lost`, `account_differs`).
+        result (`line_lost`, `account_differs`). What any of these looks found amiss of the book - or that one of them could
+        not be taken - is kept by `accounts` and put in the book, whatever the next one says (review of 717257a). A no that
+        is the machine's or this process's - a group that stays, a record that is another - is not: the book is right.
 
         However it ends short of that - a no, an interruption - the operations of both sides begin nothing further, in
         this entry or in one after it, whether what said no froze them or not (`_asked`, `untaken`): there are groups

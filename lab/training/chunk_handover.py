@@ -573,6 +573,14 @@ class Handing:
         except Exception:  # noqa: BLE001
             return False
 
+    def still(self):
+        """What there is to be asked of it when what is done is counted to nobody: that it has as many records as when
+        they were gone through (`intact`). It takes no longer for more calls, and says nothing of what is in them."""
+        try:
+            return self._pinned is not False and len(self._inner.records) == len(self._seen)
+        except Exception:  # noqa: BLE001
+            return False
+
     def _on_disk(self):
         return tuple((None, None) if pair == (None, None) else (_on_disk(pair[0]), _on_disk(pair[1])) for pair in self._books)
 

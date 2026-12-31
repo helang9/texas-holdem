@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from training.ledger_audit import audit
-from training.t0_entry import SHARES, Accounts, Plan, charge_after
+from training.t0_entry import SHARES, Accounts, Plan, _beside, charge_after
 from training.t0_entry import run_t0 as entry_t0
 from training.trial_guard import _CALLS, Budget, Outcome, TrialBook
 
@@ -760,36 +760,57 @@ def test_lines_of_the_calls_that_cannot_be_read_stop_every_kind(path):
     book.close()
 
 
+def kept(accounts, record, handed=None):
+    """The run of `record` as an entry keeps it: with every other row the book had as that was registered (`taken_over`)."""
+    accounts._others = _beside(accounts._book._db, record.plan.run_id)
+    accounts.keep(record, handed or SimpleNamespace())
+    return accounts
+
+
 def text_of(chunk=1, **more):
     return SimpleNamespace(run_id="run-1", chunk=chunk, text=lambda: json.dumps(says(chunk=chunk, **more)))
 
 
 @JOURNALS
 def test_the_account_a_book_is_held_to_is_read_from_the_file_anew_each_time(path, journal):
-    """Every row of the run and of its trial, whole: what is altered is seen, whatever else stands, and put right is right."""
+    """Every row of the run and of its trial, whole: what is altered is seen, whatever else stands. Put right it is right
+    for whoever had not seen it - and stays wrong for who had (review of 717257a), in the book too."""
     journal_of(path, journal)
     book = TrialBook(path)
     record = run(wanted := plan(path), book, Sim(hand(0.5)))
     call = SimpleNamespace(run_id="run-1", task=wanted.task, version=wanted.version, chunk=1)
 
     def held(record=record, *calls):
-        accounts = Accounts(book, path)
-        accounts.keep(record, SimpleNamespace(handed=SimpleNamespace(records=calls)))
-        return accounts
+        return kept(Accounts(book, path), record, SimpleNamespace(handed=SimpleNamespace(records=calls)))
+
+    def unmarked():
+        assert len(book.unconfirmed()) == 1 and json.loads(book.unconfirmed()[0])[0] == "account_differs"
+        book._db.execute("DELETE FROM unconfirmed")
 
     assert Accounts(book, path).amiss() == (0, "line_lost")  # of nothing nothing is said
+    unmarked()
     accounts = held(record, text_of())
-    assert accounts.amiss() == (0, "line_lost") and accounts.line(call) is None and held().amiss() is None  # no table: there never was a line
+    assert accounts.amiss() == (0, "line_lost") and accounts.line(call) is None
+    unmarked()
+    assert held().amiss() is None  # no table: there never was a line
     called(book, GOOD)
+    assert accounts.amiss() == (0, "line_lost")  # it had been wrong once
+    unmarked()
+    accounts = held(record, text_of())
     assert accounts.amiss() is None and accounts.line(call) == json.dumps(says()) == accounts.line(call) and accounts.lines(0) == (json.dumps(says()),)
     for name, value in (("run_id", "run-x"), ("task", "another"), ("version", "b" * 40), ("chunk", 2), ("chunk", None), ("chunk", True)):
         assert accounts.line(SimpleNamespace(**{**vars(call), name: value})) is None, name
-    assert accounts.line(None) is None and held().amiss() == held(record, text_of(), text_of(2)).amiss() == held(record, text_of(wall_us=1)).amiss() == (0, "line_lost")
+    assert accounts.line(None) is None and accounts.wrong is None and book.unconfirmed() == []  # (a call that is another is not the book's fault)
+    for calls in ((), (text_of(), text_of(2)), (text_of(wall_us=1),)):
+        assert held(record, *calls).amiss() == (0, "line_lost")
+        unmarked()
     book._db.execute("BEGIN IMMEDIATE")
     book._db.execute("UPDATE call SET line = 'x'")
     assert accounts.line(call) is None  # what is not committed is not there, and the connection it is on says nothing meanwhile
     assert book._db.in_transaction
     book._db.execute("ROLLBACK")
+    accounts.end()  # ... where no mark could be put then: at the end there is one
+    unmarked()
     for sql, undo, why in (("INSERT INTO unconfirmed VALUES ('cash:z')", "DELETE FROM unconfirmed", "line_lost"),
                            ("INSERT INTO anomaly (run_id, own, children) VALUES ('run-1', 1.0, 1.0)", "DELETE FROM anomaly", "line_lost"),
                            ("INSERT INTO trial VALUES ('speed:x', 'open', 'open', 1, 1, 0, 0)", "DELETE FROM trial WHERE trial_id = 'speed:x'", "line_lost"),
@@ -801,19 +822,24 @@ def test_the_account_a_book_is_held_to_is_read_from_the_file_anew_each_time(path
                            ("UPDATE handover SET limit_ms = limit_ms + 1", "UPDATE handover SET limit_ms = limit_ms - 1", "account_differs"),
                            ("UPDATE highest SET own = own + 1", "UPDATE highest SET own = own - 1", "account_differs"),
                            ("UPDATE call SET line = line || ' '", "UPDATE call SET line = rtrim(line)", "line_lost")):
+        accounts = held(record, text_of())
         book._db.execute(sql)
         assert accounts.amiss() == (0, why) and accounts.line(call) is None, sql
+        mark = [one for one in book.unconfirmed() if one.startswith("[")]
         book._db.execute(undo)
-        assert accounts.line(call) == json.dumps(says()), undo
+        assert accounts.line(call) is None and accounts.wrong == (0, why) and len(mark) == 1, undo
+        book._db.execute("DELETE FROM unconfirmed")
+        assert held(record, text_of()).line(call) == json.dumps(says()), undo
     # a trial that did not end whole is none a group is taken away on, though the record, the run and the trial agree
     ended = record.account
     book._db.execute("UPDATE trial SET code = 'cpu_limit'")
     book._db.execute("UPDATE run SET ended = replace(ended, 'hand_limit', 'cpu_limit')")
     rows = book._db.execute("SELECT * FROM run").fetchall(), book.trials()
     other = replace(record, outcome=replace(record.outcome, code="cpu_limit"), account=replace(ended, run=tuple(rows[0]), trial=tuple(rows[1])))
-    assert audit(book, ()).stops == () and held(other, text_of()).amiss() == (0, "line_lost")
+    assert audit(book, ()).stops == () and held(other, text_of()).amiss() == (0, "line_lost") and book.unconfirmed() == []  # (nobody's change)
     book._db.execute("UPDATE trial SET code = 'hand_limit'")
     book._db.execute("UPDATE run SET ended = replace(ended, 'cpu_limit', 'hand_limit')")
+    accounts = held(record, text_of())
     assert accounts.line(call) == json.dumps(says())
     book._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     shutil.copy(path, path + ".copy")
@@ -831,7 +857,7 @@ def test_while_the_accounts_are_read_nobody_commits_anything(path, journal, monk
     book = TrialBook(path)
     record = run(plan(path), book, Sim(hand(0.5)))
     accounts, tried, real = Accounts(book, path), [], entry._standing
-    accounts.keep(record, SimpleNamespace())
+    kept(accounts, record)
 
     def standing(db, *given):
         for _ in range(2):
@@ -852,7 +878,7 @@ def test_a_run_is_charged_from_what_was_confirmed_of_it_and_from_nothing_else(pa
     book = TrialBook(path)
     record = run(plan(path), book, Sim(hand(0.5)))
     accounts = Accounts(book, path)
-    accounts.keep(record, SimpleNamespace())
+    kept(accounts, record)
     (own, children, _), = record.account.left
     at = lambda more: lambda: (own + more, children)
     assert charge_after(book, "run-1", at(0.25), accounts=accounts) == (250, False) and accounts.amiss() is None and accounts.cost_ms(0) == 750 + record.outside_ms
@@ -878,15 +904,19 @@ def test_the_accounts_go_with_what_the_entry_does_itself(path, before):
     for number, name in enumerate("ab"):
         accounts.entered()
         record = run(plan(path, run_id=f"run-{name}"), book, Sim(hand(0.5)), name=name)
-        accounts.keep(record, SimpleNamespace())
+        kept(accounts, record)
         assert accounts.amiss() is None and accounts.wrong is None and accounts.waits(f"run-{name}") and record.account.top == record.account.left[0][:2]
         (own, children, _), = record.account.left
         assert charge_after(book, f"run-{name}", lambda own=own, children=children: (own, children + 0.25), accounts=accounts) == (250, False)
         assert accounts.amiss() is None and accounts.cost_ms(number) == record.outcome.cpu_ms + record.outside_ms + 250
         spent += accounts.cost_ms(number)
+        assert accounts.unmoved() and accounts.last() is None and accounts.wrong is None and book.unconfirmed() == []
         book._db.execute("UPDATE highest SET children = max(children, ?)", (children + 0.25,))  # (these sims' meters go on from the highest kept)
         accounts._runs[-1][1] = replace(accounts._runs[-1][1], top=(own, children + 0.25))
-    assert accounts.taken_over("run-c") is None and [bool(one.account.begun) for one, _ in accounts._runs] == [before == "cash", True]
+    book._db.execute("BEGIN IMMEDIATE")
+    assert accounts.taken_over("run-c") == "account_differs" and accounts.wrong == (1, "account_differs")  # it was registered by nobody
+    book._db.execute("ROLLBACK")
+    assert [bool(one.account.begun) for one, _ in accounts._runs] == [before == "cash", True]
     left = accounts.brought(1, record).kind_left_ms
     assert audit(book, ()).left_ms["cash"] == left == SHARES["cash"] * 1000 - spent - (500 if before == "cash" else 0)
     book.close()
@@ -904,7 +934,7 @@ def settled(path):
     book = TrialBook(path)
     record = run(plan(path), book, Sim(hand(0.5)))
     accounts = Accounts(book, path)
-    accounts.keep(record, SimpleNamespace())
+    kept(accounts, record)
     (own, children, _), = record.account.left
     return book, record, accounts, lambda more: lambda: (own + more, children)
 
@@ -929,15 +959,17 @@ class Fails:
 def test_a_charge_that_was_not_committed_is_expected_by_nobody_and_is_made_once_afterwards(path, journal):
     journal_of(path, journal)
     book, record, accounts, at = settled(path)
-    was, real = base_of(book), book._db
-    book._db = Fails(real)
-    assert charge_after(book, "run-1", at(0.25), accounts=accounts) is None and accounts.wrong is None
-    book._db = real
-    now = base_of(book)
-    assert (now[0], now[1], now[3]) == (was[0], was[1], was[3]) and now[2] == [(*was[2][0][:2], 1, was[2][0][3])]  # over, and not charged
-    assert accounts.amiss() is None and accounts.cost_ms(0) == 500 + record.outside_ms and book.unconfirmed() == []
-    assert charge_after(book, "run-1", at(0.25), accounts=accounts) == (250, True)  # from the reading that was left where it was
-    assert accounts.amiss() is None and accounts.cost_ms(0) == 750 + record.outside_ms
+    was, real = base_of(book), book._db._inner
+    book._db._inner = Fails(real)
+    assert charge_after(book, "run-1", at(0.25), accounts=accounts) is None and accounts.wrong == (0, "line_lost")
+    book._db._inner = real
+    (own, children, _), = record.account.left
+    mark, = book.unconfirmed()  # what it was not charged is said there: the first commit was turned away, and not that of the mark
+    assert base_of(book) == was and json.loads(mark) == ["account_differs", "run-1", record.outside_ms, own, children, [own + 0.25, children]]
+    assert accounts.amiss() == (0, "line_lost") and accounts.cost_ms(0) == 500 + record.outside_ms
+    assert charge_after(book, "run-1", at(0.25), accounts=accounts) == (250, False)  # from the reading that was left where it was
+    assert base_of(book)[2] == [(was[2][0][0], was[2][0][1] + 250, 0, was[2][0][3])] and accounts.cost_ms(0) == 750 + record.outside_ms
+    assert accounts.amiss() == (0, "line_lost") and len(book.unconfirmed()) == 1
     book.close()
 
 
@@ -965,7 +997,8 @@ def test_a_book_that_does_not_take_what_is_charged_is_left_as_it_was_and_stopped
     if held:
         (own, children, _), = record.account.left
         mark, = book.unconfirmed()
-        assert json.loads(mark) == ["account_differs", "run-1", record.outside_ms, own, children, [own + 0.25, children]] and accounts.wrong == (0, "account_differs")
+        assert json.loads(mark) == ["account_differs", "run-1", record.outside_ms, own, children, [own + 0.25, children]]
+        assert accounts.wrong == (0, "line_lost" if what == "turned away" else "account_differs")
     book.close()
 
 
@@ -999,7 +1032,7 @@ def test_two_runs_that_do_not_follow_one_from_the_other_are_not_one_account(path
     record = run(plan(path, run_id="run-2"), book, Sim(hand(0.5)), name="b")
     good = Accounts(book, path)
     good._runs, good._entered = [list(accounts._runs[0])], True
-    good.keep(record, SimpleNamespace())
+    kept(good, record)
     assert good.wrong is None and good.amiss() is None
     accounts.keep(replace(record, kind_left_ms=record.kind_left_ms - 1) if change == "left" else replace(record, account=replace(record.account, **change)),
                   SimpleNamespace())

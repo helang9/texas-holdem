@@ -638,8 +638,8 @@ def test_a_run_id_no_plan_can_be_made_of_on_either_side_begins_neither_arm(path,
 # ------------------------------------------------------------------------------------------------- review 8160068315
 
 
-def stopped_and_not_to_be_started_on(path, clock, found, trials, watch, kept=500):
-    assert (found.valid, found.reason, found.cost_ms, found.used_ms) == (False, "a:usage_unknown", (), None)
+def stopped_and_not_to_be_started_on(path, clock, found, trials, watch, kept=500, reason="a:usage_unknown"):
+    assert (found.valid, found.reason, found.cost_ms, found.used_ms) == (False, reason, (), None)
     assert len(watch[0].calls) == 2 and watch[1].calls == [] and len(trials) == 1 and trials[0][6] == 500
     record, calls, seen = taken_over(path, clock)
     assert (record.outcome.status, calls) == ("refused", []) and record.outcome.code in ("halted", "settle_unconfirmed")
@@ -698,9 +698,10 @@ def test_a_note_of_the_step_back_that_cannot_be_written_leaves_the_book_stopped_
         # (the guard's own closing of arm a's trial needs that mark too: arm a does not get as far as arm b's start)
         assert (found.valid, found.cost_ms, found.used_ms) == (False, (), None) and found.reason.startswith("a:") and watch[1].calls == []
         return
-    stopped_and_not_to_be_started_on(path, clock, found, trials, watch)
+    refused = answer == sqlite3.SQLITE_DENY  # (told to pass it over it fails nowhere: there is no note, and that is all)
+    stopped_and_not_to_be_started_on(path, clock, found, trials, watch, reason="a:line_lost" if refused else "a:usage_unknown")
     book = TrialBook(path)
-    assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() == [(0,)] and the_mark(book.unconfirmed())  # the one mark
+    assert book._db.execute("SELECT count(*) FROM anomaly").fetchall() == [(0,)] and the_mark(book.unconfirmed(), refused and table == "anomaly")
     book.close()
 
 
@@ -714,9 +715,14 @@ def test_a_timing_that_goes_well_leaves_no_mark_between_its_arms(path):
 # ------------------------------------------------------------------------------------------------- review 8160330965
 
 
-def the_mark(rows):
-    """Whether the book's marks are the one mark between the arms: arm a's run, as left, to arm b's run."""
+def the_mark(rows, refused=False):
+    """Whether the book's marks are the one mark between the arms: arm a's run, as left, to arm b's run - and, where a
+    statement of the entry's own was `refused`, the one that says so (CASH-10C: whatever failed once stops the book)."""
     rows = [row[0] if type(row) is tuple else row for row in rows]
+    if refused:
+        said = [row for row in rows if row.startswith('["account_differs", "speed-a"')]
+        assert len(said) == 1
+        rows.remove(said[0])
     return len(rows) == 1 and json.loads(rows[0])[:4] == ["speed:t0-a", "speed-a", "speed-b", "speed:t0-b"] and len(json.loads(rows[0])) == 7
 
 
@@ -768,14 +774,14 @@ def test_a_mark_between_the_arms_that_is_not_seen_gone_is_still_there(tmp_path, 
         clock.shown[first] = lambda clock: reading(clock, book)
 
     found, trials, watch, clock = ran(path, before=before)
-    assert (found.valid, found.cost_ms, found.used_ms) == (False, (), None) and found.reason.startswith("b:")
+    assert (found.valid, found.cost_ms, found.used_ms) == (False, (), None) and found.reason == "a:line_lost"
     assert len(watch[0].calls) == 2 and watch[1].calls == [] and len(trials) == 1
     stood = book_as_it_stands(path)
-    assert the_mark(stood["unconfirmed"]) and [row[0] for row in stood["run"]] == ["speed-a"] and stood["once"] == []
+    assert the_mark(stood["unconfirmed"], refused=True) and [row[0] for row in stood["run"]] == ["speed-a"] and stood["once"] == []
     record, calls, seen = taken_over(path, clock, **({} if history is None else {"history": history}))
     assert (record.outcome.status, calls) == ("refused", []) and record.outcome.code in ("halted", "settle_unconfirmed", "halted:settle_unconfirmed")
     assert seen.stops != () and seen.first_taken is False and seen.left_ms["speed"] is None and seen.used_ms["speed"] == kept
-    assert book_as_it_stands(path) == stood  # arm a's run as it was, its reading left, no run registered, the one mark
+    assert book_as_it_stands(path) == stood  # arm a's run as it was, its reading left, no run registered, the marks
 
 
 @pytest.mark.parametrize("more, cost", [((0.0, 0.0), (500, 500)), ((0.125, 0.0), (500, 625)), ((0.0, 0.125), (500, 625))])
@@ -1311,13 +1317,13 @@ def put_in_between(path, clock, trial, at=2):
 
 
 @pytest.mark.parametrize("left, trial, reason", [
-    (120_000, "speed:prev", "a:later_share_short"), (128_000, "speed:t0-b", "a:later_trial_exists"),
+    (120_000, "speed:prev", "a:base_moved"), (128_000, "speed:t0-b", "a:base_moved"),
 ], ids=["one millisecond used by another", "arm b's trial taken by another"])
 def test_what_changes_after_both_arms_were_checked_is_found_as_arm_a_is_registered_and_neither_is_called(path, left, trial, reason):
     """P1 (review 8174635870): both arms checked and clear; then, before arm a is registered, another connection
     books 1 ms of the share - 119999 left for two arms of sixty seconds - or takes arm b's trial name. Arm a was
-    run, 250 ms, and only then was it found. Arm a's registration holds arm b's names and limit under its lock:
-    nothing new is registered, no supervisor is called."""
+    run, 250 ms, and only then was it found. Arm a's registration holds arm b's names and limit under its lock - and,
+    before them, every row to what was read (CASH-10C): nothing new is registered, no supervisor is called."""
     found, trials, watch, clock = ran(path, history=spent(left), before=lambda clock, book: put_in_between(path, clock, trial))
     assert 2 not in clock.shown  # it was done, in between
     assert found.valid is False and found.reason == reason

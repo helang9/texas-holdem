@@ -6,6 +6,7 @@ them. Its `Machine` is every call and every reading: a group is an entry of two 
 them. No process is started, nothing is timed, no group of any machine is looked at.
 """
 
+import copy
 import json
 import os
 import shutil
@@ -971,7 +972,16 @@ def test_the_first_trial_s_ledger_is_held_to_what_the_timing_s_is_before_a_group
         Two.handed_out(monkeypatch, trial_chain)
         host = Two("run-t", "run-e", piece=4096)
     hosts = list(host.of.values()) if type(host) is Two else [host]
-    paths, real, tried = opened(monkeypatch), copy_evidence.Beside.retire, []
+    paths, taking, tried = opened(monkeypatch), copy_evidence.Beside.retire, []
+
+    def real(beside, source, accounts, *given):
+        """Asked by accounts of its own each time: these would not forget (review of 717257a), nor would the book."""
+        one = copy.copy(accounts)
+        one._runs, one._marks, one._stopping = [list(run) for run in accounts._runs], [], lambda: None
+        said = taking(beside, source, one, *given)
+        changed(paths[0], ("DELETE FROM unconfirmed",))
+        assert one.wrong is not None and accounts.wrong is None and len(one._marks) == 1
+        return said
 
     def retire(beside, *given):
         assert asked(paths[0], "PRAGMA journal_mode") == [(journal.lower(),)]
@@ -986,7 +996,7 @@ def test_the_first_trial_s_ledger_is_held_to_what_the_timing_s_is_before_a_group
         assert real(beside, *given) == ((), "training:group_kept:line_not_written")
         changed(paths[0], ("INSERT INTO once SELECT * FROM kept",), ("DROP TABLE kept",))
         assert taken_away(*hosts) == [] and all(one.ops.frozen is None and one.ops.holds() is False for one in hosts)
-        return real(beside, *given)
+        return taking(beside, *given)
 
     monkeypatch.setattr(copy_evidence.Beside, "retire", retire)
     found, trials, left, path = trial(tmp_path, host, journal=journal)

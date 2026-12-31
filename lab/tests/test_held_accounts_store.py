@@ -288,8 +288,11 @@ def kept_accounts(monkeypatch):
 def another_of(accounts):
     """The same accounts, to be asked and changed without the entry's own being so."""
     one = copy.copy(accounts)
-    one._runs = [list(run) for run in accounts._runs]
+    one._runs, one._marks, one._stopping = [list(run) for run in accounts._runs], [], lambda: None
     return one
+
+
+UNMARKED = ("DELETE FROM unconfirmed WHERE trial_id LIKE '[\"account_differs\"%'",)
 
 
 CHARGED_BY = ("run.", "trial.", "trial and", "tail.", "handover.")
@@ -297,7 +300,16 @@ CHARGED_BY = ("run.", "trial.", "trial and", "tail.", "handover.")
 
 def every_row(book, path, accounts, last_run, sides):
     """With the book as it stands and the entry in the midst of its work: each alteration of either run alone is seen by
-    the look at the whole; put right, it is right; and the last run is charged from no base that was altered."""
+    the look at the whole; put right, it is right; and the last run is charged from no base that was altered. (On the
+    connection as it was handed in: what fails on it now is no doubt of the entry's own.)"""
+    heard, book._db = book._db, book._db._inner
+    try:
+        return each_row(book, path, accounts, last_run, sides)
+    finally:
+        book._db = heard
+
+
+def each_row(book, path, accounts, last_run, sides):
     was, tried = rows(path), []
     assert accounts.amiss() is None
     for number, side in enumerate(sides):
@@ -307,10 +319,12 @@ def every_row(book, path, accounts, last_run, sides):
             changed(path, *statements)
             altered = rows(path)
             assert repr(altered) != repr(was) or what.endswith("renamed"), what  # (0 and 0.0 are not the same here)
-            assert accounts.amiss() is not None, (number, what)
+            assert (probe := another_of(accounts)).amiss() is not None and probe.wrong is not None, (number, what)
+            changed(path, *([UNMARKED] if altered.get("unconfirmed", []) != rows(path)["unconfirmed"] else []))
+            assert repr(rows(path)) == repr(altered), (number, what)  # but for the mark it is as it was found
             probe = another_of(accounts)
             (own, children, _), = probe._runs[1][1].left
-            charged = t0_entry.charge_after(book, last_run, lambda own=own, children=children: (own + 0.125, children), accounts=probe)
+            charged = t0_entry.charge_after(book, last_run, lambda own=own, children=children: (own + 0.125, children), accounts=probe, whole=True)
             now = rows(path)
             if number == 1 and what.startswith(CHARGED_BY):
                 assert charged is None and {**now, "unconfirmed": 0} == {**altered, "unconfirmed": 0}, what  # as it was found, and marked
@@ -420,7 +434,7 @@ def test_what_was_used_is_not_lost_when_arm_a_s_account_cannot_be_handed_on(tmp_
     host, path, real = machine(), str(tmp_path / "t0.db"), t0_timing.pair_mark
     monkeypatch.setattr(t0_timing, "pair_mark", lambda *given: (changed(path, *WAITING[what]), more_time(host, 125_000), real(*given))[-1])
     found, *_ = timing(tmp_path, host, journal)
-    assert (found.valid, found.cost_ms, found.reason) == (False, (), "a:account_differs") and host.ops.holds() is False and host.sim.count("mkdir") == 1
+    assert (found.valid, found.cost_ms, found.reason) == (False, (), "a:line_lost") and host.ops.holds() is False and host.sim.count("mkdir") == 1  # (not to be read)
     mark, = rows(path)["unconfirmed"]
     assert json.loads(mark[-1]) == ["account_differs", "speed-a", 0, 1.0, 0.5, [1.0, 0.625]] and [row[2] for row in rows(path)["tail"]] == [0]
 
@@ -443,7 +457,7 @@ def test_arm_a_is_not_charged_from_an_account_that_is_another_as_it_is_closed(tm
     looked_at_anyway(monkeypatch)
     found, *_ = timing(tmp_path, host, journal)
     now, own = rows(path), what in SPENT
-    assert (found.valid, found.cost_ms, found.reason) == (False, (), "a:line_lost" if own else "a:account_differs") and host.sim.count("mkdir") == 1
+    assert (found.valid, found.cost_ms, found.reason) == (False, (), "a:line_lost" if own or " " in what else "a:account_differs") and host.sim.count("mkdir") == 1
     assert (now["tail"], now["handover"]) == (was[0]["tail"], was[0]["handover"]) or own and [row[2] for row in now["tail"]] == [125]
     assert len(now["run"]) == 1 and now["unconfirmed"] != [] and host.ops.holds() is False
     assert json.loads(now["unconfirmed"][0][-1]) == ["account_differs", "speed-a", *((125, 1.0, 0.625, None) if own else (0, 1.0, 0.5, [1.0, 0.625]))]
@@ -467,8 +481,8 @@ def test_the_evaluation_is_not_begun_from_an_account_of_the_training_s_that_is_a
         monkeypatch.setattr(cash_trial, "charge_after", lambda *given, **more: (real(*given, **more), act())[0])
     found, trials, *_ = trial(tmp_path, host)
     assert (found.valid, found.report) == (False, None) and host.ops.holds() is False
-    # (what cannot be read may be met by a check before this one, or by the evaluation's own entry: it is refused there)
-    assert found.reason == "training:account_differs" or "unread" in what or "renamed" in what and found.reason.startswith("evaluation:")
+    # (what cannot be read may be met by the entry's own reading of the book before this one)
+    assert found.reason in (("training:line_lost", "evaluation:halted") if "unread" in what or "renamed" in what else ("training:account_differs",))
     assert [row[5:7] for row in trials] == [(4, 40)] and host.sim.count("mkdir") == 1 and taken_away(host) == []
     now = rows(paths[0])
     assert (now["tail"], now["handover"], len(now["run"])) == (was[0]["tail"], was[0]["handover"], 1) and now["unconfirmed"] != []
