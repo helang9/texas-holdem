@@ -76,11 +76,11 @@ HANDOVER = ("training.chunk_handover", "training.wire_handover", "training.host_
 GATES = (("training/linux_ops.py", "GATE_SHA256", "training/worker_gate.py"),)
 
 MAIN = "2bb148ee8ec052c4513b1eda0213584f628c606f"  # #78
-WIRE = "99fb998248a98a989b0f72e0a2afde231cd3e248"  # 10B, #84 with the branch on it that holds a call to one moment: a call's record handed out, a group ended, measured and taken away, over #81
+WIRE = "ea75377dd893c598d16e8e1ca8dc63a42848f2cd"  # 10B, #84 with the branch on it that holds a call to one moment: a call's record handed out, a group ended, measured and taken away, over #81
 BOOKING = "35d3e95135d43a7db3ce63f02cd3afb09a5a3b14"  # #51
 RESUME = "7680f7e6dd01df1d9aee6d28b1c8682e9b6e6891"  # #20
 LEDGER = "57a44494012eadfd4bd75ffcf88b60c695865388"  # #4
-ASKED = "2108c42b478b62d8f37092e7f4b50264dfc1a262"  # 10C: a call's line is booked with its trial and its group taken away after, over 10A
+ASKED = "2937794ae1787ec8022010d1889a461065b9f1ea"  # 10C: a call's line is booked with its trial and its group taken away after, over 10A
 
 # In order. "all": every path of the commit. "missing": those of the commit no rule before it gave. A tuple: those
 # paths, replacing what a rule before gave. (Review 8132134110 for the three of the books; 8196768765 for the rest.)
@@ -154,7 +154,7 @@ MANIFEST = (
     ("training/cash_flow.py", MAIN, "bea1836a3fadef6d6e91d480a05e7497c6239b07e26e75f9614aa1edd9b8fb49"),
     ("training/cash_scenarios.py", MAIN, "400decaf4860f6e71a19fb9eef185ce255ca6039c0a67cd02bfd755e57cccef1"),
     ("training/cash_sources.py", MAIN, "4e7d1f810f21f1699a803abb5e793f77fcb647addae91dbdf2b00f246697de31"),
-    ("training/cash_trial.py", ASKED, "ded37c71d63a0ab3890762cd65760c16e0ac8add862beef49cb8a1d1b89754f0"),
+    ("training/cash_trial.py", ASKED, "160c426926da2a6e2dfec586e2d073222ff415d57cbd0534dd66da1a2c140908"),
     ("training/cgroup_system.py", WIRE, "3e1221f97fc08b620f7b233b7e0ec201ae62de461deef7c87c06fc664ac3496b"),
     ("training/chunk_handover.py", ASKED, "27ed70e165a833ffd0d4e924b410fd1adefe71521664cde6a6fbf3f343dccde8"),
     ("training/copy_evidence.py", ASKED, "dbb71fc964064eb096d26dd14a10e743cf96aad52140b3f7251cfa02e4f5c834"),
@@ -166,12 +166,12 @@ MANIFEST = (
     ("training/host_adapter.py", WIRE, "e126f877db2a0a34b363514dfdf8d5de96a3742a3b26f3f24c0d65f7cd8f619f"),
     ("training/joint_prestart.py", MAIN, "b7cdc6dd4f7a0396c8b52555f8e6e3ccd460b260355a81b30d45f7e4716b4ad9"),
     ("training/ledger_audit.py", MAIN, "c7d961531d678692bfe56c1a3076dc937cd24af0016dae42622219a3520a76e8"),
-    ("training/linux_ops.py", WIRE, "6b54c29ca1380ccc2a54b0ec600c65f8202cbbb333e1c75105cf6172d8d1212d"),
+    ("training/linux_ops.py", WIRE, "7581356ef59742998e2a6dc978c12a9212a9230c9c04766de1227decd6726b86"),
     ("training/linux_reads.py", WIRE, "f3c7e89eb41e2aa07a837f88f57f1dfd977743eb87a12b6085ba8a9d707db2cf"),
     ("training/paired_update.py", MAIN, "9b32465314df6ace7f485d8b565fdfd47cd810a3509d07d7c8a6bbdbda4d9585"),
     ("training/prestart_check.py", ASKED, "fe4ae17da7114c600e5cca89c2addc700a484f0c0fc7c405201686d133675b71"),
     ("training/start_evidence.py", MAIN, "b5006d5dbe3b3d95486a8a552cd03aae808a9091991b9f76295894bbc449052f"),
-    ("training/t0_entry.py", ASKED, "3ad4ab1e2ffaa749b1cc1a67e0002913e902f4651cb41579aea6ef94bc717b20"),
+    ("training/t0_entry.py", ASKED, "033850ca88231c3e1ea1f0bc88c0d39441de0788ff76f78293f5957f0566f9b3"),
     ("training/t0_timing.py", ASKED, "75769ee944261e2fd67dbd82e90d87349b54b0ab7d9db809d724bafc0bc6d69d"),
     ("training/table_run.py", MAIN, "09bc1bcf5cfadbb0d5544d5ec35009f3fd86006e175d419377e7689c15a5c9f0"),
     ("training/trial_guard.py", ASKED, "4fce5530da489b9f0257755e490ff0b9b1ac3e08365b533485ff54f3b03c929d"),
