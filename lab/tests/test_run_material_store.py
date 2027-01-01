@@ -34,3 +34,44 @@ def test_a_book_whose_highest_reading_was_lost_is_read_here_as_the_entries_read_
     assert set(run_material._taken_over(SimpleNamespace(runs=runs, begun=begun, left=left, top=top))) == {(run_id, "not_its_reading")}  # (of where it began and of what it left)
     for reading in (1.0, 2.0, 90.0):
         assert last.later(path, reading, reading, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("how", ["ROLLBACK, 'no'", "ABORT, 'no'", "IGNORE", None])
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+def test_a_book_with_a_charge_that_was_taken_back_is_not_held_here(tmp_path, monkeypatch, entry, how, journal):
+    """Review 8282097902: of a charge that was taken back whole no row says anything: what was used and what was left agree, as before
+    it. That it was under way does, in the book as it failed and as it was left: here the book is not held for it, by the words the account
+    has for it. Without the fault it is."""
+    if entry == "the trial" and how not in ("ROLLBACK, 'no'", None):
+        pytest.skip("the same way as the timing's, and each of these takes long")
+    base = last.BASE[entry]
+    fault = (f"CREATE TRIGGER lost BEFORE UPDATE ON highest WHEN NEW.children > {base + 0.05} BEGIN SELECT RAISE({how}); END",) if how else ()
+    last.made_before(monkeypatch, tmp_path, entry, journal, (last.t0_entry._OVER,), *[(one,) for one in fault])
+    last.shown_last(monkeypatch, 0.0, 0.125)
+    host, paths, at, stop = last.machine() if entry == "the timing" else last.OnLinux(piece=4096), last.opened(monkeypatch), str(tmp_path / "as-it-failed.db"), last.t0_entry.Accounts.stop
+
+    def stopped(one, *given, **more):
+        with sqlite3.connect(one._book._path) as db, sqlite3.connect(at) as to:
+            db.backup(to)
+        return stop(one, *given, **more)
+
+    monkeypatch.setattr(last.t0_entry.Accounts, "stop", stopped)
+    found, *_ = (last.timing if entry == "the timing" else last.trial)(tmp_path, host, journal=journal)
+    path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
+    stages = (SimpleNamespace(plan=SimpleNamespace(book_path=path)),)
+    books = [path, at] if (tmp_path / "as-it-failed.db").exists() else [path]
+    assert (len(books) == 2 or how != "ROLLBACK, 'no'") and (len(books) == 1 or how is not None) and last.no_result(found, entry) == (how is not None)
+    for one in books:
+        last.last_look.changed(one, (f"PRAGMA journal_mode = {journal}",))
+        stages[0].plan.book_path = one
+        seen = run_material._looked_at([(stages, SimpleNamespace(joint=None))], SimpleNamespace(given=()), True)
+        assert seen.read and seen.why is None
+        line = next(iter(run_material._booked(stages, seen)))
+        stops = tuple(dict.fromkeys(code for code, _ in last.said_of(one)[0]))
+        assert seen.stops == stops and (stops == ()) == (how is None)
+        assert line[:3] == ("taking_away", "book", run_material.GAP if how else run_material.HELD) and (how is None or line[3] == ",".join(stops))
+        if how:
+            assert stops[0] == "settle_unconfirmed"
+            for reading in (1.0, 2.0, 90.0):
+                assert last.later(one, reading, reading, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
