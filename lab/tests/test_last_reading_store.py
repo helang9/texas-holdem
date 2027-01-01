@@ -7,6 +7,7 @@ Needs what `test_last_moment_store` needs, and is skipped without it. Every mach
 import json
 import sqlite3
 import sys
+import time
 
 import pytest
 
@@ -33,11 +34,13 @@ from .test_retired_store import (
     timing,
     trial,
 )
+from .test_t0_entry import enter, no_clock, one_read_fails
 
 from training import cash_trial, chunk_handover, copy_evidence, t0_entry, t0_timing, trial_guard, wire_handover  # isort: skip
 from training.wire_handover import decode  # isort: skip
 
-from .test_joint_linux_store import OnLinux  # isort: skip
+from . import test_joint_linux_store as joint  # isort: skip
+from .test_joint_linux_store import WORK, OnLinux  # isort: skip
 
 _the_project_s_group = last_look._the_project_s_group  # a fixture
 later, more_time, rows, said_of = last_look.later, last_look.more_time, last_look.rows, last_look.said_of
@@ -407,6 +410,117 @@ def test_a_worker_is_not_let_go_when_the_write_of_its_entry_s_name_took_the_rest
         assert found.reason == ("b:" if entry == "the timing" else "evaluation:") + "wall_limit"
 
 
+def neither_way(sim, kills, spoils, group):
+    """From here on: the ending of one worker fails, the byte after his entry's name is not taken, his group's kill ends nobody."""
+    kill, write, write_text = sim.kill, sim.write, sim.write_text
+
+    def killing(pid):
+        if kills:
+            return kill(pid)
+        sim._op("kill", pid)
+        raise PermissionError(pid)
+
+    def writing(fd, data):
+        if bytes(data) == b"\0" and spoils != "yes":
+            if spoils == "nothing":
+                return 0
+            raise OSError("no byte more")
+        return write(fd, data)
+
+    def killing_all(path, text):
+        if path.endswith("/cgroup.kill") and not group:
+            return sim._op("write_text", "cgroup.kill", path.rpartition("/")[0])
+        return write_text(path, text)
+
+    sim.kill, sim.write, sim.write_text = killing, writing, killing_all
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("what", ["the time", "one more than given"])
+@pytest.mark.parametrize("kills, spoils, group", [(False, "raises", True), (False, "nothing", True), (False, "raises", False), (True, "nothing", True), (False, "yes", True)])
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+def test_a_worker_who_could_not_be_ended_is_not_let_in_by_the_closing_of_his_gate(tmp_path, monkeypatch, entry, kills, spoils, group, what, journal):
+    """P1 (review 8272800166): the entry's name whole in the second run's gate at 59000000, or said to be longer than it is, and neither
+    the byte that spoils it written nor its worker ended: the log said kill, released, cgroup.kill. He is waited for first."""
+    host, at, hit, order, served = machine() if entry == "the timing" else OnLinux(piece=4096), [], [], [], []
+    sim, paths, serve, run = host.sim, opened(monkeypatch), joint.serve, timing if entry == "the timing" else trial
+    more = {"chunk": 2} if entry == "the timing" else {}
+    monkeypatch.setattr(joint, "serve", lambda *given: served.append(given[2]) or serve(*given))
+    once_charged(monkeypatch, entry, lambda: at.append(sim.now), FIRST[entry])
+    seen = begun(host)
+    neither_way(sim, kills, spoils, group)
+    wait, write, close = sim.wait, sim.write, sim.close
+
+    def waited(pid):
+        found = wait(pid)
+        order.append(("waited for", pid, found is not None))
+        return found
+
+    def writing(fd, data):
+        took = write(fd, data)
+        if at and not hit and b"chunk_handover:work\n" in bytes(data):
+            hit.append((len(seen), len(sim.log), len(order), len(served)))
+            if what == "the time":
+                sim.now = at[0] + KEPT
+            else:
+                return took + 1
+        return took
+
+    def closing(fd):
+        order.extend(("gate", one.pid, one.exited) for one in sim.workers if one.gate == fd)
+        return close(fd)
+
+    sim.wait, sim.write, sim.close = waited, writing, closing
+    found, *_ = run(tmp_path, host, journal=journal, **more)
+    assert hit, found.reason
+    begun_by, logged, ordered, calls = hit[0]
+    him, after = sim.workers[-1], [one[:2] for one in sim.log[logged:]]
+    record, path = (found.records[1], str(tmp_path / "t0.db")) if entry == "the timing" else (found.evaluation, paths[0])
+    # the one before was let go, and served once; he neither - and his gate was closed once he was known gone, or held no name
+    assert calls == len(served) >= 1 and len(sim.workers) == calls + 1 and sim.count("released") == calls and seen[begun_by:] == []
+    assert ("kill", him.pid) in after and ("write_text", "cgroup.kill") in after
+    gate = [n for n, one in enumerate(order) if n >= ordered and one[0] == "gate" and one[1] == him.pid]
+    assert len(gate) == sim.closed.count(him.gate) == (1 if group else 0)
+    if group and spoils != "yes":
+        assert order[gate[0]][2] is True and ("waited for", him.pid, True) in order[ordered:gate[0]]
+    assert no_result(found, entry) and record.outcome.hands == 0 and {**sim.gone, **sim.used}[B if entry == "the timing" else E] == 0
+    assert record.outcome.cpu_ms == 59_000 and [row[-1] for row in rows(path)["trial"]] == [500 if entry == "the timing" else 40, 59_000]
+    why = "supervisor_failed" if what != "the time" else "wall_limit" if group else "group_not_stopped"
+    assert found.reason == ("b:" if entry == "the timing" else "evaluation:") + why
+    was, log = said_of(path), list(sim.log)
+    assert bool(was[0]) is (not group or what != "the time")  # (not known to be over, or broken off: the book is stopped)
+    for names in ({}, {"runs": ("speed-c", "speed-d") if entry == "the timing" else ("run-t2", "run-e2")}):
+        again, *_ = run(tmp_path, OnLinux(sim), journal=journal, **more, **names)
+        assert no_result(again, entry) and sim.log == log and said_of(path) == was and len(served) == calls
+    if not group:  # gone by himself later: whoever asks the same operations again finds it, and his gate is closed - once, on nobody
+        assert host.ops.frozen == "child_left" and him.exited is False
+        sim._gone(him)
+        assert host.ops._owing() == 0 and host.ops.frozen is None and order[-1] == ("gate", him.pid, True)
+    assert sorted(sim.closed) == list(range(10, sim.fd)) and sim.count("released") == len(served) == calls
+
+
+@pytest.mark.parametrize("name, gone, lets", [("the entry's", False, True), ("the entry's", True, False), ("half of it", False, False)])
+def test_the_made_up_machine_serves_who_is_there_and_was_told_his_entry(monkeypatch, name, gone, lets):
+    """Review 8277931751: a gate closed after its worker had ended was logged as letting him go, and his work begun."""
+    served = []
+    monkeypatch.setattr(joint, "serve", lambda *given: served.append(given[2]))
+    sim = joint.Machine()
+    (down, _), (_, up), (_, gate), _ = sim.pipe(), sim.pipe(), sim.pipe(), sim.pipe()
+    pid = sim.fork()
+    him = sim.workers[0]
+    him.ends, him.group, sim.members[E], sim.used[E] = (down, up), E, [pid], 0
+    assert him.gate == gate
+    sim.write(gate, (WORK + "\n").encode()[:None if name == "the entry's" else 7])
+    if gone:
+        sim.kill(pid)
+    sim.close(gate)
+    for _ in range(200):
+        if served or not lets:
+            break
+        time.sleep(0.005)
+    assert (sim.count("released"), len(served), sim.closed) == (int(lets), int(lets), [gate])
+
+
 @pytest.mark.parametrize("what, journal, chunk, part", [("the time", "DELETE", 1, 0), ("the time", "WAL", 2, 5), ("the binding", "WAL", 1, 8), ("the binding", "DELETE", 2, 3)])
 def test_at_whatever_call_of_the_machine_it_is_gone_nothing_is_begun_after_it(tmp_path, monkeypatch, what, journal, chunk, part):
     """The same in every call but the clock's, not in the readings alone: whatever takes long comes back too late. (What goes by
@@ -694,6 +808,8 @@ WRITTEN = {"the first run's cost": "UPDATE tail SET ms = ms + 7 WHERE run_id = '
            "a line gone": "DELETE FROM call WHERE run_id = '{first}'",
            "a mark": "INSERT INTO unconfirmed VALUES ('zz')",
            "the highest reading": "UPDATE highest SET own = 0, children = 0",
+           "the highest reading gone": "DELETE FROM highest",
+           "the highest reading's table taken away": "DROP TABLE highest",
            "the last run's own cost": "UPDATE tail SET ms = ms + 7 WHERE run_id = '{last}'",
            "the lines' table taken away": "DROP TABLE call",
            "a table more": "CREATE TABLE more (one)",
@@ -731,7 +847,7 @@ def test_what_else_was_written_at_the_last_reading_is_found_whatever_that_showed
     path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
     assert done and no_result(found, entry) and found.reason.endswith(":account_differs"), found.reason
     stops, now = said_of(path)[0], rows(path)
-    assert stops != () and (held or done[0] > 0 or what in ("the lines' table taken away", "a table more", "what writes as another does"))
+    assert stops != () and (held or done[0] > 0 or what in ("the lines' table taken away", "the highest reading's table taken away", "a table more", "what writes as another does"))
     first, last = now["tail"][-2:]
     assert first[2] == 7 * (what == "the first run's cost")
     if what == "the last run's own cost":  # from rows that are another's nothing is charged: what is known is in the mark
@@ -802,3 +918,189 @@ def test_a_meter_that_failed_once_stops_the_book_whatever_it_shows_afterwards(tm
     assert said_of(paths[0])[0] == (("meter_went_back", ""),)
     assert now["tail"][-1][2] == 0 and [row[-2:] for row in now["anomaly"]] == [now["handover"][-1][2:4]]
     assert later(paths[0], 90.0, 90.0, ("cash", "run-9", "z", False))[:2] == ("refused", 0)
+
+
+# ------------------------------------------------------------------------------------ the highest reading, once it is raised
+
+BASE = {"the timing": 1.0, "the trial": 1.84}  # what the children have used when all is charged; this process's own is 1.0
+ALL = {"the timing": 1000, "the trial": 1840}
+RISES = {"its own": (0.125, 0.0), "its children's": (0.0, 0.125), "both": (0.125, 0.25)}
+LOST = {  # what becomes of the one row, by what stood in the book before the entry came; the other writings are as ever
+    "left out": "BEFORE UPDATE ON highest WHEN {when} BEGIN SELECT RAISE(IGNORE); END",
+    "less put in its place": "AFTER UPDATE ON highest WHEN {when} BEGIN UPDATE highest SET own = OLD.own, children = OLD.children; END",
+    "the row gone": "AFTER UPDATE ON highest WHEN {when} BEGIN DELETE FROM highest; END",
+    "one count only": "AFTER UPDATE ON highest WHEN {when} BEGIN UPDATE highest SET own = NEW.own - 0.001; END"}
+NO_MARK = ("CREATE TRIGGER nomark BEFORE INSERT ON unconfirmed WHEN NEW.trial_id LIKE '[\"account_differs\"%' BEGIN SELECT RAISE(IGNORE); END",)
+NO_NOTE = ("CREATE TRIGGER nonote BEFORE INSERT ON anomaly WHEN NEW.own + NEW.children > 2.1 BEGIN SELECT RAISE(IGNORE); END",)
+
+
+def made_before(monkeypatch, tmp_path, entry, journal, *statements):
+    """The book of `entry` as it stands before that comes: with the table of the highest reading, and what is said."""
+    given = (f"PRAGMA journal_mode = {journal}",), (t0_entry._TOP,), (t0_entry._ODD,), *statements
+
+    def make(path):
+        last_look.TrialBook(path).close()  # its own tables first, as they are in any book
+        last_look.changed(path, *given)
+
+    if entry == "the timing":
+        make(str(tmp_path / "t0.db"))
+        return
+    stored = last_look.held.retired.Stored
+    monkeypatch.setattr(stored, "handed", lambda made, *more, real=stored.handed: (make(made.path), real(made, *more))[1])
+
+
+def shown_last(monkeypatch, own, kids):
+    """So much more of each count at the last reading, and at no other."""
+    real = t0_entry.Accounts.past
+    monkeypatch.setattr(t0_entry.Accounts, "past", lambda one, meter, *given: real(one, lambda: tuple(x + y for x, y in zip(meter(), (own, kids))), *given))
+
+
+def nobody_ever(path, base, own, kids):
+    """Lower, as it was shown and higher, by whatever name and for whichever share: nothing is called, and the book stays stopped."""
+    for n, (mine, theirs) in enumerate(((1.0, base), (1.0 + own, base + kids), (2.0, 2.0), (90.0, 90.0))):
+        for who in (last_look.WHO, ("cash", "run-9", "z", False), ("speed", "speed-b", "t0-b", False), ("mtt", f"other-{n}", "z", False)):
+            assert later(path, mine, theirs, who)[:2] == ("refused", 0), (mine, theirs, who)
+    assert said_of(path)[0] != ()
+
+
+@JOURNALS
+def test_a_highest_reading_that_was_left_out_is_no_timing_and_stays_so(tmp_path, monkeypatch, journal):
+    """Review 8272: 125 ms at the last reading, and the one raising of the highest to it changed no row. Both arms were given out,
+    (1.0, 1.0) was left as the highest, and the second of two entries under another name played a hand."""
+    made_before(monkeypatch, tmp_path, "the timing", journal,
+                ("CREATE TRIGGER omit BEFORE UPDATE ON highest WHEN NEW.children=1.125 BEGIN SELECT RAISE(IGNORE); END",))
+    host, path = machine(), str(tmp_path / "t0.db")
+    before_the_last_reading(monkeypatch, "the timing", lambda: more_time(host, 125_000))
+    found, *_ = timing(tmp_path, host, journal)
+    told = found.valid, found.cost_ms, found.used_ms, rows(path)["highest"], rows(path)["handover"][0][2:4], said_of(path)
+    first, second = (later(path, now, now)[::2] for now in (1.0, 2.0))
+    again = [(status, record.outcome.code) for status, record in (first, second)], len(rows(path)["trial"])
+    assert (*told, *again) == (False, (), None, [(1, 1, 1.0, 1.0)], (1.0, 1.125), ((("settle_unconfirmed", ""),), 1125, 0),
+                               [("refused", "settle_unconfirmed"), ("refused", "halted")], 2)  # (by the note of the first as well)
+    assert found.reason == "b:account_differs"
+
+
+@JOURNALS
+@pytest.mark.parametrize("fault", LOST)
+@pytest.mark.parametrize("rise", RISES)
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+def test_a_highest_reading_that_is_not_what_was_shown_gives_nothing_out(tmp_path, monkeypatch, entry, rise, fault, journal):
+    (own, kids), base = RISES[rise], BASE[entry]
+    if fault == "one count only" and not own:
+        pytest.skip("as where nothing is put in its place")
+    if entry == "the trial" and (list(RISES).index(rise) + list(LOST).index(fault) + (journal == "WAL")) % 3:
+        pytest.skip("the same way as the timing's, and each of these takes long")
+    made_before(monkeypatch, tmp_path, entry, journal, ("CREATE TRIGGER lost " + LOST[fault].format(when=f"NEW.own > 1.05 OR NEW.children > {base + 0.05}"),))
+    shown_last(monkeypatch, own, kids)
+    host, paths = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch)
+    found, *_ = (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
+    path, ms = str(tmp_path / "t0.db") if entry == "the timing" else paths[0], round(1000 * (own + kids))
+    assert no_result(found, entry) and found.reason.endswith("account_differs"), found.reason
+    assert said_of(path)[1:] == ((ALL[entry] + ms, 0) if entry == "the timing" else (0, ALL[entry] + ms))  # what is known is booked
+    assert said_of(path)[0] == (("settle_unconfirmed", ""),) and len(rows(path)["unconfirmed"]) == 1
+    nobody_ever(path, base, own, kids)
+
+
+@JOURNALS
+@pytest.mark.parametrize("rise", RISES)
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+def test_a_highest_reading_that_is_what_was_shown_lets_the_next_go_on_from_there(tmp_path, monkeypatch, entry, rise, journal):
+    (own, kids), base = RISES[rise], BASE[entry]
+    if entry == "the trial" and (rise == "both") != (journal == "WAL"):
+        pytest.skip("each of these takes long")
+    shown_last(monkeypatch, own, kids)
+    host, paths = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch)
+    found, *_ = (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
+    path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
+    assert found.valid is True and rows(path)["highest"][0][2:] == pytest.approx((1.0 + own, base + kids)) and said_of(path)[0] == ()
+    top = rows(path)["highest"][0][2:]
+    assert later(path, *top, ("cash", "run-9", "z", False))[:2] == ("completed", 1) and said_of(path)[0] == ()
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("fault", list(LOST)[:3])
+@pytest.mark.parametrize("entry, when, kids", [("the timing", "as arm a is begun", 0.0), ("the timing", "as arm a is settled", 0.5), ("the timing", "as arm b is charged", 1.0),
+                                               ("the trial", "as the training is settled", 0.04)])
+def test_nor_is_it_gone_on_with_wherever_else_the_highest_is_raised(tmp_path, monkeypatch, entry, when, kids, fault, journal):
+    """As a run is registered, as it is settled and as it is charged: nothing is begun on it and nothing given out."""
+    if entry == "the trial" and (fault == "the row gone") != (journal == "WAL"):
+        pytest.skip("each of these takes long")
+    if when == "as arm a is begun":  # (the first raising there is puts the row in)
+        made_before(monkeypatch, tmp_path, entry, journal, ("INSERT INTO highest VALUES (1, 0.25, 0.0)",),
+                    ("CREATE TRIGGER lost " + LOST[fault].format(when="NEW.own > 0.25"),))
+    else:
+        made_before(monkeypatch, tmp_path, entry, journal, ("CREATE TRIGGER lost " + LOST[fault].format(when=f"abs(NEW.children - {kids}) < 0.0001"),))
+    host, paths = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch)
+    found, *_ = (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
+    path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
+    groups = {"as arm a is begun": 0, "as arm b is charged": 2}.get(when, 1)
+    assert no_result(found, entry) and host.sim.count("mkdir") == groups, found.reason
+    nobody_ever(path, 2.0, 0.0, 0.0)
+
+
+@JOURNALS
+@pytest.mark.parametrize("no_note", [False, True])
+def test_a_book_that_takes_no_mark_is_stopped_by_a_note_and_if_it_takes_none_by_what_it_says(tmp_path, monkeypatch, journal, no_note):
+    """What was used is booked and the reading it leaves is above the highest there is: no book of an entry's says that."""
+    made_before(monkeypatch, tmp_path, "the timing", journal, ("CREATE TRIGGER lost " + LOST["left out"].format(when="NEW.children > 1.05"),), NO_MARK, *[NO_NOTE][:no_note])
+    host, path = machine(), str(tmp_path / "t0.db")
+    before_the_last_reading(monkeypatch, "the timing", lambda: more_time(host, 125_000))
+    found, *_ = timing(tmp_path, host, journal)
+    now = rows(path)
+    assert no_result(found, "the timing") and found.reason == "b:account_differs" and now["unconfirmed"] == [] and said_of(path)[1] == 1125
+    assert [row[2:] for row in now["anomaly"]] == ([] if no_note else [("speed-b", 1.0, 1.125)])
+    if no_note:  # the fault is over, and the first to come is turned away by its clock: that does not put the highest right
+        last_look.changed(path, *((f"DROP TRIGGER {name}",) for name in ("lost", "nomark", "nonote")))
+        assert enter(path, (2.0, 2.0), "run-9", "mtt", clock=no_clock)[1] == 0
+    for one in ((2.0, 2.0), (1.0, 1.0), (90.0, 90.0)):
+        assert later(path, *one)[:2] == ("refused", 0)
+    assert said_of(path)[0] == (("meter_went_back", ""),)
+
+
+@JOURNALS
+@pytest.mark.parametrize("rise", RISES)
+def test_a_note_in_the_place_of_the_mark_says_what_was_shown_and_not_booked(tmp_path, monkeypatch, journal, rise):
+    (own, kids) = RISES[rise]
+    made_before(monkeypatch, tmp_path, "the timing", journal, NO_MARK, (t0_entry._OVER,),
+                ("CREATE TRIGGER nomove BEFORE UPDATE ON handover WHEN NEW.own > 1.05 OR NEW.children > 1.05 BEGIN SELECT RAISE(ABORT, 'no'); END",))
+    shown_last(monkeypatch, own, kids)
+    found, *_ = timing(tmp_path, machine(), journal)
+    path = str(tmp_path / "t0.db")
+    now = rows(path)
+    assert no_result(found, "the timing") and said_of(path)[1] == 1000 and now["unconfirmed"] == []
+    assert [row[2:] for row in now["anomaly"]] == [("speed-b", 1.0 + own, 1.0 + kids)]
+    nobody_ever(path, 1.0, own, kids)
+
+
+@JOURNALS
+@pytest.mark.parametrize("what, nth", [("FROM run WHERE", 0), ("FROM trial WHERE", 0), ("FROM tail WHERE", 0), ("FROM handover WHERE", 0), ("FROM tail WHERE", 1)])
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+def test_rows_that_cannot_be_read_as_the_second_run_takes_over_end_the_entry_and_the_first_is_charged(tmp_path, monkeypatch, entry, what, nth, journal):
+    """Once, with 125 ms more used by then. (It came out of both entries as an exception, and the timing had not booked them.)"""
+    host, paths = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch)
+    failed = one_read_fails(monkeypatch, what, nth, lambda db: (more_time(host, 125_000), getattr(db, "_told", lambda: None)()))
+    found, *_ = (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
+    path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
+    assert len(failed) == nth + 1 and no_result(found, entry) and found.reason == ("a:line_lost" if entry == "the timing" else "training:line_lost")
+    assert said_of(path) == ((("settle_unconfirmed", ""),), *((625, 0) if entry == "the timing" else (0, 165)))
+    nobody_ever(path, 2.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize("entry, journal", [("the timing", "DELETE"), ("the timing", "WAL"), ("the trial", "DELETE")])
+def test_a_note_of_a_meter_that_failed_which_the_book_does_not_take_is_a_mark(tmp_path, monkeypatch, entry, journal):
+    made_before(monkeypatch, tmp_path, entry, journal, (t0_entry._OVER,),
+                (f"CREATE TRIGGER nonote BEFORE INSERT ON anomaly WHEN (SELECT count(*) FROM handover WHERE run_id = '{LAST[entry]}') BEGIN SELECT RAISE(IGNORE); END",))
+    real, on = t0_entry.Accounts.past, []
+
+    def past(one, meter, *given):
+        def shown():
+            on.append(None)
+            raise OSError("no meter")
+        return real(one, shown, *given)
+
+    monkeypatch.setattr(t0_entry.Accounts, "past", past)
+    host, paths = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch)
+    found, *_ = (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
+    path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
+    assert on and no_result(found, entry) and rows(path)["anomaly"] == [] and said_of(path)[0] == (("settle_unconfirmed", ""),)
+    nobody_ever(path, BASE[entry], 0.0, 0.0)

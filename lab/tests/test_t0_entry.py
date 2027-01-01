@@ -3,17 +3,20 @@
 Issue #1, comment 8132134110.
 """
 
+import contextlib
 import json
 import os
 import shutil
 import sqlite3
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
+from training import t0_entry
 from training.ledger_audit import audit
-from training.t0_entry import SHARES, Accounts, Plan, _beside, charge_after
+from training.t0_entry import SHARES, Accounts, Plan, _beside, charge_after, note_back
 from training.t0_entry import run_t0 as entry_t0
 from training.trial_guard import _CALLS, Budget, Outcome, TrialBook
 
@@ -1052,4 +1055,279 @@ def test_a_meter_that_went_back_is_not_charged_by_when_the_note_of_it_is_not_tak
     now = base_of(book)
     assert (now[0], now[1], now[3]) == (was[0], was[1], was[3]) and now[2] == [(*was[2][0][:2], 0 if held else 1, was[2][0][3])]
     assert [json.loads(mark)[-1] for mark in book.unconfirmed()] == ([list(back)] if held else [])
+    book.close()
+
+
+# ------------------------------------------------------------- a statement that changed nothing, or something else (review 8272)
+
+
+def enter(path, reading, run_id, kind="cash", clock=None, **more):
+    """Another day's run, by a meter that shows so much, and its group's half second when that is gone: (its record, how many groups it had)."""
+    book, sim = TrialBook(path), Sim(hand(0.5))
+    meter = lambda: (reading[0], reading[1] + sum(group.cpu for group in sim.groups if group.gone()))
+    try:
+        wanted = plan(path, run_id=run_id, kind=kind)
+        record = entry_t0(wanted, book, run_id, SMALL, ROLES, lambda *args: 0, supervisor=supervisor(sim, task=wanted.task, version=SHA, run_id=run_id),
+                          **{"meter": meter, "outer_meter": meter, "clock": clock or sim.clock, "outer_clock": sim.clock, "cores": lambda: 1, **more})
+        return record, len(sim.groups)
+    finally:
+        book.close()
+
+
+def left_at(path, own, children):
+    """A book with one settled run in it, which left that reading."""
+    record, groups = enter(path, (own, children - 0.5), "run-1")
+    assert groups == 1 and record.halted is False and rows_of(path, "handover") == [("run-1", own, children, 2000)]
+    return record
+
+
+def rows_of(path, table):
+    db = sqlite3.connect(path)
+    try:
+        return db.execute(f"SELECT * FROM {table}").fetchall()
+    finally:
+        db.close()
+
+
+def put(path, *statements):
+    db = sqlite3.connect(path, isolation_level=None)
+    for sql in statements:
+        db.execute(sql)
+    db.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("kind", ["cash", "mtt"])
+@pytest.mark.parametrize("lower", ["own = own - 0.125", "children = children - 0.125", "own = 0, children = 0"])
+@pytest.mark.parametrize("shown", [(1.0, 1.0), (1.125, 1.125), (2.0, 2.0)])
+def test_a_reading_left_above_the_highest_there_is_stops_the_book_whatever_is_shown(path, journal, kind, lower, shown):
+    """Each is written with the other in one transaction: no book of an entry's says so. A lower reading was turned away and the next
+    one, higher, was let in."""
+    journal_of(path, journal)
+    left_at(path, 1.125, 1.125)
+    put(path, f"UPDATE highest SET {lower}")
+    was = [rows_of(path, name) for name in BASE]
+    for n, reading in enumerate((shown, (2.0, 2.0), (90.0, 90.0))):
+        record, groups = enter(path, reading, f"run-{n + 2}", kind)
+        assert groups == 0 and record.halted is True and record.outcome.status == "refused" and len(rows_of(path, "anomaly")) == 1
+    assert was == [rows_of(path, name) for name in BASE]
+
+
+class Broken(BaseException):
+    pass
+
+
+def no_clock():
+    raise OSError("no clock")
+
+
+def cut_off():
+    raise Broken
+
+
+TURNED_AWAY = {  # what an entry is turned away for, or ended by, before the run that waits is looked at closer
+    "no clock": {"clock": no_clock}, "broken off at the clock": {"clock": cut_off}, "a clock behind": {"clock": lambda: -1.0},
+    "no meter": {"meter": lambda: None}, "what the caller rests on": {"with_base": lambda: "base_moved"}, "a mark that is not there": {"releasing": "zz"}, "a mark": {}}
+
+
+@JOURNALS
+@pytest.mark.parametrize("kind", ["cash", "mtt"])
+@pytest.mark.parametrize("why", TURNED_AWAY)
+def test_an_entry_turned_away_for_something_else_does_not_put_the_highest_right(path, journal, why, kind):
+    """It writes what its meter showed as the highest, over what was left, and its note is out: nothing said any more that they had differed."""
+    journal_of(path, journal)
+    left_at(path, 1.0, 1.125)
+    put(path, "UPDATE highest SET children = 1.0", *["INSERT INTO unconfirmed VALUES ('zz')"][:why == "a mark"])
+    with contextlib.suppress(Broken):
+        record, groups = enter(path, (2.0, 2.0), "run-2", kind, **TURNED_AWAY[why])
+        assert groups == 0 and record.halted is True
+    shown = (1.0, 1.0) if why == "no meter" else (2.0, 2.0)
+    assert rows_of(path, "highest") == [(1, 1.0, 1.0)] and [row[1:] for row in rows_of(path, "anomaly")] == [("run-2", *shown)]
+    put(path, "DELETE FROM unconfirmed")
+    for n, reading in enumerate(((2.0, 2.0), (1.0, 1.0), (90.0, 90.0))):
+        record, groups = enter(path, reading, f"run-{n + 3}", "mtt")
+        assert groups == 0 and record.outcome.code == "halted"
+
+
+@pytest.mark.parametrize("why", TURNED_AWAY)
+def test_and_a_true_book_goes_on_after_it(path, why):
+    left_at(path, 1.0, 1.125)
+    put(path, *["INSERT INTO unconfirmed VALUES ('zz')"][:why == "a mark"])
+    with contextlib.suppress(Broken):
+        assert enter(path, (1.5, 1.5), "run-2", **TURNED_AWAY[why])[1] == 0
+    assert rows_of(path, "highest") == [(1, 1.0, 1.125) if why == "no meter" else (1, 1.5, 1.5)] and rows_of(path, "anomaly") == []
+    put(path, "DELETE FROM unconfirmed")
+    assert enter(path, (1.5, 1.5), "run-3", "mtt")[1] == 1
+
+
+@pytest.mark.parametrize("children, goes_on", [(1.0, False), (1.125, True)])
+def test_a_reading_left_that_cannot_be_read_at_the_door_is_not_known_to_be_within_the_highest(path, monkeypatch, children, goes_on):
+    """Once: nothing is read of the meter, the book is as it was, and whoever comes next finds what it says."""
+    left_at(path, 1.0, 1.125)
+    put(path, f"UPDATE highest SET children = {children}")
+    real, asked = t0_entry._left, []
+    monkeypatch.setattr(t0_entry, "_left", lambda db: asked.append(None) if not asked else real(db))
+    record, groups = enter(path, (2.0, 2.0), "run-2", "mtt", clock=no_clock)
+    assert (groups, record.outcome.code, record.halted) == (0, "book_unverifiable", True)
+    assert rows_of(path, "highest") == [(1, 1.0, children)] and rows_of(path, "anomaly") == []
+    assert enter(path, (2.0, 2.0), "run-3", "mtt")[1] == goes_on
+
+
+def test_nor_is_one_gone_on_with_that_came_to_be_above_it_after_the_door(path, monkeypatch):
+    left_at(path, 1.0, 1.125)
+    real = t0_entry._Kept
+
+    def kept(*given):
+        put(path, "UPDATE highest SET children = 1.0")
+        return real(*given)
+
+    monkeypatch.setattr(t0_entry, "_Kept", kept)
+    record, groups = enter(path, (2.0, 2.0), "run-2", "mtt")
+    assert (groups, record.outcome.code, record.stopped) == (0, "book_inconsistent", True)
+    monkeypatch.undo()
+    assert enter(path, (2.0, 2.0), "run-3", "mtt")[1] == 0
+
+
+def one_read_fails(monkeypatch, what, nth=0, then=lambda db: None):
+    """One read of the rows of the run that waits, as it is taken over, fails once - the first time they are read, or the second."""
+    real, failed = t0_entry._standing, []
+
+    def standing(db, *given):
+        asks = sys._getframe(1)
+        if "_run_t0" not in (asks.f_code.co_name, asks.f_back.f_code.co_name):  # (read again, it is in a generator of its)
+            return real(db, *given)
+
+        class Once:
+            def execute(self, sql, *args):
+                if what in sql and len(failed) <= nth:
+                    failed.append(sql)
+                    if len(failed) > nth:
+                        then(db)
+                        raise sqlite3.OperationalError("disk I/O error")
+                return db.execute(sql, *args)
+
+        return real(Once(), *given)
+
+    monkeypatch.setattr(t0_entry, "_standing", standing)
+    return failed
+
+
+@JOURNALS
+@pytest.mark.parametrize("kind", ["cash", "mtt"])
+@pytest.mark.parametrize("what", ["FROM sqlite_master", "FROM run WHERE", "FROM trial WHERE", "FROM tail WHERE", "FROM handover WHERE"])
+@pytest.mark.parametrize("nth", [0, 1])
+def test_rows_that_cannot_be_read_as_a_run_is_taken_over_are_a_refusal(path, monkeypatch, journal, kind, what, nth):
+    journal_of(path, journal)
+    left_at(path, 1.0, 1.0)
+    was = [rows_of(path, name) for name in BASE]
+    failed = one_read_fails(monkeypatch, what, nth)
+    record, groups = enter(path, (1.25, 1.25), "run-2", kind)
+    assert len(failed) == nth + 1 and (groups, record.outcome.code, record.halted) == (0, "book_unverifiable", True)
+    assert was == [rows_of(path, name) for name in BASE] and rows_of(path, "highest") == [(1, 1.25, 1.25)] and rows_of(path, "anomaly") == []
+    monkeypatch.undo()
+    assert enter(path, (1.25, 1.25), "run-3", kind)[1] == 1  # nothing of it is in the book
+
+
+@JOURNALS
+@pytest.mark.parametrize("before", ["DROP TABLE highest", "DELETE FROM highest"])
+@pytest.mark.parametrize("turned_away", [False, True])
+def test_a_book_from_before_the_highest_was_kept_goes_on_from_what_its_last_run_left(path, journal, before, turned_away):
+    """It has no such table - or an entry that did not come to a reading has made it and put nothing in it."""
+    journal_of(path, journal)
+    left_at(path, 1.125, 1.125)
+    put(path, before)
+    if turned_away:  # another's that had no clock: what its meter showed is kept, and that is behind nothing
+        record, groups = enter(path, (1.25, 1.125), "run-x", clock=no_clock)
+        assert (groups, record.halted, rows_of(path, "highest"), rows_of(path, "anomaly")) == (0, False, [(1, 1.25, 1.125)], [])
+    record, groups = enter(path, (1.25, 1.125), "run-2")
+    assert groups == 1 and record.halted is False and rows_of(path, "highest") == [(1, 1.25, 1.625)] and rows_of(path, "anomaly") == []
+
+
+@JOURNALS
+@pytest.mark.parametrize("before", ["DROP TABLE highest", "DELETE FROM highest"])
+@pytest.mark.parametrize("shown", [(1.0, 1.0), (1.125, 1.0), (1.0, 2.0)])
+def test_and_a_meter_that_is_behind_that_stops_it_for_good(path, journal, before, shown):
+    journal_of(path, journal)
+    left_at(path, 1.125, 1.125)
+    put(path, before)
+    for n, reading in enumerate((shown, (2.0, 2.0), (90.0, 90.0))):
+        record, groups = enter(path, reading, f"run-{n + 2}")
+        assert groups == 0 and record.halted is True and record.outcome.code == ("halted" if n else "meter_went_back")
+    assert rows_of(path, "anomaly")[0][1:] == ("run-2", 1.125, max(shown[1], 1.125)) and len(rows_of(path, "run")) == 1
+
+
+LOST = {"left out": "BEFORE UPDATE ON highest BEGIN SELECT RAISE(IGNORE); END",
+        "refused": "BEFORE UPDATE ON highest BEGIN SELECT RAISE(ABORT, 'no'); END",
+        "less put in its place": "AFTER UPDATE ON highest BEGIN UPDATE highest SET own = OLD.own, children = OLD.children; END",
+        "the row gone": "AFTER UPDATE ON highest BEGIN DELETE FROM highest; END"}
+
+
+@JOURNALS
+@pytest.mark.parametrize("fault", LOST)
+@pytest.mark.parametrize("own, children", [(0.125, 0.0), (0.0, 0.125), (0.125, 0.25)])
+def test_a_charge_by_which_the_highest_was_not_raised_is_within_no_limit_and_stops_the_book(path, journal, fault, own, children):
+    """With no accounts to hold it to: what was used is booked, over, and a note stands."""
+    journal_of(path, journal)
+    left_at(path, 1.0, 1.0)
+    put(path, "CREATE TRIGGER lost " + LOST[fault])
+    book, ms = TrialBook(path), round(1000 * (own + children))
+    assert charge_after(book, "run-1", lambda: (1.0 + own, 1.0 + children)) == (ms, True)
+    book.close()
+    assert rows_of(path, "tail") == [("run-1", ms, 1, 2)] and rows_of(path, "anomaly") == [(rows_of(path, "anomaly")[0][0], "run-1", 1.0 + own, 1.0 + children)]
+    for n, reading in enumerate(((1.0, 1.0), (2.0, 2.0))):
+        assert enter(path, reading, f"run-{n + 2}")[1] == 0
+
+
+@pytest.mark.parametrize("before", [None, "DROP TABLE highest", "DELETE FROM highest", "UPDATE highest SET own = 5.0"])
+def test_a_charge_raises_the_highest_each_count_for_itself_and_puts_it_where_there_was_none(path, before):
+    """(5.0: another's entry that was turned away has shown so much.)"""
+    left_at(path, 1.0, 1.0)
+    put(path, *[before][:before is not None])
+    book = TrialBook(path)
+    assert charge_after(book, "run-1", lambda: (1.0, 1.125)) == (125, False) == charge_after(book, "run-1", lambda: (1.0, 1.25))
+    book.close()
+    assert rows_of(path, "highest") == [(1, 5.0 if before and "5.0" in before else 1.0, 1.25)] and rows_of(path, "anomaly") == []
+
+
+ALTERED = {  # as the first run ends, or as the second takes it over: what is put in the place of what was written
+    "what it cost": ("ends", "AFTER UPDATE ON tail WHEN NEW.held = 2 BEGIN UPDATE tail SET over = 1 - over; END"),
+    "the reading it left": ("ends", "AFTER INSERT ON handover BEGIN UPDATE handover SET children = 0.5; END"),
+    "the limit it had": ("ends", "AFTER INSERT ON handover BEGIN UPDATE handover SET limit_ms = 9000; END"),
+    "the highest as it ended": ("ends", "AFTER UPDATE ON highest WHEN OLD.own = 1.0 AND (SELECT count(*) FROM handover) BEGIN UPDATE highest SET own = 0.5; END"),
+    "what was added to it": ("is taken over", "AFTER UPDATE ON tail WHEN OLD.held = 2 BEGIN UPDATE tail SET ms = OLD.ms WHERE run_id = OLD.run_id; END"),
+    "how it ended": ("is taken over", "AFTER UPDATE ON run WHEN NEW.state = 'cleared' BEGIN UPDATE run SET task = 'x' WHERE run_id = NEW.run_id; END"),
+    "where the next began": ("is taken over", "AFTER INSERT ON begun BEGIN UPDATE begun SET children = 1.25; END"),
+    "the highest as it was begun": ("is taken over", "AFTER UPDATE ON highest BEGIN UPDATE highest SET own = OLD.own, children = OLD.children; END")}
+
+
+@JOURNALS
+@pytest.mark.parametrize("what", ALTERED)
+def test_what_was_written_is_read_again_as_a_run_ends_and_as_it_is_taken_over(path, journal, what):
+    """One row was changed each time, and it is not the one that was meant."""
+    when, trigger = ALTERED[what]
+    journal_of(path, journal)
+    if when == "ends":
+        book = TrialBook(path)
+        for table in ("_TAIL", "_OVER", "_TOP"):
+            book._db.execute(getattr(__import__("training.t0_entry", fromlist=["x"]), table))
+        book.close()
+        put(path, "CREATE TRIGGER altered " + trigger)
+        record, groups = enter(path, (1.0, 0.5), "run-1")
+        assert groups == 1 and record.halted is True
+    else:
+        left_at(path, 1.0, 1.0)
+        put(path, "CREATE TABLE IF NOT EXISTS begun (run_id TEXT PRIMARY KEY, own REAL NOT NULL, children REAL NOT NULL) STRICT", "CREATE TRIGGER altered " + trigger)
+        record, groups = enter(path, (1.5, 1.5), "run-2", "cash" if what == "where the next began" else "mtt")
+        assert groups == 0 and record.halted is True and [row[0] for row in rows_of(path, "run")] == ["run-1"]
+    if when == "ends":
+        assert enter(path, (2.0, 2.0), "run-3", "mtt")[1] == 0
+
+
+@pytest.mark.parametrize("trigger, stands", [("AFTER INSERT ON anomaly BEGIN UPDATE anomaly SET own = 0.5; END", 1), ("AFTER INSERT ON anomaly BEGIN DELETE FROM anomaly; END", 0),
+                                             ("BEFORE INSERT ON anomaly BEGIN SELECT RAISE(IGNORE); END", 0)])
+def test_a_note_that_is_not_there_as_it_was_given_is_none(path, trigger, stands):
+    left_at(path, 1.0, 1.0)
+    put(path, "CREATE TRIGGER altered " + trigger)
+    book = TrialBook(path)
+    assert note_back(book, "run-1", (1.0, 1.0)) is False and len(rows_of(path, "anomaly")) == stands
     book.close()

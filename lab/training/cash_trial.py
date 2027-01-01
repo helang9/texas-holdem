@@ -573,6 +573,11 @@ def _close(book, waiting, found):
     the book says. A run whose rows in the book are not the ones confirmed is not charged: the book is marked, and
     whatever makes the groups begins nothing further (`Accounts.doubt`)."""
     accounts = waiting.get("accounts")
+
+    def note(run_id):
+        if not note_back(book, run_id, waiting["seen"].noted()) and accounts is not None:
+            accounts.stop(run_id)  # the book does not take it: it is stopped by the other mark (review 8272)
+
     for field in ("evaluation", "training"):
         if field not in waiting:
             continue
@@ -598,14 +603,14 @@ def _close(book, waiting, found):
         booked = charge_after(book, run_id, lambda meter=meter: waiting["seen"].reached(meter), over=over,
                               also=waiting.get("also", 0) if field == "evaluation" else 0, accounts=accounts)
         if waiting["seen"].behind:
-            note_back(book, run_id, waiting["seen"].noted())
+            note(run_id)
         if booked is not None and found is not None:
             with contextlib.suppress(Exception):  # a run with no record of its own: the book has it
                 found = replace(found, **{field: run.charged_after(*booked)})
         break
     else:  # nothing is left to be charged: the evaluation had its last charge, by a meter that may have failed at it or since
         if "charged" in waiting and waiting["seen"].behind:
-            note_back(book, waiting["charged"], waiting["seen"].noted())
+            note(waiting["charged"])
     return found
 
 
