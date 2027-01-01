@@ -318,7 +318,8 @@ def test_what_is_given_is_the_entry_s_own_copy(tmp_path, monkeypatch, entry):
 @pytest.mark.parametrize("seconds, good", [(20, True), (61, False)])
 def test_the_time_the_last_looks_take_hides_no_overrun(tmp_path, monkeypatch, entry, of, seconds, good):
     """What is looked at after the last charge is as long as there may be calls, and is counted to the last run by nothing. So the
-    clock and the meter are looked at once more when it is done: past the limit there is no result, and what was used is booked."""
+    clock and the meter are looked at once more when it is done: past the limit there is no result, and what was used is booked. Within it that reading's processor time is the last run's like all before
+    it (review of c274492: 20 s of it were in nothing), and what only the clock showed is none."""
     host, paths, done = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch), []
     charged, real = once_charged(monkeypatch, entry, lambda: None), chunk_handover.Handing.still
 
@@ -336,7 +337,9 @@ def test_the_time_the_last_looks_take_hides_no_overrun(tmp_path, monkeypatch, en
     assert done and found.valid is good and (good or no_result(found, entry))
     assert found.reason == (None if good else "b:over" if entry == "the timing" else "report:over_limit")
     tail = rows(paths[0])["tail"][-1]
-    assert (tail[1], tail[3]) == (LAST[entry], int(not good)) and tail[2] == (61_000 if of == "the meter" and not good else 0)
+    assert (tail[1], tail[3]) == (LAST[entry], int(not good)) and tail[2] == (seconds * 1000 if of == "the meter" else 0)
+    if entry == "the timing" and good:
+        assert found.cost_ms == (500, 500 + tail[2])
 
 
 @pytest.mark.parametrize("entry", ["the timing", "the trial"])

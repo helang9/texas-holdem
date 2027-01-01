@@ -367,7 +367,8 @@ class _Watching:
                 # this takes time, and no leave is given in time that is gone.
                 return stands() and real(also=stands)
 
-            permit.left = real.left
+            for name in ("left", "stands", "unbegun"):  # the guard's, for whoever hands the call on
+                setattr(permit, name, getattr(real, name))
             args = (*args[:3], permit)
         return self._inner.call(step, args, cpu_left, wall_left)
 
@@ -721,9 +722,14 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
                 given["with_reserve_ms"] = CASE.budget.cpu_seconds * 1000
             # ... and both supervisors asked whose they are once more under each arm's registration lock (review
             # 8175893470): one that became another's after the look above is refused there - nothing registered.
-            given["with_held"] = lambda loose=loose, sent=sent, run_id=plan.run_id: \
+            # (and last of all again, for the book is read in between: `bound`)
+            bound = lambda loose=loose: _LOOSE if loose() else None
+            given["with_held"] = lambda loose=loose, sent=sent, run_id=plan.run_id, bound=bound: \
                 _LOOSE if loose() else "copy_changed" if moved() else "inputs_changed" if not sent.still() \
-                else accounts.taken_over(run_id) or beside.last(evidence)
+                else accounts.taken_over(run_id) or beside.last(evidence) or bound()
+            # ... and at the moment a group is made, a worker started or a hand let go, by whoever does it, after its last look
+            # at the clock (review of c274492): whose both are, down to their systems - eight names in memory, and no more.
+            given["with_bound"] = bound
             given["with_base"] = accounts.rests  # before anything of the book is changed there
             accounts.entered()
             # (a copy of this entry's own: what is given out is this, whatever is made of the run's own object afterwards)
@@ -881,15 +887,22 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
     # book. What is written after it nobody can see.
     if accounts.last() is not None:
         return Timing(False, otherwise(), tuple(records), tuple(wanted), difference)
+    # All of that was looked at since the last charge. So the meter and the clock are asked once more (review of f0d9629):
+    # past arm b's limit by now there is no timing, and what was used is booked to it, over. Within it, what that reading
+    # showed is arm b's cost like the rest (review of c274492): booked, once, before any figure is made of it. What is used
+    # after it is in nobody's.
+    if accounts.past(measures[1]["meter"], late):
+        accounts.booked(True)  # (that very reading: it is not asked for again)
+        counts.note(book, plans[1].run_id, "speed:t0-b")
+        records[1:] = [accounts.brought(1, records[1])]
+        return Timing(False, "b:over" if accounts.wrong is None else otherwise(), tuple(records))
+    if accounts.booked() is None or accounts.wrong is not None:
+        return Timing(False, "b:usage_unknown" if accounts.wrong is None else otherwise(), tuple(records))
+    whole = [accounts.cost_ms(number) for number in (0, 1)]
     records = [accounts.brought(number, record) for number, record in enumerate(records)]  # with what was charged since
     done = tuple(record.outcome.hands for record in records)
     timing = Timing(True, None, tuple(records), tuple(wanted), difference, done, tuple(whole), tuple(inside),
                     tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole), taken=taken)
-    # All of that was looked at since the last charge and is in nobody's figure. So the meter and the clock are asked once
-    # more (review of f0d9629): past arm b's limit by now there is no timing, and what was used is booked to it, over.
-    if accounts.past(measures[1]["meter"], late):
-        counts.keep(book, plans[1].run_id, "speed:t0-b", measures[1]["meter"], True, accounts)
-        return Timing(False, "b:over" if accounts.wrong is None else otherwise(), tuple(records))
     # As these are readings too, at which anything may have become another (reviews 8176299883, 8177017745, 8177432439), it
     # is looked at once more whether anything has - and what that takes nobody sees: whatever comes last, a look or a
     # reading, the other is not after it. So it is only what has a fixed most to it and has just been seen to fit in
