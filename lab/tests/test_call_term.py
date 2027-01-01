@@ -280,7 +280,7 @@ def shut(sim):
 
 GATE = 2  # the first worker's gate is the third pipe there is: the two ways come before it
 NAME = (WORK + "\n").encode()
-SAID = {"raises": OSError("taken all the same"), "interrupted": KeyboardInterrupt(), "nothing": 0, "no word": None, "yes": True, "two": 2}
+SAID = {"raises": OSError("taken all the same"), "interrupted": KeyboardInterrupt(), "nothing": 0, "no word": None, "yes": True, "two": 2}  # ("one more": than it was given)
 
 
 def at_the_gate(sim, name=None, spoil=None, take=None, until=None):
@@ -304,7 +304,7 @@ def at_the_gate(sim, name=None, spoil=None, take=None, until=None):
             sim.pipes[GATE] = sim.pipes[GATE][:-1]
         if isinstance(SAID.get(how), BaseException):
             raise SAID[how]
-        return took if how is None else SAID[how]
+        return took if how is None else len(data) + 1 if how == "one more" else SAID[how]
 
     sim.write = write
 
@@ -335,7 +335,7 @@ WAYS = {  # by which a worker that was left is found gone later
 
 @pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("spoil", ["raises", "interrupted", "nothing", "no word", "yes", "two"])
-@pytest.mark.parametrize("name, take", [(None, None), (None, 7), (None, 1), ("raises", None), ("raises", 7), ("interrupted", None), ("nothing", 1), ("no word", None)])
+@pytest.mark.parametrize("name, take", [(None, None), (None, 7), (None, 1), ("raises", None), ("raises", 7), ("interrupted", None), ("nothing", 1), ("no word", None), ("one more", None), ("one more", 7), ("one more", 1)])
 def test_a_gate_that_may_hold_the_whole_name_is_open_as_long_as_somebody_may_be_behind_it(name, take, spoil, way):
     """P1 (review 8272800166): the byte that spoils the name not known to be written, the worker not known to be gone, and the gate was
     closed - which let him in. It is kept, as he is: nothing is made beside him, whatever is asked; and it is closed once, by
@@ -368,7 +368,7 @@ def test_a_gate_that_may_hold_the_whole_name_is_open_as_long_as_somebody_may_be_
     assert sim.names().count("released") == 1 and sim.names().count("fork") == 2
 
 
-@pytest.mark.parametrize("name, spoil, take, whole", [(None, None, None, True), (None, None, 7, True), ("raises", None, None, True), ("interrupted", None, 1, True), (None, "raises", 7, False), (None, "nothing", 1, False)])
+@pytest.mark.parametrize("name, spoil, take, whole", [(None, None, None, True), (None, None, 7, True), ("raises", None, None, True), ("interrupted", None, 1, True), ("one more", None, None, True), ("one more", None, 1, True), (None, "raises", 7, False), (None, "nothing", 1, False)])
 def test_a_gate_known_to_hold_no_name_is_closed_though_somebody_is_behind_it(name, spoil, take, whole):
     """Spoilt, by a write that said it was: or only begun, where the time went with its first piece. What is in it is nobody's
     name; its closing ends him, and he is owed for all the same."""
@@ -387,6 +387,32 @@ def test_a_gate_known_to_hold_no_name_is_closed_though_somebody_is_behind_it(nam
         system.spawn(WORK, ("the order",))
     assert sim.pipes[GATE] == (NAME + SPOILT if whole else NAME[:take]) and shut(sim) is True and "released" not in sim.names()
     assert set(sim.end_of) == sim.closed and ops._owing() == 1 and ops.frozen == "child_left"
+
+
+@pytest.mark.parametrize("spoils", [True, False])
+@pytest.mark.parametrize("there, over", [(0, 1), (1, 1), (7, 1), (28, 1), (29, 1), (0, 100), (29, 100)])
+def test_a_write_that_says_it_took_more_than_it_was_given_says_nothing(there, over, spoils):
+    """Review 8277931751: 29 given and 30 said, whatever did get there. It is refused, and the gate may hold the whole name."""
+    sim = lets_go(Calls())
+    sim.lingers = True
+    ops, real = ops_on(sim), sim.write
+
+    def write(fd, data):
+        if sim.end_of[fd] != (GATE, "w"):
+            return real(fd, data)
+        if bytes(data) == SPOILT:
+            return real(fd, data) if spoils else 0
+        sim.pipes[GATE] = sim.pipes.get(GATE, b"") + bytes(data[:there])
+        return len(data) + over
+
+    sim.write = write
+    system = CgroupSystem(HostAdapter(ops, enabled=True), ROOT, "run-t", enabled=True)
+    with pytest.raises(StartFailed) as failed:
+        system.spawn(WORK, ("the order",))
+    assert failed.value.started is True and sim.pipes[GATE] == NAME[:there] + (SPOILT if spoils else b"")
+    assert shut(sim) is spoils and (ops.frozen, ops._owing()) == ("child_left", 1) and "released" not in sim.names()
+    sim._gone(101)
+    assert ops._owing() == 0 and ops.frozen is None and shut(sim) is True and set(sim.end_of) == sim.closed and "released" not in sim.names()
 
 
 @pytest.mark.parametrize("at", ["kill", "wait", "close", "the clock"])

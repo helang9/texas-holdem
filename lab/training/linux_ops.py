@@ -871,7 +871,7 @@ class LinuxOps:
                 self._held()  # before every piece: what was not said yet is not said once anything is amiss
                 whole = True  # from the asking on, until it is known to be short: a write that breaks off may have been taken
                 wrote = calls.write(gate, said)
-                if type(wrote) is not int or wrote < 1:
+                if type(wrote) is not int or not 1 <= wrote <= len(said):  # more than was given: how much is there nobody knows
                     raise Refused("gate_not_said")
                 said = said[wrote:]
                 whole = said == b""
