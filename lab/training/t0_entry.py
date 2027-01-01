@@ -567,6 +567,11 @@ def _above(left, top):
     return any(was > most for pair, _ in left.values() for was, most in zip(pair, top))
 
 
+def _stands_below(db, top):
+    """`_above`, of the highest as the book has it: one that is there."""
+    return top is not None and db.execute("SELECT count(*) FROM highest").fetchall() != [(0,)] and _above(_left(db) or {}, top)
+
+
 def _released(book):
     """(runs, tails, readings left) as one other connection finds them, in one reading; all None when any cannot be read."""
     try:
@@ -597,6 +602,9 @@ def note_back(book, run_id, high):
         db.execute(_ODD)
         db.execute("BEGIN IMMEDIATE")
         wrote = _noted(db, run_id, (own, children))
+        if db.execute("SELECT count(*) FROM anomaly").fetchall() == [(0,)]:  # (none there: what was changed with the try is not to stay)
+            db.execute("ROLLBACK")
+            return False
         db.execute("COMMIT")  # (one that says something else stops the book all the same)
         # ... and read again (review 8160068315): a write that was let pass and left nothing is no note
         return wrote and db.execute("SELECT count(*) FROM anomaly WHERE run_id = ?", (run_id,)).fetchall() == [(1,)]
@@ -619,7 +627,8 @@ def _marked(book, change, trial_id, then):
         if db.in_transaction:
             return False
         db.execute("BEGIN IMMEDIATE")
-        if db.execute(change, (trial_id,)).rowcount == 1 and book.unconfirmed(db) == then:
+        was = db.total_changes
+        if db.execute(change, (trial_id,)).rowcount == 1 and db.total_changes == was + 1 and book.unconfirmed(db) == then:
             db.execute("COMMIT")
             return True
         db.execute("ROLLBACK")
@@ -751,6 +760,13 @@ def _told(now, since):
     return sound, tuple(float(x) if ok else was for x, was, ok in zip(now, since, sound))
 
 
+def _learned(now, since):
+    """What is known by the meter's word `now` of a use from `since` on: each count for itself (review 8287718664) - one that cannot be
+    told takes nothing of the other with it, and is as it was. None when neither can."""
+    sound, high = _told(now, since)
+    return high if sound is not None and any(sound) else None
+
+
 def _unbooked(run_id, pair):
     """What a halt says of a reading that is charged to nobody, or was where the book lost something else."""
     return json.dumps(["account_differs", run_id, None, None, None, pair])
@@ -795,7 +811,7 @@ def charge_after(book, run_id, meter, over=False, also=0, accounts=None, whole=F
     A meter that says nothing at all is no such charge: the run is marked over, in the one transaction, and the caller notes it."""
     db, found, own, high, undo = book._db, None, accounts is None, None, lambda: None
     top = was_top = None
-    strayed, shown, given, ending = False, None, opened is not None, False
+    strayed, since, given, ending = False, None, opened is not None, False
     now = heard = _UNASKED  # (until the meter has come back, whatever with)
     whole = whole and accounts is not None
     other = accounts.beside() if whole else None
@@ -844,7 +860,6 @@ def charge_after(book, run_id, meter, over=False, also=0, accounts=None, whole=F
             except Exception:  # noqa: BLE001
                 now = None
             sound, high = _told(now, since)
-            shown = _reading(lambda: now) or high
             try:
                 over = over() if callable(over) else over
             except Exception:  # noqa: BLE001 - a limit that cannot be asked after is not known to be kept
@@ -869,8 +884,8 @@ def charge_after(book, run_id, meter, over=False, also=0, accounts=None, whole=F
                 if opened.late() and not opened.out():  # (what that costs the book is found by what stood there before it)
                     raise ValueError("the book does not let go of it")
                 strayed = strayed or _own(db) != (at[0] + opened.late(), at[1])
-                with contextlib.suppress(sqlite3.Error):
-                    raised = _raised_or_as_it_was(db, high)
+                with contextlib.suppress(sqlite3.Error):  # (a highest that stands below what was left stops the book for what an earlier charge came to: it stays)
+                    raised = not _stands_below(db, was_top) and _raised_or_as_it_was(db, high)
                 if not db.in_transaction:
                     raise sqlite3.OperationalError("no transaction")
                 top = None if was_top is None else tuple(max(one, other) for one, other in zip(was_top, high))
@@ -916,35 +931,39 @@ def charge_after(book, run_id, meter, over=False, also=0, accounts=None, whole=F
         ending = True
         db.execute("COMMIT")
     except (sqlite3.Error, ValueError, TypeError, IndexError, OverflowError):
-        found = None
-        undo()
-        if accounts is not None:
-            accounts.showed(shown)  # (first, for `end`: wherever this is broken off)
         try:
+            found = None
+            undo()
+            if accounts is not None:
+                accounts.showed(None if now is _UNASKED else now, since)  # (first, for `end`: wherever this is broken off)
             try:
                 if db.in_transaction:
                     db.execute("ROLLBACK")
                 if accounts is not None:  # nothing is charged, and what is known of it is in the mark
                     accounts.stop(run_id, meter if opened is not None and opened.guards() else None, None if looked else "line_lost")
-                else:
-                    db.execute("BEGIN IMMEDIATE")
-                    db.execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,))  # not known to be within a limit
-                    db.execute("COMMIT")
+                elif opened is not None:
+                    there = opened.guards()
+                    if high is None and opened.way is None:  # (somebody else had the book)
+                        opened.put(True)
+                    if there or opened.guards():  # (else the book is as it was, and nothing is written that nothing would stop: review 8287718664)
+                        db.execute("BEGIN IMMEDIATE")
+                        _Exact(db).execute("UPDATE tail SET over = 1 WHERE run_id = ?", (run_id,))  # not known to be within a limit
+                        db.execute("COMMIT")
             except sqlite3.Error:
                 with contextlib.suppress(sqlite3.Error):
                     if db.in_transaction:
                         db.execute("ROLLBACK")
             try:
-                if accounts is None:  # what it came to is not in the book: it is said there, by what stops it
-                    if high is not None:
-                        _stilled_alone(db, run_id, high, _unbooked(run_id, high))
-                    elif opened is not None and opened.way is None:  # (somebody else had the book)
-                        opened.put(True)
+                if accounts is None and high is not None:  # what it came to is not in the book: it is said there, by what stops it
+                    _stilled_alone(db, run_id, high, _unbooked(run_id, high))
             except sqlite3.Error:
                 with contextlib.suppress(sqlite3.Error):
                     if db.in_transaction:
                         db.execute("ROLLBACK")
         except BaseException:  # broken off there: it is said all the same, as below
+            undo()
+            if accounts is not None:
+                accounts.showed(None if now is _UNASKED else now, since)
             with contextlib.suppress(sqlite3.Error):
                 if db.in_transaction:
                     db.execute("ROLLBACK")
@@ -959,14 +978,15 @@ def charge_after(book, run_id, meter, over=False, also=0, accounts=None, whole=F
         undo()
         if accounts is not None and heard is not _UNASKED and now is _UNASKED and accounts.answered() is not heard:
             now, = accounts.answered()  # (the meter itself had; it was broken off in what this entry reads it by)
-        told, shown = given or now is not _UNASKED, shown or _reading(lambda: now)
+        told = given or now is not _UNASKED
+        high = high if high is not None or since is None or now is _UNASKED else _learned(now, since)
         with contextlib.suppress(sqlite3.Error):
             if db.in_transaction:
                 db.execute("ROLLBACK")
-            if accounts is None and (high or shown) is not None:
-                _stilled_alone(db, run_id, high or shown, _unbooked(run_id, high or shown))
-        if accounts is not None and (told or accounts.wrong is not None):
-            accounts.showed(shown)
+            if accounts is None and high is not None:
+                _stilled_alone(db, run_id, high, _unbooked(run_id, high))
+        if accounts is not None and (told or accounts.wrong is not None or accounts.more()):
+            accounts.showed(None if now is _UNASKED else now, since)
             accounts.stop(run_id)
         elif not told and not strayed and opened is not None:  # ... before that nothing was learned that could be lost: the book is as it was
             with contextlib.suppress(sqlite3.Error):
@@ -974,6 +994,8 @@ def charge_after(book, run_id, meter, over=False, also=0, accounts=None, whole=F
         raise
     finally:
         if accounts is not None:
+            if ending and found is not None and not db.in_transaction:
+                accounts.ended(opened)
             accounts.opened(None, None)
         if other is not None:
             other.close()
@@ -1272,6 +1294,7 @@ class Accounts:
         self._at = None  # `_version` as it was when the book was last looked at whole and was well
         self._shown = None  # what the meter showed at the last reading (`past`), as it was given
         self._brief = False  # whether that is being booked: then it is asked whether anybody wrote to the book, and not all of it read
+        self.most = lambda: None  # the most of each count that the entry's readers were shown, or None for one: set by the entry
         self.answers = lambda: None  # the meter's very last word, in a list of its own each time, before anything is made of it: set by the entry
         self._last_open = None  # ... and the one the last reading was taken under, until that is booked (`past`)
         self._open = None  # the charge that is under way (`opened`)
@@ -1786,7 +1809,14 @@ class Accounts:
         that says what is known by now, is put in its place once it is seen to be there. A book that takes none is stopped
         another way, in the same transaction (`_stilled`). Whether it is stopped."""
         if meter is not None:
-            self.showed(_reading(meter))
+            heard = self.answered()
+            try:
+                with contextlib.suppress(Exception):  # it says nothing
+                    self.showed(meter())
+            except BaseException:
+                if self.answered() is not heard:
+                    self.showed(*self.answered())
+                raise
         said = self._said(run_id)
         try:
             db.execute("CREATE TABLE IF NOT EXISTS unconfirmed (trial_id TEXT PRIMARY KEY) STRICT")  # (as a book is made with)
@@ -1842,10 +1872,24 @@ class Accounts:
         if self._last_open is opened:
             self._last_open = None
 
-    def showed(self, pair):
-        """A reading that is charged to nobody: each count is the most that was shown, whatever a later reading says (review 8285079439)."""
-        if pair is not None:
-            self._unbooked = pair if self._unbooked is None else tuple(map(max, self._unbooked, pair))
+    def showed(self, now, since=None):
+        """The meter's word of a use that is charged to nobody, from `since` on, or from what the last run left: each count by itself is the
+        most that was shown, whatever it or the other says later (reviews 8285079439, 8287718664)."""
+        account = self._runs[-1][1] if self._runs else None
+        if since is None:
+            since = (0.0, 0.0) if account is None else account.left[0][:2] if account.left else account.top or (0.0, 0.0)
+        for pair in (_learned(now, since), self.more()):
+            if pair is not None:
+                self._unbooked = pair if self._unbooked is None else tuple(map(max, self._unbooked, pair))
+
+    def more(self):
+        """What the entry's readers were shown beyond what the last run left, whoever asked them and whatever they showed since - each count by
+        itself; None where that is nothing."""
+        account = self._runs[-1][1] if self._runs else None
+        if account is None or not account.left:
+            return None
+        pair = _learned(self.most(), account.left[0][:2])
+        return pair if pair != account.left[0][:2] else None
 
     def _marked(self):
         db = self._book._db
@@ -1864,7 +1908,7 @@ class Accounts:
                     self.doubt(len(self._runs) - 1, "account_differs")
         if self._last_open is not None:  # the last reading was taken, and it never came to its being booked
             self._last_open = None
-            self.showed(_reading(lambda: self._shown))
+            self.showed(self._shown)
             self.stop(self._last_id())
         if (self.wrong is not None or self._unbooked is not None) and not self._marked():
             self.stop(self._last_id())

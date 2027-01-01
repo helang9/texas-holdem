@@ -234,6 +234,10 @@ class _Seen:
             self._cells.setdefault(read, cell)
         return cell
 
+    def most(self):
+        """The most of each count that any reader was shown, or None for one."""
+        return tuple(self._cells["meter"]["high"]) if "meter" in self._cells else (None, None)
+
     def clocks(self, readers):
         cell = self._cell(readers, {"last": None, "gone": False})
 
@@ -928,7 +932,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return Trial(False, "evaluation:inputs_changed")
     # What is written and confirmed of each run from here on: the book is held to it, whole (CASH-10C, review of ce6713f).
     accounts = waiting["accounts"] = Accounts(book, plan.book_path, beside_both.stays)
-    accounts.answers = lambda: seen.raw
+    accounts.answers, accounts.most = lambda: seen.raw, seen.most
     waiting["ending"].append(accounts)
     otherwise = lambda: f"{_SIDES[accounts.wrong[0]]}:{accounts.wrong[1]}"
     # Whose both supervisors are, down to their systems: asked last of what each run is held to, and at the moment a group is
