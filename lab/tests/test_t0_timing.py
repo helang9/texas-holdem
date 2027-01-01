@@ -1391,7 +1391,7 @@ def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(path, chunk, l
     moved = TrialBook(path + ".moved")
     try:
         assert sum(row[6] for row in moved.trials()) == used and len(moved.trials()) == 2  # what was used stays, there
-        assert moved.unconfirmed() == (['["charge_open", "speed-b"]'] if charged else [])  # ... and that one charge did not end
+        assert [json.loads(one)[:2] for one in moved.unconfirmed()] == ([["charge_open", "speed-b"]] if charged else [])  # ... and that one charge did not end
     finally:
         moved.close()
     empty = TrialBook(path)
