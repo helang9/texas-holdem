@@ -75,3 +75,52 @@ def test_a_book_with_a_charge_that_was_taken_back_is_not_held_here(tmp_path, mon
             assert stops[0] == "settle_unconfirmed"
             for reading in (1.0, 2.0, 90.0):
                 assert last.later(one, reading, reading, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("what", ["another run changed at the last charge alone", "the counter as well", "broken off", None])
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+def test_a_book_of_which_a_charge_changed_more_or_was_broken_off_is_not_held_here(tmp_path, monkeypatch, entry, what, journal):
+    """Review 8283595865: another run's 7 ms more, and 125 ms the meter had shown and nobody was charged, were in a book that was held."""
+    if entry == "the trial" and (what in ("the counter as well", None) or journal == "DELETE"):
+        pytest.skip("the same way as the timing's, and each of these takes long")
+    first, entries = "speed-a" if entry == "the timing" else "run-t", last.t0_entry
+    hits = (*last.HITS, last.BUMP.format(last=last.LAST[entry], first=first, nth=2)) if what == "the counter as well" else ()
+    last.made_before(monkeypatch, tmp_path, entry, journal, (entries._OVER,), (entries._TAIL,), *[(one,) for one in hits])
+    last.shown_last(monkeypatch, 0.0, 0.125)
+    puts, put_there, real = [], entries._Open._put, entries.Accounts.booked
+
+    def more(one, way):
+        there = put_there(one, way)
+        puts.append(one.run_id)
+        if one.run_id == last.LAST[entry] and puts.count(one.run_id) == 2:
+            one.db.execute("UPDATE tail SET ms = ms + 7 WHERE run_id = ?", (first,))
+        return there
+
+    def booked(one, over=False, also=0):
+        def broken():
+            raise KeyboardInterrupt
+
+        return real(one, broken, also)
+
+    if what == "another run changed at the last charge alone":
+        monkeypatch.setattr(entries._Open, "_put", more)
+    if what == "broken off":
+        monkeypatch.setattr(entries.Accounts, "booked", booked)
+    host, paths = last.machine() if entry == "the timing" else last.OnLinux(piece=4096), last.opened(monkeypatch)
+    run = last.timing if entry == "the timing" else last.trial
+    if what == "broken off":
+        with pytest.raises(KeyboardInterrupt):
+            run(tmp_path, host, journal=journal)
+    else:
+        found, *_ = run(tmp_path, host, journal=journal)
+        assert last.no_result(found, entry) == (what is not None)
+    path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
+    last.last_look.changed(path, (f"PRAGMA journal_mode = {journal}",))
+    stages = (SimpleNamespace(plan=SimpleNamespace(book_path=path)),)
+    seen = run_material._looked_at([(stages, SimpleNamespace(joint=None))], SimpleNamespace(given=()), True)
+    line = next(iter(run_material._booked(stages, seen)))
+    assert seen.read and seen.why is None and line[:3] == ("taking_away", "book", run_material.GAP if what else run_material.HELD)
+    assert what is None or line[3] == "settle_unconfirmed"
+    for reading in (1.0, 2.0, 90.0) if what else ():
+        assert last.later(path, reading, reading, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
