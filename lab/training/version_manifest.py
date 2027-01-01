@@ -80,7 +80,7 @@ WIRE = "ea75377dd893c598d16e8e1ca8dc63a42848f2cd"  # 10B, #84 with the branch on
 BOOKING = "35d3e95135d43a7db3ce63f02cd3afb09a5a3b14"  # #51
 RESUME = "7680f7e6dd01df1d9aee6d28b1c8682e9b6e6891"  # #20
 LEDGER = "57a44494012eadfd4bd75ffcf88b60c695865388"  # #4
-ASKED = "f052a104c34bb1db5f73760995696af6b5f33baa"  # 10C: a call's line is booked with its trial and its group taken away after, over 10A
+ASKED = "cff57edc43fb1c13cceb058debbdb87cfea4ab24"  # 10C: a call's line is booked with its trial and its group taken away after, over 10A
 
 # In order. "all": every path of the commit. "missing": those of the commit no rule before it gave. A tuple: those
 # paths, replacing what a rule before gave. (Review 8132134110 for the three of the books; 8196768765 for the rest.)
@@ -171,7 +171,7 @@ MANIFEST = (
     ("training/paired_update.py", MAIN, "9b32465314df6ace7f485d8b565fdfd47cd810a3509d07d7c8a6bbdbda4d9585"),
     ("training/prestart_check.py", ASKED, "fe4ae17da7114c600e5cca89c2addc700a484f0c0fc7c405201686d133675b71"),
     ("training/start_evidence.py", MAIN, "b5006d5dbe3b3d95486a8a552cd03aae808a9091991b9f76295894bbc449052f"),
-    ("training/t0_entry.py", ASKED, "ca1a961fa0699559e2eb242dd2a90c616433a3ca9c50ac0f3dbf49771593fdbe"),
+    ("training/t0_entry.py", ASKED, "5f2b74a5497bbcbae8cc21e3374ed141607136e254f03490c2a3b100aa2d7259"),
     ("training/t0_timing.py", ASKED, "91f242f1a1538ef3b5604011ae0083907836de39fbac89f3b3a0d9e83318755a"),
     ("training/table_run.py", MAIN, "09bc1bcf5cfadbb0d5544d5ec35009f3fd86006e175d419377e7689c15a5c9f0"),
     ("training/trial_guard.py", ASKED, "4fce5530da489b9f0257755e490ff0b9b1ac3e08365b533485ff54f3b03c929d"),
