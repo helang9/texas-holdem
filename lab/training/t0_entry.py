@@ -558,7 +558,7 @@ def _shown_by(db, left):
     top = _top(db)
     if top is None or db.execute("SELECT count(*) FROM highest").fetchall() != [(0,)]:
         return top
-    return tuple(max(counts) for counts in zip(top, *(pair for pair, _ in (left or {}).values())))
+    return None if left is None else tuple(max(counts) for counts in zip(top, *(pair for pair, _ in left.values())))
 
 
 def _above(left, top):
@@ -568,8 +568,10 @@ def _above(left, top):
 
 
 def _stands_below(db, top):
-    """`_above`, of the highest as the book has it: one that is there."""
-    return top is not None and db.execute("SELECT count(*) FROM highest").fetchall() != [(0,)] and _above(_left(db) or {}, top)
+    """`_above`, of the highest as the book has it: one that is there. Also where it is not known, for one of them cannot be read: that
+    is not that there is none (review 8289946553), and what may be all that stops the book is not taken from it."""
+    left = _left(db)
+    return top is None or left is None or db.execute("SELECT count(*) FROM highest").fetchall() != [(0,)] and _above(left, top)
 
 
 def _released(book):
