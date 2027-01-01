@@ -78,7 +78,7 @@ def test_a_book_with_a_charge_that_was_taken_back_is_not_held_here(tmp_path, mon
 
 
 @pytest.mark.parametrize("journal", ["DELETE", "WAL"])
-@pytest.mark.parametrize("what", ["another run changed at the last charge alone", "the counter as well", "broken off", None])
+@pytest.mark.parametrize("what", ["another run changed at the last charge alone", "the counter as well", "broken off", "broken off at the clock right after the reading", None])
 @pytest.mark.parametrize("entry", ["the timing", "the trial"])
 def test_a_book_of_which_a_charge_changed_more_or_was_broken_off_is_not_held_here(tmp_path, monkeypatch, entry, what, journal):
     """Review 8283595865: another run's 7 ms more, and 125 ms the meter had shown and nobody was charged, were in a book that was held."""
@@ -105,11 +105,17 @@ def test_a_book_of_which_a_charge_changed_more_or_was_broken_off_is_not_held_her
 
     if what == "another run changed at the last charge alone":
         monkeypatch.setattr(entries._Open, "_put", more)
+    def cut():
+        raise KeyboardInterrupt
+
+    past, off = entries.Accounts.past, what in ("broken off", "broken off at the clock right after the reading")  # (the latter: review 8285079439)
     if what == "broken off":
         monkeypatch.setattr(entries.Accounts, "booked", booked)
+    elif off:
+        monkeypatch.setattr(entries.Accounts, "past", lambda one, meter, late, *given: past(one, meter, cut, *given))
     host, paths = last.machine() if entry == "the timing" else last.OnLinux(piece=4096), last.opened(monkeypatch)
     run = last.timing if entry == "the timing" else last.trial
-    if what == "broken off":
+    if off:
         with pytest.raises(KeyboardInterrupt):
             run(tmp_path, host, journal=journal)
     else:
