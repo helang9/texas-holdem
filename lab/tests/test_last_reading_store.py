@@ -1057,6 +1057,76 @@ def test_a_book_that_takes_no_mark_is_stopped_by_a_note_and_if_it_takes_none_by_
     assert said_of(path)[0] == (("meter_went_back", ""),)
 
 
+LATER_LOST = {  # the highest is raised, and what is written after it in the same transaction costs the book that row
+    "gone with the reading left": "CREATE TRIGGER lost AFTER UPDATE ON handover WHEN NEW.own + NEW.children > {most} BEGIN DELETE FROM highest; END",
+    "gone with the cost": "CREATE TRIGGER lost AFTER UPDATE ON tail WHEN NEW.ms > OLD.ms AND (SELECT own + children FROM highest) > {most} BEGIN DELETE FROM highest; END"}
+TAKES = {"both": (), "no mark": NO_MARK, "no note": NO_NOTE, "neither": (*NO_MARK, *NO_NOTE)}
+
+
+def each_from_as_it_was_left(tmp_path, path, base, kids, *undone):
+    """A copy of the book for each who comes: by the same name, another and for another task; lower, as shown, and straight away higher."""
+    at = tmp_path / "copies"
+    at.mkdir()
+    book = last_look.TrialBook(path)
+    n = 0
+    for own, theirs in ((1.0, base), (1.0, base + kids), (2.0, 2.0), (90.0, 90.0)):
+        for who in (last_look.WHO, ("speed", "speed-b", "t0-b", False), ("speed", "run-9", "z", False), ("cash", "run-e", "z", False), ("cash", "run-9", "z", False), ("mtt", "run-9", "z", False)):
+            copy, n = str(at / f"{n}.db"), n + 1
+            book._db.execute("VACUUM INTO ?", (copy,))
+            last_look.changed(copy, *((f"DROP TRIGGER IF EXISTS {name}",) for name in undone))
+            was = rows(copy)["trial"]
+            assert later(copy, own, theirs, who)[:2] == ("refused", 0), (own, theirs, who)
+            assert enter(copy, (own, theirs), who[1], who[0])[1] == 0, (own, theirs, who)
+            assert rows(copy)["trial"] == was and said_of(copy)[0] != ()
+    book.close()
+
+
+@JOURNALS
+@pytest.mark.parametrize("takes", TAKES)
+@pytest.mark.parametrize("fault", [*LOST, *LATER_LOST])
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+def test_a_raising_that_cost_the_highest_reading_leaves_the_book_stopped_whatever_else_it_does_not_take(tmp_path, monkeypatch, entry, fault, takes, journal):
+    """Review 8280583570: the one row was gone by the entry's own raising, neither a mark nor a note was taken, and the book was
+    like one from before the highest was kept: another task's run was begun on it. What was used is booked; the lost row is not."""
+    base = BASE[entry]
+    if fault == "one count only":
+        pytest.skip("nothing of this process's own is shown more here")
+    if entry == "the trial" and ([*LOST, *LATER_LOST].index(fault) + list(TAKES).index(takes) + (journal == "WAL")) % 3 and (fault, takes) != ("the row gone", "neither"):
+        pytest.skip("the same way as the timing's, and each of these takes long")
+    lost = ("CREATE TRIGGER lost " + LOST[fault].format(when=f"NEW.children > {base + 0.05}"),) if fault in LOST else (LATER_LOST[fault].format(most=1.0 + base + 0.05),)
+    made_before(monkeypatch, tmp_path, entry, journal, (t0_entry._OVER,), (t0_entry._TAIL,), lost, *[(one,) for one in TAKES[takes]])
+    shown_last(monkeypatch, 0.0, 0.125)
+    host, paths = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch)
+    found, *_ = (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
+    path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
+    now, (stops, *used) = rows(path), said_of(path)
+    assert no_result(found, entry) and found.reason.endswith("account_differs"), found.reason
+    assert used == ([ALL[entry] + 125, 0] if entry == "the timing" else [0, ALL[entry] + 125])
+    assert now["handover"][-1][2:4] == pytest.approx((1.0, base + 0.125)) and stops != ()
+    if fault in LOST:  # the raising that was none is taken back, and no more than that
+        assert now["highest"][0][2:] == pytest.approx((1.0, base))
+    assert (len(now["unconfirmed"]) == 1) == (takes in ("both", "no note"))
+    if takes == "neither":
+        assert now["unconfirmed"] == [] and now["anomaly"] == [] and [row[-1] for row in now["tail"]][-1] == 1  # held again
+    each_from_as_it_was_left(tmp_path, path, base, 0.125)
+    each_from_as_it_was_left(tmp_path / "copies", path, base, 0.125, "lost", "nomark", "nonote")  # and with what was wrong put right
+
+
+@JOURNALS
+def test_and_a_book_that_lets_go_of_no_settled_run_is_turned_away_by_the_reading_that_run_left(tmp_path, monkeypatch, journal):
+    """Neither a mark, nor a note, nor the run held again: the highest as it was is below what was left."""
+    made_before(monkeypatch, tmp_path, "the timing", journal, (t0_entry._TAIL,), ("CREATE TRIGGER lost " + LOST["the row gone"].format(when="NEW.children > 1.05"),), NO_MARK, NO_NOTE,
+                ("CREATE TRIGGER nohold BEFORE UPDATE ON tail WHEN OLD.held = 2 AND NEW.held = 1 BEGIN SELECT RAISE(IGNORE); END",))
+    shown_last(monkeypatch, 0.0, 0.125)
+    found, *_ = timing(tmp_path, machine(), journal)
+    path = str(tmp_path / "t0.db")
+    now = rows(path)
+    assert no_result(found, "the timing") and now["tail"][-1][-1] == 2 and now["unconfirmed"] == now["anomaly"] == []
+    assert now["highest"][0][2:] == (1.0, 1.0) and now["handover"][-1][2:4] == (1.0, 1.125)
+    for own, kids, who in ((2.0, 2.0, "mtt"), (1.0, 1.125, "cash"), (90.0, 90.0, "speed")):
+        assert enter(path, (own, kids), "run-9", who)[1] == 0
+
+
 @JOURNALS
 @pytest.mark.parametrize("rise", RISES)
 def test_a_note_in_the_place_of_the_mark_says_what_was_shown_and_not_booked(tmp_path, monkeypatch, journal, rise):

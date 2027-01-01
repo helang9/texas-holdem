@@ -1278,6 +1278,31 @@ def test_a_charge_by_which_the_highest_was_not_raised_is_within_no_limit_and_sto
         assert enter(path, reading, f"run-{n + 2}")[1] == 0
 
 
+@JOURNALS
+@pytest.mark.parametrize("fault", LOST)
+@pytest.mark.parametrize("held", [True, False])
+def test_a_raising_that_failed_is_taken_back_alone_and_the_run_is_held_where_no_note_is_taken(path, journal, fault, held):
+    """Review 8280583570: the cost and the reading left are booked, the highest stands as it was, and nobody begins on it."""
+    journal_of(path, journal)
+    book, record, accounts, _ = settled(path)
+    (own, children, _), = record.account.left
+    (ms, over, two), = [row[1:] for row in rows_of(path, "tail")]
+    top = rows_of(path, "highest")
+    for one in ("put BEFORE INSERT ON anomaly", "mark BEFORE INSERT ON unconfirmed"):
+        book._db.execute(f"CREATE TRIGGER {one} BEGIN SELECT RAISE(IGNORE); END")
+    book._db.execute("CREATE TRIGGER lost " + LOST[fault])
+    assert charge_after(book, "run-1", lambda: (own, children + 0.125), accounts=accounts if held else None) == (125, not held)
+    if held:
+        assert accounts.wrong == (0, "line_lost" if fault == "refused" else "account_differs")  # (a statement that failed is heard as one)
+        accounts.end()
+    assert rows_of(path, "tail") == [("run-1", ms + 125, int(not held), 1)] and (over, two) == (0, 2) and rows_of(path, "highest") == top
+    assert rows_of(path, "handover")[0][1:3] == (own, children + 0.125) and rows_of(path, "anomaly") == [] and book.unconfirmed() == []
+    book.close()
+    for shown in ((own, children), (own, children + 0.125), (9.0, 9.0)):
+        for kind in ("cash", "speed", "mtt"):
+            assert enter(path, shown, "run-9", kind)[1] == 0
+
+
 @pytest.mark.parametrize("before", [None, "DROP TABLE highest", "DELETE FROM highest", "UPDATE highest SET own = 5.0"])
 def test_a_charge_raises_the_highest_each_count_for_itself_and_puts_it_where_there_was_none(path, before):
     """(5.0: another's entry that was turned away has shown so much.)"""
