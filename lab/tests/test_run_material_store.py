@@ -11,7 +11,7 @@ from training import run_material
 from training.trial_guard import TrialBook
 
 from . import test_last_reading_store as last
-from .test_t0_entry import NOT_TAKEN
+from .test_t0_entry import NOT_TAKEN, failing, unread  # noqa: F401 - `failing` is a fixture
 
 _the_project_s_group = last._the_project_s_group  # a fixture
 
@@ -168,3 +168,54 @@ def test_a_charge_refused_with_nothing_to_stop_the_book_leaves_it_held_here_as_i
     assert held()[2] == run_material.GAP if taken else held() == was
     if taken:
         assert last.later(path, 9.0, 9.0, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("fails", [True, False])
+@pytest.mark.parametrize("more", [(0.0, 0.0), (0.0, 0.125), (0.125, 0.0)])
+def test_a_reading_left_that_cannot_be_read_once_does_not_make_the_book_held_here(tmp_path, monkeypatch, failing, more, fails, journal):  # noqa: F811
+    """Review 8289946553: 7 ms more of the first arm's, said by nothing but the highest as it was. One reading that failed as the next charge was made,
+    of 0 ms too, and the highest was raised: the book was held, and another task's run began. Nor is it held whichever reading fails here."""
+    entries = last.t0_entry
+    last.made_before(monkeypatch, tmp_path, "the timing", journal, (entries._OVER,), (entries._TAIL,))
+    last.shown_last(monkeypatch, 0.0, 0.125)
+    last.opened(monkeypatch)
+    last.timing(tmp_path, last.machine(), journal=journal)
+    path = str(tmp_path / "t0.db")
+
+    def line():
+        stages = (SimpleNamespace(plan=SimpleNamespace(book_path=path)),)
+        seen = run_material._looked_at([(stages, SimpleNamespace(joint=None))], SimpleNamespace(given=()), True)
+        return next(iter(run_material._booked(stages, seen)))
+
+    refused = [NOT_TAKEN[n] for n in (1, 3, 4)]
+    seven = "CREATE TRIGGER seven AFTER UPDATE ON handover WHEN NEW.run_id = 'speed-b' BEGIN UPDATE tail SET ms = ms + 7 WHERE run_id = 'speed-a'; END"
+    last.last_look.changed(path, *[(one,) for one in (entries._HALT, entries._ODD, *refused, seven)])
+    book = TrialBook(path)
+    assert entries.charge_after(book, "speed-b", lambda: (1.0, 1.25)) == (125, True)
+    book.close()
+    last.last_look.changed(path, *[(f"DROP TRIGGER {one.split()[2]}",) for one in (*refused, seven)], (f"PRAGMA journal_mode = {journal}",))
+    assert line()[2] == run_material.GAP and sum(last.said_of(path)[1:]) == 1257
+    book = TrialBook(path)
+
+    def meter():
+        if fails:
+            unread(book, "handover", "run_id")
+        return 1.0 + more[0], 1.25 + more[1]
+
+    gained = round(1000 * sum(more))
+    assert entries.charge_after(book, "speed-b", meter) == (gained, True)
+    book._db.set_authorizer(None)
+    book.close()
+    last.last_look.changed(path, (f"PRAGMA journal_mode = {journal}",))
+    assert line()[:4] == ("taking_away", "book", run_material.GAP, "meter_went_back")
+    assert sum(last.said_of(path)[1:]) == 1257 + gained and last.rows(path)["highest"][0][-2:] == (1.0, 1.125)
+    for reading in ((1.0, 1.125), (1.0, 1.25), (1.0 + more[0], 1.25 + more[1]), (1.0, 1.375), (9.0, 9.0)):
+        for run in (("mtt", "run-9", "z", False), ("cash", "run-8", "z", False)):
+            assert last.later(path, *reading, run)[:2] == ("refused", 0)
+    if more == (0.0, 0.0) and not fails:
+        def looked(number, asked):
+            found = asked(line)
+            assert found is None or found[2] != run_material.HELD, number
+
+        assert failing(looked) > 20 and failing(looked, True) > 20
