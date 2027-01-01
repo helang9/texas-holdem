@@ -1081,6 +1081,11 @@ def left_at(path, own, children):
     return record
 
 
+def tables_of(path):
+    with sqlite3.connect(path) as db:
+        return {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+
+
 def rows_of(path, table):
     db = sqlite3.connect(path)
     try:
@@ -1278,29 +1283,67 @@ def test_a_charge_by_which_the_highest_was_not_raised_is_within_no_limit_and_sto
         assert enter(path, reading, f"run-{n + 2}")[1] == 0
 
 
+LATER = {"gone with the reading left": "AFTER UPDATE ON handover WHEN NEW.own + NEW.children > OLD.own + OLD.children BEGIN DELETE FROM highest; END",
+         "gone with the cost": "AFTER UPDATE ON tail WHEN NEW.ms > OLD.ms BEGIN DELETE FROM highest; END",
+         "less with the cost": "AFTER UPDATE ON tail WHEN NEW.ms > OLD.ms BEGIN UPDATE highest SET children = 0.5; END"}
+NOT_TAKEN = ("CREATE TRIGGER mark BEFORE INSERT ON unconfirmed BEGIN SELECT RAISE(IGNORE); END", "CREATE TRIGGER put BEFORE INSERT ON anomaly BEGIN SELECT RAISE(IGNORE); END",
+             t0_entry._HALT, "CREATE TRIGGER nohalt BEFORE INSERT ON halt BEGIN SELECT RAISE(IGNORE); END",
+             "CREATE TRIGGER nohold BEFORE UPDATE ON tail WHEN OLD.held = 2 AND NEW.held = 1 BEGIN SELECT RAISE(IGNORE); END")
+
+
 @JOURNALS
-@pytest.mark.parametrize("fault", LOST)
+@pytest.mark.parametrize("taken", ["a mark", "a note", "a halt", "the run held again", "the highest as it was"])
+@pytest.mark.parametrize("fault", [*LOST, *LATER])
 @pytest.mark.parametrize("held", [True, False])
-def test_a_raising_that_failed_is_taken_back_alone_and_the_run_is_held_where_no_note_is_taken(path, journal, fault, held):
-    """Review 8280583570: the cost and the reading left are booked, the highest stands as it was, and nobody begins on it."""
+def test_what_is_charged_and_what_stops_the_book_for_it_are_in_it_together(path, journal, fault, held, taken):
+    """Reviews 8280583570 and 8281168983: the book as the one commit leaves it, copied then and there and before anything else is
+    written. The cost and the reading left are booked, and nobody begins on it, by whatever it still takes."""
     journal_of(path, journal)
     book, record, accounts, _ = settled(path)
     (own, children, _), = record.account.left
-    (ms, over, two), = [row[1:] for row in rows_of(path, "tail")]
-    top = rows_of(path, "highest")
-    for one in ("put BEFORE INSERT ON anomaly", "mark BEFORE INSERT ON unconfirmed"):
-        book._db.execute(f"CREATE TRIGGER {one} BEGIN SELECT RAISE(IGNORE); END")
-    book._db.execute("CREATE TRIGGER lost " + LOST[fault])
+    (ms, *_), = [row[1:] for row in rows_of(path, "tail")]
+    (top,) = rows_of(path, "highest")
+    for one in NOT_TAKEN[:{"a mark": 0, "a note": 1, "a halt": 2, "the run held again": 4, "the highest as it was": 5}[taken]]:
+        book._db.execute(one)
+    book._db.execute("CREATE TRIGGER lost " + {**LOST, **LATER}[fault])
     assert charge_after(book, "run-1", lambda: (own, children + 0.125), accounts=accounts if held else None) == (125, not held)
+    at = path + ".as-committed"
+    with sqlite3.connect(path) as db:
+        db.execute("VACUUM INTO ?", (at,))
     if held:
         assert accounts.wrong == (0, "line_lost" if fault == "refused" else "account_differs")  # (a statement that failed is heard as one)
         accounts.end()
-    assert rows_of(path, "tail") == [("run-1", ms + 125, int(not held), 1)] and (over, two) == (0, 2) and rows_of(path, "highest") == top
-    assert rows_of(path, "handover")[0][1:3] == (own, children + 0.125) and rows_of(path, "anomaly") == [] and book.unconfirmed() == []
     book.close()
-    for shown in ((own, children), (own, children + 0.125), (9.0, 9.0)):
-        for kind in ("cash", "speed", "mtt"):
-            assert enter(path, shown, "run-9", kind)[1] == 0
+    by = {"a mark": "unconfirmed" if held else "anomaly", "a note": "anomaly", "a halt": "halt"}.get(taken)
+    for n, one in enumerate((at, path)):
+        assert rows_of(one, "tail") == [("run-1", ms + 125, int(not held), 1 if taken == "the run held again" else 2)]
+        assert rows_of(one, "handover")[0][1:3] == (own, children + 0.125)
+        assert [name for name in ("unconfirmed", "anomaly", "halt") if name != by and (name != "halt" or "halt" in tables_of(one)) and rows_of(one, name)] == []
+        assert by is None or len(rows_of(one, by)) == 1
+        if fault in LOST or taken == "the highest as it was":
+            assert rows_of(one, "highest") == [top]
+        for shown in ((own, children), (own, children + 0.125), (9.0, 9.0)):
+            for kind in ("cash", "speed", "mtt"):
+                with sqlite3.connect(one) as db:
+                    db.execute("VACUUM INTO ?", (copy := f"{path}.{n}-{kind}-{shown[0]}-{shown[1]}",))
+                assert enter(copy, shown, "run-9", kind)[1] == 0, (one, shown, kind)
+
+
+@JOURNALS
+@pytest.mark.parametrize("act", ["DELETE FROM highest", "UPDATE highest SET children = 0", "UPDATE highest SET children = 5"])
+@pytest.mark.parametrize("when", ["INSERT ON run", "DELETE ON handover", "DELETE ON anomaly"])
+def test_nobody_is_registered_by_what_costs_the_book_its_highest_reading(path, journal, when, act):
+    """Whatever is written with the run's row, after the highest was raised: nothing of it stays, and nothing was begun. With that put right the next goes on."""
+    journal_of(path, journal)
+    left_at(path, 1.0, 1.0)
+    put(path, f"CREATE TRIGGER lost AFTER {when} WHEN (SELECT children FROM highest) > 1.05 BEGIN {act}; END")
+    was = rows_of(path, "run"), rows_of(path, "tail"), rows_of(path, "handover")
+    for n, reading in enumerate(((1.0, 1.125), (2.0, 2.0))):
+        record, groups = enter(path, reading, f"run-{n + 2}", "cash" if n else "mtt")
+        assert groups == 0 and record.outcome.status == "refused" and record.halted is True
+        assert (rows_of(path, "run"), rows_of(path, "tail"), rows_of(path, "handover")) == was and rows_of(path, "highest")[0][2] >= 1.0
+    put(path, "DROP TRIGGER lost", "DELETE FROM anomaly", "UPDATE highest SET children = 2.0")
+    assert enter(path, (2.0, 2.0), "run-9", "mtt")[1] == 1
 
 
 @pytest.mark.parametrize("before", [None, "DROP TABLE highest", "DELETE FROM highest", "UPDATE highest SET own = 5.0"])
