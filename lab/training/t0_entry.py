@@ -256,6 +256,28 @@ def _raised(db, pair):
     return db.execute(_RAISE, pair).rowcount == 1 and was is not None and _top(db) == tuple(max(one, other) for one, other in zip(was, pair))
 
 
+def _raised_or_as_it_was(db, pair):
+    """`_raised`, where the transaction goes on without it: what was done to the highest by a raising that is none is taken
+    back, and that alone (review 8280583570). A row it lost would leave a book like one from before the highest was kept,
+    which is gone on with; as it was, it stands below what the run that is charged has left, and that is turned away."""
+    db.execute("SAVEPOINT raising")
+    try:
+        good = _raised(db, pair)
+    except sqlite3.Error:
+        good = False
+    if not good:
+        db.execute("ROLLBACK TO raising")
+    db.execute("RELEASE raising")
+    return good
+
+
+def _unsettled(db, run_id):
+    """`run_id`, settled, held again, in the transaction that is open - a run that is not settled is nobody's to go on from -
+    for a book that takes neither a mark nor a note: that row was written before. Its cost stays. Whether it is so."""
+    return (db.execute("UPDATE tail SET held = ? WHERE run_id = ? AND held = ?", (_HELD, run_id, _SETTLED)).rowcount == 1
+            and db.execute("SELECT held FROM tail WHERE run_id = ?", (run_id,)).fetchall() == [(_HELD,)])
+
+
 def _noted(db, run_id, pair):
     """One note a run of a meter that went back, with the highest of each count, in the transaction that is open: whether
     it is there, and says so."""
@@ -574,7 +596,7 @@ def charge_after(book, run_id, meter, over=False, also=0, accounts=None, whole=F
                 with contextlib.suppress(sqlite3.Error):
                     if accounts is None:
                         db.execute(_TOP)  # (a book from before it was kept)
-                    raised = _raised(db, high)
+                    raised = _raised_or_as_it_was(db, high)
                 if not db.in_transaction:
                     raise sqlite3.OperationalError("no transaction")
                 if accounts is None:
@@ -587,7 +609,8 @@ def charge_after(book, run_id, meter, over=False, also=0, accounts=None, whole=F
                          db.execute("UPDATE handover SET own = ?, children = ? WHERE run_id = ?", (*high, run_id)).rowcount,
                          1 if not back else int(_noted(db, run_id, high)))  # one note a run, with the highest of each count
                 rows = 3 + back
-                if wrote != (1, 1, 1) or accounts is None and _waiting(db, run_id) != (high, limit, trial_ms, (ms + gap, int(over))):
+                good = wrote[:2] == (1, 1) and (accounts is not None or _waiting(db, run_id) == (high, limit, trial_ms, (ms + gap, int(over))))
+                if not good or wrote[2] != 1 and not (accounts is None and all(sound) and _unsettled(db, run_id)):  # (held again, then)
                     raise ValueError("the book does not hold what was written into it")
                 found = (gap, over)
         if found is None:
@@ -597,6 +620,8 @@ def charge_after(book, run_id, meter, over=False, also=0, accounts=None, whole=F
             accounts.counted(rows)
             if not accounts.stands(db, run_id):
                 raise ValueError("the book does not hold what was written into it")
+            if found is not None:
+                accounts.topped(db, run_id)
             if accounts.wrong is not None:  # something else in it: this one is charged what it cost, and the book is stopped
                 accounts.mark(db, run_id)
         db.execute("COMMIT")
@@ -1280,6 +1305,11 @@ class Accounts:
         number = self._of(run_id)
         return number is None or _same(_standing(db, run_id, self._runs[number][0].trial_id, _BASE), self._runs[number][1], _BASE)
 
+    def topped(self, db, run_id):
+        """The highest reading is asked for again once all is written: what was written after it may have cost it."""
+        if repr(_top(db)) != repr(self._runs[-1][1].top):
+            self.doubt(run_id, "account_differs")
+
     def charged(self, run_id, found, high):
         """`run_id` is charged `found` (milliseconds, over) and its reading left moved to `high` - or, with None, marked
         over. What is given back takes that back here, for a transaction that was not committed."""
@@ -1350,6 +1380,19 @@ class Accounts:
                 if db.in_transaction:
                     db.execute("ROLLBACK")
 
+    def _hold(self):
+        db = self._book._db
+        try:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            db.execute("BEGIN IMMEDIATE")
+            _unsettled(db, self._last_id())
+            db.execute("COMMIT")
+        except sqlite3.Error:
+            with contextlib.suppress(sqlite3.Error):
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+
     def _marked(self):
         try:
             return any((said,) in self._book._db.execute("SELECT trial_id FROM unconfirmed").fetchall() for said in self._marks)
@@ -1359,8 +1402,9 @@ class Accounts:
     def end(self):
         """The entry is over, however it ended. What was found amiss on the way and is not in the book yet - it was locked, or
         nothing was charged since - is put there now, if it takes it by now - and if it takes no mark, a note, by which nobody starts on it either
-        (review 8272). One that takes neither is stopped by nothing that is written here; where what was booked is above the
-        highest reading it has, the next entry finds that. And a book that another file stands in the place of is one that was
+        (review 8272). One that takes neither has the last run held again, which was written there before and is no other table's
+        row (review 8280583570). One that does not take that either is stopped by nothing that is written here; where what was
+        booked is above the highest reading it has, the next entry finds that. And a book that another file stands in the place of is one that was
         found amiss. Its connection is its own again."""
         if self.wrong is None and self._runs:
             with contextlib.suppress(Exception):
@@ -1373,7 +1417,8 @@ class Accounts:
                 known = account.left[0][:2] if account is not None and account.left else (0.0, 0.0)
                 if self._unbooked is not None and _storable(self._unbooked):  # shown, and charged to nobody: the note is where it is found
                     known = tuple(map(max, known, self._unbooked))
-                note_back(self._book, self._last_id() or "", known)
+                if not note_back(self._book, self._last_id() or "", known):
+                    self._hold()
         if self._heard is not None and self._book._db is self._heard:
             self._book._db = self._heard._inner
 
