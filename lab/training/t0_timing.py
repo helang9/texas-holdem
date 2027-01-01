@@ -383,6 +383,7 @@ class _OrderedCounts:
 
     def __init__(self):
         self.high, self.back, self.since = [None, None], False, [None, None]
+        self.raw = None  # [what a reader was last given by its meter], before it is judged
 
     def note(self, book, run_id, trial_id):
         """A count that went back is written into the book, to the run it was seen under: a reading that cannot be
@@ -424,10 +425,11 @@ class _OrderedCounts:
     def of(self, meter):
         def read():
             try:
-                now = meter()
+                self.raw = [meter()]
             except BaseException:
                 self.back = True  # one that raises, raises to whoever asked - and has been seen to
                 raise
+            now, = self.raw
             if type(now) is not tuple or len(now) != 2:
                 self.back = True
                 return now
@@ -580,7 +582,9 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
         history = tuple(history)  # once; what reading them costs is arm a's
     except Exception:  # noqa: BLE001 - records that cannot be read through are none
         return Timing(False, "bad_history")
-    accounts = Accounts(book, path, beside.stays)  # what was written and confirmed of each arm's run: the book is held to it, whole
+    accounts = Accounts(book, path, beside.stays)
+    accounts.answers = lambda: counts.raw
+    # what was written and confirmed of each arm's run: the book is held to it, whole
     ending.append(accounts)
     try:
         accounts.rest_on()  # what is read here is what arm a is begun on, or it is not begun

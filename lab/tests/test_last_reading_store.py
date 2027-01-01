@@ -8,6 +8,7 @@ import json
 import sqlite3
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -1238,28 +1239,189 @@ def test_another_run_that_is_changed_as_a_charge_is_put_under_way_is_no_valid_re
     each_from_as_it_was_left(path, BASE[entry], 0.125, "bump")
 
 
+def at_its_last(monkeypatch, entry, where):
+    """125 ms more in the first reading of the machine's own count after the entry came to `where`: [what that showed] from then on."""
+    module, last, on, hit, kids = t0_timing if entry == "the timing" else cash_trial, LAST[entry], [], [], OnLinux.used.fget
+    charge, past = module.charge_after, t0_entry.Accounts.past
+
+    def charged(book, run_id, *given, **more):
+        on.extend([1] if run_id == last and where == "the last charge" else [])
+        found = charge(book, run_id, *given, **more)
+        on.extend([1] if where == "the evaluation's door" else [])
+        return found
+
+    def used(one):
+        if on and not hit:
+            more_time(host_of[0], 125_000)
+            hit.append(sum(kids(one).values()) / 1e6)
+        return kids(one)
+
+    host_of = [machine() if entry == "the timing" else OnLinux(piece=4096)]
+    monkeypatch.setattr(module, "charge_after", charged)
+    monkeypatch.setattr(OnLinux, "used", property(used))
+    if where == "the last reading":
+        monkeypatch.setattr(t0_entry.Accounts, "past", lambda *given: (on.append(1), past(*given))[1])
+    return host_of[0], hit
+
+
+def costs_nobody(path, base):
+    """Whoever comes, by a meter that shows what was booked, more, or much more: nothing is begun. The book is not changed by asking."""
+    for n, kids in enumerate((base, base + 0.0625, base + 0.125, 9.0)):
+        for who in (last_look.WHO, ("cash", "run-9", "z", False), ("mtt", f"other-{n}", "z", False)):
+            assert later(path, 1.0, kids, who)[:2] == ("refused", 0), (kids, who)
+
+
 @JOURNALS
+@pytest.mark.parametrize("where", ["the last charge", "the last reading"])
 @pytest.mark.parametrize("entry", ["the timing", "the trial"])
-def test_an_entry_that_is_broken_off_once_its_last_reading_is_known_leaves_the_book_stopped_and_says_it(tmp_path, monkeypatch, entry, journal):
-    """Review 8283595865: what was known to be used was in no account, and nothing said so."""
+def test_an_entry_that_is_broken_off_in_its_own_reader_once_the_meter_has_answered_says_it(tmp_path, monkeypatch, entry, where, journal):
+    """Found beside review 8285079439: to the charge that was a meter that had not come back, and the record was taken out."""
+    if entry == "the trial" and journal == "DELETE":
+        pytest.skip("the same way as the timing's, and each of these takes long")
+    module, paths = t0_timing if entry == "the timing" else cash_trial, opened(monkeypatch)
+    (host, hit), finite = at_its_last(monkeypatch, entry, where), module._finite
+
+    def broken(x):
+        if len(hit) == 1:
+            hit.append(None)
+            raise KeyboardInterrupt
+        return finite(x)
+
+    monkeypatch.setattr(module, "_finite", broken)
+    with pytest.raises(KeyboardInterrupt):
+        (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
+    path, base = str(tmp_path / "t0.db") if entry == "the timing" else paths[0], BASE[entry]
+    last_look.changed(path, (f"PRAGMA journal_mode = {journal}",))
+    assert hit[0] == pytest.approx(base + 0.125) and [json.loads(row[-1])[-1] for row in rows(path)["unconfirmed"]] == [pytest.approx([1.0, base + 0.125])]
+    costs_nobody(path, base)
+
+
+@pytest.mark.parametrize("how", ["gone then", "broken off as it is charged", "turned away"])
+def test_what_is_shown_at_the_evaluation_s_door_is_booked_or_stops_the_book(tmp_path, monkeypatch, how):
+    """The trial's process gone between its own reading before the evaluation and that run's claim: 125 ms more were known of the training's
+    than anybody was charged, and the next began. As between the timing's arms the book is held open by then. An evaluation that is turned
+    away by the clock costs the training what was shown, once, and leaves the book to others."""
+    paths, at, since, left = opened(monkeypatch), str(tmp_path / "then.db"), cash_trial._since, cash_trial._left
+    (host, hit), copies = at_its_last(monkeypatch, "the trial", "the evaluation's door"), []
+
+    def then(*given):
+        if hit and not copies:
+            copies.append(at)
+            with sqlite3.connect(paths[0]) as db, sqlite3.connect(at) as to:
+                db.backup(to)
+            if how != "gone then":
+                host.sim.now += 60_000_000
+        return since(*given)
+
+    def broken(*given):
+        if copies:
+            raise KeyboardInterrupt
+        return left(*given)
+
+    monkeypatch.setattr(cash_trial, "_since", then)
+    if how == "broken off as it is charged":
+        monkeypatch.setattr(cash_trial, "_left", broken)
+        with pytest.raises(KeyboardInterrupt):
+            trial(tmp_path, host, journal="WAL")
+    else:
+        found, *_ = trial(tmp_path, host, journal="WAL")
+        assert no_result(found, "the trial") is (how == "turned away")
+    path = paths[0]
+    last_look.changed(path, ("PRAGMA journal_mode = WAL",))
+    assert said_of(at)[0] == (("settle_unconfirmed", ""),) and rows(at)["handover"][0][3] == pytest.approx(0.04)
+    costs_nobody(at, 0.04)
+    if how == "broken off as it is charged":
+        costs_nobody(path, 0.04)
+    elif how == "turned away":
+        assert found.reason == "evaluation:wall_overrun" and said_of(path) == ((), 0, 165)
+        assert later(path, 1.0, 0.165, ("cash", "run-9", "z", False))[0] == "completed"
+
+
+AS_REGISTERED = {"its row": "AFTER INSERT ON run WHEN NEW.run_id = '{new}'",
+                 "the other cleared": "AFTER UPDATE OF state ON run WHEN NEW.state = 'cleared' AND (SELECT count(*) FROM run WHERE run_id = '{last}')",
+                 "the reading taken": "AFTER DELETE ON handover WHEN OLD.run_id = '{last}'", "the note out": "AFTER DELETE ON anomaly WHEN OLD.run_id = '{new}'",
+                 "where it begins": "AFTER INSERT ON begun WHEN NEW.run_id = '{new}'", "the first run's row": "AFTER INSERT ON run WHEN NEW.run_id = '{last}'",
+                 "the first run's note": "AFTER INSERT ON anomaly WHEN NEW.run_id = '{last}'", "its note": "AFTER INSERT ON anomaly WHEN NEW.run_id = '{new}'", "nothing": None}
+
+
+@JOURNALS
+@pytest.mark.parametrize("old", ["speed-0", "cash-0"])
+@pytest.mark.parametrize("on", AS_REGISTERED)
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+def test_another_run_that_is_changed_as_one_is_registered_is_no_valid_result(tmp_path, monkeypatch, entry, on, old, journal):
+    """Found beside review 8285079439: 7 ms more of an old run, written with what registers the next and takes the last one over, were from
+    there on what that old run was held to - a result, and nothing said so."""
+    if entry == "the trial" and (on not in ("its row", "the first run's note", "nothing") or old == "speed-0" or journal == "DELETE"):
+        pytest.skip("the same way as the timing's, and each of these takes long")
+    last, new = ("speed-a", "speed-b") if entry == "the timing" else ("run-t", "run-e")
+    was = []
+
+    def make(path):
+        last_look.TrialBook(path).close()
+        last_look.changed(path, (f"PRAGMA journal_mode = {journal}",))
+        last_look.days_before(path, SimpleNamespace(own=0.0), ("cash", "cash-0", "c"), ("speed", "speed-0", "s"))
+        last_look.changed(path, (t0_entry._BEGUN,))
+        if AS_REGISTERED[on]:
+            last_look.changed(path, (f"CREATE TRIGGER seven {AS_REGISTERED[on].format(new=new, last=last)} BEGIN UPDATE tail SET ms = ms + 7 WHERE run_id = '{old}'; END",))
+        was.append(costs(path))
+
+    costs = lambda path: {row[1]: row[2] for row in rows(path)["tail"]}
+    if entry == "the timing":
+        host, path = machine(), str(tmp_path / "t0.db")
+        make(path)
+        more_time(host, 500_000)
+        found, *_ = timing(tmp_path, host, journal)
+    else:
+        host, paths, stored = OnLinux(piece=4096), opened(monkeypatch), last_look.held.retired.Stored
+        last_look.room(monkeypatch)
+        monkeypatch.setattr(stored, "handed", lambda made, *more, real=stored.handed: (make(made.path), real(made, *more))[1])
+        found, *_ = trial(tmp_path, host, journal=journal)
+        path = paths[0]
+    assert costs(path)[old] == was[0][old]  # (what was written with the registration is taken back with it)
+    assert no_result(found, entry) is (on != "nothing")
+    stopped = said_of(path)[0] != ()
+    assert stopped or on in ("nothing", "the first run's note", "its note")  # (what never came into the book left it as it was)
+    if stopped:
+        last_look.changed(path, ("DROP TRIGGER seven",))
+        for who in (last_look.WHO, ("cash", "run-9", "z", False), ("mtt", "other", "z", False)):
+            assert later(path, 9.0, 9.0, who)[:2] == ("refused", 0), who
+
+
+@JOURNALS
+@pytest.mark.parametrize("where", ["at the clock right after it", "before it is booked", "as it is booked"])
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+def test_an_entry_that_is_broken_off_once_its_last_reading_is_known_leaves_the_book_stopped_and_says_it(tmp_path, monkeypatch, entry, where, journal):
+    """Review 8283595865: what was known to be used was in no account, and nothing said so. Nor from the reading to where it is booked
+    (review 8285079439). In a copy made then and there - the process is gone - and as the entry has ended."""
     made_before(monkeypatch, tmp_path, entry, journal, (t0_entry._OVER,))
     shown_last(monkeypatch, 0.0, 0.125)
     host, paths, real, base = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch), t0_entry.Accounts.booked, BASE[entry]
 
     def booked(one, over=False, also=0):
-        def broken():
-            raise KeyboardInterrupt
-
+        if where == "before it is booked":
+            broken()
         return real(one, broken, also)
 
+    def broken():
+        with sqlite3.connect(one_book()) as db, sqlite3.connect(at) as to:
+            db.backup(to)
+        raise KeyboardInterrupt
+
+    past, at = t0_entry.Accounts.past, str(tmp_path / "then.db")
+    one_book = lambda: str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
     monkeypatch.setattr(t0_entry.Accounts, "booked", booked)
+    if where == "at the clock right after it":
+        monkeypatch.setattr(t0_entry.Accounts, "past", lambda one, meter, late, *given: past(one, meter, broken, *given))
     with pytest.raises(KeyboardInterrupt):
         (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
     path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
     stops, *used = said_of(path)
     assert stops == (("settle_unconfirmed", ""),) and sum(used) == ALL[entry]
     assert [json.loads(row[-1])[-1] for row in rows(path)["unconfirmed"]] == [pytest.approx([1.0, base + 0.125])]
-    each_from_as_it_was_left(path, base, 0.125)
+    last_look.changed(at, (f"PRAGMA journal_mode = {journal}",))
+    assert said_of(at) == (stops, *used) and [json.loads(row[-1])[0] for row in rows(at)["unconfirmed"]] == ["charge_open"]
+    for one in (at, path):
+        each_from_as_it_was_left(one, base, 0.125)
 
 
 @JOURNALS

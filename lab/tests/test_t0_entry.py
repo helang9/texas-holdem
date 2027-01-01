@@ -1308,7 +1308,16 @@ def test_what_is_charged_and_what_stops_the_book_for_it_are_in_it_together(path,
     for one in NOT_TAKEN[:{"a mark": 0, "a note": 1, "a halt": 2, "the run held again": 4, "the highest as it was": 5}[taken]]:
         book._db.execute(one)
     book._db.execute("CREATE TRIGGER lost " + {**LOST, **LATER}[fault])
-    assert charge_after(book, "run-1", lambda: (own, children + 0.125), accounts=accounts if held else None) == (125, not held)
+    asked = []
+    found = charge_after(book, "run-1", lambda: asked.append(1) or (own, children + 0.125), accounts=accounts if held else None)
+    if taken == "the highest as it was":  # nothing at all that would stop it: the meter is not asked, and nothing is charged (review 8285079439)
+        assert found is None and asked == [] and (not held or accounts.wrong is not None)
+        if held:
+            accounts.end()
+        book.close()
+        assert rows_of(path, "tail") == [("run-1", ms, int(not held), 2)] and rows_of(path, "handover")[0][1:3] == (own, children) and rows_of(path, "highest") == [top]
+        return
+    assert found == (125, not held)
     at = path + ".as-committed"
     with sqlite3.connect(path) as db:
         db.execute("VACUUM INTO ?", (at,))
@@ -1322,7 +1331,7 @@ def test_what_is_charged_and_what_stops_the_book_for_it_are_in_it_together(path,
         assert rows_of(one, "handover")[0][1:3] == (own, children + 0.125)
         assert [name for name in ("unconfirmed", "anomaly", "halt") if name != by and (name != "halt" or "halt" in tables_of(one)) and rows_of(one, name)] == []
         assert by is None or len(rows_of(one, by)) == 1
-        if fault in LOST or taken == "the highest as it was":
+        if fault in LOST:
             assert rows_of(one, "highest") == [top]
         for shown in ((own, children), (own, children + 0.125), (9.0, 9.0)):
             for kind in ("cash", "speed", "mtt"):
@@ -1412,6 +1421,189 @@ def nobody_begins(path, readings):
     for n, reading in enumerate(readings):
         for run_id, kind in (("run-1", "cash"), ("run-9", "cash"), ("run-9", "speed"), ("run-9", "mtt")):
             assert enter(copied(path, f"{path}.{n}-{run_id}-{kind}"), reading, run_id, kind)[1] == 0, (reading, run_id, kind)
+
+
+@JOURNALS
+@pytest.mark.parametrize("shown", ["nothing", "broken off", "more"])
+@pytest.mark.parametrize("by", ["a mark", "a halt", "a note"])
+@pytest.mark.parametrize("when", ["INSERT", "DELETE", "the run marked over", None])
+def test_another_run_that_is_changed_is_found_though_the_meter_said_nothing(path, journal, when, by, shown):
+    """Review 8285079439: with no accounts, a meter that said nothing or was broken off hid that 7 ms were written to another run with the
+    record, or with its being taken out. Without that nothing is stopped by such a meter: the run is over, or as it was."""
+    journal_of(path, journal)
+    left_at(path, 1.0, 1.0)
+    enter(path, (1.0, 1.0), "run-2")
+    number = ["a mark", "a halt", "a note"].index(by)
+    table = ("unconfirmed", "halt", "anomaly")[number]
+    put(path, t0_entry._HALT, t0_entry._ODD, *[NOT_TAKEN[n] for n in (0, 3)][:number])
+    was = base_of(TrialBook(path))
+    if when is not None:
+        put(path, f"CREATE TRIGGER seven AFTER {when} ON {table} BEGIN UPDATE tail SET ms = ms + 7 WHERE run_id = 'run-1'; END" if when != "the run marked over" else
+            "CREATE TRIGGER seven AFTER UPDATE OF over ON tail WHEN NEW.run_id = 'run-2' BEGIN UPDATE tail SET ms = ms + 7 WHERE run_id = 'run-1'; END")
+    book, (own, children) = TrialBook(path), rows_of(path, "handover")[0][1:3]
+    meter = {"nothing": lambda: None, "broken off": cut_off, "more": lambda: (own, children + 0.125)}[shown]
+    if shown == "broken off":
+        with pytest.raises(Broken):
+            charge_after(book, "run-2", meter)
+    else:
+        assert charge_after(book, "run-2", meter) == (None if shown == "nothing" else (125, when is not None))
+    book.close()
+    if when is None or (when, shown) == ("the run marked over", "broken off"):  # (that one came to no such writing)
+        assert stops_of(path) == [] and (shown != "broken off" or base_of(TrialBook(path)) == was)
+        return
+    assert stops_of(path) != []
+    put(path, "DROP TRIGGER seven")
+    nobody_begins(path, [(own, children), (own, children + 0.125), (9.0, 9.0)])
+
+
+@JOURNALS
+@pytest.mark.parametrize("on", ["UPDATE ON highest", "UPDATE OF ms ON tail", "UPDATE ON handover"])
+def test_another_run_that_is_changed_as_one_is_charged_is_found_without_accounts_too(path, journal, on):
+    journal_of(path, journal)
+    left_at(path, 1.0, 1.0)
+    enter(path, (1.0, 1.0), "run-2")
+    put(path, f"CREATE TRIGGER seven AFTER {on} WHEN {'NEW.run_id' if 'highest' not in on else chr(39) + 'run-2' + chr(39)} = 'run-2' BEGIN UPDATE begun SET own = own + 7; END",
+        *[t0_entry._BEGUN, "INSERT INTO begun VALUES ('run-1', 0, 0)"][:2 * ("begun" not in tables_of(path))])
+    book, (own, children) = TrialBook(path), rows_of(path, "handover")[0][1:3]
+    assert charge_after(book, "run-2", lambda: (own, children + 0.125)) == (125, True)
+    book.close()
+    put(path, "DROP TRIGGER seven")
+    assert stops_of(path) != []
+    nobody_begins(path, [(own, children), (own, children + 0.125), (9.0, 9.0)])
+
+
+WRITES = {"the note in": "AFTER INSERT ON anomaly", "the note said": "AFTER UPDATE ON anomaly", "the note out": "AFTER DELETE ON anomaly", "the highest raised": "AFTER UPDATE ON highest",
+          "the run": "AFTER INSERT ON run", "the run ended": "AFTER UPDATE OF state ON run WHEN NEW.run_id = 'run-2'", "the one before cleared": "AFTER UPDATE OF state ON run WHEN NEW.run_id = 'run-1'",
+          "where it begins": "AFTER INSERT ON begun", "the reading taken over": "AFTER DELETE ON handover", "the trial opened": "AFTER INSERT ON trial", "the trial closed": "AFTER UPDATE ON trial",
+          "the closing waits": "AFTER INSERT ON unconfirmed", "the closing confirmed": "AFTER DELETE ON unconfirmed", "the tail": "AFTER INSERT ON tail", "the tail measured": "AFTER UPDATE OF ms ON tail WHEN NEW.run_id = 'run-2'",
+          "the reading left": "AFTER INSERT ON handover", "nothing": None}
+
+
+@JOURNALS
+@pytest.mark.parametrize("on", WRITES)
+def test_another_run_that_is_changed_at_any_writing_of_an_entry_is_as_it_was_and_the_entry_is_none(path, journal, on):
+    """Found beside review 8285079439: an entry with no accounts to hold it to had ended well, with 7 ms more in another run's cost."""
+    journal_of(path, journal)
+    for n, kind in ((0, "speed"), (1, "cash")):
+        assert enter(path, (1.0 + n, 1.0 + n), f"run-{n}", kind)[1] == 1
+    put(path, t0_entry._BEGUN)
+    was = lambda: [row for row in rows_of(path, "tail") if row[0] == "run-0"]
+    before = was()
+    if WRITES[on]:
+        put(path, f"CREATE TRIGGER seven {WRITES[on]} BEGIN UPDATE tail SET ms = ms + 7 WHERE run_id = 'run-0'; END")
+    record, _ = enter(path, (3.0, 3.0), "run-2")
+    assert was() == before
+    well = not record.halted and record.outcome.status != "refused" and not stops_of(path)
+    assert well is (on == "nothing"), record
+
+
+class Cut:
+    """The book's connection, on which the `nth` time that a statement begins with `sql` the process is told to end, as it comes back."""
+
+    def __init__(self, db, sql, nth):
+        self._db, self.sql, self.left = db, sql, nth
+
+    def execute(self, sql, *given):
+        found = self._db.execute(sql, *given)
+        if sql.startswith(self.sql):
+            self.left -= 1
+            if self.left == 0:
+                raise Broken
+        return found
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+@JOURNALS
+@pytest.mark.parametrize("held", [True, False])
+@pytest.mark.parametrize("where", ["as the charge is committed", "as the charge is taken back", "as it is judged"])
+def test_what_was_shown_is_charged_or_said_and_not_both_wherever_it_is_broken_off(path, monkeypatch, journal, held, where):
+    """Found beside review 8285079439: told to end as the commit came back, the cost was there and was said to be charged to nobody as well; in
+    the clean-up of a charge that was refused, or before the reading was made out, it was neither."""
+    journal_of(path, journal)
+    book, _, accounts, _ = settled(path)
+    (own, children), (ms,) = rows_of(path, "handover")[0][1:3], [row[1] for row in rows_of(path, "tail")]
+    if where == "as the charge is taken back":
+        put(path, "CREATE TRIGGER nocost BEFORE UPDATE OF ms ON tail WHEN NEW.ms > OLD.ms BEGIN SELECT RAISE(ABORT, 'no'); END")
+        book._db = Cut(book._db, "ROLLBACK", 1)
+    elif where == "as the charge is committed":
+        book._db = Cut(book._db, "COMMIT", 2)
+    else:
+        monkeypatch.setattr(t0_entry, "_told", lambda *given: cut_off())
+    with pytest.raises(Broken):
+        charge_after(book, "run-1", lambda: (own, children + 0.125), accounts=accounts if held else None)
+    if held:
+        accounts.end()
+    book.close()
+    said = [json.loads(one)[-1] for one, in rows_of(path, "unconfirmed")] + [list(row[-2:]) for row in rows_of(path, "anomaly")]
+    shown = [own, children + 0.125]
+    if where == "as the charge is committed":
+        assert rows_of(path, "tail")[0][1] == ms + 125 and list(rows_of(path, "handover")[0][1:3]) == shown and said == [] and stops_of(path) == []
+        return
+    assert rows_of(path, "tail")[0][1] == ms and shown in said
+    put(path, "DROP TRIGGER IF EXISTS nocost")
+    nobody_begins(path, [(own, children), (own, children + 0.125), (9.0, 9.0)])
+
+
+@JOURNALS
+@pytest.mark.parametrize("again, said", [(None, (0.0, 0.125)), ((0.0, 0.0), (0.0, 0.125)), ((0.0, -0.5), (0.0, 0.125)), ((0.0, 0.25), (0.0, 0.25)),
+                                         ((0.25, 0.0), (0.25, 0.125)), ((0.0, 0.125), (0.0, 0.125))])
+def test_what_the_meter_has_shown_once_is_not_lost_to_what_it_says_later(path, journal, again, said):
+    """Review 8285079439: the charge was taken back, the meter asked again for the mark, and what that said written in the place of what was
+    known. Each count is the most that was shown; and a charge after it books what it shows, and says no less."""
+    journal_of(path, journal)
+    book, _, accounts, _ = settled(path)
+    (own, children), (ms,) = rows_of(path, "handover")[0][1:3], [row[1] for row in rows_of(path, "tail")]
+    put(path, "CREATE TRIGGER nocost BEFORE UPDATE OF ms ON tail WHEN NEW.ms > OLD.ms BEGIN SELECT RAISE(ABORT, 'no'); END")
+    shows = iter([(own, children + 0.125)])
+    later = None if again is None else (own + again[0], children + again[1])
+    known = [own + said[0], children + said[1]]
+    assert charge_after(book, "run-1", lambda: next(shows, later), accounts=accounts, whole=True) is None
+    told = lambda: [json.loads(one)[-1] for one, in rows_of(path, "unconfirmed")]
+    assert told() == [known] and rows_of(path, "tail")[0][1] == ms
+    put(path, "DROP TRIGGER nocost")
+    found = charge_after(book, "run-1", lambda: (own, children + 0.0625), accounts=accounts)
+    assert found is None or found[0] == rows_of(path, "tail")[0][1] - ms <= 63  # (once, and no more than that one showed)
+    accounts.end()
+    book.close()
+    assert told() == [known]
+    nobody_begins(path, [(own, children), (own, children + 0.125), (9.0, 9.0)])
+
+
+@JOURNALS
+@pytest.mark.parametrize("held", [True, False])
+@pytest.mark.parametrize("how", ["IGNORE", "ABORT, 'no'", "ROLLBACK, 'no'"])
+@pytest.mark.parametrize("left", [0, 1, 2, 3, 4])
+def test_the_meter_is_asked_only_where_something_would_stop_the_book(path, journal, left, how, held):
+    """Review 8285079439: the first so many of the four ways are refused. With all four it went on without, and what was known by then was gone."""
+    journal_of(path, journal)
+    book, _, accounts, _ = settled(path)
+    (own, children), was, asked = rows_of(path, "handover")[0][1:3], rows_of(path, "tail"), []
+    put(path, t0_entry._HALT, t0_entry._ODD, *[NOT_TAKEN[n].replace("IGNORE", how) for n in (0, 3, 1, 4)[:left]])
+
+    def over():
+        copied(path, path + ".then")
+        raise Broken
+
+    meter = lambda: asked.append(1) or (own, children + 0.125)
+    if left == 4:
+        assert charge_after(book, "run-1", meter, over=over, accounts=accounts if held else None) is None and asked == []
+        assert not held or accounts.wrong is not None
+        accounts.end()
+        book.close()
+        assert [row[:2] + row[3:] for row in rows_of(path, "tail")] == [row[:2] + row[3:] for row in was] and stops_of(path) == []
+        return
+    with pytest.raises(Broken):
+        charge_after(book, "run-1", meter, over=over, accounts=accounts if held else None)
+    if held:
+        accounts.end()
+    book.close()
+    assert asked == [1]
+    for one in (path + ".then", path):
+        put(one, *[f"DROP TRIGGER {name}" for name in ("mark", "nohalt", "put", "nohold")[:left]])
+        assert stops_of(one) != [] or rows_of(one, "tail")[0][3] == 1
+        nobody_begins(one, [(own, children), (own, children + 0.125), (9.0, 9.0)])
 
 
 @JOURNALS

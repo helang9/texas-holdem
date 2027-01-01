@@ -1384,14 +1384,14 @@ def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(path, chunk, l
     # The change was made at the reading arm b was closed by, or - since the review of f0d9629 - at the one that is taken when all has
     # been looked at after that. After the last nothing is read. At the other something is to be written, were it only that the charge is
     # no longer under way (review 8282097902), and SQLite writes nothing into a book that was moved: what is not charged is read once more.
-    # What the last one shows is charged too, if it is anything, and is refused in the same way.
+    # The last one is taken under such a record too (review 8285079439), which stays in the book that was moved, whatever was shown.
     charged = last in (31, 27)
     assert last not in clock.shown and clock.counted == last + charged
-    assert (found.valid, found.reason) == (False, "a:line_lost" if charged or more else "book_mismatch") and len(found.records) == 2
+    assert (found.valid, found.reason) == (False, "a:line_lost" if charged else "a:account_differs") and len(found.records) == 2
     moved = TrialBook(path + ".moved")
     try:
         assert sum(row[6] for row in moved.trials()) == used and len(moved.trials()) == 2  # what was used stays, there
-        assert [json.loads(one)[:2] for one in moved.unconfirmed()] == ([["charge_open", "speed-b"]] if charged else [])  # ... and that one charge did not end
+        assert [json.loads(one)[:2] for one in moved.unconfirmed()] == [["charge_open", "speed-b"]]  # ... and that one charge did not end
     finally:
         moved.close()
     empty = TrialBook(path)

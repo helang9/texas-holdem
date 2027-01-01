@@ -7,6 +7,7 @@ of test_cash_scenarios.py. The figures are these fixed hands' arithmetic.
 """
 
 import copy
+import json
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -2511,9 +2512,13 @@ def test_a_book_moved_away_during_the_trial_is_not_reported_on(tmp_path, when):
         made.watch[0].back = swap
     _, more = counted(made, (4, 180), cash_used(41_340_000), at=LAST.get(when), then=swap)
     found, _ = made.run(chunk=(4, 180), **more)
-    assert found.valid is False and found.report is None and "book" in found.reason, found.reason
+    # At the last charge and the last reading a record of it is in the book that is moved, and cannot be taken out there (reviews
+    # 8282097902, 8285079439): that is what is said then, and it stays.
+    last = when in ("as it is charged last", "at the last reading")
+    assert found.valid is False and found.report is None and (found.reason in ("training:line_lost", "training:account_differs") if last else "book" in found.reason), found.reason
     moved, empty = TrialBook(made.path + ".moved"), TrialBook(made.path)
     try:
+        assert not last or [json.loads(one)[:2] for one in moved.unconfirmed()] == [["charge_open", made.evaluation_plan.run_id]]
         assert empty.trials() == [] and [row[0] for row in moved.trials()][:1] == ["cash:a"]
         assert made.watch[1].calls == [] or when in LAST
     finally:
