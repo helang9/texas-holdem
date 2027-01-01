@@ -256,11 +256,12 @@ class Machine:
         return tuple(sorted(folder[len(path) + 1:] for folder in self.used if folder.startswith(path + "/")))
 
     def _gate_closed(self, proc):
-        """The gate closed: what was said through it is the one entry, or the worker ends having run nothing."""
+        """The gate closed: what was said through it is the one entry, or the worker ends having run nothing. One that has ended
+        already is served no more, whatever is in its gate (review 8277931751)."""
         said = b""
         while not self.writer[proc.gate].empty():
             said += self.writer[proc.gate].get() or b""
-        if said != (WORK + "\n").encode():
+        if proc.exited or said != (WORK + "\n").encode():
             return
         self._op("released", proc.pid)
         down, up = self.reader[proc.ends[0]], self.writer[proc.ends[1]]
