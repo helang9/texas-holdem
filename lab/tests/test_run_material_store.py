@@ -8,8 +8,10 @@ import pytest
 pytest.importorskip("training.linux_ops", reason="this branch alone is not the joint copy")
 
 from training import run_material
+from training.trial_guard import TrialBook
 
 from . import test_last_reading_store as last
+from .test_t0_entry import NOT_TAKEN
 
 _the_project_s_group = last._the_project_s_group  # a fixture
 
@@ -78,7 +80,7 @@ def test_a_book_with_a_charge_that_was_taken_back_is_not_held_here(tmp_path, mon
 
 
 @pytest.mark.parametrize("journal", ["DELETE", "WAL"])
-@pytest.mark.parametrize("what", ["another run changed at the last charge alone", "the counter as well", "broken off", "broken off at the clock right after the reading", None])
+@pytest.mark.parametrize("what", ["another run changed at the last charge alone", "the counter as well", "broken off", "broken off at the clock right after the reading", "broken off there with one count that is none", None])
 @pytest.mark.parametrize("entry", ["the timing", "the trial"])
 def test_a_book_of_which_a_charge_changed_more_or_was_broken_off_is_not_held_here(tmp_path, monkeypatch, entry, what, journal):
     """Review 8283595865: another run's 7 ms more, and 125 ms the meter had shown and nobody was charged, were in a book that was held."""
@@ -108,11 +110,12 @@ def test_a_book_of_which_a_charge_changed_more_or_was_broken_off_is_not_held_her
     def cut():
         raise KeyboardInterrupt
 
-    past, off = entries.Accounts.past, what in ("broken off", "broken off at the clock right after the reading")  # (the latter: review 8285079439)
+    past, off = entries.Accounts.past, what is not None and what.startswith("broken off")  # (at the clock: reviews 8285079439, 8287718664)
     if what == "broken off":
         monkeypatch.setattr(entries.Accounts, "booked", booked)
     elif off:
-        monkeypatch.setattr(entries.Accounts, "past", lambda one, meter, late, *given: past(one, meter, cut, *given))
+        none = "none" in what
+        monkeypatch.setattr(entries.Accounts, "past", lambda one, meter, late, *given: past(one, (lambda: (float("nan"), meter()[1])) if none else meter, cut, *given))
     host, paths = last.machine() if entry == "the timing" else last.OnLinux(piece=4096), last.opened(monkeypatch)
     run = last.timing if entry == "the timing" else last.trial
     if off:
@@ -130,3 +133,38 @@ def test_a_book_of_which_a_charge_changed_more_or_was_broken_off_is_not_held_her
     assert what is None or line[3] == "settle_unconfirmed"
     for reading in (1.0, 2.0, 90.0) if what else ():
         assert last.later(path, reading, reading, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("taken", [False, True])
+@pytest.mark.parametrize("less", ["speed-a", "speed-b"])
+def test_a_charge_refused_with_nothing_to_stop_the_book_leaves_it_held_here_as_it_was(tmp_path, monkeypatch, journal, taken, less):
+    """Review 8287718664: refused before the meter was asked, a charge changed 7 ms of a run by marking its own over, and the book was held. Nothing
+    is changed now: it is held as it was. Where the book can be stopped the same is a gap."""
+    entries = last.t0_entry
+    last.made_before(monkeypatch, tmp_path, "the timing", journal, (entries._OVER,), (entries._TAIL,))
+    last.shown_last(monkeypatch, 0.0, 0.125)
+    last.opened(monkeypatch)
+    last.timing(tmp_path, last.machine(), journal=journal)
+    path, asked = str(tmp_path / "t0.db"), []
+    last.last_look.changed(path, (f"PRAGMA journal_mode = {journal}",))
+
+    def held():
+        stages = (SimpleNamespace(plan=SimpleNamespace(book_path=path)),)
+        seen = run_material._looked_at([(stages, SimpleNamespace(joint=None))], SimpleNamespace(given=()), True)
+        return next(iter(run_material._booked(stages, seen)))
+
+    was, rows = held(), last.rows(path)
+    assert was[:3] == ("taking_away", "book", run_material.HELD)
+    refused = () if taken else tuple(one for one in NOT_TAKEN if not one.startswith("CREATE TABLE"))
+    seven = f"CREATE TRIGGER seven AFTER UPDATE OF over ON tail WHEN NEW.run_id = 'speed-b' BEGIN UPDATE tail SET ms = ms - 7 WHERE run_id = '{less}'; END"
+    last.last_look.changed(path, *[(one,) for one in (entries._HALT, entries._ODD, *refused, seven)])
+    book = TrialBook(path)
+    assert entries.charge_after(book, "speed-b", lambda: asked.append(1)) is None and asked == [1][:taken]
+    book.close()
+    now = last.rows(path)
+    assert all(now[name] == rows[name] for name in ("run", "trial", "tail", "handover", "highest"))
+    last.last_look.changed(path, ("DROP TRIGGER seven",))
+    assert held()[2] == run_material.GAP if taken else held() == was
+    if taken:
+        assert last.later(path, 9.0, 9.0, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
