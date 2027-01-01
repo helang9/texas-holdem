@@ -583,7 +583,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
     except Exception:  # noqa: BLE001 - records that cannot be read through are none
         return Timing(False, "bad_history")
     accounts = Accounts(book, path, beside.stays)
-    accounts.answers = lambda: counts.raw
+    accounts.answers, accounts.most = lambda: counts.raw, lambda: tuple(counts.high)
     # what was written and confirmed of each arm's run: the book is held to it, whole
     ending.append(accounts)
     try:

@@ -4,6 +4,7 @@ comes before it - down to the last one, by whoever does it - and what the last r
 Needs what `test_last_moment_store` needs, and is skipped without it. Every machine is made up, every book a temporary one.
 """
 
+import contextlib
 import json
 import sqlite3
 import sys
@@ -1296,6 +1297,43 @@ def test_an_entry_that_is_broken_off_in_its_own_reader_once_the_meter_has_answer
     costs_nobody(path, base)
 
 
+@JOURNALS
+@pytest.mark.parametrize("off", [True, False])
+@pytest.mark.parametrize("lost", [0, 1])
+@pytest.mark.parametrize("none", [float("nan"), None, -1.0])
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+def test_one_count_that_is_none_at_the_last_reading_takes_nothing_of_the_other_with_it(tmp_path, monkeypatch, entry, none, lost, off, journal):
+    """Review 8287718664: 125 ms more by the one count and no number by the other are booked, with a note; broken off then, they are said."""
+    if entry == "the trial" and (none is None or none == -1.0 or lost == 1 or journal == "DELETE"):
+        pytest.skip("the same way as the timing's, and each of these takes long")
+    made_before(monkeypatch, tmp_path, entry, journal, (t0_entry._OVER,))
+    real, base = t0_entry.Accounts.past, BASE[entry]
+
+    def cut():
+        raise KeyboardInterrupt
+
+    def past(one, meter, late, *given):
+        def shown():
+            now = meter()
+            return (none, now[1] + 0.125) if lost == 0 else (now[0] + 0.125, none)
+        return real(one, shown, cut if off else late, *given)
+
+    monkeypatch.setattr(t0_entry.Accounts, "past", past)
+    host, paths, go = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch), timing if entry == "the timing" else trial
+    if off:
+        with pytest.raises(KeyboardInterrupt):
+            go(tmp_path, host, journal=journal)
+    else:
+        found, *_ = go(tmp_path, host, journal=journal)
+        assert no_result(found, entry)
+    path, known = str(tmp_path / "t0.db") if entry == "the timing" else paths[0], [1.0 + 0.125 * lost, base + 0.125 * (1 - lost)]
+    last_look.changed(path, (f"PRAGMA journal_mode = {journal}",))
+    stops, *used = said_of(path)
+    said = [json.loads(row[-1])[-1] for row in rows(path)["unconfirmed"]] if off else [list(row[-2:]) for row in rows(path)["anomaly"]]
+    assert stops != () and sum(used) == ALL[entry] + (0 if off else 125) and said == [pytest.approx(known)]
+    costs_nobody(path, base)
+
+
 @pytest.mark.parametrize("how", ["gone then", "broken off as it is charged", "turned away"])
 def test_what_is_shown_at_the_evaluation_s_door_is_booked_or_stops_the_book(tmp_path, monkeypatch, how):
     """The trial's process gone between its own reading before the evaluation and that run's claim: 125 ms more were known of the training's
@@ -1472,3 +1510,76 @@ def test_a_note_of_a_meter_that_failed_which_the_book_does_not_take_is_a_mark(tm
     path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
     assert on and no_result(found, entry) and rows(path)["anomaly"] == [] and said_of(path)[0] == (("settle_unconfirmed", ""),)
     nobody_ever(path, BASE[entry], 0.0, 0.0)
+
+
+@JOURNALS
+@pytest.mark.parametrize("then", ["in the meter", "lower", "no number", "at the clock", "not at all"])
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+def test_what_was_shown_between_the_runs_is_said_whatever_breaks_off_the_charge_of_it(tmp_path, monkeypatch, entry, then, journal):
+    """125 ms more by the one count as the second run was to begin, and the charge of them to the first broken off: as the meter is asked, or as
+    it has shown less, or no number, since. What a reader was shown is said, and not only its last word."""
+    if entry == "the trial" and (journal == "DELETE" or then == "no number"):
+        pytest.skip("the same way as the timing's, and each of these takes long")
+    timed, state = entry == "the timing", {"at": 0, "asked": 0}
+    module, first = (t0_timing, "speed-a") if timed else (cash_trial, "run-t")
+    charge, finite, tick = module.charge_after, module._finite, t0_timing._tick if timed else cash_trial._first
+
+    def charged(book, run_id, meter, *args, **kw):
+        state["at"] += state["at"] == 1
+        found = charge(book, run_id, meter, *args, **kw)
+        state["at"] += state["at"] == 0 and run_id == first
+        return found
+
+    def changed(meter):
+        def read():
+            own, children = meter()
+            if state["at"] == 1:
+                state["door"] = own + 0.125, children if then == "at the clock" else float("nan")
+                return state["door"]
+            if state["at"] == 2:
+                state["asked"] += 1
+                if state["asked"] == 1 and then == "in the meter":
+                    raise KeyboardInterrupt
+                if state["asked"] == 1 and then in ("lower", "no number"):
+                    state["cut"] = True
+                    return (own + 0.0625 if then == "lower" else float("nan")), children
+                return own + 0.125, children
+            return own, children
+        return read
+
+    def judged(x):
+        if state.pop("cut", False):
+            raise KeyboardInterrupt
+        return finite(x)
+
+    def ticked(read, *args):
+        if then == "at the clock" and "door" in state and state.setdefault("once", True):
+            state["once"] = False
+            raise KeyboardInterrupt
+        return tick(read, *args)
+
+    monkeypatch.setattr(module, "charge_after", charged)
+    monkeypatch.setattr(module, "_finite", judged)
+    monkeypatch.setattr(module, "_tick" if timed else "_first", ticked)
+    if timed:
+        of = t0_timing._OrderedCounts.of
+        monkeypatch.setattr(t0_timing._OrderedCounts, "of", lambda one, meter: of(one, changed(meter)))
+    else:
+        meters, made = cash_trial._Seen.meters, {}
+        monkeypatch.setattr(cash_trial._Seen, "meters", lambda one, readers: meters(one, [made.setdefault(read, changed(read)) for read in readers]))
+    host, paths = machine() if timed else OnLinux(piece=4096), opened(monkeypatch)
+    with contextlib.suppress(KeyboardInterrupt) if then == "not at all" else pytest.raises(KeyboardInterrupt):
+        (timing if timed else trial)(tmp_path, host, journal=journal)
+    path = str(tmp_path / "t0.db") if timed else paths[0]
+    last_look.changed(path, (f"PRAGMA journal_mode = {journal}",))
+    there = rows(path)
+    left, ms = {row[1]: row[2] for row in there["handover"]}[first], {row[1]: row[2] for row in there["tail"]}[first]
+    said = [one[-1][0] for one in (json.loads(row[-1]) for row in there["unconfirmed"]) if one[0] == "account_differs" and one[-1]]
+    if timed and then == "at the clock":  # before anything was charged: left to the run the mark names, by this meter, and to no other
+        assert ms == 0 and said == [] and len(there["unconfirmed"]) == 1
+        said = [state["door"][0]]
+    assert left == state["door"][0] and ms == 125 or ms == 0 and said == [state["door"][0]], (there, state)
+    charged = ms == 125 and then == "at the clock" and not timed  # (both counts could be told, and the whole was charged: nothing is left to be said)
+    for now in ((left, 9.0), (9.0, 9.0)):
+        for run in (("mtt", "run-9", "z", False), ("cash", "run-8", "z", False)):
+            assert charged or later(path, *now, run)[1] == 0
