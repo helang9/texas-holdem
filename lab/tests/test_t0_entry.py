@@ -18,7 +18,7 @@ from training import t0_entry
 from training.ledger_audit import audit
 from training.t0_entry import SHARES, Accounts, Plan, _beside, charge_after, note_back
 from training.t0_entry import run_t0 as entry_t0
-from training.trial_guard import _CALLS, Budget, Outcome, TrialBook
+from training.trial_guard import _CALLS, Budget, Outcome, TrialBook, _KeptAlone
 
 from .test_group_supervisor import ROLES, Sim, hand, supervisor
 
@@ -2120,3 +2120,132 @@ def test_each_count_is_said_for_itself_of_a_run_that_was_taken_over_too(path, jo
     book.close()
     found = [json.loads(one) for one, in rows_of(path, "unconfirmed")]
     assert [one[-1] for one in found if one[0] == "account_differs"] == [said], found
+
+
+class Failing(sqlite3.Connection):
+    """A connection whose statement number `at` fails - that one alone, or every reading after it too. All of them share the count."""
+
+    at, seen, hit, lasting = None, 0, False, False
+
+    def execute(self, sql, *given):
+        cls = Failing
+        if cls.at is not None:
+            cls.seen += 1
+            if cls.seen == cls.at or cls.lasting and cls.seen > cls.at and sql.lstrip()[:6].upper() in ("SELECT", "PRAGMA"):
+                cls.hit = True
+                raise sqlite3.OperationalError("disk I/O error")
+        return super().execute(sql, *given)
+
+
+@pytest.fixture
+def failing(monkeypatch):
+    """`failing(do, lasting)`: what `do(number)` comes to with each statement failing in its turn, until there is none left to fail."""
+    connect = sqlite3.connect
+
+    def each(do, lasting=False, most=400):
+        monkeypatch.setattr(sqlite3, "connect", lambda *args, **more: connect(*args, **{"factory": Failing, **more}))
+        for number in range(1, most):
+            def asked(what, *args, number=number):
+                """`what`, with that statement failing in it and in nothing else."""
+                Failing.at, Failing.seen, Failing.lasting = number, 0, lasting
+                try:
+                    return what(*args)
+                except (sqlite3.Error, _KeptAlone):  # (the latter: the book is not opened at all)
+                    return None
+                finally:
+                    Failing.at = None
+            Failing.hit = False
+            do(number, asked)
+            if not Failing.hit:
+                return number - 1
+        raise AssertionError("there is no end to it")
+    yield each
+    Failing.at = None
+
+
+def stopped_by_the_highest_alone(path, journal):
+    """A book whose first run was changed along with a charge to the second, and that says so by nothing but the highest it kept; what
+    kept it from saying so is gone."""
+    book = two_runs(path, journal)
+    names = [NOT_TAKEN[n].split()[2] for n in (1, 3, 4)]
+    put(path, t0_entry._HALT, t0_entry._ODD, *(NOT_TAKEN[n] for n in (1, 3, 4)), f"CREATE TRIGGER zz AFTER UPDATE ON handover BEGIN {SEVEN_LESS} END")
+    assert charge_after(book, "run-2", lambda: (1.0, 1.75)) == (125, True)
+    book.close()
+    put(path, *(f"DROP TRIGGER {name}" for name in (*names, "zz")))
+    assert stops_of(path) == [] and rows_of(path, "highest") == [(1, 1.0, 1.625)] and [row[1] for row in rows_of(path, "tail")] == [118, 125]
+
+
+def unread(book, table, column):
+    """The next reading of that column by this book's connection is denied, once."""
+    left = [1]
+    book._db.set_authorizer(lambda action, one, other, *_: sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and (one, other) == (table, column) and left and left.pop()
+                            else sqlite3.SQLITE_OK)
+
+
+@JOURNALS
+@pytest.mark.parametrize("more", [(0.0, 0.0), (0.0, 0.125), (0.125, 0.0), (0.125, 0.125)])
+@pytest.mark.parametrize("fails", ["handover", "highest", None])
+def test_what_cannot_be_read_as_a_charge_is_made_takes_nothing_from_what_stops_the_book(path, journal, more, fails):
+    """Review 8289946553: a reading left that could not be read was taken for none, and the highest, all that stopped the book, was raised. What is
+    known is charged, and the book stays stopped for everybody."""
+    stopped_by_the_highest_alone(path, journal)
+    book = TrialBook(path)
+
+    def meter():
+        if fails:
+            unread(book, fails, "run_id" if fails == "handover" else "own")
+        return 1.0 + more[0], 1.75 + more[1]
+
+    found = charge_after(book, "run-2", meter)
+    book._db.set_authorizer(None)
+    book.close()
+    gained = round(1000 * sum(more))
+    assert found == (gained, True) and [row[1] for row in rows_of(path, "tail")] == [118, 125 + gained] and rows_of(path, "highest") == [(1, 1.0, 1.625)]
+    assert rows_of(path, "anomaly") != []
+    nobody_begins(path, [(1.0, 1.75), (1.0 + more[0], 1.75 + more[1]), (1.0, 2.125), (9.0, 9.0)])
+
+
+@JOURNALS
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_book_in_which_no_highest_was_kept_is_charged_as_before(path, journal, kept):
+    """The control: an empty table, or none, is known to say nothing, and is no fault."""
+    book = two_runs(path, journal)
+    put(path, "DELETE FROM highest" if kept else "DROP TABLE highest")
+    assert charge_after(book, "run-2", lambda: (1.0, 1.75)) == (125, False) and stops_of(path) == [] and rows_of(path, "highest") == [(1, 1.0, 1.75)]
+    book.close()
+    assert enter(path, (1.0, 2.125), "run-9", "mtt")[1] == 1
+
+
+@JOURNALS
+@pytest.mark.parametrize("lasting", [False, True])
+@pytest.mark.parametrize("by", ["the highest", "a note", "a mark", "a halt", "the run held"])
+@pytest.mark.parametrize("what", ["a charge", "a charge of nothing", "an entry"])
+def test_a_book_that_is_stopped_stays_so_whichever_statement_fails(path, journal, failing, by, lasting, what):
+    """Each statement of a charge, and of an entry, in its turn: once, and with every reading after it."""
+    if by == "the highest":
+        stopped_by_the_highest_alone(path, journal)
+    else:
+        book = two_runs(path, journal)
+        assert charge_after(book, "run-2", lambda: (1.0, 1.75)) == (125, False)
+        if by == "a note":
+            assert note_back(book, "run-2", (1.0, 1.75))
+        elif by == "a mark":
+            assert t0_entry.hold_open(book, "held")
+        else:
+            put(path, *((t0_entry._HALT, "INSERT INTO halt VALUES ('run-2', 'x')") if by == "a halt" else ("UPDATE tail SET held = 1 WHERE run_id = 'run-2'",)))
+        book.close()
+
+    def tried(number, asked):
+        one = f"{path}.{number}"
+        copied(path, one)
+        if what == "an entry":
+            found = asked(enter, one, (1.0, 2.125), "run-9", "mtt")
+            assert found is None or found[1] == 0, number
+        else:
+            book = TrialBook(one)
+            asked(charge_after, book, "run-2", lambda: (1.0, 1.75 + 0.125 * (what == "a charge")))
+            book.close()
+        assert enter(one, (1.0, 2.125), "run-8", "mtt")[1] == 0, number
+        assert rows_of(one, "tail")[0][1] == rows_of(path, "tail")[0][1]
+
+    assert failing(tried, lasting) > 20
