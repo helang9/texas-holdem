@@ -148,7 +148,9 @@ from .t0_entry import (
     _finite,
     _left,
     charge_after,
+    hold_open,
     note_back,
+    pair_mark,
     precheck,
     taken,
     told_by,
@@ -218,6 +220,7 @@ class _Seen:
 
     def __init__(self):
         self._cells, self._made, self.back, self.behind = {}, {}, False, False
+        self.raw = None  # [what a reader was last given by its meter], before it is judged
 
     def _cell(self, readers, new):
         """One history for all the readers of a trial that tell one thing - the clocks, the meters - whichever phase
@@ -252,10 +255,11 @@ class _Seen:
         def make(read):
             def reader():
                 try:
-                    now = read()  # one that raises, raises to whoever asked
+                    self.raw = [read()]  # one that raises, raises to whoever asked
                 except BaseException:
                     self.behind = True
                     raise
+                now, = self.raw
                 if type(now) is not tuple or len(now) != 2:
                     self.back = self.behind = True  # no reading: what was used is not known by this meter
                     return now
@@ -600,7 +604,8 @@ def _close(book, waiting, found):
         # A meter that shows less now, or nothing, takes nothing away of what it showed before: that is booked, and the
         # book is stopped by a note, as by the entry's own (review of c274492). So it is by one that did at any reading
         # before, though it shows all of it again now: whether that is all is not for this entry to say.
-        booked = charge_after(book, run_id, lambda meter=meter: waiting["seen"].reached(meter), over=over,
+        instead = accounts.instead(waiting.get("mark")) if accounts is not None and field == "training" else None
+        booked = charge_after(book, run_id, lambda meter=meter: waiting["seen"].reached(meter), over=over, opened=instead,
                               also=waiting.get("also", 0) if field == "evaluation" else 0, accounts=accounts)
         if waiting["seen"].behind:
             note(run_id)
@@ -923,6 +928,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return Trial(False, "evaluation:inputs_changed")
     # What is written and confirmed of each run from here on: the book is held to it, whole (CASH-10C, review of ce6713f).
     accounts = waiting["accounts"] = Accounts(book, plan.book_path, beside_both.stays)
+    accounts.answers = lambda: seen.raw
     waiting["ending"].append(accounts)
     otherwise = lambda: f"{_SIDES[accounts.wrong[0]]}:{accounts.wrong[1]}"
     # Whose both supervisors are, down to their systems: asked last of what each run is held to, and at the moment a group is
@@ -1062,6 +1068,13 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # registration are so off what hands may be dealt in, and the second kept for the closing is after that. (The
     # processor's time is measured from the reading the training's last charge left, by the run's entry as it takes over.)
     # Nothing left to deal in, and it is not begun.
+    # Before that reading the book is held open, as between the timing's arms (reviews 8160068315, 8285079439): what it shows is booked to
+    # nobody until the evaluation is registered, and by that the mark goes out - or the training is charged in its place (`_close`).
+    mark = waiting["mark"] = pair_mark(book, plan.run_id, f"cash:{name}", evaluation_plan, f"cash:{later}")
+    if mark is None or not hold_open(book, mark):
+        accounts.doubt(0, "account_differs")
+        return replace(kept, reason=otherwise())
+    evaluating["releasing"] = mark
     shown = _first(evaluating["outer_meter"]), _first(evaluating.get("outer_clock", wall_later))
     spent = _since(wall_later, opened)
     if spent is None or round(spent * 1_000_000) >= (budget.cpu_seconds - RESERVE_SECONDS) * 1_000_000:
