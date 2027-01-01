@@ -742,6 +742,224 @@ def test_so_does_a_trial_whose_training_or_whose_evaluation_ended_so(frozen, tmp
     assert "taking_away" not in found.missing("trial") and left == {f"left:{joint.cash_left(made, joint.used())[1]}ms"}
 
 
+def uses(patched, host, run, ended, charged, last):
+    """So many microseconds of this process's other children go by: after this run's trial and before what it left is read; before
+    its charge; and between that and the last reading of the meter that the entry takes. (An entry's last run.)"""
+    from training import cash_trial, t0_entry, t0_timing
+
+    more = lambda us: host.sim.gone.update({f"/elsewhere-{len(host.sim.gone)}": us} if us else {})
+    guarded, looked, done = t0_entry.run_trial, t0_entry.Accounts.last, []
+
+    def run_trial(book, trial_id, *given, **told):
+        found = guarded(book, trial_id, *given, **told)
+        more(ended if trial_id == {"speed-b": "speed:t0-b", "run-e": "cash:a-evaluation"}[run] else 0)
+        return found
+
+    def of(module):
+        real = module.charge_after
+
+        def charge_after(book, of_run, *given, **told):
+            if of_run == run and not done:
+                done.append(None)
+                more(charged)
+            return real(book, of_run, *given, **told)
+
+        patched.setattr(module, "charge_after", charge_after)
+
+    def looks(one):
+        if done == [None]:
+            done.append(None)
+            more(last)
+        return looked(one)
+
+    patched.setattr(t0_entry, "run_trial", run_trial)
+    of(t0_timing if run.startswith("speed") else cash_trial)
+    patched.setattr(t0_entry.Accounts, "last", looks)
+    return done
+
+
+def booked_so(path):
+    """(the milliseconds after each trial, whether it is marked over), and whether what was left is the highest reading kept."""
+    db = sqlite3.connect(path)
+    try:
+        (left,), (top,) = (db.execute(f"SELECT own, children FROM {table}").fetchall() for table in ("handover", "highest"))
+        return db.execute("SELECT ms, over FROM tail ORDER BY rowid").fetchall(), left == top
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("last, ms, over", [(0, 58_199, 0), (1, 58_200, 0), (1_000, 58_200, 0), (1_301_000, 59_500, 0), (1_301_000 - 999, 59_500, 0), (1_301_001, 59_501, 1)])
+def test_what_the_last_reading_shows_of_arm_b_is_in_the_summary(frozen, tmp_path, monkeypatch, journal, last, ms, over):
+    """A microsecond as it ended, 58197001 by its charge, and what the last reading shows: each rounded up for itself. The book is
+    opened again, and what is left of the share is what those leave; over is what is past the sixty seconds, and no more."""
+    joint = frozen.joint_linux_store
+    host = joint.OnLinux(cost=joint.S // 4, piece=4096)
+    with monkeypatch.context() as patched:
+        done = uses(patched, host, "speed-b", 1, 58_197_001, last)
+        ran, rows, _, path = timing(frozen, tmp_path, host, journal)
+    settled_down(path)
+    assert len(done) == 2 and (ran.valid, ran.reason) == ((False, "b:over") if over else (True, None)) and [row[5:7] for row in rows] == [(2, 500), (2, 500)]
+    assert booked_so(path) == ([(0, 0), (ms, over)], True)
+    settled_down(path)
+    timed, tried = the_next(frozen, path, joint.OnLinux())
+    was = untouched(path, host.sim)
+    found = frozen.material.material(timed, tried, (), frozen.source, clear(frozen), made_up=True)
+    assert untouched(path, host.sim) == was and (found.complete, found.gaps) == (True, ())
+    assert {one[4] for one in found.lines if one[2].endswith(":speed:balance")} == {f"left:{7_200_000 - 1_000 - ms}ms"}
+
+
+@pytest.mark.parametrize("journal, charged, last, cost, over", [("DELETE", 57_198_001, 1, 59_001, 0), ("WAL", 57_198_001, 1, 59_001, 0), ("WAL", 57_198_001, 999, 59_001, 0), ("DELETE", 57_198_001, 1_000, 59_001, 0),
+                                                                ("WAL", 57_198_001, 0, 59_000, 0), ("DELETE", 58_196_001, 1, 59_999, 0), ("WAL", 58_196_001, 1_001, 60_000, 1)])
+def test_what_the_last_reading_shows_of_an_evaluation_is_a_third_booking_to_it(frozen, tmp_path, monkeypatch, journal, charged, last, cost, over):
+    """The freeze took a microsecond, booked as a millisecond: so the evaluation has 59 whole seconds and what that left of one. Over the whole ones
+    by what was booked in three: as it ended, by its charge, by the last reading. Within the 59999 ms it is let nothing is marked, and the summary
+    has the balance; past them the entry gave no result and marked it, and there is a balance as well."""
+    from training import cash_trial
+
+    joint = frozen.joint_linux_store
+    host, real = joint.OnLinux(piece=4096), cash_trial.paired_update
+    with monkeypatch.context() as patched:
+        patched.setattr(cash_trial, "paired_update", lambda *given: (host.sim.gone.update({"/freezing": 1}), real(*given))[1])
+        done = uses(patched, host, "run-e", 1, charged, last)
+        ran, rows, _, made = trial(frozen, tmp_path, host, (4, 180), journal=journal)
+    settled_down(made.path)
+    assert len(done) == 2 and (ran.valid, ran.reason, ran.report is None) == ((False, "report:over_limit", True) if over else (True, None, False))
+    assert [row[5:7] for row in rows] == [(4, 40), (180, 1_800)] and booked_so(made.path) == ([(1, 0), (cost - 1_800, over)], True)
+    settled_down(made.path)
+    timed, _ = the_next(frozen, made.path, joint.OnLinux())
+    tried = planned(frozen, made.path, joint.OnLinux(), runs={"trial": ("run-t2", "run-e2")})["trial"]
+    was = untouched(made.path, host.sim)
+    found = frozen.material.material(timed, tried, joint.used(), frozen.source, clear(frozen), made_up=True)
+    left = {one[4] for one in found.lines if one[2].endswith(":cash:balance")}
+    shown(f"a third booking of {last} us, {journal}", missing=found.missing("trial"), left=left)
+    assert untouched(made.path, host.sim) == was and "taking_away" not in found.missing("trial") and left == {f"left:{43_200_000 - 41_340_000 - 41 - cost}ms"}
+
+
+def once_a_is_charged(monkeypatch, host):
+    """The clock as the second arm begins: when the first was charged. A second of its sixty is kept, and what is gone by after 59 is all it had."""
+    from training import t0_timing
+
+    began, real = [], t0_timing.charge_after
+    monkeypatch.setattr(t0_timing, "charge_after", lambda *given, **more: (began.append(host.sim.now), real(*given, **more))[1])
+    return began
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("nth", [1, 2])
+@pytest.mark.parametrize("what", ["the time", "whose it is", "whose the first arm's is"])
+def test_a_permit_the_guard_gave_and_the_sender_kept_leaves_a_book_that_is_whole(frozen, tmp_path, monkeypatch, journal, nth, what):
+    """The second arm's first or last hand: counted, and not let go, for in the reading of the clock the wire's end takes the time was gone, or whose the
+    supervisor is had become another. The one is a stopped call, booked the whole budget; the other one that raised, as measured, with a hand counted
+    that nobody used anything for: a step that failed, or a trial that is not held to what it was any more. The summary finds the lines the guard's own,
+    and has the balance."""
+    from training import chunk_handover, wire_handover
+
+    joint = frozen.joint_linux_store
+    host, handing, asked = joint.OnLinux(cost=joint.S // 4, piece=4096), [], []
+    call, real, began = chunk_handover.Handing.call, wire_handover.SupervisorEnd.answer, once_a_is_charged(monkeypatch, host)
+
+    def called(self, *given):
+        handing.append(self)
+        return call(self, *given)
+
+    def answer(one, yes):
+        clock = one._clock
+
+        def late():
+            if what == "the time":
+                host.sim.now = began[0] + 59 * joint.S
+            else:
+                handing[-1 if what == "whose it is" else 0]._inner.version = "f" * 40
+            return clock()
+
+        asked.extend([None] * (handing[-1].run_id == "speed-b"))
+        one._clock = late if len(asked) == nth else clock
+        try:
+            return real(one, yes)
+        finally:
+            one._clock = clock
+
+    with monkeypatch.context() as patched:
+        patched.setattr(chunk_handover.Handing, "call", called)
+        patched.setattr(wire_handover.SupervisorEnd, "answer", answer)
+        ran, rows, _, path = timing(frozen, tmp_path, host, journal)
+    settled_down(path)
+    lines = [(run, one, said["ended"], said["cpu_us"]) for run, one, _, said in frozen.retired_store.lines(path)]
+    settled_down(path)
+    code, booked, ended = {"the time": ("wall_limit", (2, 59_000), "stopped"), "whose it is": ("step_failed", (nth, 250 * (nth - 1)), "raised")}.get(what, ("not_held", (nth, 250 * (nth - 1)), "raised"))
+    assert ran.valid is False and (rows[1][2], rows[1][5:7]) == (code, booked) and booked_so(path) == ([(0, 0), (0, 0)], True), (ran.reason, rows)
+    assert lines == [("speed-a", 1, "returned", 500_000), ("speed-b", 1, ended, 250_000 * (nth - 1))]
+    settled_down(path)
+    timed, tried = the_next(frozen, path, joint.OnLinux())
+    was = untouched(path, host.sim)
+    found = frozen.material.material(timed, tried, (), frozen.source, clear(frozen), made_up=True)
+    left = {one[4] for one in found.lines if one[2].endswith(":speed:balance")}
+    assert untouched(path, host.sim) == was and found.gaps == () and left == {f"left:{7_200_000 - 500 - booked[1]}ms"}
+
+
+def settled_marks(path, out=False):
+    """How many marks stop the book, for a person; or they are taken out, as one does who has looked into it."""
+    db = sqlite3.connect(path)
+    try:
+        (count,), = db.execute("SELECT count(*) FROM unconfirmed").fetchall()
+        if out:
+            db.execute("DELETE FROM unconfirmed")
+            db.commit()
+    finally:
+        db.close()
+    settled_down(path)
+    return count
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("what", ["the time", "whose it is"])
+def test_a_call_whose_group_was_not_made_any_more_has_no_line_and_leaves_a_book_that_is_whole(frozen, tmp_path, monkeypatch, journal, what):
+    """In the last look for a group of the name, before it is made: the second call of the second arm. It is no call, the first one's hand is booked. A mark
+    the entry may have put in the book stops it as any does, and there is no balance; the rows are in no doubt, and once a person took it out there is."""
+    from training import chunk_handover
+
+    joint = frozen.joint_linux_store
+    host, handing, done = joint.OnLinux(cost=joint.S // 4, piece=4096), [], []
+    call, real, began = chunk_handover.Handing.call, host.sim.exists, once_a_is_charged(monkeypatch, host)
+
+    def called(self, *given):
+        handing.append(self)
+        return call(self, *given)
+
+    def exists(path):
+        there = real(path)
+        if path.endswith("/speed-b-2") and handing and not done:
+            done.append(None)
+            if what == "the time":
+                host.sim.now = began[0] + 59 * joint.S
+            else:
+                handing[-1]._inner.version = "f" * 40
+        return there
+
+    host.sim.exists = exists
+    with monkeypatch.context() as patched:
+        patched.setattr(chunk_handover.Handing, "call", called)
+        ran, rows, _, path = timing(frozen, tmp_path, host, journal, 1)
+    settled_down(path)
+    lines = [(run, one, said["ended"], said["cpu_us"]) for run, one, _, said in frozen.retired_store.lines(path)]
+    settled_down(path)
+    assert done and ran.valid is False and rows[1][2:3] + rows[1][5:7] == ("wall_limit" if what == "the time" else "not_held", 1, 250), (ran.reason, rows)
+    assert lines == [(run, one, "returned", 250_000) for run, one in (("speed-a", 1), ("speed-a", 2), ("speed-b", 1))] and booked_so(path) == ([(0, 0), (0, 0)], True)
+    settled_down(path)
+    marked = settled_marks(path)
+    assert marked == 0
+    for stopped in ([True] if marked else []) + [False]:
+        if marked and not stopped:
+            settled_marks(path, out=True)
+        timed, tried = the_next(frozen, path, joint.OnLinux())
+        was = untouched(path, host.sim)
+        found = frozen.material.material(timed, tried, (), frozen.source, clear(frozen), made_up=True)
+        left = {one[4] for one in found.lines if "left:" in one[4] and one[2].endswith(":speed:balance")}
+        assert untouched(path, host.sim) == was and not [one for one in found.gaps if "in_doubt" in one[4] or one[2].startswith("call:")]
+        assert (found.gaps == ()) is not stopped and left == (set() if stopped else {"left:7199250ms"})
+
+
 def test_the_lines_of_a_trial_that_is_over_are_all_of_its_two_runs(frozen, tmp_path):
     """What a line is held to, on all the calls of a trial: one of the training, and those of the evaluation."""
     joint = frozen.joint_linux_store
