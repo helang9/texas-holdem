@@ -1363,8 +1363,9 @@ def test_a_book_put_in_the_path_s_place_after_both_arms_were_checked_is_not_regi
         empty.close()
 
 
+@pytest.mark.parametrize("more", [0, 0.125])
 @pytest.mark.parametrize("chunk, last, used", [(1, 31, 1000), (1, 32, 1000), (2, 27, 500), (2, 28, 500)])
-def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(path, chunk, last, used):
+def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(path, chunk, last, used, more):
     """P1 (review 8177017745): as the last reading was taken - arm b's closing - the book was moved away and an empty
     one made at its path. Valid, with what was used: in a book the path no longer names."""
     import os
@@ -1374,18 +1375,23 @@ def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(path, chunk, l
             del clock.shown[last]
             os.rename(path, path + ".moved")
             TrialBook(path).close()
+            clock.own += more
             return clock.own, clock.kids
 
         clock.shown[last] = now
 
     found, _, _, clock = ran(path, chunk=chunk, history=spent(120_000), before=swap)
-    # The change was made, and nothing is read after it: at the reading arm b was closed by, or - since the review of
-    # f0d9629 - at the one that is taken when all has been looked at after that.
-    assert last not in clock.shown and clock.counted == last
-    assert (found.valid, found.reason) == (False, "book_mismatch") and len(found.records) == 2
+    # The change was made at the reading arm b was closed by, or - since the review of f0d9629 - at the one that is taken when all has
+    # been looked at after that. After the last nothing is read. At the other something is to be written, were it only that the charge is
+    # no longer under way (review 8282097902), and SQLite writes nothing into a book that was moved: what is not charged is read once more.
+    # What the last one shows is charged too, if it is anything, and is refused in the same way.
+    charged = last in (31, 27)
+    assert last not in clock.shown and clock.counted == last + charged
+    assert (found.valid, found.reason) == (False, "a:line_lost" if charged or more else "book_mismatch") and len(found.records) == 2
     moved = TrialBook(path + ".moved")
     try:
         assert sum(row[6] for row in moved.trials()) == used and len(moved.trials()) == 2  # what was used stays, there
+        assert moved.unconfirmed() == (['["charge_open", "speed-b"]'] if charged else [])  # ... and that one charge did not end
     finally:
         moved.close()
     empty = TrialBook(path)

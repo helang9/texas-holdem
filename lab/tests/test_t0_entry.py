@@ -943,14 +943,15 @@ def settled(path):
 
 
 class Fails:
-    """The book's connection, on which the next COMMIT is turned away."""
+    """The book's connection, on which one COMMIT is turned away: the charge's, after that of its being under way."""
 
-    def __init__(self, db):
-        self._db, self.left = db, 1
+    def __init__(self, db, before=1):
+        self._db, self.left = db, before
 
     def execute(self, sql, *given):
-        if sql == "COMMIT" and self.left:
+        if sql == "COMMIT":
             self.left -= 1
+        if sql == "COMMIT" and self.left == -1:
             raise sqlite3.OperationalError("disk I/O error")
         return self._db.execute(sql, *given)
 
@@ -967,7 +968,7 @@ def test_a_charge_that_was_not_committed_is_expected_by_nobody_and_is_made_once_
     assert charge_after(book, "run-1", at(0.25), accounts=accounts) is None and accounts.wrong == (0, "line_lost")
     book._db._inner = real
     (own, children, _), = record.account.left
-    mark, = book.unconfirmed()  # what it was not charged is said there: the first commit was turned away, and not that of the mark
+    mark, = book.unconfirmed()  # what it was not charged is said there: the charge's commit was turned away, and not that of the mark
     assert base_of(book) == was and json.loads(mark) == ["account_differs", "run-1", record.outside_ms, own, children, [own + 0.25, children]]
     assert accounts.amiss() == (0, "line_lost") and accounts.cost_ms(0) == 500 + record.outside_ms
     assert charge_after(book, "run-1", at(0.25), accounts=accounts) == (250, False)  # from the reading that was left where it was
@@ -1054,7 +1055,7 @@ def test_a_meter_that_went_back_is_not_charged_by_when_the_note_of_it_is_not_tak
     assert charge_after(book, "run-1", lambda: back, accounts=accounts if held else None) is None
     now = base_of(book)
     assert (now[0], now[1], now[3]) == (was[0], was[1], was[3]) and now[2] == [(*was[2][0][:2], 0 if held else 1, was[2][0][3])]
-    assert [json.loads(mark)[-1] for mark in book.unconfirmed()] == ([list(back)] if held else [])
+    assert [json.loads(mark)[-1] for mark in book.unconfirmed()] == ([list(back)] if held else ["run-1"])  # (that it was under way, and did not end)
     book.close()
 
 
@@ -1327,6 +1328,111 @@ def test_what_is_charged_and_what_stops_the_book_for_it_are_in_it_together(path,
                 with sqlite3.connect(one) as db:
                     db.execute("VACUUM INTO ?", (copy := f"{path}.{n}-{kind}-{shown[0]}-{shown[1]}",))
                 assert enter(copy, shown, "run-9", kind)[1] == 0, (one, shown, kind)
+
+
+REFUSALS = {"all of it": "SELECT RAISE(ROLLBACK, 'no')", "the statement": "SELECT RAISE(ABORT, 'no')", "nothing said": "SELECT RAISE(IGNORE)"}
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", REFUSALS)
+@pytest.mark.parametrize("where", ["the highest", "the cost", "the reading left", "a mark for it", "a mark or a note for it", "any mark, note or halt", "its being taken out"])
+@pytest.mark.parametrize("held", [True, False])
+def test_a_charge_that_is_taken_back_leaves_a_book_that_is_stopped_already(path, monkeypatch, journal, held, where, how):
+    """Review 8282097902: one refusal took the whole transaction back, what had been tried to stop the book with it, and the same was
+    tried again. That a charge is under way was there before it. Seen in a copy made as the charge has failed, before anything is
+    written for it, and at the end: nobody begins, also with the fault put right; and what the meter showed is booked once, or said."""
+    journal_of(path, journal)
+    book, record, accounts, _ = settled(path)
+    (own, children, _), = record.account.left
+    (ms, *_), = [row[1:] for row in rows_of(path, "tail")]
+    no, gone = REFUSALS[how], "gone AFTER UPDATE ON handover BEGIN DELETE FROM highest; END"
+    nomark, nonote = f"mark BEFORE INSERT ON unconfirmed WHEN NEW.trial_id LIKE '%differs%' BEGIN {no}; END", f"note BEFORE INSERT ON anomaly BEGIN {no}; END"
+    faults = {"the highest": [f"lost BEFORE UPDATE ON highest BEGIN {no}; END"], "the cost": [f"lost BEFORE UPDATE ON tail WHEN NEW.ms > OLD.ms BEGIN {no}; END"],
+              "the reading left": [f"lost BEFORE UPDATE ON handover BEGIN {no}; END"], "a mark for it": [gone, nomark], "a mark or a note for it": [gone, nomark, nonote],
+              "any mark, note or halt": [gone, nomark.replace("LIKE '%differs%'", "IS NOT NULL"), nonote, f"halt BEFORE INSERT ON halt BEGIN {no}; END"],
+              "its being taken out": [f"lost BEFORE DELETE ON unconfirmed WHEN OLD.trial_id LIKE '%charge_open%' BEGIN {no}; END"]}[where]
+    if "halt" in where:
+        book._db.execute(t0_entry._HALT)
+    for one in faults:
+        book._db.execute("CREATE TRIGGER " + one)
+    at, real = path + ".as-it-failed", t0_entry._each_alone
+
+    def each_alone(db, tries):
+        if len(opens) and not os.path.exists(at):
+            with sqlite3.connect(path) as one, sqlite3.connect(at) as to:
+                one.backup(to)
+        opens.append(None)
+        return real(db, tries)
+
+    opens = []
+    monkeypatch.setattr(t0_entry, "_each_alone", each_alone)
+    found = charge_after(book, "run-1", lambda: (own, children + 0.125), accounts=accounts if held else None)
+    monkeypatch.setattr(t0_entry, "_each_alone", real)
+    if held:
+        assert accounts.wrong is not None
+        accounts.end()
+    said = [json.loads(one) for one in book.unconfirmed()] + [json.loads(one[1]) for one in (rows_of(path, "halt") if "halt" in tables_of(path) else [])]
+    book.close()
+    cost, left = rows_of(path, "tail")[0][1], rows_of(path, "handover")[0][1:3]
+    if found is not None:
+        assert found == (125, not held) and (cost, left) == (ms + 125, (own, children + 0.125))
+    else:
+        assert (cost, left) == (ms, (own, children)) and how != "nothing said" or where in ("the cost", "the reading left", "its being taken out")
+        shown = [own, children + 0.125]
+        assert shown in [one[-1] for one in said] or tuple(shown) in [row[2:] for row in rows_of(path, "anomaly")] or (where, how) == ("any mark, note or halt", "all of it") or where == "its being taken out"
+    for n, one in enumerate(dict.fromkeys((at, path))):
+        if not os.path.exists(one):
+            assert found is not None or (where, held) == ("its being taken out", False)  # no failure, or none after which more was written
+            continue
+        for undone in (False, True):
+            for shown in ((own, children), (own, children + 0.125), (9.0, 9.0)):
+                for kind in ("cash", "speed", "mtt"):
+                    with sqlite3.connect(one) as db, sqlite3.connect(copy := f"{path}.{n}-{undone}-{kind}-{shown[0]}-{shown[1]}") as to:
+                        db.backup(to)
+                    if undone:
+                        put(copy, *(f"DROP TRIGGER {fault.split()[0]}" for fault in faults))
+                    assert enter(copy, shown, "run-9" if shown != (9.0, 9.0) else "run-1", kind)[1] == 0, (one, undone, shown, kind)
+
+
+@JOURNALS
+@pytest.mark.parametrize("held", [True, False])
+@pytest.mark.parametrize("how", ["IGNORE", "ROLLBACK, 'no'"])
+@pytest.mark.parametrize("by", ["a mark", "a halt", "a note", "the run held"])
+def test_that_a_charge_was_under_way_is_gone_with_it_and_is_there_where_it_was_broken_off(path, journal, held, by, how):
+    """A sound one leaves nothing, and its book goes on. One of which nothing more is known - the process is gone as the meter is
+    read - is stopped; one that is only broken off, and lives to say so, is as it was."""
+    journal_of(path, journal)
+    book, _, accounts, at = settled(path)
+    seen, number = [], ["a mark", "a halt", "a note", "the run held"].index(by)
+    for sql in (t0_entry._HALT, t0_entry._ODD):
+        book._db.execute(sql)
+    for table in ("unconfirmed", "halt", "anomaly")[:number]:  # what the book does not take
+        book._db.execute(f"CREATE TRIGGER no_{table} BEFORE INSERT ON {table} BEGIN SELECT RAISE({how}); END")
+
+    def meter():
+        with sqlite3.connect(path) as one, sqlite3.connect(path + ".gone") as to:
+            one.backup(to)
+        seen.append(None)
+        if len(seen) == 1:
+            raise KeyboardInterrupt
+        return at(0.25)()
+
+    was = base_of(book)
+    nothing = lambda at: [name for name in ("unconfirmed", "halt", "anomaly") if rows_of(at, name)]
+    with pytest.raises(KeyboardInterrupt):
+        charge_after(book, "run-1", meter, accounts=accounts if held else None, whole=True)
+    if held and number and how != "IGNORE":  # a statement of the entry's own that failed is a doubt: the book is stopped
+        assert accounts.wrong == (0, "line_lost") and (nothing(path) != [] or rows_of(path, "tail")[0][-1] == 1)
+        book.close()
+        assert enter(path, (9.0, 9.0), "run-9", "mtt")[1] == 0
+        return
+    assert base_of(book) == was and nothing(path) == [] and enter(path + ".gone", (9.0, 9.0), "run-9", "mtt")[1] == 0
+    assert (nothing(path + ".gone"), rows_of(path + ".gone", "tail")[0][-1]) == ([*("unconfirmed", "halt", "anomaly")[number:number + 1]], 1 if by == "the run held" else 2)
+    assert charge_after(book, "run-1", meter, accounts=accounts if held else None, whole=True) == (250, False) and nothing(path) == []
+    assert not held or accounts.wrong is None and accounts.last() is None
+    book.close()
+    put(path, *(f"DROP TRIGGER no_{table}" for table in ("unconfirmed", "halt", "anomaly")[:number]))
+    assert enter(path, (9.0, 9.0), "run-9", "mtt")[1] == 1
 
 
 @JOURNALS

@@ -1139,6 +1139,65 @@ def test_a_raising_that_cost_the_highest_reading_leaves_the_book_stopped_from_th
 
 
 @JOURNALS
+@pytest.mark.parametrize("how", ["ROLLBACK, 'no'", "ABORT, 'no'", "IGNORE"])
+@pytest.mark.parametrize("where", ["the mark", "the mark and the note", "the highest", "the cost", "the reading left"])
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+def test_a_last_charge_that_is_taken_back_whole_leaves_the_book_stopped_by_what_was_there_before_it(tmp_path, monkeypatch, entry, where, how, journal):
+    """Review 8282097902: what one refusal took back, the stop with it, was tried again and taken back again, and the book was as it had
+    been before the reading. Seen in a copy made as the charge has failed, before anything is written for that, and at the end. What was
+    shown is in the cost, or it is said by what stops the book: not both."""
+    base = BASE[entry]
+    if entry == "the trial" and where not in ("the mark", "the highest") or entry == "the trial" and how != "ROLLBACK, 'no'" and (journal == "WAL") != (where == "the mark"):
+        pytest.skip("the same way as the timing's, and each of these takes long")
+    lost = LATER_LOST["gone with the reading left"].format(most=1.0 + base + 0.05)
+    nomark, nonote = (one.replace("IGNORE", how) for one in (*NO_MARK, *NO_NOTE))
+    faults = {"the mark": (lost, nomark), "the mark and the note": (lost, nomark, nonote),
+              "the highest": (f"CREATE TRIGGER lost BEFORE UPDATE ON highest WHEN NEW.children > {base + 0.05} BEGIN SELECT RAISE({how}); END",),
+              "the cost": (f"CREATE TRIGGER lost BEFORE UPDATE ON tail WHEN NEW.ms > OLD.ms AND (SELECT children FROM highest) > {base + 0.05} BEGIN SELECT RAISE({how}); END",),
+              "the reading left": (f"CREATE TRIGGER lost BEFORE UPDATE ON handover WHEN NEW.children > {base + 0.05} BEGIN SELECT RAISE({how}); END",)}[where]
+    made_before(monkeypatch, tmp_path, entry, journal, (t0_entry._OVER,), (t0_entry._TAIL,), *[(one,) for one in faults])
+    shown_last(monkeypatch, 0.0, 0.125)
+    host, paths = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch)
+    at, stop, charge, on = str(tmp_path / "as-it-failed.db"), t0_entry.Accounts.stop, t0_entry.charge_after, []
+
+    def copied(book):
+        if on and not on[1:]:
+            on.append(None)
+            with sqlite3.connect(book._path) as db, sqlite3.connect(at) as to:
+                db.backup(to)
+
+    def stopped(one, *given, **more):
+        if not one._book._db.in_transaction:
+            copied(one._book)
+        return stop(one, *given, **more)
+
+    def charged(book, *given, **more):
+        on[:] = [None]
+        found = charge(book, *given, **more)
+        copied(book)
+        return found
+
+    monkeypatch.setattr(t0_entry, "charge_after", charged)
+    monkeypatch.setattr(t0_entry.Accounts, "stop", stopped)
+    found, *_ = (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
+    monkeypatch.setattr(t0_entry, "charge_after", charge)
+    monkeypatch.setattr(t0_entry.Accounts, "stop", stop)
+    path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
+    last_look.changed(at, (f"PRAGMA journal_mode = {journal}",))
+    assert no_result(found, entry) and found.reason.endswith(("account_differs", "line_lost")), found.reason
+    for one in (at, path):
+        now, (stops, *used) = rows(one), said_of(one)
+        more = sum(used) - ALL[entry]
+        halts = asked_of(one, "SELECT reason FROM halt") if asked_of(one, "SELECT count(*) FROM sqlite_master WHERE name = 'halt'") == [(1,)] else []
+        said = [json.loads(text)[-1] for text, in (*[row[-1:] for row in now["unconfirmed"]], *halts)] + [list(row[-2:]) for row in now["anomaly"]]
+        assert more in (0, 125) and now["handover"][-1][2:4] == pytest.approx((1.0, base + more / 1000)) and stops != ()
+        if one == path and not more:
+            assert any(type(pair) is list and pair == pytest.approx([1.0, base + 0.125]) for pair in said), said
+        each_from_as_it_was_left(one, base, 0.125)
+        each_from_as_it_was_left(one, base, 0.125, "lost", "nomark", "nonote")
+
+
+@JOURNALS
 @pytest.mark.parametrize("rise", RISES)
 def test_a_note_in_the_place_of_the_mark_says_what_was_shown_and_not_booked(tmp_path, monkeypatch, journal, rise):
     (own, kids) = RISES[rise]
