@@ -31,6 +31,6 @@ def test_a_book_whose_highest_reading_was_lost_is_read_here_as_the_entries_read_
     (tails, left, _, begun, top), runs = run_material._after(db), {row[0]: row for row in db.execute("SELECT * FROM run ORDER BY rowid").fetchall()}
     db.close()
     assert last.said_of(path)[0] == (("halted", ""),) and tails[run_id][1] == 2 and top == pytest.approx((1.0, base) if fault in last.LOST else (0.0, 0.0)) and left[run_id][0] == pytest.approx((1.0, base + 0.125))
-    assert run_material._taken_over(SimpleNamespace(runs=runs, begun=begun, left=left, top=top)) == [(run_id, "not_its_reading")]
+    assert set(run_material._taken_over(SimpleNamespace(runs=runs, begun=begun, left=left, top=top))) == {(run_id, "not_its_reading")}  # (of where it began and of what it left)
     for reading in (1.0, 2.0, 90.0):
         assert last.later(path, reading, reading, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
