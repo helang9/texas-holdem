@@ -759,22 +759,52 @@ class Handing:
                 return False
             return real()
 
+        def stands():
+            """As the guard has it, and whose supervisor this is: from memory, for whoever lets a hand go or begins something
+            for this call, once the clock was read for the last time (review of c274492)."""
+            tied = getattr(real, "stands", None)
+            return self._same(run) and (tied is None or tied() is True)
+
+        unmade = []
+
+        def unbegun(late, line=True):
+            unmade.append(late)
+            if (tell := getattr(real, "unbegun", None)) is not None:
+                tell(late, line)
+
+        permit.stands, permit.unbegun = stands, unbegun
+
         # The supervisor measures from when it is called. What it took to come to that - the files looked at, the order
         # written - is off what the call was given (review of f0d9629), by the supervisor's own clock and by what the guard
         # says is left when it is asked now, of the processor and of the clock; with nothing left there is no group.
-        left = None
+        # What is left of the clock is one moment on the supervisor's own (`until`, review of c274492): what the call was
+        # given from when this began, and no later than what the guard says is left from the reading taken just before its
+        # own - so that what goes by between any two readings is never added to it. The supervisor hands it down to all that
+        # makes the group, starts the worker and lets a hand go. Two clocks are never read at once: it may be earlier than
+        # the guard's by what went by between those two readings, and is not later.
+        left, base = None, []
         if (ask := getattr(real, "left", None)) is not None:
-            left = ask()
+            left = ask(lambda: base.append(self._clock())) if began is not None else ask()
             if left is None or not self._same(run):
                 return Supervised("raised", None, True, 0)
         if began is not None:
             now = self._clock()
-            if now is None or now < began or type(wall_left) is not int or now - began >= wall_left:
+            read = [began, *base, now]
+            if any(type(one) is not int for one in (wall_left, *read)) or read != sorted(read):
                 return Supervised("raised", None, True, 0)
-            wall_left -= now - began
+            permit.until = min([began + wall_left, *(one + left[1] for one in base)])
+            if now >= permit.until:
+                unbegun(True, False)  # (and the supervisor was not asked: it has no line of it)
+                return Supervised("raised", None, True, 0)
+            wall_left = permit.until - now
+        elif left is not None:
+            wall_left = min(wall_left, left[1])
         if left is not None:
-            cpu_left, wall_left = min(cpu_left, left[0]), min(wall_left, left[1])
+            cpu_left = min(cpu_left, left[0])
         said = self._inner.call(WORK, (text, permit), cpu_left, wall_left)
+        if unmade:
+            self._recorded(None, wall_left)  # it left its line all the same
+            return said
         recorded = self._recorded(said, wall_left)  # its measure first: a supervisor under another name has still run it
         if recorded is True and not self._same(run):
             recorded = False

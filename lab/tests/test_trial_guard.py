@@ -306,9 +306,10 @@ def test_whichever_asking_the_time_goes_in_nothing_is_begun_or_given_leave_for_a
 
 
 @pytest.mark.parametrize("chunk", [1, 3])
-def test_what_changes_at_a_reading_of_the_meter_gets_no_hand_and_at_the_last_look_at_the_clock_one_at_the_most(book, chunk):
-    """The two cannot both come last. Nothing is asked after the clock, so what changes just then is found at the next asking."""
-    seen = {}
+def test_what_changes_at_whatever_reading_gets_no_hand(book, chunk):
+    """The clock comes last of what is read, and after it only `bound` is asked, which is in memory (review of c274492: what
+    changed at that very look had one hand more)."""
+    seen, codes = {}, set()
     for of in ("meter", "clock"):
         for nth in range(1, 14):
             machine, state = Machine(own=0.001), {"read": 0, "stands": True, "at": None}
@@ -321,10 +322,56 @@ def test_what_changes_at_a_reading_of_the_meter_gets_no_hand_and_at_the_last_loo
                 return real()
 
             setattr(machine, of, reader)
-            go(book, machine, f"{of}-{nth}", Budget(10, 9), chunk=chunk, held=lambda state=state: None if state["stands"] else "another's")
+            found = go(book, machine, f"{of}-{nth}", Budget(10, 9), chunk=chunk, held=lambda state=state: None if state["stands"] else "another's",
+                       bound=lambda state=state: None if state["stands"] else "another's")
             assert state["at"] is not None
             seen.setdefault(of, set()).add(machine.trained - state["at"])
-    assert seen == {"meter": {0}, "clock": {0, 1}}
+            codes.add((found.status, found.code))
+    assert seen == {"meter": {0}, "clock": {0}} and codes <= {("failed", "not_held"), ("completed", "completed")}
+    # (completed: what was another's only after the last hand is for whoever builds on it to find)
+
+
+@pytest.mark.parametrize("nth", [1, 2, 3, 4, 5, 6])
+@pytest.mark.parametrize("said", ["another's", "raises"])
+def test_what_did_not_stand_once_does_not_again(book, nth, said):
+    """`bound` is asked last before every hand; what it said once, or could not be asked, is the end of the trial."""
+    machine, asked = Machine(), []
+
+    def bound():
+        asked.append(machine.trained)
+        if len(asked) == nth and said == "raises":
+            raise ValueError("not to be asked")
+        return "another's" if len(asked) == nth else None
+
+    found = go(book, machine, budget=Budget(10, 9), bound=bound)
+    assert (found.status, found.code, len(asked)) == ("failed", "not_held", nth) and machine.trained == asked[-1]
+
+
+def told_what(machine, act):
+    """`machine`, as a supervisor that lets no hand go but calls `act(permit)` in the place of it."""
+    machine.call = lambda step, args, cpu_left, wall_left: act(args[3]) or Supervised("raised", None, True, 0)
+
+
+@pytest.mark.parametrize("late, stands, code", [(True, True, ("stopped", "wall_limit")), (False, True, ("failed", "not_held")), (True, False, ("failed", "not_held"))])
+def test_a_call_no_group_was_made_for_is_ended_by_what_kept_it(book, late, stands, code):
+    machine, called = Machine(), []
+    told_what(machine, lambda permit: (called.append(None), permit.unbegun(late))[1])
+    found = go(book, machine, budget=Budget(10, 9), bound=lambda: None if stands or not called else "another's")
+    assert (found.status, found.code, found.hands) == (*code, 0)
+
+
+@pytest.mark.parametrize("on", [0, 1, 250_000])
+def test_what_is_left_is_said_from_the_clock_read_after_the_other_s(book, on):
+    """`mark` is called between two looks at the clock: what goes by there is off what is left."""
+    machine, told = Machine(), []
+    began = machine.now
+
+    def act(permit):
+        told.append(permit.left(lambda: setattr(machine, "now", machine.now + on / 1_000_000)))
+
+    told_what(machine, act)
+    go(book, machine, budget=Budget(10, 9))
+    assert began == machine.now - on / 1_000_000 and told == [(10_000_000, 10_000_000 - on)]
 
 
 def asks_what_is_left(machine, before=lambda: None):

@@ -148,6 +148,7 @@ from .t0_entry import (
     _finite,
     _left,
     charge_after,
+    note_back,
     precheck,
     taken,
     told_by,
@@ -212,10 +213,11 @@ class _Seen:
     too. A clock that shows less than it showed has measured nothing from then on. A meter's two counts are kept
     apart: one that shows less than it showed stays at the least it then showed, though the real one comes back
     up, and the other is passed on as it is read - so that whoever reads next sees the step back, keeps what the
-    other count shows, and writes it down. `back` says that any did, for good."""
+    other count shows, and writes it down. `back` says that any did, for good; `behind`, that a meter did, or failed, whoever
+    asked it and whatever it shows afterwards: what was used is not known by that one, and the book is stopped by it."""
 
     def __init__(self):
-        self._cells, self._made, self.back = {}, {}, False
+        self._cells, self._made, self.back, self.behind = {}, {}, False, False
 
     def _cell(self, readers, new):
         """One history for all the readers of a trial that tell one thing - the clocks, the meters - whichever phase
@@ -249,25 +251,42 @@ class _Seen:
 
         def make(read):
             def reader():
-                now = read()  # one that raises, raises to whoever asked
+                try:
+                    now = read()  # one that raises, raises to whoever asked
+                except BaseException:
+                    self.behind = True
+                    raise
                 if type(now) is not tuple or len(now) != 2:
-                    self.back = True  # no reading: what was used is not known by this meter
+                    self.back = self.behind = True  # no reading: what was used is not known by this meter
                     return now
                 out = list(now)
                 for i in (0, 1):
                     if not _finite(now[i]):
                         # A count that is no number - an int no float can hold among them (review 8151776750) -
                         # is passed on as no number, and the other as it is read.
-                        out[i], self.back = math.nan, True
+                        out[i], self.back, self.behind = math.nan, True, True
                     elif low[i] is not None:
                         out[i] = low[i] = min(low[i], now[i])
                     elif high[i] is not None and now[i] < high[i]:
-                        low[i], self.back = now[i], True
+                        low[i], self.back, self.behind = now[i], True, True
                     else:
                         high[i] = now[i]
                 return tuple(out)
             return reader
         return [self._made.setdefault((read, id(cell)), make(read)) for read in readers]
+
+    def reached(self, meter):
+        """What the counts are known to have reached, asked now of `meter`, one of these readers (review of c274492): of each
+        the highest it showed anybody, where it shows less now, or nothing. None when nothing is known of one."""
+        with contextlib.suppress(Exception):  # (seen by the reader itself, like one that shows less)
+            meter()
+        self.back = self.back or self.behind
+        high = self._cells["meter"]["high"]
+        return None if None in high else tuple(high)
+
+    def noted(self):
+        """The same for a note, which takes a number of each: 0 of one that showed none."""
+        return [0.0 if x is None else x for x in self._cells["meter"]["high"]]
 
 
 def _default_meter():
@@ -573,12 +592,20 @@ def _close(book, waiting, found):
             lasted = None if timed is None else _since(*timed[:2])
             return waiting.get("over") is True or waiting["seen"].back or (timed is not None and (lasted is None or lasted > timed[2]))
 
-        booked = charge_after(book, run_id, meter, over=over,
+        # A meter that shows less now, or nothing, takes nothing away of what it showed before: that is booked, and the
+        # book is stopped by a note, as by the entry's own (review of c274492). So it is by one that did at any reading
+        # before, though it shows all of it again now: whether that is all is not for this entry to say.
+        booked = charge_after(book, run_id, lambda meter=meter: waiting["seen"].reached(meter), over=over,
                               also=waiting.get("also", 0) if field == "evaluation" else 0, accounts=accounts)
+        if waiting["seen"].behind:
+            note_back(book, run_id, waiting["seen"].noted())
         if booked is not None and found is not None:
             with contextlib.suppress(Exception):  # a run with no record of its own: the book has it
                 found = replace(found, **{field: run.charged_after(*booked)})
         break
+    else:  # nothing is left to be charged: the evaluation had its last charge, by a meter that may have failed at it or since
+        if "charged" in waiting and waiting["seen"].behind:
+            note_back(book, waiting["charged"], waiting["seen"].noted())
     return found
 
 
@@ -893,13 +920,18 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     accounts = waiting["accounts"] = Accounts(book, plan.book_path, beside_both.stays)
     waiting["ending"].append(accounts)
     otherwise = lambda: f"{_SIDES[accounts.wrong[0]]}:{accounts.wrong[1]}"
+    # Whose both supervisors are, down to their systems: asked last of what each run is held to, and at the moment a group is
+    # made, a worker started or a hand let go, by whoever does it, after its last look at the clock (review of c274492).
+    # Eight names in memory, and no more.
+    both_runs = ((training_supervisor, plan), (evaluation_supervisor, evaluation_plan))
+    bound = lambda: None if all(loose(*one) is None for one in both_runs) else "not_held"
     try:
         # (a copy of this entry's own: what is given out is this, whatever is made of the run's own object afterwards)
         trained = copy.deepcopy(training.run(
             plan, book, name, budgets[0], supervisor=training_supervisor, with_free=((evaluation_plan.run_id, f"cash:{later}"),),
             with_reserve_ms=budgets[1].cpu_seconds * 1000, with_base=accounts.rests,
             with_held=lambda: None if apart() is None and sitting.held() and accounts.taken_over(plan.run_id) is None
-            and beside_both.last(evidence) is None else "not_held", **measures))
+            and beside_both.last(evidence) is None and bound() is None else "not_held", with_bound=bound, **measures))
     except FlowError as failed:
         return Trial(False, f"training:{failed.code}")
     waiting["training"] = (plan.run_id, meter, training)
@@ -1039,7 +1071,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         judged = copy.deepcopy(evaluation.run(
             evaluation_plan, book, later, budget, supervisor=evaluation_supervisor, with_base=accounts.rests,
             with_held=lambda: None if apart() is None and seats.held() and accounts.taken_over(evaluation_plan.run_id) is None
-            and beside_both.last(evidence) is None else "not_held", **evaluating))
+            and beside_both.last(evidence) is None and bound() is None else "not_held", with_bound=bound, **evaluating))
     except FlowError as failed:
         return replace(kept, reason=f"evaluation:{failed.code}")
     waiting["evaluation"] = (evaluation_plan.run_id, meter_later, evaluation)
@@ -1157,7 +1189,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         lasted = None if seen.back else lasted
         return lasted is None or lasted > budgets[1].cpu_seconds  # by the wall clock: its run, its records and the report
 
-    waiting.pop("evaluation")  # booked here, once
+    waiting["charged"] = waiting.pop("evaluation")[0]  # booked here, once
     booked = charge_after(book, evaluation_plan.run_id, meter_later, over=late, also=-slack, accounts=accounts, whole=True)
     if booked is None:
         return replace(kept, reason="report:usage_unknown" if accounts.wrong is None else otherwise(), evaluation=judged)
@@ -1184,13 +1216,19 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # there and nobody has written since: a few rows, the same for any book. What is written after it nobody can see.
     if accounts.last() is not None:
         return replace(kept, reason=otherwise(), evaluation=judged, pending_ms=booked[0])
-    # All of that was looked at since the last charge and is in nobody's figure. So the meter and the clock are asked once
-    # more (review of f0d9629): past the evaluation's limit by now there is no report, and what was used is booked to it, over.
-    if accounts.past(meter_later, late, -slack) or seen.back:
-        more = charge_after(book, evaluation_plan.run_id, meter_later, over=True, also=-slack, accounts=accounts)
-        judged = accounts.brought(1, judged)
-        why = otherwise() if accounts.wrong is not None else "report:usage_unknown" if seen.back else "report:over_limit"
-        return replace(kept, reason=why, evaluation=judged, pending_ms=booked[0] + (0 if more is None else more[0]))
+    # All of that was looked at since the last charge. So the meter and the clock are asked once more (review of f0d9629):
+    # past the evaluation's limit by now there is no report, and what was used is booked to it, over. Within it, what that
+    # reading showed is the evaluation's cost like the rest (review of c274492): booked, once, before anything is given out.
+    # What is used after it is in nobody's figure.
+    past = accounts.past(meter_later, late, -slack) or seen.back
+    more = accounts.booked(past, -slack)
+    judged = accounts.brought(1, judged)
+    booked = (booked[0] + (0 if more is None else more[0]), booked[1])
+    if past or more is None or accounts.wrong is not None:
+        why = otherwise() if accounts.wrong is not None else "report:over_limit" if past and not seen.back else "report:usage_unknown"
+        return replace(kept, reason=why, evaluation=judged, pending_ms=booked[0])
+    if more[0]:
+        evaluation.charged_after(*more)
     # As these are readings too, at which anything may have become another (reviews 8176299883, 8177017745, 8177432439), it
     # is looked at once more whether anything has - and what that takes nobody sees: whatever comes last, a look or a
     # reading, the other is not after it. So it is only what has a fixed most to it and has just been seen to fit in
