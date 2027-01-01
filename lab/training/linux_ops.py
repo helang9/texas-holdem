@@ -23,7 +23,8 @@ What each operation does with the calls, for one worker:
     state(w)           read back from the worker's own files in /proc: its group, its cores, whether anything but
                        the loopback is in its network, whether its environment is empty. What cannot be read is
                        not said to be fine.
-    release(w, step)   the one entry's name said through the gate, and the gate closed. No other step is said.
+    release(w, step)   the one entry's name said through the gate, and the gate closed. No other step is said. Broken off,
+                       the worker is ended, and a gate that may hold the whole name stays open until he is known gone
     discard(w)         the gate closed with nothing said, that one process ended, and waited for: it ran nothing
     reap(w)            of a worker that has exited and been waited for: its time less what it had used when it
                        was put in its group - the part that is the group's too; None before
@@ -100,6 +101,7 @@ class _Child:
         self.pid, self.used, self.bad = pid, None, False  # `bad`: its wait broke or gave no time - what it used is lost
         self.path, self.joined, self.before_us = path, False, None  # the group it was made for, whether it was put
         # there, and what it had used by then
+        self.gate = None  # its gate, where it was refused and that may hold the whole name: open until the child is known gone
 
 
 class Worker:
@@ -445,7 +447,15 @@ class LinuxOps:
                 self._freeze("wait_unknown")
                 return None
             child.used = used
+        if child.used is not None:  # whoever asked: nobody is behind its gate any more
+            self._shut_gate(child)
         return child.used
+
+    def _shut_gate(self, child):
+        """Close the gate kept with a child, if there is one - once."""
+        gate, child.gate = child.gate, None
+        if gate is not None:
+            self._close(gate)
 
     def _owe(self, child):
         """A child there is, and it is not known to be gone: it is this object's to answer for. Nothing is ready,
@@ -855,27 +865,34 @@ class LinuxOps:
         if step != WORK or type(worker) is not Worker or worker.released or worker.gate is None:
             raise Refused("not_the_entry")
         worker.released, gate, said = True, worker.gate, (WORK + "\n").encode()
-        worker.gate = None
+        worker.gate, whole = None, False
         try:
             while said:
                 self._held()  # before every piece: what was not said yet is not said once anything is amiss
+                whole = True  # from the asking on, until it is known to be short: a write that breaks off may have been taken
                 wrote = calls.write(gate, said)
                 if type(wrote) is not int or wrote < 1:
                     raise Refused("gate_not_said")
                 said = said[wrote:]
+                whole = said == b""
             self._held()  # and before the closing: it is this that lets the worker go
         except BaseException:
+            # Closing is what lets the worker in, if the whole name is there: the gate is the child's from here on, and is
+            # closed by us only once one byte more is known to be after the name, or the child known gone (review 8272800166).
+            worker.child.gate = gate
             self._owe(worker.child)
             try:
-                if not said:  # the name is there whole: with one byte after it, it is no entry's
-                    calls.write(gate, SPOILT)
-            except Exception:  # noqa: BLE001, S110 - the worker is ended before its gate is closed all the same
+                if whole:
+                    wrote = calls.write(gate, SPOILT)
+                    whole = type(wrote) is not int or wrote != 1
+            except Exception:  # noqa: BLE001, S110 - the worker is ended all the same
                 pass
             finally:
                 try:
                     self._end(worker.child)
                 finally:
-                    self._close(gate)  # closed all the same: what is said in it is no entry's name, and the worker ends
+                    if not whole:  # what is said in it is no entry's name, and the worker ends by its closing
+                        self._shut_gate(worker.child)
             raise
         self._close(gate)
 

@@ -8,7 +8,7 @@ from training.cgroup_system import CgroupSystem, NotStarted
 from training.group_supervisor import GroupSupervisor, Supervised, Term, Unsupervisable
 from training.host_adapter import HostAdapter, StartFailed
 from training.linux_ops import SPOILT, Refused
-from training.wire_handover import SupervisorEnd, encode
+from training.wire_handover import SupervisorEnd, encode, serve
 from training.worker_gate import WORK, gate
 
 from .test_cgroup_system import Host
@@ -165,16 +165,22 @@ def begun(sim):
 
 
 def lets_go(sim):
-    """The log says `released` where a gate is closed on the entry's name with somebody behind it: it is then that he is served."""
-    real = sim.close
+    """The log says `released` where a gate is closed on the entry's name with somebody behind it: it is then that he is served.
+    Whoever is behind it: each gate has its own, however many were forked since."""
+    real, forks, behind = sim.close, sim.fork, {}
+
+    def fork():
+        pid = forks()
+        behind[sim.gate_pipe] = pid
+        return pid
 
     def close(fd):
         name, end = sim.end_of[fd]
-        if sim.procs and name == sim.gate_pipe and end == "w" and not sim.procs[sim.pid]["exited"] and gate(iter((sim.pipes[name], b"")).__next__, lambda: "served") == "served":
+        if name in behind and end == "w" and not sim.procs[behind[name]]["exited"] and gate(iter((sim.pipes[name], b"")).__next__, lambda: "served") == "served":
             sim._op("released", fd)
         real(fd)
 
-    sim.close = close
+    sim.fork, sim.close = fork, close
     return sim
 
 
@@ -215,11 +221,11 @@ def test_at_whatever_reading_of_a_start_it_is_gone_nothing_is_begun_after_it(us,
 
 @pytest.mark.parametrize("take", [None, 7, 1])
 @pytest.mark.parametrize("what", ["the time", "what it stands on", "what the operations are held to", "nothing"])
-@pytest.mark.parametrize("kills, spoils", [(True, True), (False, True), (True, False)])
+@pytest.mark.parametrize("kills, spoils", [(True, True), (False, True), (True, False), (False, False)])
 def test_a_gate_is_not_closed_on_the_name_when_its_last_byte_took_the_rest(take, what, kills, spoils):
     """The worker is served once the gate is closed, not as the name is written: what is gone by the write of its last byte lets
     nobody go. With the name whole one byte more is put after it, and the worker is ended before the gate is closed -
-    either is enough where the other fails."""
+    either is enough where the other fails, and where both do it is closed once his group has ended him and he was waited for."""
     sim = lets_go(Calls())
     ops, until, state, real = ops_on(sim), 10**12, {"stands": True, "holds": None}, sim.write
     ops.hold(lambda: state["holds"])
@@ -261,7 +267,206 @@ def test_a_gate_is_not_closed_on_the_name_when_its_last_byte_took_the_rest(take,
     after = sim.names()[sim.names().index("whole"):]
     assert after.index("kill") < after.index("close") and failed.value.started is True
     assert "released" not in after
-    assert len([fd for fd in sim.closed if sim.end_of[fd] == (sim.gate_pipe, "w")]) == 1 and (sim.procs[101]["exited"], ops._owing()) == (True, 0)  # (by its group, where nothing else did)
+    assert shut(sim) is (kills or spoils)
+    assert (sim.procs[101]["exited"], ops._owing()) == (True, 0) and shut(sim) is True and "released" not in sim.names()  # (by its group, where nothing else did)
+
+
+def shut(sim):
+    """Whether the first worker's gate is closed - and it is asked for once, whatever came of it."""
+    times = sum(1 for one in sim.log if one[0] == "close" and sim.end_of[one[1]] == (GATE, "w"))
+    assert times < 2
+    return times == 1
+
+
+GATE = 2  # the first worker's gate is the third pipe there is: the two ways come before it
+NAME = (WORK + "\n").encode()
+SAID = {"raises": OSError("taken all the same"), "interrupted": KeyboardInterrupt(), "nothing": 0, "no word": None, "yes": True, "two": 2}
+
+
+def at_the_gate(sim, name=None, spoil=None, take=None, until=None):
+    """A machine whose write of the last of the entry's name comes back with `name`, and that of what spoils it with `spoil` (`SAID`;
+    None: as it was). The name was taken whatever is said of it, and what spoils it was not: nobody who is told so knows. Without `name` the time is `until` once the name is whole."""
+    real, said = sim.write, [b""]
+
+    def write(fd, data):
+        if sim.end_of[fd] != (GATE, "w"):
+            return real(fd, data)
+        sim.take = take if bytes(data) != SPOILT else None
+        try:
+            took = real(fd, data)
+        finally:
+            sim.take = None
+        said[0] += bytes(data[:took])
+        how = spoil if bytes(data) == SPOILT else name if said[0] == NAME else None
+        if said[0] == NAME and name is None:
+            sim.now = until
+        if how is not None and bytes(data) == SPOILT:
+            sim.pipes[GATE] = sim.pipes[GATE][:-1]
+        if isinstance(SAID.get(how), BaseException):
+            raise SAID[how]
+        return took if how is None else SAID[how]
+
+    sim.write = write
+
+
+def on_gate(**more):
+    """(machine, operations, adapter, system held to 10**12, whoever is ended lives on)."""
+    sim = lets_go(Calls())
+    sim.lingers = True
+    at_the_gate(sim, until=10**12, **more)
+    ops = ops_on(sim)
+    adapter = HostAdapter(ops, enabled=True)
+    system = CgroupSystem(adapter, ROOT, "run-t", enabled=True)
+    system.within(Term(10**12))
+    return sim, ops, adapter, system
+
+
+ONE = ROOT + "/run-t-1"
+WAYS = {  # by which a worker that was left is found gone later
+    "what is owed": lambda ops, adapter, system, group: ops.affinity(),
+    "the reading before a trial": lambda ops, adapter, system, group: system.missing(),
+    "the group's reaping": lambda ops, adapter, system, group: (group.kill(), group.waited_us()),
+    "every child of the group": lambda ops, adapter, system, group: group.shared_us(),
+    "a look at the group": lambda ops, adapter, system, group: (group.gone(), ops._unsettled()),
+    "the group taken away": lambda ops, adapter, system, group: ops.retire(ONE, lambda *_: True),
+    "another group": lambda ops, adapter, system, group: ops.mkdir(ROOT + "/run-t-9"),
+}
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("spoil", ["raises", "interrupted", "nothing", "no word", "yes", "two"])
+@pytest.mark.parametrize("name, take", [(None, None), (None, 7), (None, 1), ("raises", None), ("raises", 7), ("interrupted", None), ("nothing", 1), ("no word", None)])
+def test_a_gate_that_may_hold_the_whole_name_is_open_as_long_as_somebody_may_be_behind_it(name, take, spoil, way):
+    """P1 (review 8272800166): the byte that spoils the name not known to be written, the worker not known to be gone, and the gate was
+    closed - which let him in. It is kept, as he is: nothing is made beside him, whatever is asked; and it is closed once, by
+    whoever finds him gone."""
+    sim, ops, adapter, system = on_gate(name=name, spoil=spoil, take=take)
+    with pytest.raises(StartFailed) as failed:
+        system.spawn(WORK, ("the order",))
+    system.within(None)
+    group = failed.value.group
+    for _ in range(2):
+        for ask in WAYS.values():
+            try:
+                ask(ops, adapter, system, group)
+            except (Refused, StartFailed):
+                pass
+        with pytest.raises(NotStarted, match="not_ready"):
+            system.spawn(WORK, ("the order",))
+    assert "released" not in sim.names() and shut(sim) is False and sim.names().count("mkdir") == sim.names().count("fork") == 1 and "rmdir" not in sim.names()
+    assert ops.frozen == "child_left" and ops._owing() == 1 and failed.value.started is True
+    with pytest.raises(Refused, match="released"):
+        ops.discard(adapter._workers[ONE][0])
+    assert set(sim.end_of) - sim.closed == {fd for fd, end in sim.end_of.items() if end == (GATE, "w")}  # that one, and no other
+    sim._gone(101)
+    assert shut(sim) is False
+    WAYS[way](ops, adapter, system, group)
+    assert shut(sim) is True and set(sim.end_of) == sim.closed and "released" not in sim.names()
+    assert ops._owing() == 0 and ops.frozen is None
+    sim.write = Calls.write.__get__(sim)
+    system.spawn(WORK, ("the order",))
+    assert sim.names().count("released") == 1 and sim.names().count("fork") == 2
+
+
+@pytest.mark.parametrize("name, spoil, take, whole", [(None, None, None, True), (None, None, 7, True), ("raises", None, None, True), ("interrupted", None, 1, True), (None, "raises", 7, False), (None, "nothing", 1, False)])
+def test_a_gate_known_to_hold_no_name_is_closed_though_somebody_is_behind_it(name, spoil, take, whole):
+    """Spoilt, by a write that said it was: or only begun, where the time went with its first piece. What is in it is nobody's
+    name; its closing ends him, and he is owed for all the same."""
+    sim, ops, _adapter, system = on_gate(name=name, spoil=spoil, take=take)
+    if not whole:
+        real = sim.write
+
+        def write(fd, data):
+            took = real(fd, data)
+            if sim.end_of[fd] == (GATE, "w"):
+                sim.now = 10**12
+            return took
+
+        sim.write = write
+    with pytest.raises(StartFailed):
+        system.spawn(WORK, ("the order",))
+    assert sim.pipes[GATE] == (NAME + SPOILT if whole else NAME[:take]) and shut(sim) is True and "released" not in sim.names()
+    assert set(sim.end_of) == sim.closed and ops._owing() == 1 and ops.frozen == "child_left"
+
+
+@pytest.mark.parametrize("at", ["kill", "wait", "close", "the clock"])
+@pytest.mark.parametrize("spoil", [None, "raises", "interrupted"])
+def test_an_interruption_on_the_way_out_lets_nobody_in(at, spoil):
+    """In the ending, the waiting, the closing or the very look that refuses: he is owed for, and his gate is as it was or closed on no name."""
+    sim, ops, _adapter, system = on_gate(spoil=spoil)
+    sim.lingers, hit = at != "close", []
+    name = {"the clock": "clock_us"}.get(at, at)
+    real = getattr(sim, name)
+
+    def cut(*given):
+        found = real(*given)
+        if sim.pipes.get(GATE, b"").startswith(NAME) and not hit and (at != "close" or sim.end_of[given[0]] == (GATE, "w")):
+            hit.append(None)
+            raise KeyboardInterrupt
+        return found
+
+    setattr(sim, name, cut)
+    with pytest.raises(StartFailed):
+        system.spawn(WORK, ("the order",))
+    assert hit and "released" not in sim.names()
+    if at != "close":
+        assert shut(sim) is (spoil is None) and ops._owing() == 1
+        sim._gone(101)
+    assert ops._owing() == 0 and ops.frozen is None and shut(sim) is True and set(sim.end_of) == sim.closed and "released" not in sim.names()
+
+
+def test_a_wait_that_gives_nothing_to_go_by_leaves_the_gate_open():
+    """He may be gone or not, and nobody will know: as the operations are, for good."""
+    sim, ops, _adapter, system = on_gate(spoil="raises")
+    sim.wait = lambda pid: 1 / 0
+    with pytest.raises(StartFailed):
+        system.spawn(WORK, ("the order",))
+    assert shut(sim) is False and ops.frozen == "wait_unknown" and ops._owing() == 1 and "released" not in sim.names()
+
+
+@pytest.mark.parametrize("lingers", [False, True])
+def test_a_call_whose_worker_is_left_at_his_gate_is_a_stopped_one(lingers):
+    """Its group is killed, asked and read as ever. Where that ended him the next call is made; where it did not there is none
+    until he is gone - and then there is, with nothing lost: every end closed, and the group his own."""
+    sim = lets_go(Calls())
+    ops, until = ops_on(sim), S
+    at_the_gate(sim, spoil="raises", until=until)
+    sim.kill = lambda pid: sim._op("kill", pid)
+    sim.lingers = lingers
+    system = CgroupSystem(HostAdapter(ops, enabled=True), ROOT, "run-t", enabled=True)
+    watch = GroupSupervisor(system, "t", "v", "run-t")
+    permit = Permit(until=until)
+    said = watch.call(WORK, ("the order", permit), 10 * S, 10**12)
+    assert (said.ended, said.group_gone, said.cpu_us, permit.told) == ("stopped", not lingers, 0, []) and ("write_text", ONE + "/cgroup.kill", "1") in sim.log
+    assert shut(sim) is not lingers and "released" not in sim.names()
+    assert watch.handed.records[0].group == ONE and watch.records[0]["ended"] == "stopped"
+    if lingers:
+        with pytest.raises(NotStarted, match="not_ready"):
+            watch.call(WORK, ("the order", lambda: True), S, S)
+        assert ops.retire(ONE, lambda *_: True) == "child_left" and sim.names().count("mkdir") == 1 and shut(sim) is False
+        sim._gone(101)
+        assert system.missing() == () and shut(sim) is True
+    assert ops.retire(ONE, lambda *_: True) is True and set(sim.end_of) == sim.closed and "released" not in sim.names()
+    sim.write, sim.now = Calls.write.__get__(sim), 2 * S
+    system.spawn(WORK, ("the order",))
+    assert sim.names().count("released") == 1
+
+
+def test_what_is_closed_by_this_process_s_end_lets_in_somebody_who_is_given_no_hand():
+    """What is not kept from here: a gate that is open as this process is gone is closed by the system. He is served then, and has
+    his order, which was on its way before the name was; but nobody answers his first question, and that is a no."""
+    sim, _ops, _adapter, system = on_gate(spoil="raises")
+    with pytest.raises(StartFailed):
+        system.spawn(WORK, ("the order",))
+    sim.close(next(fd for fd, end in sim.end_of.items() if end == (GATE, "w")))
+    assert sim.names().count("released") == 1  # (and so the machine these tests are on does see it)
+    left, answers = [sim.pipes[0]], []
+
+    def write(data):
+        raise BrokenPipeError
+
+    assert serve(lambda: left.pop() if left else None, write, "run-t", lambda text, permit: answers.append((text, permit("w"), permit("w")))) is not None
+    assert answers == [("the order", False, False)]
 
 
 def test_a_call_made_inside_another_s_start_leaves_that_one_its_moment():
