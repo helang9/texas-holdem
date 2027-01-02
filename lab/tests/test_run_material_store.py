@@ -249,18 +249,34 @@ def test_a_book_charged_by_a_meter_that_is_not_to_be_trusted_is_not_held_here_fr
             assert "meter_went_back" in line[3] and last.later(path, 9.0, 9.0, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
 
 
+def a_gap_for_its_meter(path, why="meter_went_back"):
+    """The book at `path` is not held here, and neither name begins on it."""
+    stages = (SimpleNamespace(plan=SimpleNamespace(book_path=path)),)
+    seen = run_material._looked_at([(stages, SimpleNamespace(joint=None))], SimpleNamespace(given=()), True)
+    line = next(iter(run_material._booked(stages, seen)))
+    assert seen.read and line[:3] == ("taking_away", "book", run_material.GAP) and why in line[3], line
+    for who in (("mtt", "run-9", "z", False), ("cash", "run-t", "first", True)):
+        assert last.later(path, 9.0, 9.0, who)[:2] == ("refused", 0)
+
+
 @pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 @pytest.mark.parametrize("cut", [None, "before", "after"])
 @last.RISEN
 def test_a_book_charged_what_a_count_showed_after_it_went_back_is_not_held_here(tmp_path, monkeypatch, shown, used, cut, journal):
     """Review 8297579398: the same book, as each commit from that reading on left it and as the entry did; neither name begins on it."""
     for path in last.charged_after_it_rose(tmp_path, monkeypatch, shown, cut, journal):
-        stages = (SimpleNamespace(plan=SimpleNamespace(book_path=path)),)
-        seen = run_material._looked_at([(stages, SimpleNamespace(joint=None))], SimpleNamespace(given=()), True)
-        line = next(iter(run_material._booked(stages, seen)))
-        assert seen.read and line[:3] == ("taking_away", "book", run_material.GAP) and "meter_went_back" in line[3], line
-        for who in (("mtt", "run-9", "z", False), ("cash", "run-t", "first", True)):
-            assert last.later(path, 9.0, 9.0, who)[:2] == ("refused", 0)
+        a_gap_for_its_meter(path)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("cut", [None, "before", "after"])
+@last.ORDER
+@last.BOUND
+def test_nor_one_charged_by_a_count_at_the_most_it_can_come_to(tmp_path, monkeypatch, i, high, more, first, cut, journal):
+    """Review 8298778576, the same book."""
+    shown, reason = last.at_the_bound(i, high, more, first)
+    for path in last.charged_after_it_rose(tmp_path, monkeypatch, shown, cut, journal, reason):
+        a_gap_for_its_meter(path, "settle_unconfirmed" if cut == "before" and first == "more" and more is not None else "meter_went_back")
 
 
 @pytest.mark.parametrize("journal", ["DELETE", "WAL"])
