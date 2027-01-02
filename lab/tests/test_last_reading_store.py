@@ -6,6 +6,7 @@ Needs what `test_last_moment_store` needs, and is skipped without it. Every mach
 
 import contextlib
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -1942,14 +1943,17 @@ RISEN = pytest.mark.parametrize("shown, used", [
     (((1.0, 0.039), (1.125, 1e300)), 125), (((0.999, 0.165), (float("inf"), float("nan"))), 125)])  # (what no run could come to is no count's most)
 
 
-def charged_after_it_rose(tmp_path, monkeypatch, shown, cut, journal):
+def charged_after_it_rose(tmp_path, monkeypatch, shown, cut, journal, reason="freeze:usage_unknown", began=0.0):
     """The trial's book, by another connection: as each commit made after the last of these readings left it, and as the entry did. `cut`: the entry is
-    broken off "before" the first of those commits is made, or "after" it."""
-    paths, left, copies, state = opened(monkeypatch), list(shown), [], {"on": False}
+    broken off "before" the first of those commits is made, or "after" it. `began`: so much less the own count showed at the trial's first reading."""
+    paths, left, copies, state = opened(monkeypatch), list(shown), [], {"on": False, "began": began}
     meters, close, update, made = cash_trial._Seen.meters, cash_trial._close, cash_trial.paired_update, {}
 
     def changed(read):
-        return lambda: (read(), left.pop(0))[1] if state["on"] and left else shown[-1] if state["on"] else read()
+        def reading():
+            own, kids = read()
+            return left.pop(0) if state["on"] and left else shown[-1] if state["on"] else (own - state.pop("began", 0.0), kids)
+        return reading
 
     def updated(*given, **more):
         found = update(*given, **more)
@@ -1979,7 +1983,7 @@ def charged_after_it_rose(tmp_path, monkeypatch, shown, cut, journal):
     host = OnLinux(piece=4096)
     with pytest.raises(KeyboardInterrupt) if cut else contextlib.nullcontext():
         found, *_ = trial(tmp_path, host, journal=journal)
-        assert (found.valid, found.reason, found.report) == (False, "freeze:usage_unknown", None)
+        assert (found.valid, found.reason, found.report) == (False, reason, None)
     assert left == [] and host.sim.count("mkdir") == 1 and (cut is None) == (not state.get("cut")) and (copies or cut)
     last_look.changed(paths[0], (f"PRAGMA journal_mode = {journal}",))
     return [*copies, paths[0]]
@@ -2002,6 +2006,83 @@ def test_what_a_count_shows_beyond_its_most_is_known_though_it_went_back_before(
         assert [max(one) for one in zip(left, *said)] == most, number
         for who in (("mtt", "run-9", "z", False), ("cash", "run-9", "z", False), ("cash", "run-t", "first", True)):
             assert later(path, 9.0, 9.0, who)[:2] == ("refused", 0)
+
+
+MOST = t0_entry._MOST_AFTER
+JUST = 0.04 + MOST if 0.04 + MOST - 0.04 <= MOST else math.nextafter(0.04 + MOST, 0)  # the most the children's count can show from (1.0, 0.04) on
+# (which count, what it shows, the milliseconds that is from there on, or None: more than a run can be charged with), in what order, and what the trial says
+BOUND = pytest.mark.parametrize("i, high, more", [
+    (0, MOST + 0.875, 31622399875), (0, MOST + 1.0, 31622400000), (0, MOST + 1.125, None),
+    (1, MOST + 0.03125, 31622399992), (1, JUST, 31622400000), (1, MOST + 0.125, None)], ids=["own-below", "own-at", "own-past", "kids-below", "kids-at", "kids-past"])
+ORDER = pytest.mark.parametrize("first", ["less", "more"])
+
+
+def at_the_bound(i, high, more, first):
+    """(what is shown, what the trial says): the count `i` less than it was, and so much - in this order; the other 125 ms more the second time."""
+    was = (1.0, 0.04)
+    other = was[1 - i] + 0.125
+    pairs = [(was[i] - 0.001, was[1 - i]), (high, other)] if first == "less" else [(high, was[1 - i]), (was[i] - 0.001, other)]
+    return tuple(pair if i == 0 else pair[::-1] for pair in pairs), "freeze:over_limit" if first == "more" and more is not None else "freeze:usage_unknown"
+
+
+@JOURNALS
+@pytest.mark.parametrize("began", [0.0, 0.25])
+@pytest.mark.parametrize("cut", [None, "before", "after"])
+@ORDER
+@BOUND
+def test_the_most_a_count_can_come_to_is_reckoned_from_where_it_is_charged_from(tmp_path, monkeypatch, i, high, more, first, cut, began, journal):
+    """Review 8298778576: it was from the trial's first reading, 40 ms before the run's: of the same two readings one was charged in one order
+    and not in the other. What is past it takes nothing of the other count's with it, nor of what was known."""
+    shown, reason = at_the_bound(i, high, more, first)
+    most = [1.0, 0.04]
+    most[i], most[1 - i] = most[i] if more is None else high, most[1 - i] + 0.125
+    for number, path in enumerate(charged_after_it_rose(tmp_path, monkeypatch, shown, cut, journal, reason, began)):
+        now = rows(path)
+        (left,), (ms, over) = [row[2:4] for row in now["handover"]], now["tail"][0][2:4]
+        said = [list(one[-1]) for one in (json.loads(row[-1]) for row in now["unconfirmed"]) if one[0] == "account_differs" and one[-1]]
+        said += [list(row[3:5]) for row in now["anomaly"]]
+        assert over == 1 and (said_of(path)[0] if cut == "before" and first == "more" else ("meter_went_back", "") in said_of(path)[0]), number
+        if cut != "before":
+            assert (ms, list(left)) == (125 + (more or 0), most), number
+        assert [max(one) for one in zip(left, *said)] == most, number
+        for who in (("mtt", "run-9", "z", False), ("cash", "run-t", "first", True)):
+            assert later(path, 9.0, 9.0, who)[:2] == ("refused", 0)
+
+
+@JOURNALS
+@pytest.mark.parametrize("arm", [1, 2])
+@pytest.mark.parametrize("i", [0, 1])
+@pytest.mark.parametrize("over", [-0.25, 0.0, 0.25])
+def test_so_it_is_of_either_arm_of_the_timing(tmp_path, monkeypatch, arm, i, over, journal):
+    """After arm a's closing a count that showed less, and then so much from what that had left. And so much at arm b's closing, which is one reading: it
+    was held to what arm a had left, 500 ms before, and what arm b could be charged with was noted as a meter that went back."""
+    of, run_t0, state = t0_timing._OrderedCounts.of, t0_entry._run_t0, {"runs": 0, "asked": 0}
+    far = tuple(MOST + over if count == i else 0.125 for count in (0, 1))
+    steps = [(0.0, 0.0), tuple(-0.001 * (count == i) for count in (0, 1)), far] if arm == 1 else [far]
+
+    def ran(*given):
+        found = run_t0(*given)
+        state["runs"] += 1
+        return found
+
+    def changed(meter):
+        def read():
+            now = meter()
+            if state["runs"] < arm:
+                return now
+            state["asked"] += 1
+            return tuple(was + more for was, more in zip(now, steps[min(state["asked"], len(steps)) - 1]))
+        return read
+
+    monkeypatch.setattr(t0_entry, "_run_t0", ran)
+    monkeypatch.setattr(t0_timing._OrderedCounts, "of", lambda one, meter: of(one, changed(meter)))
+    found, trials, *_ = timing(tmp_path, machine(), journal=journal)
+    path = str(tmp_path / "t0.db")
+    assert found.valid is False and state["runs"] == arm == len(trials) and state["asked"] == len(steps)
+    assert rows(path)["tail"][-1][2:4] == (125 + (0 if over > 0 else round((MOST + over) * 1000)), 1)
+    assert (("meter_went_back", "") in said_of(path)[0]) is (len(rows(path)["anomaly"]) == 1) is (arm == 1 or over > 0)
+    for who in (("speed", "speed-9", "z", False), ("speed", "speed-a", "z", False)):
+        assert later(path, 9.0, 9.0, who)[:2] == ("refused", 0)
 
 
 def books_with_a_change_found(tmp_path, monkeypatch, entry, during, amiss, journal, late=False, cut=None):

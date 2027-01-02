@@ -223,6 +223,7 @@ class _Seen:
     def __init__(self):
         self._cells, self._made, self.back, self.behind = {}, {}, False, False
         self.stepped = False  # as `behind`, but for a reading that was only broken off
+        self.left = lambda: None  # what the run settled last left, by the entry's accounts (`Accounts.since`)
         self.raw = None  # [what a reader was last given by its meter], before it is judged
 
     def _cell(self, readers, new):
@@ -275,8 +276,10 @@ class _Seen:
                 for i in (0, 1):
                     fit = _finite(now[i]) and _storable((now[i],))
                     since[i] = now[i] if fit and since[i] is None else since[i]
-                    if fit and now[i] - since[i] > _MOST_AFTER or _finite(now[i]) and not fit:
-                        # no run could have come to that, or no book could hold it: it takes nothing of the most known with it
+                    left = self.left()
+                    if fit and now[i] - (since[i] if left is None else left[i]) > _MOST_AFTER or _finite(now[i]) and not fit:
+                        # No run could have come to that, from where it would be charged from (review 8298778576: not from the
+                        # first reading), or no book could hold it: it takes nothing of the most known with it.
                         out[i] = now[i] if low[i] is None else low[i]
                         self.back = self.behind = self.stepped = True
                     elif not fit:
@@ -946,6 +949,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     # What is written and confirmed of each run from here on: the book is held to it, whole (CASH-10C, review of ce6713f).
     accounts = waiting["accounts"] = Accounts(book, plan.book_path, beside_both.stays)
     accounts.answers, accounts.most, accounts.behind = lambda: seen.raw, seen.most, lambda: seen.noted() if seen.stepped else None
+    seen.left = accounts.since
     waiting["ending"].append(accounts)
     otherwise = lambda: f"{_SIDES[accounts.wrong[0]]}:{accounts.wrong[1]}"
     # Whose both supervisors are, down to their systems: asked last of what each run is held to, and at the moment a group is
