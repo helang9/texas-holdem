@@ -250,6 +250,20 @@ def test_a_book_charged_by_a_meter_that_is_not_to_be_trusted_is_not_held_here_fr
 
 
 @pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("cut", [None, "before", "after"])
+@last.RISEN
+def test_a_book_charged_what_a_count_showed_after_it_went_back_is_not_held_here(tmp_path, monkeypatch, shown, used, cut, journal):
+    """Review 8297579398: the same book, as each commit from that reading on left it and as the entry did; neither name begins on it."""
+    for path in last.charged_after_it_rose(tmp_path, monkeypatch, shown, cut, journal):
+        stages = (SimpleNamespace(plan=SimpleNamespace(book_path=path)),)
+        seen = run_material._looked_at([(stages, SimpleNamespace(joint=None))], SimpleNamespace(given=()), True)
+        line = next(iter(run_material._booked(stages, seen)))
+        assert seen.read and line[:3] == ("taking_away", "book", run_material.GAP) and "meter_went_back" in line[3], line
+        for who in (("mtt", "run-9", "z", False), ("cash", "run-t", "first", True)):
+            assert last.later(path, 9.0, 9.0, who)[:2] == ("refused", 0)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 @pytest.mark.parametrize("entry", ["the timing", "the trial"])
 @pytest.mark.parametrize("during", [1, 2])
 @pytest.mark.parametrize("late, cut", [(False, None), (True, None), (True, "before"), (True, "after")])
