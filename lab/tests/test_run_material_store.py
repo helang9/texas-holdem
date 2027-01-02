@@ -219,3 +219,45 @@ def test_a_reading_left_that_cannot_be_read_once_does_not_make_the_book_held_her
             assert found is None or found[2] != run_material.HELD, number
 
         assert failing(looked) > 20 and failing(looked, True) > 20
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+@pytest.mark.parametrize("runs, how", [(1, "broken off before it"), (1, "broken off after it"), (1, "not at all"), (2, "broken off before it"), (2, "failed")])
+def test_a_book_with_a_change_that_was_found_is_not_held_here_though_the_writing_of_that_went_wrong_once(tmp_path, monkeypatch, entry, runs, how, journal):
+    """Review 8292611662: the same book the entry left was held here, and another task's run began on it."""
+    path = last.found_and_written_once(tmp_path, monkeypatch, entry, runs, how, journal)
+    last.last_look.changed(path, (f"PRAGMA journal_mode = {journal}",))
+    stages = (SimpleNamespace(plan=SimpleNamespace(book_path=path)),)
+    seen = run_material._looked_at([(stages, SimpleNamespace(joint=None))], SimpleNamespace(given=()), True)
+    assert seen.read and next(iter(run_material._booked(stages, seen)))[:4] == ("taking_away", "book", run_material.GAP, "settle_unconfirmed")
+    for who in (("mtt", "run-9", "z", False), ("speed", last.FIRST[entry], "z", False)):
+        assert last.later(path, 9.0, 9.0, who)[:2] == ("refused", 0)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+@last.BY_METER
+def test_a_book_charged_by_a_meter_that_is_not_to_be_trusted_is_not_held_here_from_that_commit_on(tmp_path, monkeypatch, entry, what, cut, journal):
+    """Review 8293711602: as its commit left it the book was held here, and another task's run began on it. With a sound meter it is held."""
+    for path in last.charged_by_a_meter_that(what, tmp_path, monkeypatch, entry, cut, journal):
+        stages = (SimpleNamespace(plan=SimpleNamespace(book_path=path)),)
+        seen = run_material._looked_at([(stages, SimpleNamespace(joint=None))], SimpleNamespace(given=()), True)
+        line = next(iter(run_material._booked(stages, seen)))
+        assert seen.read and line[:3] == ("taking_away", "book", run_material.HELD if what == "sound" else run_material.GAP), line
+        if what != "sound":
+            assert "meter_went_back" in line[3] and last.later(path, 9.0, 9.0, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+@pytest.mark.parametrize("during", [1, 2])
+@pytest.mark.parametrize("late, cut", [(False, None), (True, None), (True, "before"), (True, "after")])
+def test_a_book_is_not_held_here_once_a_change_was_found_while_a_run_was_on(tmp_path, monkeypatch, entry, during, late, cut, journal):
+    """As the commit that settled that run left it the book was held here, and another task's run began on it."""
+    for path in last.books_with_a_change_found(tmp_path, monkeypatch, entry, during, (), journal, late, cut):
+        stages = (SimpleNamespace(plan=SimpleNamespace(book_path=path)),)
+        seen = run_material._looked_at([(stages, SimpleNamespace(joint=None))], SimpleNamespace(given=()), True)
+        line = next(iter(run_material._booked(stages, seen)))
+        assert seen.read and line[:3] == ("taking_away", "book", run_material.GAP), line
+        assert last.later(path, 99.0, 99.0, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
