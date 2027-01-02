@@ -43,7 +43,7 @@ import sqlite3
 from dataclasses import dataclass
 
 from . import book_judgment
-from .book_rows import _ENDED, _PENDING, _SETTLED, _SHA, _top
+from .book_rows import _ENDED, _HELD, _PENDING, _SETTLED, _SHA, _top
 from .t0_entry import (
     SHARES,
     Plan,
@@ -129,19 +129,25 @@ def _value(db, table, column, number):
         return None
 
 
+# what reckoning with a value that is none of its kind, or a row that is not there, can raise
+_AMISS = (sqlite3.Error, TypeError, ValueError, ArithmeticError, LookupError, RecursionError)
+
+
 class _Certain:
     """What is certain to have been used by the runs of a book that is not to be gone by, whatever of it cannot be read (review
     8306994050): each row for itself, and each use once, though up to four say it - the trial's row, the run's, the lines of its calls
-    and a record. So the trials are first given to the runs, one to one (`_paired`), and of each run the most is taken that one of them says.
+    and a record. So the trials are first given to the runs, one to one (`_paired`), and of each run that is taken which two of them say. Where
+    the trial's row and the run's say two sums, it is the one that the meter's readings and the lines bear out (`_borne_out`), and where they bear
+    out neither, or both, no more than the less of the two is certain (review 8310543213).
 
     Of a trial that was closed with a use its row says that use. Of any other it says what the guard measured: that books the whole budget
     for one it does not know to be over where it measured less (`trial_guard`, `closed`), so a sum that is that budget may be what was
-    kept for it and is taken for no measure, and one past it is one - as is any that is no whole seconds, which every budget is. Where the row is not there, or says nothing, the run's own says what it was
-    closed with. Nothing that is only held, or kept, is counted."""
+    kept for it and is taken for no measure, and one past it is one - as is any that is no whole seconds, which every budget is. Where the row is not there, or says nothing, the run's own
+    says what it was closed with. Nothing that is only held, or kept, is counted."""
 
     def __init__(self, book):
         db, counted, closed = book._db, book_judgment.counted, (COMPLETED, STOPPED, FAILED)
-        self.rows, self.runs, self.ended, self.lines, self.named, self.tails, begun, booked, self.left = {}, {}, {}, {}, {}, {}, {}, {}, set()
+        self.rows, self.runs, self.ended, said_of, self.lines, self.named, self.tails, begun, booked, self.left = {}, {}, {}, {}, {}, {}, {}, {}, {}, set()
         good, shut, opened, clear = set(), set(), set(), True  # the trials whose row says how they stand and what was used; and whether every row says what it is to say
         for trial, state, code, budget, ms, hands in _each(db, "trial", ("trial_id", "state", "code", "budget_cpu_seconds", "cpu_ms", "hands")):
             if type(trial) is str:
@@ -159,7 +165,7 @@ class _Certain:
                 try:
                     said = json.loads(ended)
                     if said[0] in closed and counted(said[3]) and (said[1] not in _UNTOLD or said[3] % 1000 > 0):
-                        self.ended[run] = said[3]
+                        self.ended[run], said_of[run] = said[3], said
                 except (ValueError, TypeError, IndexError, KeyError, RecursionError):
                     pass
         calls = {}
@@ -182,6 +188,7 @@ class _Certain:
         for run, own, children in _each(db, "begun", ("run_id", "own", "children")):
             if type(run) is str and _reading(lambda pair=(own, children): pair) is not None:
                 begun[run] = tuple(map(max, begun.get(run, (0, 0)), (own, children)))
+        (seen, spans), agreed = _by_the_meter(book), {}
         of = self._paired(booked)
         # a run whose own row is not there, and whose calls are of a trial that is another's: that one's row was given another name
         owner = {trial: run for run, (trial, _) in of.items()}
@@ -198,19 +205,47 @@ class _Certain:
             self.kinds[run] = next((word for word in words if type(word) is str and word in SHARES), None)
             mine = [run, *(other for other, its in self.same.items() if its == run)]
             said = [self.rows.get(trial, 0), sum(self.lines.get(one, 0) for one in mine) // 1000]
-            # the run's own word for it, where the trial's row has none or says the same of the use and only not that it was closed (review
-            # 8309429396: what is kept is never said so by both) - not what another's trial came to
-            if run in self.ended and (trial is not None or row[7] not in self.rows) and (trial not in good or self.ended[run] in booked[trial]):
-                said.append(self.ended[run])
+            # (not what another's trial came to)
+            if run in self.ended and (trial is not None or row[7] not in self.rows):
+                told = booked.get(trial, {None}) - {None}
+                if not told:
+                    said.append(self.ended[run])
+                else:
+                    clear = clear and told == {self.ended[run]}
+                    if told != {self.ended[run]}:
+                        told = self._borne_out(run, trial, said_of[run], {*told, self.ended[run]}, seen, spans) or {min(*told, self.ended[run])}
+                    else:
+                        said = []  # the two say the same, and a line that says more is not one that is borne out
+                    said = [*said[1:], min(told)]
+                    if trial in shut:
+                        agreed[run] = min(told)
             if trial is None and row and row[8] == _PENDING and run in begun and top is not None:  # cut off: from where it began to the highest there was
                 said.append(_since(begun[run], top))
             self.after[run] = sum(self.tails.get(one, 0) for one in mine)
-            self.uses[run] = max(said) + self.after[run]
+            self.uses[run] = max(said)
+        for run, most in _rests(seen, agreed).items():
+            clear = clear and self.after[run] <= most
+            self.after[run] = min(self.after[run], most)
+        self.uses = {run: ms + self.after[run] for run, ms in self.uses.items()}
         self.orphans = {trial: ms for trial, ms in self.rows.items() if trial not in owner}
         # whether every row can be gone by, and all that names a run, a trial and a share names the same: only then is what the book is charged, a sum by names, of each use once
         # - and no more than was kept for a trial that is not over: not of one that its run says was closed
         self.agreed = clear and all(run in of and of[run][0] in shut for run in self.ended) and not any(row[8] != _PENDING and row[7] in opened for row in self.runs.values()) and not self.orphans and not strays and not without and set(self.named) <= set(self.runs) and all(
             row[3] == _share(row[7]) and set(self.named.get(run, ())) <= {row[7]} and of.get(run, (None if row[7] in self.rows else row[7], True)) == (row[7], True) for run, row in self.runs.items())
+
+    def _borne_out(self, run, trial, said, sums, seen, spans):
+        """The one of these sums that the run's readings, its lines and how it ended can all be of, or none."""
+        row = None if seen is None else seen.trials.get(trial)
+        if row is None or run not in seen.runs or run not in spans:
+            return None
+        lines = {chunk: line for chunk, (_, line, why) in seen.calls.get(run, {}).items() if line is not None and why is None}
+        if sorted(lines) != list(range(1, len(seen.calls.get(run, {})) + 1)):
+            return None
+        try:
+            found = {ms for ms in sums if not book_judgment._closing((trial, said[0], said[1], *row[3:6], ms), said[2], lines, spans[run])}
+        except _AMISS:  # of a row that is amiss in more than this nothing more is asked
+            return None
+        return found if len(found) == 1 else None
 
     def _paired(self, booked):
         """{run: (its trial, whether either names the other)}: where what was written of them does not agree, by how much of it does - the run's row
@@ -248,6 +283,41 @@ class _Certain:
         lone = sum(uses[run] - self.after[run] for run in self.lone)
         orphans = sum(ms for trial, ms in self.orphans.items() if _share(trial) == kind)
         return sum(ms for run, ms in uses.items() if self.kinds[run] == kind) + beside + others + max(orphans - lone - others, 0)
+
+
+def _by_the_meter(book):
+    """(the book's rows as `book_judgment` has them, {run: (the least, the most) microseconds its trial used by the meter}, where the two readings it
+    stands between are of it alone) - of a book that can be read; nothing of any other."""
+    try:
+        seen = book_judgment.read(book)
+        if seen is None:
+            return None, {}
+        each, _, together = book_judgment._metered(seen, set(seen.runs), {})
+        return seen, {**{runs[0]: (0, left) for runs, left in together if len(runs) == 1}, **each}
+    except _AMISS:
+        return None, {}
+
+
+def _rests(seen, used):
+    """{run: no more milliseconds than this are certain after its trial}, of the runs between two readings that leave no room for all that is
+    booked after them: which of the sums is wrong is not known, so of each only what the others leave. `used`: {run: milliseconds of its trial}, where
+    that is known; how often was booked is not written, and a microsecond each time is enough (`book_judgment._afterwards`)."""
+    found = {}
+    try:
+        if seen is None or {word for *_, word in book_judgment.doubts(seen)} - {"more_than_measured", "over_not_marked"}:
+            return {}  # (something else of it is amiss: a line, a reading)
+        for runs, _, counts in book_judgment._stretches(seen):
+            groups = [book_judgment._groups(run, seen)[1] for run in runs]
+            if None in groups or any(run not in used or run not in seen.tails or seen.tails[run][2] == _HELD or book_judgment._kept_as_held(seen, run) for run in runs):
+                continue
+            tails, room = {run: seen.tails[run][0] for run in runs}, sum(counts) + sum(groups) - 1000 * sum(used[run] for run in runs)
+            # (each trial's use was rounded up; and where there is no room for the trials alone, it is a reading or a line that is amiss)
+            if room > -1000 * len(runs) and sum(tails.values()) >= room + 1000 * len(runs):
+                left = max(-(-room // 1000), 0)
+                found |= {run: max(left - sum(tails.values()) + tails[run], 0) for run in runs}
+    except _AMISS:
+        return {}
+    return found
 
 
 def _whose(said, run, chunk, runs):

@@ -334,6 +334,8 @@ def each_row(book, path, accounts, last_run, sides):
                 assert probe._runs[1][1].tail[0][0] == accounts._runs[1][1].tail[0][0] + 125
             assert probe.last() is not None and probe.wrong is not None, (number, what)
             put_back(path, was)
+            if what == "tail.ms, a REAL":  # the table is made again too, as the entry makes it: one that takes anything is none of a book's (CASH-11A)
+                changed(path, ("ALTER TABLE tail RENAME TO made",), (t0_entry._TAIL,), ("INSERT INTO tail SELECT * FROM made ORDER BY rowid",), ("DROP TABLE made",))
             if what.endswith(" renamed"):
                 table, column = what.removesuffix(" renamed").split(".")
                 changed(path, renamed(table, "x", column))

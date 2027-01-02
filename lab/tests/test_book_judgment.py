@@ -412,7 +412,7 @@ ALTERED = {
     "a run of no share, and more on record": (("UPDATE run SET kind = 'zz' WHERE run_id = 'a'",), ("a more",), (1, 1, 1), "more"),
     "a run of another's trial, and more on record": (("UPDATE run SET trial_id = 'speed:c' WHERE run_id = 'a'",), ("a more",), (1, 1, 1), "more"),
     "a call of another's trial": (("UPDATE call SET trial_id = 'speed:c' WHERE run_id = 'a'",), (), (1, 1, 1), 0),
-    "a call that is there twice": ((*unstrict("call", "INSERT INTO call SELECT * FROM call WHERE run_id = 'a'"), "UPDATE trial SET state = 'unknown', cpu_ms = 60000 WHERE trial_id = 'speed:a'"), (), (0, 1, 1), 20_000),
+    "a call that is there twice": ((*unstrict("call", "INSERT INTO call SELECT * FROM call WHERE run_id = 'a'"), "UPDATE trial SET state = 'unknown', cpu_ms = 60000 WHERE trial_id = 'speed:a'"), (), (1, 1, 1), 0),
     "a cost marked as nothing marks it": (("UPDATE tail SET ms = 56000, held = 'x' WHERE run_id = 'c'",), (), (1, 1, 0), 0),
     "two costs of one run": (unstrict("tail", "INSERT INTO tail SELECT run_id, 5000000, over, held FROM tail WHERE run_id = 'a'", "INSERT INTO tail VALUES ('a', 1, 0, 0)"), (), (1, 1, 1), "two"),
 }
@@ -502,6 +502,13 @@ def altered(there):
                 for value in names.get(column, [-1] if type(was) in (int, float) else ["zz"]):
                     if value != was:
                         yield (table, number, column, value), f"UPDATE {table} SET {column} = ? WHERE rowid = {number + 1}", (value,)
+                for value in {max(was + by, 0) for by in (-1, 1, -was, 5_000, 70_000)} - {was} if (table, column) in (("trial", "cpu_ms"), ("tail", "ms")) else ():
+                    yield (table, number, column, value), f"UPDATE {table} SET {column} = ? WHERE rowid = {number + 1}", (value,)
+                if (table, column) in (("run", "ended"), ("call", "line")) and was:
+                    said, at = json.loads(was), 3 if table == "run" else "cpu_us"
+                    for value in {max(said[at] + by, 0) for by in (-1_000, 1_000, 1, -said[at], 70_000_000)} - {said[at]}:
+                        text = json.dumps([*said[:at], value, *said[at + 1:]]) if table == "run" else json.dumps({**said, at: value}, sort_keys=True, separators=(",", ":"))
+                        yield (table, number, column, value), f"UPDATE {table} SET {column} = ? WHERE rowid = {number + 1}", (text,)
                 if type(was) is str:
                     yield (table, number, column, "no text"), f"UPDATE {table} SET {column} = CAST(x'ff' AS TEXT) WHERE rowid = {number + 1}", ()
 
@@ -549,12 +556,17 @@ def test_whatever_one_value_of_a_book_is_made_no_use_is_counted_twice(made, last
         kept = 60_000 - certain if last.startswith(("cut off in", "not known")) else 0
         moved = what[2] == "kind" or (what[0], what[2]) in (("tail", "run_id"), ("trial", "trial_id"))  # it says that what was used was used of another share: no more in all
         over = {kind: found.used_ms[kind] - ms for kind, ms in truth.items() if found.used_ms[kind] > ms + kept * (kind == "speed")}
+        # what stands in one place only is what that says: what was booked after a run, as long as the readings have room for it, and what one not known to be over was measured at
+        only = what[2] == "ms" or what[:3] in (("trial", 3, "cpu_ms"), ("call", 2, "line")) and last != "one that ended"
+        if only and type(what[3]) is int:
+            continue
         if (over and not moved) or sum(found.used_ms.values()) > sum(truth.values()) + kept:
             wrong.append((what, over))
         # and none is lost that anything else in the book says: what a run cost after its trial stands in one place only, and so does what one
         # that was never known to be over was measured at; and the cost is not taken for spent where the run's row says that nobody has cleared it
         once = ("tail",) if last == "one that ended" else ("tail", "trial")
-        if last in ("one that ended", "past its budget, and not known to be over") and (what[0] not in once or what[0] == "trial" and what[1] < 3) \
+        between = what[2] in ("cpu_ms", "ended", "line") and type(what[3]) is int  # two sums, and a run of another share between the readings: the less
+        if not between and last in ("one that ended", "past its budget, and not known to be over") and (what[0] not in once or what[0] == "trial" and what[1] < 3) \
                 and not (what[:3:2] == ("run", "state") and what[3] in ("pending", "ended")) and sum(found.used_ms.values()) < sum(truth.values()):
             wrong.append((what, "lost", sum(truth.values()) - sum(found.used_ms.values())))
         assert not found.stops or set(found.left_ms.values()) == {None}, what
@@ -691,6 +703,30 @@ def test_what_is_no_table_of_a_book_is_told_too(made, journal, sql):
     refused_before_anything(made, before)
 
 
+@pytest.mark.parametrize("table", list(book_rows._TABLES))
+def test_a_column_that_was_renamed_and_has_its_name_again_is_the_same(made, table):
+    """SQLite writes it in quotes then. A word of the table's own making in quotes is another thing: the name of a type."""
+    db = sqlite3.connect(":memory:")
+    db.execute(f"CREATE TABLE {table} {book_rows._TABLES[table]}")
+    for column in COLUMNS[table]:
+        db.execute(f"ALTER TABLE {table} RENAME COLUMN {column} TO other")
+        assert not book_rows._as_made(db)
+        db.execute(f"ALTER TABLE {table} RENAME COLUMN other TO {column}")
+        assert book_rows._as_made(db)
+    db.close()
+    for word in ("PRIMARY", "NOT"):
+        sql = book_rows._TABLES[table].replace(f"{word} ", f'"{word}" ', 1)
+        db = sqlite3.connect(":memory:")
+        try:
+            db.execute(f"CREATE TABLE {table} {sql}")
+        except sqlite3.OperationalError:
+            continue
+        finally:
+            there = book_rows._as_made(db)
+            db.close()
+        assert not there or sql == book_rows._TABLES[table]
+
+
 @pytest.mark.parametrize("journal", JOURNALS)
 def test_a_book_of_empty_tables_as_they_are_made_is_an_empty_book(made, journal):
     made_as(made, journal, False, *(f"CREATE TABLE IF NOT EXISTS {table} {sql}" for table, sql in book_rows._TABLES.items()))
@@ -718,6 +754,61 @@ def test_what_is_kept_for_a_trial_not_known_to_be_over_is_no_use_whatever_says_i
         db.close()
     used = audited(made).used_ms["speed"]
     assert used == (2_000 if sql != "a person" else used) and used < 60_000 and set(audited(made).left_ms.values()) == {None}
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("record", ["none", "the same"])
+@pytest.mark.parametrize("where", ["the trial's row", "the run's row"])
+@pytest.mark.parametrize("by", [-1, 1, None, 5_000, 48_998])
+@pytest.mark.parametrize(("its", "used"), [(lambda: no_call(11_000_000), 11_002), (lambda: using(20_000_000, 0, 20_000_000), 40_002), (lambda: using(1_000, 7_000_000), 7_003)])
+def test_which_of_two_sums_it_was_is_what_the_readings_of_the_run_bear_out(made, journal, record, where, by, its, used):
+    """P1 (review 8310543213): a wrong sum that is a count was taken for what was used, though the run's own row, the two readings it began and ended at and its
+    call's line all said the other - and the wrong one of its row was not."""
+    script = its()
+    in_turn(made, ("speed", "one", using()), ("speed", "two", script))
+    there = rows(made.path)
+    assert [(row[0], row[6]) for row in there["trial"]] == [("speed:one", 0), ("speed:two", used)] and [row[1] for row in there["tail"]] == [0, 0]
+    changed_to(made, journal)
+    wrong = 0 if by is None else used + by
+    db = sqlite3.connect(made.path)
+    with db:
+        if where == "the trial's row":
+            db.execute("UPDATE trial SET cpu_ms = ? WHERE trial_id = 'speed:two'", (wrong,))
+        else:
+            ended = json.loads({row[0]: row[9] for row in there["run"]}["two"])
+            db.execute("UPDATE run SET ended = ? WHERE run_id = 'two'", (json.dumps([*ended[:3], wrong, ended[4]]),))
+    db.close()
+    history = () if record == "none" else (Earlier("speed", "earlier", OTHER, "two", used, True, (DEP,), ("x",)),)
+    assert audited(made, history=history).used_ms == {"speed": used, "cash": 0, "mtt": 0}
+    refused_before_anything(made, script)
+
+
+@pytest.mark.parametrize("more", [5_000, 70_000])
+@pytest.mark.parametrize("its", [lambda: no_call(11_000_000), lambda: using(1_000, 7_000_000)])
+def test_what_is_booked_after_a_run_is_no_more_than_its_readings_have_room_for(made, more, its):
+    script = its()
+    in_turn(made, ("speed", "one", using()), ("speed", "two", script))
+    used = rows(made.path)["trial"][1][-1]
+    db = sqlite3.connect(made.path)
+    with db:
+        db.execute("UPDATE tail SET ms = ? WHERE run_id = 'two'", (more,))
+    db.close()
+    assert audited(made).used_ms["speed"] == used
+    refused_before_anything(made, script)
+
+
+@pytest.mark.parametrize("by", [-1, 1, -11_000, 5_000])
+@pytest.mark.parametrize("left", ["the highest reading", "the last reading", "both"])
+def test_of_two_sums_nothing_bears_out_no_more_than_the_less_is_certain(made, by, left):
+    """Where it began is not there, or a run of another share stands between: then the meter does not say what this one used."""
+    of = booked_of(made, *((kind, name, its()) for kind, name, its, _ in FIRST))
+    db = sqlite3.connect(made.path)
+    with db:
+        db.execute("UPDATE trial SET cpu_ms = cpu_ms + ? WHERE trial_id = 'speed:n'", (by,))
+        db.execute({"the highest reading": "DELETE FROM highest", "the last reading": "DELETE FROM handover", "both": "DROP TABLE handover"}[left])
+    db.close()
+    used = audited(made).used_ms["speed"]
+    assert sum(of["a"]) + of["n"][1] + min(of["n"][0], of["n"][0] + by) <= used <= sum(of["a"]) + sum(of["n"])
 
 
 @pytest.mark.parametrize("sqls", [

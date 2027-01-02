@@ -38,8 +38,9 @@ _TABLES = {
 
 
 def _words(sql):
-    """As SQLite parts them: only these five are blanks to it, and whatever is not ASCII is part of a name."""
-    return re.findall(r"[A-Za-z0-9_$\x80-\U0010ffff]+|[^ \t\n\f\r]", sql)
+    """As SQLite parts them: only these five are blanks to it, and whatever is not ASCII is part of a name. A column that was given another name and
+    its own again stands in quotes, and is the same; what is not in small letters is no name of ours (`"PRIMARY" KEY` is the name of a type)."""
+    return re.findall(r"[A-Za-z0-9_$\x80-\U0010ffff]+|[^ \t\n\f\r]", re.sub(r'(?<=[ (])"([a-z_]+)"(?= )', r"\1", sql))
 
 
 def _as_made(db):
