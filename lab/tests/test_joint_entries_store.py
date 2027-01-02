@@ -81,6 +81,12 @@ class Hosted(HostAdapter):
     def __init__(self, sim=None, **more):
         self.sim = sim or Sim(**more)
         super().__init__(self.sim, enabled=True)
+        self.sim.shared = self._shared  # asked of these operations by their path; without an answer no call's wait is known (CASH-11A)
+
+    def _shared(self, path):
+        """What every child made for this path comes to: one worker, if any; None while it has not been waited for."""
+        made = [worker for worker in self.sim.workers if worker.group == path]
+        return None if any(not worker.reaped for worker in made) else sum(self.sim.waits(worker) for worker in made)
 
     def start(self, path, step, args):
         channel = super().start(path, step, args)
@@ -272,6 +278,7 @@ def miswritten(made, when, what):
         flow._books = (flow._books[0], *made.books[0 if when == "after the training" else TRAINED], flow._books[3])
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # calls made here, by no supervisor: no record of any
 @pytest.mark.parametrize("path", ["called here", "through workers"])
 @pytest.mark.parametrize("what", WRITES)
 @pytest.mark.parametrize("when", WHEN)
@@ -342,6 +349,7 @@ def test_a_table_changed_when_its_permit_is_given_writes_nothing_anywhere(tmp_pa
         made.close()
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # calls made here, by no supervisor: no record of any
 def test_accounts_changed_at_the_evaluation_s_second_permit_write_neither_of_its_table_s_hands(tmp_path):
     """... and at the second permit of the evaluation's first table: the training's four tables stay as written,
     both permits stay used, the table is not settled and neither of its hands is written; no report."""

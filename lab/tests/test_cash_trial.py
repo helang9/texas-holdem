@@ -38,7 +38,7 @@ from .test_evaluation_run import manifest as base_manifest
 from .test_evaluation_run import plans
 from .test_referee_record import RULES
 
-pytestmark = pytest.mark.usefixtures("stand_in_books")
+pytestmark = pytest.mark.usefixtures("stand_in_books", "stand_in_calls")
 
 ROOT = 11
 TRAINER = snapshot("station", call_price_bps=3000, call_strength_bps=5000, raise_bps=9500)  # in no lineup of the evaluation

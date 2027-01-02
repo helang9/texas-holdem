@@ -38,7 +38,7 @@ from .test_referee_rebuy_ledger import FUNDING, NET, RUN
 from .test_referee_record import RULES
 from .test_seat_table import table
 
-pytestmark = pytest.mark.usefixtures("stand_in_books")
+pytestmark = pytest.mark.usefixtures("stand_in_books", "stand_in_calls")
 
 SHA = "f" * 40
 FEED = SimpleNamespace(session_id="S", seats=tuple((seat, f"P{seat}") for seat in range(6)), first_hand_seq=2)
@@ -388,9 +388,9 @@ def test_no_cost_is_given_out_when_the_book_cannot_be_read_back_whole(path, monk
 
     real, looks, state = module.audit, [], {}
 
-    def looked(book, history):
+    def looked(book, history, **how_far):
         looks.append(1)
-        found = real(book, history)
+        found = real(book, history, **how_far)
         if len(looks) < 2 or how == "the book is closed":
             return found
         if how == "the last look fails":
@@ -508,11 +508,11 @@ def last_look(monkeypatch, then):
 
     real, looks, state = module.audit, [], {}
 
-    def looked(book, history):
+    def looked(book, history, **how_far):
         looks.append(1)
         if len(looks) == 2:
             then(state["clock"])
-        return real(book, history)
+        return real(book, history, **how_far)
 
     monkeypatch.setattr(module, "audit", looked)
     return lambda clock, book: state.update(clock=clock)

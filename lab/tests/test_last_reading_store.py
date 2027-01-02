@@ -557,6 +557,7 @@ def test_at_whatever_call_of_the_machine_it_is_gone_nothing_is_begun_after_it(tm
     assert n > 40
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 @pytest.mark.parametrize("what", ["the time", "the binding"])
 @pytest.mark.parametrize("entry, call", [("the timing", 1), ("the timing", 2), ("the trial", 1), ("the trial", 2)])
@@ -651,6 +652,7 @@ def before_the_last_reading(monkeypatch, entry, act, reads=None):
     return done
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @JOURNALS
 @pytest.mark.parametrize("ms, good", [(0, True), (1, True), (125, True), (59_500, True), (59_501, False), (70_000, False)])
 def test_what_the_last_reading_shows_is_arm_b_s_once(tmp_path, monkeypatch, ms, good, journal):
@@ -919,7 +921,7 @@ def test_a_meter_that_failed_once_stops_the_book_whatever_it_shows_afterwards(tm
     found, *_ = trial(tmp_path, host, journal=journal)
     now = rows(paths[0])
     assert reads and no_result(found, "the trial") and [row[-1] for row in now["trial"]] == [40, 1800][:2 if "evaluation's last" in where else 1]
-    assert said_of(paths[0])[0] == (("meter_went_back", ""),)
+    assert notes_of(paths[0])[0] == (("meter_went_back", ""),)
     assert now["tail"][-1][2] == 0 and [row[-2:] for row in now["anomaly"]] == [now["handover"][-1][2:4]]
     assert later(paths[0], 90.0, 90.0, ("cash", "run-9", "z", False))[:2] == ("refused", 0)
 
@@ -936,6 +938,13 @@ LOST = {  # what becomes of the one row, by what stood in the book before the en
     "one count only": "AFTER UPDATE ON highest WHEN {when} BEGIN UPDATE highest SET own = NEW.own - 0.001; END"}
 NO_MARK = ("CREATE TRIGGER nomark BEFORE INSERT ON unconfirmed WHEN NEW.trial_id LIKE '[\"account_differs\"%' BEGIN SELECT RAISE(IGNORE); END",)
 NO_NOTE = ("CREATE TRIGGER nonote BEFORE INSERT ON anomaly WHEN NEW.own + NEW.children > 2.1 BEGIN SELECT RAISE(IGNORE); END",)
+
+
+def notes_of(path):
+    """`said_of`, without what the audit says since CASH-11A of the book's own rows as well (`calls_in_doubt`: a reading that is not its own, and
+    the like): what the entry wrote in it to stop it is asked here. That it is stopped by either is asked of whoever comes next."""
+    stops, *used = said_of(path)
+    return (tuple(one for one in stops if one[0] != "calls_in_doubt"), *used)
 
 
 def made_before(monkeypatch, tmp_path, entry, journal, *statements):
@@ -967,6 +976,7 @@ def nobody_ever(path, base, own, kids):
     assert said_of(path)[0] != ()
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @JOURNALS
 def test_a_highest_reading_that_was_left_out_is_no_timing_and_stays_so(tmp_path, monkeypatch, journal):
     """Review 8272: 125 ms at the last reading, and the one raising of the highest to it changed no row. Both arms were given out,
@@ -979,7 +989,7 @@ def test_a_highest_reading_that_was_left_out_is_no_timing_and_stays_so(tmp_path,
     told = found.valid, found.cost_ms, found.used_ms, rows(path)["highest"], rows(path)["handover"][0][2:4], said_of(path)
     first, second = (later(path, now, now)[::2] for now in (1.0, 2.0))
     again = [(status, record.outcome.code) for status, record in (first, second)], len(rows(path)["trial"])
-    assert (*told, *again) == (False, (), None, [(1, 1, 1.0, 1.0)], (1.0, 1.125), ((("settle_unconfirmed", ""),), 1125, 0),
+    assert (*told, *again) == (False, (), None, [(1, 1, 1.0, 1.0)], (1.0, 1.125), ((("settle_unconfirmed", ""), ("calls_in_doubt", "speed-b:not_its_reading")), 1125, 0),
                                [("refused", "settle_unconfirmed"), ("refused", "halted")], 2)  # (by the note of the first as well)
     assert found.reason == "b:account_differs"
 
@@ -1001,10 +1011,11 @@ def test_a_highest_reading_that_is_not_what_was_shown_gives_nothing_out(tmp_path
     path, ms = str(tmp_path / "t0.db") if entry == "the timing" else paths[0], round(1000 * (own + kids))
     assert no_result(found, entry) and found.reason.endswith("account_differs"), found.reason
     assert said_of(path)[1:] == ((ALL[entry] + ms, 0) if entry == "the timing" else (0, ALL[entry] + ms))  # what is known is booked
-    assert said_of(path)[0] == (("settle_unconfirmed", ""),) and len(rows(path)["unconfirmed"]) == 1
+    assert notes_of(path)[0] == (("settle_unconfirmed", ""),) and len(rows(path)["unconfirmed"]) == 1
     nobody_ever(path, base, own, kids)
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @JOURNALS
 @pytest.mark.parametrize("rise", RISES)
 @pytest.mark.parametrize("entry", ["the timing", "the trial"])
@@ -1059,7 +1070,7 @@ def test_a_book_that_takes_no_mark_is_stopped_by_a_note_and_if_it_takes_none_by_
     for one in ((2.0, 2.0), (1.0, 1.0), (90.0, 90.0)):
         assert later(path, *one)[:2] == ("refused", 0)
     # By the note; or, where none was taken, by the halt that is there in its place; and the first who came by then has left his own.
-    assert said_of(path)[0] == (*[("halted", "")][:no_note], ("meter_went_back", "")) and said_of(path)[1] == 1125
+    assert notes_of(path)[0] == (*[("halted", "")][:no_note], ("meter_went_back", "")) and said_of(path)[1] == 1125
 
 
 LATER_LOST = {  # the highest is raised, and what is written after it in the same transaction costs the book that row
@@ -1132,13 +1143,14 @@ def test_a_raising_that_cost_the_highest_reading_leaves_the_book_stopped_from_th
         halts = asked_of(one, "SELECT * FROM halt") if by == "halt" else []
         assert used == ([ALL[entry] + 125, 0] if entry == "the timing" else [0, ALL[entry] + 125])
         assert now["handover"][-1][2:4] == pytest.approx((1.0, base + 0.125))
-        assert (stops != ()) == (by != "highest")  # (the account says nothing of that one: who enters, and 10D's list, do)
+        rest = tuple(one for one in stops if one[0] != "calls_in_doubt")
+        assert (rest != ()) == (by != "highest") and stops != ()  # (of that one the account says it by the book's own rows: CASH-11A)
         assert (len(now["unconfirmed"]), len(now["anomaly"]), len(halts), now["tail"][-1][-1]) == (by == "unconfirmed", by == "anomaly", by == "halt", 1 if by == "held" else 2)
         if by in ("unconfirmed", "anomaly", "halt"):
-            assert stops == ({"unconfirmed": ("settle_unconfirmed", ""), "anomaly": ("meter_went_back", ""), "halt": ("halted", "")}[by],)
+            assert rest == ({"unconfirmed": ("settle_unconfirmed", ""), "anomaly": ("meter_went_back", ""), "halt": ("halted", "")}[by],)
         if fault in LOST or by == "highest":  # the raising that was none is taken back; the row that was lost is there again, as it was
             assert now["highest"][0][2:] == pytest.approx((1.0, base))
-        each_from_as_it_was_left(one, base, 0.125, told=by != "highest")
+        each_from_as_it_was_left(one, base, 0.125)
     each_from_as_it_was_left(at, base, 0.125, "lost", "nomark", "nonote", "nohalt", "nohold")  # and with what was wrong put right
 
 
@@ -1336,6 +1348,7 @@ def test_one_count_that_is_none_at_the_last_reading_takes_nothing_of_the_other_w
     costs_nobody(path, base)
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @pytest.mark.parametrize("how", ["gone then", "broken off as it is charged", "turned away"])
 def test_what_is_shown_at_the_evaluation_s_door_is_booked_or_stops_the_book(tmp_path, monkeypatch, how):
     """The trial's process gone between its own reading before the evaluation and that run's claim: 125 ms more were known of the training's
@@ -1368,7 +1381,7 @@ def test_what_is_shown_at_the_evaluation_s_door_is_booked_or_stops_the_book(tmp_
         assert no_result(found, "the trial") is (how == "turned away")
     path = paths[0]
     last_look.changed(path, ("PRAGMA journal_mode = WAL",))
-    assert said_of(at)[0] == (("settle_unconfirmed", ""),) and rows(at)["handover"][0][3] == pytest.approx(0.04)
+    assert notes_of(at)[0] == (("settle_unconfirmed", ""),) and rows(at)["handover"][0][3] == pytest.approx(0.04)
     costs_nobody(at, 0.04)
     if how == "broken off as it is charged":
         costs_nobody(path, 0.04)
@@ -1384,6 +1397,7 @@ AS_REGISTERED = {"its row": "AFTER INSERT ON run WHEN NEW.run_id = '{new}'",
                  "the first run's note": "AFTER INSERT ON anomaly WHEN NEW.run_id = '{last}'", "its note": "AFTER INSERT ON anomaly WHEN NEW.run_id = '{new}'", "nothing": None}
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @JOURNALS
 @pytest.mark.parametrize("old", ["speed-0", "cash-0"])
 @pytest.mark.parametrize("on", AS_REGISTERED)
@@ -1459,7 +1473,7 @@ def test_an_entry_that_is_broken_off_once_its_last_reading_is_known_leaves_the_b
     assert stops == (("settle_unconfirmed", ""),) and sum(used) == ALL[entry]
     assert [json.loads(row[-1])[-1] for row in rows(path)["unconfirmed"]] == [pytest.approx([1.0, base + 0.125])]
     last_look.changed(at, (f"PRAGMA journal_mode = {journal}",))
-    assert said_of(at) == (stops, *used) and [json.loads(row[-1])[0] for row in rows(at)["unconfirmed"]] == ["charge_open"]
+    assert notes_of(at) == (stops, *used) and [json.loads(row[-1])[0] for row in rows(at)["unconfirmed"]] == ["charge_open"]
     for one in (at, path):
         each_from_as_it_was_left(one, base, 0.125)
 
@@ -1490,7 +1504,7 @@ def test_rows_that_cannot_be_read_as_the_second_run_takes_over_end_the_entry_and
     found, *_ = (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
     path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
     assert len(failed) == nth + 1 and no_result(found, entry) and found.reason == ("a:line_lost" if entry == "the timing" else "training:line_lost")
-    assert said_of(path) == ((("settle_unconfirmed", ""),), *((625, 0) if entry == "the timing" else (0, 165)))
+    assert notes_of(path) == ((("settle_unconfirmed", ""),), *((625, 0) if entry == "the timing" else (0, 165)))
     nobody_ever(path, 2.0, 0.0, 0.0)
 
 
@@ -1510,7 +1524,7 @@ def test_a_note_of_a_meter_that_failed_which_the_book_does_not_take_is_a_mark(tm
     host, paths = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch)
     found, *_ = (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
     path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
-    assert on and no_result(found, entry) and rows(path)["anomaly"] == [] and said_of(path)[0] == (("settle_unconfirmed", ""),)
+    assert on and no_result(found, entry) and rows(path)["anomaly"] == [] and notes_of(path)[0] == (("settle_unconfirmed", ""),)
     nobody_ever(path, BASE[entry], 0.0, 0.0)
 
 
@@ -1645,7 +1659,7 @@ def test_a_change_an_entry_has_found_stops_the_book_though_the_writing_of_that_w
     """Reviews 8291232821, 8292611662: what was written of it and not committed was taken for a stop by the connection that had it open; and where the
     one try failed there was none. By another connection, once the book is closed, it is there."""
     path = found_and_written_once(tmp_path, monkeypatch, entry, runs, how, journal)
-    assert said_of(path)[0] == (("settle_unconfirmed", ""),)
+    assert notes_of(path)[0] == (("settle_unconfirmed", ""),)
     for who in (("mtt", "run-9", "z", False), ("speed", FIRST[entry], "z", False), ("cash", FIRST[entry], "z", False)):
         assert later(path, 9.0, 9.0, who)[:2] == ("refused", 0)
 

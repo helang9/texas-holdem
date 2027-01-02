@@ -143,6 +143,7 @@ def whole(tmp_path, name, chunk, journal="DELETE", handed=True):
         made.close()
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # one of the three is called here, by no supervisor: no record of any
 def test_the_trial_of_hand_8_and_hand_28_on_ninety_four_pairs_is_one_trial_called_here_or_handed_over_in_either_chunking(tmp_path):
     """Plan 8162722153 (3): the direct path, and the chain in chunks (4, 7) under DELETE and (4, 180) under WAL - four
     permits and a hundred and eighty, the same nets, the same frozen snapshot, the same report, table by table the

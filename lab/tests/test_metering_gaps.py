@@ -20,6 +20,8 @@ from .test_cgroup_system import ROLES, ROOT, Host, S
 from .test_group_supervisor import FaultySim, Sim, call, supervisor, yes
 from .test_t0_entry import continued
 
+pytestmark = pytest.mark.usefixtures("stand_in_calls")
+
 SHA = "d" * 40
 JOURNALS = pytest.mark.parametrize("journal", ["delete", "wal"])
 CASH = 43_200_000

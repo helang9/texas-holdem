@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("training.linux_ops", reason="this branch alone is not the joint copy")
 
-from training import run_material
+from training import book_judgment, run_material
 from training.trial_guard import TrialBook
 
 from . import test_last_reading_store as last
@@ -21,7 +21,7 @@ _the_project_s_group = last._the_project_s_group  # a fixture
 @pytest.mark.parametrize("fault", ["the row gone", "gone with the reading left"])
 def test_a_book_whose_highest_reading_was_lost_is_read_here_as_the_entries_read_it(tmp_path, monkeypatch, entry, fault, journal):
     """Reviews 8280583570, 8281168983: the one row gone by the entry's own raising, and neither a mark nor a note taken. The entry turns everyone
-    away, the account says it is halted, and here the last run's reading is not its own: none of the three goes on with it."""
+    away, the account says it is halted and why it would be without that (CASH-11A), and here the last run's reading is not its own: none of the three goes on with it."""
     base, run_id = last.BASE[entry], last.LAST[entry]
     last.made_before(monkeypatch, tmp_path, entry, journal, (last.t0_entry._OVER,), ("CREATE TRIGGER lost " + last.LOST[fault].format(when=f"NEW.children > {base + 0.05}") if fault in last.LOST else last.LATER_LOST[fault].format(most=1.0 + base + 0.05),), last.NO_MARK, last.NO_NOTE)
     last.shown_last(monkeypatch, 0.0, 0.125)
@@ -30,10 +30,10 @@ def test_a_book_whose_highest_reading_was_lost_is_read_here_as_the_entries_read_
     path = str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
     assert last.no_result(found, entry) and last.said_of(path)[0] != ()
     db = sqlite3.connect(path)
-    (tails, left, _, begun, top), runs = run_material._after(db), {row[0]: row for row in db.execute("SELECT * FROM run ORDER BY rowid").fetchall()}
+    (tails, left, _, begun, top), runs = book_judgment._after(db), {row[0]: row for row in db.execute("SELECT * FROM run ORDER BY rowid").fetchall()}
     db.close()
-    assert last.said_of(path)[0] == (("halted", ""),) and tails[run_id][1] == 2 and top == pytest.approx((1.0, base) if fault in last.LOST else (0.0, 0.0)) and left[run_id][0] == pytest.approx((1.0, base + 0.125))
-    assert set(run_material._taken_over(SimpleNamespace(runs=runs, begun=begun, left=left, top=top))) == {(run_id, "not_its_reading")}  # (of where it began and of what it left)
+    assert last.said_of(path)[0] == (("halted", ""), ("calls_in_doubt", f"{run_id}:not_its_reading")) and tails[run_id][1] == 2 and top == pytest.approx((1.0, base) if fault in last.LOST else (0.0, 0.0)) and left[run_id][0] == pytest.approx((1.0, base + 0.125))
+    assert set(book_judgment._taken_over(SimpleNamespace(runs=runs, begun=begun, left=left, top=top))) == {(run_id, "not_its_reading")}  # (of where it began and of what it left)
     for reading in (1.0, 2.0, 90.0):
         assert last.later(path, reading, reading, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
 
@@ -70,7 +70,8 @@ def test_a_book_with_a_charge_that_was_taken_back_is_not_held_here(tmp_path, mon
         seen = run_material._looked_at([(stages, SimpleNamespace(joint=None))], SimpleNamespace(given=()), True)
         assert seen.read and seen.why is None
         line = next(iter(run_material._booked(stages, seen)))
-        stops = tuple(dict.fromkeys(code for code, _ in last.said_of(one)[0]))
+        stops = tuple(dict.fromkeys(code for code, _ in last.said_of(one)[0] if code != "calls_in_doubt"))  # (that one is said here with the run and the word: `doubts`)
+        assert bool(seen.doubts) == any(code == "calls_in_doubt" for code, _ in last.said_of(one)[0])
         assert seen.stops == stops and (stops == ()) == (how is None)
         assert line[:3] == ("taking_away", "book", run_material.GAP if how else run_material.HELD) and (how is None or line[3] == ",".join(stops))
         if how:

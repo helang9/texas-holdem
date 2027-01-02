@@ -27,7 +27,7 @@ from training.trial_guard import Budget, Roles, Supervised, TrialBook
 from .test_referee_record import RULES
 from .test_seat_table import FUNDING, LINEUP
 
-pytestmark = pytest.mark.usefixtures("stand_in_books")
+pytestmark = pytest.mark.usefixtures("stand_in_books", "stand_in_calls")
 
 SHA, ROOT = "e" * 40, 1
 LABELS = ("hand-63", "hand-64")

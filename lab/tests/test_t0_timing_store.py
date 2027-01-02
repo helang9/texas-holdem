@@ -28,6 +28,8 @@ from .test_t0_timing import SHA, Inside, lines
 JOURNALS = pytest.mark.parametrize("journal", ["DELETE", "WAL"])
 RULES = (("sb", 100), ("bb", 200), ("ante", 0), ("rake_bps", 500), ("cap", 600))
 
+pytestmark = pytest.mark.usefixtures("stand_in_calls")  # the hands are dealt here, by no supervisor: no record of any call
+
 
 def plan_of(arm):
     return feed.FeedPlan(f"S-t0-{arm}", "T", 2, RULES, tuple((seat, f"T0-{arm}-{seat}") for seat in range(6)), 2)

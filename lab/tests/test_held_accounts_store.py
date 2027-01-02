@@ -334,6 +334,8 @@ def each_row(book, path, accounts, last_run, sides):
                 assert probe._runs[1][1].tail[0][0] == accounts._runs[1][1].tail[0][0] + 125
             assert probe.last() is not None and probe.wrong is not None, (number, what)
             put_back(path, was)
+            if what == "tail.ms, a REAL":  # the table is made again too, as the entry makes it: one that takes anything is none of a book's (CASH-11A)
+                changed(path, ("ALTER TABLE tail RENAME TO made",), (t0_entry._TAIL,), ("INSERT INTO tail SELECT * FROM made ORDER BY rowid",), ("DROP TABLE made",))
             if what.endswith(" renamed"):
                 table, column = what.removesuffix(" renamed").split(".")
                 changed(path, renamed(table, "x", column))
@@ -484,7 +486,8 @@ def test_the_evaluation_is_not_begun_from_an_account_of_the_training_s_that_is_a
     # (what cannot be read may be met by the entry's own reading of the book before this one)
     assert found.reason in (("training:line_lost", "evaluation:halted") if "unread" in what or "renamed" in what
                             # (the mark the book is held open by names the reading the training left: it is no longer that one's)
-                            else ("evaluation:settle_unconfirmed",) if when else ("training:account_differs",))
+                            # (a limit that is none is told by the book's own rows, to whoever asks before the account does: CASH-11A)
+                            else ("evaluation:halted",) if what == "handover.limit_ms" else ("evaluation:settle_unconfirmed",) if when else ("training:account_differs",))
     assert [row[5:7] for row in trials] == [(4, 40)] and host.sim.count("mkdir") == 1 and taken_away(host) == []
     now = rows(paths[0])
     assert (now["tail"], now["handover"], len(now["run"])) == (was[0]["tail"], was[0]["handover"], 1) and now["unconfirmed"] != []
@@ -627,6 +630,7 @@ def a_run_before(tmp_path, host, journal):
 EARLIER = {"more": "UPDATE tail SET ms = ms + 1000 WHERE run_id = 'speed-0'", "unreadable": "UPDATE tail SET ms = CAST(x'ff' AS TEXT) WHERE run_id = 'speed-0'"}
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @JOURNALS
 @pytest.mark.parametrize("moment, what", [(0, None), *((moment, what) for moment in range(5) for what in EARLIER)])
 def test_what_the_kind_had_used_before_is_what_it_had_used(tmp_path, monkeypatch, journal, moment, what):

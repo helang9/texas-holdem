@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from training import (
+    book_judgment,
     cash_trial,
     copy_evidence,
     evaluation_report,
@@ -594,12 +595,19 @@ RESTS = {"0:run_id", "1:run_id", "0:book", "1:book", "0:entry", "1:entry", "both
 OF_SUMS = {"0:share", "1:share", "both:share"}  # ... of what is left in it, beside each run's balance
 
 
+def as_an_entry_says(item, word):
+    """An entry asks the same of the book (CASH-11A), and says in its own way that it will not have it."""
+    if word not in ("calls_in_doubt", "use_in_doubt"):
+        return word
+    return {"entry": f"halted:{word}", "share": "balance_unknown" if item.startswith("both") else "balance_not_told"}.get(item.split(":")[1], word)
+
+
 def beside(missing, word="calls_in_doubt"):
     """What is missing of one undertaking but for its calls, and that this is all that rests on the book: nothing of its
     names, its state or its sums is held, and there is no balance."""
     kind = next(item.split(":")[1] for item, _ in missing["history"] if item.endswith(":balance"))
-    assert set(missing) == {"run_ids", "history", "taking_away"} and set(missing["run_ids"]) == {(item, word) for item in RESTS}, missing
-    assert set(missing["history"]) == {(item, word) for item in OF_SUMS} | {(f"{number}:{kind}:balance", "not_known") for number in (0, 1)}, missing
+    assert set(missing) == {"run_ids", "history", "taking_away"} and set(missing["run_ids"]) == {(item, as_an_entry_says(item, word)) for item in RESTS}, missing
+    assert set(missing["history"]) == {(item, as_an_entry_says(item, word)) for item in OF_SUMS} | {(f"{number}:{kind}:balance", "not_known") for number in (0, 1)}, missing
     assert missing["taking_away"][0] == ("book", word)
     return missing["taking_away"][1:]
 
@@ -636,8 +644,8 @@ def test_where_a_call_s_exit_or_use_is_not_made_out_there_is_no_sum(made, journa
     found = made.asked()
     for which, kind in (("timing", "speed"), ("trial", "cash")):
         missing = found.missing(which)
-        assert missing["taking_away"] == ((f"call:old:1:{item}", word),) and set(missing["run_ids"]) == {(f"{number}:entry", "use_in_doubt") for number in (0, 1)}
-        assert set(missing["history"]) == {(item, "use_in_doubt") for item in OF_SUMS} | {(f"{number}:{kind}:balance", "not_known") for number in (0, 1)}
+        assert missing["taking_away"] == ((f"call:old:1:{item}", word),) and set(missing["run_ids"]) == {(f"{number}:{what}", said) for number in (0, 1) for what, said in (("entry", "halted:use_in_doubt"), ("book", "use_in_doubt"))}
+        assert set(missing["history"]) == {(item, as_an_entry_says(item, "use_in_doubt")) for item in OF_SUMS} | {(f"{number}:{kind}:balance", "not_known") for number in (0, 1)}
     assert not [one for one in found.lines if "left:" in one[4]]
 
 
@@ -895,8 +903,8 @@ def rows_of(book):
 def amiss(book):
     """What the one table says of a closed trial, by itself: [] of one the guard can have left."""
     run, trial, lines = rows_of(book)
-    word = run_material._account(run, trial, None, None)
-    return [(None, word)] if word else run_material._closing(trial, book.hands, lines)
+    word = book_judgment._account(run, trial, None, None)
+    return [(None, word)] if word else book_judgment._closing(trial, book.hands, lines)
 
 
 @dataclass(frozen=True)
@@ -927,7 +935,7 @@ def test_every_way_out_of_the_guard_as_its_own_tests_have_them_is_in_the_table(t
             closed = Closed(state, code, found.hands, booked, ms, 1799, hands, tuple((ended, 0, 0) for ended in machine.ends))
             assert found.status != "refused" and machine.ends and amiss(closed) == [], (number, closed, amiss(closed))
             came.add((state, code))
-    assert came == set(run_material._WAYS)
+    assert came == set(book_judgment._WAYS)
 
 
 @dataclass(frozen=True)
@@ -1142,12 +1150,12 @@ def test_whatever_the_guard_leaves_is_in_the_table_and_every_way_of_the_table_is
     for book in books:
         assert amiss(book) == [], (book, amiss(book))
         _, trial, lines = rows_of(book)
-        for way in run_material._WAYS[book.state, book.code]:
-            span = run_material._calls(way[0], book.hands, book.budget)
+        for way in book_judgment._WAYS[book.state, book.code]:
+            span = book_judgment._calls(way[0], book.hands, book.budget)
             if (not lines or book.calls[-1][0] in way[1]) and span and span[0] <= len(lines) <= span[1] \
-                    and run_material._course(way, trial, book.hands, [(used - shared, used, took) for _, used, took, shared in book.calls], (0, trial_guard._MOST)):
+                    and book_judgment._course(way, trial, book.hands, [(used - shared, used, took) for _, used, took, shared in book.calls], (0, trial_guard._MOST)):
                 came.add((book.state, book.code, way))
-    of_all = {(*reason, way) for reason, ways in run_material._WAYS.items() for way in ways}
+    of_all = {(*reason, way) for reason, ways in book_judgment._WAYS.items() for way in ways}
     never = of_all - came
     # (with one hand to train a call that trained is the last, whatever became of it: nothing else is not held any more)
     assert never == set(), (len(books), never)
@@ -1444,10 +1452,10 @@ def altered(book):
     hands = lambda now, *more: dict.fromkeys(one for one in (now - 1, now + 1, 0, book.budget, book.budget - 1, book.budget + 1, *more) if one != now)
     figures = {"hands": hands(book.hands), "booked": hands(book.booked), "ms": about(book.ms, limit), "budget": hands(book.budget, 1, book.hands, book.hands + 1, 1000, 1001),
                "seconds": (book.seconds - 1, book.seconds + 1, 0, 1, 1799, 1800), "state": ("completed", "stopped", "failed", "unknown", "open", "other"),
-               "code": (*{code for _, code in run_material._WAYS}, "other")}
+               "code": (*{code for _, code in book_judgment._WAYS}, "other")}
     for name, values in figures.items():
         yield from ((f"{name}: {value}", replace(book, **{name: value})) for value in values if value != getattr(book, name))
-    for state, code in run_material._WAYS:  # a reason goes with its state: both
+    for state, code in book_judgment._WAYS:  # a reason goes with its state: both
         if (state, code) != (book.state, book.code):
             yield f"reason: {code}", replace(book, state=state, code=code)
     for number, call in enumerate(book.calls):
@@ -1528,7 +1536,7 @@ def test_each_book_the_entry_leaves_after_each_way_out_of_the_guard_is_well_or_s
             assert state == "pending" and ran.halted and not [one for one in found.lines if "left:" in one[4]]
             assert seen_of(made).doubts == [], (book, seen_of(made).doubts)
     assert {code for code, state in came if state == "pending"} == {"supervisor_failed", "group_not_stopped", "usage_unknown", "meter_failed"}
-    assert {code for code, _ in came} == {code for _, code in run_material._WAYS}
+    assert {code for code, _ in came} == {code for _, code in book_judgment._WAYS}
 
 
 def seen_of(made):
@@ -1936,13 +1944,13 @@ def test_the_edge_of_a_rule_is_the_guard_s_own(ledger, what):
 @pytest.mark.parametrize("booked, ms", [(1, 0), (0, 1), (3, 60_000)])
 def test_a_trial_that_is_open_has_nothing_booked(booked, ms):
     trial = lambda booked, ms: ("speed:late", "open", "open", 60, 3, booked, ms)
-    assert run_material._closing(trial(0, 0), None, {}) == [] and run_material._closing(trial(booked, ms), None, {}) == [(None, "no_such_end")]
+    assert book_judgment._closing(trial(0, 0), None, {}) == [] and book_judgment._closing(trial(booked, ms), None, {}) == [(None, "no_such_end")]
 
 
 def test_what_a_run_says_is_what_its_own_state_and_its_trial_let_it_say():
     run = lambda state, ended: ("late", "earlier", OTHER, "speed", 0, "[]", "[]", "speed:late", state, ended)
     trial, done, off = ("speed:late", "stopped", "hand_limit", 60, 2, 2, 500), '["stopped","hand_limit",2,500,2]', '["refused","quota_exhausted",0,0,0]'
-    account = run_material._account
+    account = book_judgment._account
     assert account(run("pending", ""), trial, None, None) is None and account(run("ended", done), trial, None, 61_000) is None
     for state, ended in (("pending", done), ("pending", " "), ("ended", ""), ("cleared", "")):
         assert account(run(state, ended), trial, None, None) == "run_says_another"
@@ -2017,12 +2025,12 @@ def test_what_is_used_after_the_clock_left_no_room_for_a_call_may_come_to_the_wh
     assert amiss(replace(book, code="not_held", state="failed")) == [] and amiss(replace(book, code="hand_limit")) != []
 
 
-@pytest.mark.parametrize("which", [run_material.NO_MORE, run_material.UNSEEN])
+@pytest.mark.parametrize("which", [book_judgment.NO_MORE, book_judgment.UNSEEN])
 def test_before_any_call_only_the_limit_itself_is_near(which):
     """There was no stretch yet that is expected once more: none is stopped a microsecond before it - but for a call that is not made, whose
     stretch began as it was asked for."""
-    near = lambda most, which=which: run_material._reached(run_material.NEAR, 0, most, [], (which,), False, S)
-    assert near(S) == [] and near(S - 1) == (None if which == run_material.NO_MORE else [])
+    near = lambda most, which=which: book_judgment._reached(book_judgment.NEAR, 0, most, [], (which,), False, S)
+    assert near(S) == [] and near(S - 1) == (None if which == book_judgment.NO_MORE else [])
 
 
 @pytest.mark.parametrize("budget", [3, 5])
@@ -2368,13 +2376,13 @@ def test_the_times_that_are_let_by_are_those_of_all_the_courses_there_are_on_one
     came, asked = {}, 0
     for which, rule, took, hands in courses(limit, budget, most):
         came.setdefault((which, rule, hands, len(took)), set()).update(itertools.product(*(range(one + 1) for one in took)))
-    ways = {(way[0], way[4]) for ways in run_material._WAYS.values() for way in ways if way[4] not in ("any", "unread") and (way[4] != "within" or way[0] in ("counted", "unseen"))}
+    ways = {(way[0], way[4]) for ways in book_judgment._WAYS.values() for way in ways if way[4] not in ("any", "unread") and (way[4] != "within" or way[0] in ("counted", "unseen"))}
     for (which, rule), hands in itertools.product(ways, range(budget + 1)):
-        fewest, last = run_material._calls(which, hands, budget) or (1, 0)
+        fewest, last = book_judgment._calls(which, hands, budget) or (1, 0)
         for calls in range(fewest, min(last, most) + 1):
             for took in itertools.product(range(limit + 3), repeat=calls):
                 if sum(took) <= limit + 2:  # (as far as the clock went)
-                    needs = run_material._reached(rule, 0, trial_guard._MOST, [(0, one) for one in took], (which, None, None, "any", rule), hands == budget, limit, 1)
+                    needs = book_judgment._reached(rule, 0, trial_guard._MOST, [(0, one) for one in took], (which, None, None, "any", rule), hands == budget, limit, 1)
                     asked += 1
                     assert (needs is not None and sum(needs) <= hands) is (took in came.get((which, rule, hands, calls), ())), (which, rule, hands, took, needs)
     assert asked > 100
@@ -2791,14 +2799,14 @@ def test_the_ways_a_tail_is_booked_are_all_there_are(others):
     """The fewest microseconds of the two counts by which so many milliseconds are come by, and none by which they are not."""
     for ms, most, short in itertools.product(range(6), (0, 2, 5), (0, 997, 998, 999)):
         there = {one[1:] for one in bookings(ms, most, short, others)}
-        found = {(own * 1000 - less, (ms - own) * 1000 - fewer) for low, high, less, fewer in run_material._booked_so(ms, most, short, others) for own in range(low, high + 1)}
+        found = {(own * 1000 - less, (ms - own) * 1000 - fewer) for low, high, less, fewer in book_judgment._booked_so(ms, most, short, others) for own in range(low, high + 1)}
         front = {one for one in there if not any(other != one and other[0] <= one[0] and other[1] <= one[1] for other in there)}
         assert front <= found <= there, (ms, most, short)
 
 
 def test_a_freeze_of_one_count_is_of_one_second_or_another_and_not_of_what_lies_between():
     """2002 ms, of which the freeze rounded one count up and the end of the run the other: so the one has the freeze, a millisecond over whole seconds."""
-    ways = run_material._booked_so(2_002, 5_000, 999, 1)
+    ways = book_judgment._booked_so(2_002, 5_000, 999, 1)
     assert {own for low, high, *less in ways if less == [999, 999] for own in range(low, high + 1)} == {1, 1_001, 2_001}
 
 
@@ -2809,7 +2817,7 @@ def test_what_a_run_can_have_been_booked_beside_others_is_all_there_is(loose, ru
     needs = {(own, theirs) for _, own, theirs in bookings(*run)}
     for counts in itertools.product((*range(8), 1_000, 1_003, 2_005, 6_000), repeat=2):
         there = [own + theirs + loose for own, theirs in needs if own <= counts[0] and theirs <= counts[1] and own + theirs + loose <= sum(counts)]
-        found = run_material._at_once(run_material._booked_so(*run), run[0], loose, counts)
+        found = book_judgment._at_once(book_judgment._booked_so(*run), run[0], loose, counts)
         assert (found and found[0]) == (min(there) if there else None), counts
 
 
@@ -2929,14 +2937,14 @@ def test_a_training_that_was_gone_on_from_was_measured(made):
 
 def test_what_is_repeated_of_a_first_trial_is_as_its_entry_has_it():
     """`run_material` imports no entry for it. How many hands an evaluation is planned with is what its own tables come to."""
-    for form, names, stage in zip(run_material._GIVEN, of_a_trial(), ("training", "evaluation"), strict=True):
+    for form, names, stage in zip(book_judgment._GIVEN, of_a_trial(), ("training", "evaluation"), strict=True):
         assert form.fullmatch(json.dumps(names)) and names[0] == f"phase:{stage}" and len(names) == 7
     assert len({name.partition(":")[2] for names in of_a_trial() for name in names}) == 14  # (each of another thing)
-    assert (run_material._A_GROUP, run_material._LINEUPS) == (evaluation_report.SEATS * len(evaluation_report.ARMS), len(evaluation_report.LINEUPS))
+    assert (book_judgment._A_GROUP, book_judgment._LINEUPS) == (evaluation_report.SEATS * len(evaluation_report.ARMS), len(evaluation_report.LINEUPS))
     assert cash_trial.FIRST_BUDGET == Budget(trial_guard.CPU_LIMIT_SECONDS, trial_guard.HAND_LIMIT)
     manifest, snapshots = test_cash_trial.locked(planned_hands=1, groups={name: [1] for name in evaluation_report.LINEUPS})
     laid = evaluation_run.tables(manifest, snapshots, test_cash_trial.RULES, [SimpleNamespace()] * 90)
-    assert sum(len(one["seeds"]) for one in laid) == run_material._A_GROUP * run_material._LINEUPS
+    assert sum(len(one["seeds"]) for one in laid) == book_judgment._A_GROUP * book_judgment._LINEUPS
 
 
 @pytest.mark.parametrize("journal", JOURNALS)
@@ -2961,7 +2969,7 @@ def test_a_refused_evaluation_was_given_the_seconds_its_cost_shows_but_for_the_p
     assert written[0] == [] and ("t1", None, "over_not_marked") in written[1]
     changed_to(made, journal)
     assert left["handover"][0][0] == "late" and seen_of(made).doubts == [] and balances(made.asked())
-    assert let_by(left, "t1") == 999 and run_material._asked(left["run"][2], SimpleNamespace(trials={}, tails={"t1": (59_999, 0, 0)}, left={}), 0) == 60_000
+    assert let_by(left, "t1") == 999 and book_judgment._asked(left["run"][2], SimpleNamespace(trials={}, tails={"t1": (59_999, 0, 0)}, left={}), 0) == 60_000
 
 
 def costing(clock, much, real):
@@ -2972,7 +2980,7 @@ def costing(clock, much, real):
     return doing
 
 
-@pytest.mark.usefixtures("stand_in_books")
+@pytest.mark.usefixtures("stand_in_books", "stand_in_calls_here")
 @pytest.mark.parametrize("freeze, left, spare", [(1, 59, 999), (250, 59, 750), (999, 59, 1), (1_000, 59, 0), (1_001, 58, 999)])
 @pytest.mark.parametrize("more", [0, 1])
 def test_cash_trial_itself_lets_an_evaluation_go_over_by_what_the_freeze_left_of_a_second(tmp_path, monkeypatch, freeze, left, spare, more):
@@ -3010,7 +3018,7 @@ def after_the_last_charge(clock, much, real):
     return last
 
 
-@pytest.mark.usefixtures("stand_in_books")
+@pytest.mark.usefixtures("stand_in_books", "stand_in_calls_here")
 @pytest.mark.parametrize("much, end, late, over", [(59.9975, 0, 0, 0), (59.9975, 0, 0.001, 0), (59.9975, 0, 0.002, 1),  # up to what it is let, and a millisecond more
                                                    *((59.997001 - (end > 0) / 1000, end, late, over) for end in (0, 0.000001) for late, over in ((0.000001, 0), (0.000999, 0), (0.001, 0), (0.001001, 1)))])
 def test_what_the_last_reading_of_a_trial_shows_used_is_booked_to_its_evaluation_once_more(tmp_path, monkeypatch, much, end, late, over):
@@ -3045,7 +3053,7 @@ def test_what_the_last_reading_of_a_trial_shows_used_is_booked_to_its_evaluation
     assert doubts_of({**rows, "tail": [rows["tail"][0], ("run-e", 60_000 - rows["trial"][1][6], 0, 2)]}) == [("run-e", None, "over_not_marked")]
 
 
-@pytest.mark.usefixtures("stand_in_books")
+@pytest.mark.usefixtures("stand_in_books", "stand_in_calls_here")
 @pytest.mark.parametrize("act", ["another run", "a person"])
 def test_cash_trial_itself_begins_no_evaluation_on_a_book_that_somebody_wrote_to_after_the_freeze(tmp_path, monkeypatch, act):
     """What rules a run between the two out (`_spare`): the training is charged its freeze, and then somebody else comes."""
@@ -3241,8 +3249,8 @@ def doubts_of(rows):
     """What the summary makes of these rows, as it does of a book that has them (`_looked_at`)."""
     calls = {}
     for run_id, chunk, trial_id, line in rows["call"]:
-        calls.setdefault(run_id, {})[chunk] = (trial_id, *run_material._read_line(run_id, chunk, line))
-    return run_material._doubts(SimpleNamespace(
+        calls.setdefault(run_id, {})[chunk] = (trial_id, *book_judgment._read_line(run_id, chunk, line))
+    return book_judgment.doubts(SimpleNamespace(
         runs={run[0]: run for run in rows["run"]}, trials={trial[0]: trial for trial in rows["trial"]}, calls=calls, tails={run: (ms, over, held) for run, ms, over, held in rows["tail"]},
         left={run: ((own, children), limit) for run, own, children, limit in rows["handover"]}, begun={run: (own, children) for run, own, children in rows["begun"]},
         top=rows["highest"][0][1:] if rows["highest"] else (0.0, 0.0)))
@@ -3851,17 +3859,17 @@ def test_what_is_booked_of_a_call_on_record_is_taken_back_with_the_rest(made, mo
 def test_another_file_in_the_book_s_place_while_the_one_view_is_read(made, monkeypatch, journal):
     """Byte for byte the same, and not the file that was read: also with a log, where nothing else is asked of it."""
     earlier(made, journal.split()[0])
-    other, away, real = made.path + ".other", made.path + ".away", run_material.call_lines
+    other, away, real = made.path + ".other", made.path + ".away", run_material.read
     with open(made.path, "rb") as was, open(other, "wb") as copy:
         copy.write(was.read())
     keeper = TrialBook(made.path) if journal.endswith("open") else None  # (last: to close the file takes this process's locks on it away)
 
-    def put_there(db):
+    def put_there(view):
         os.rename(made.path, away)
         os.rename(other, made.path)
-        return real(db)
+        return real(view)
 
-    monkeypatch.setattr(run_material, "call_lines", put_there)
+    monkeypatch.setattr(run_material, "read", put_there)
     try:
         found = material(made.timing, made.trial, (), made.source, CLEAR, True)
     finally:
@@ -3886,7 +3894,7 @@ def test_a_book_that_stands_still_is_said_whole(booked, monkeypatch):
     assert [one[4] for one in found.lines if one[2] == "0:speed:balance"] == [f"left:{7_200_000 - 2 * 507}ms"]
 
 
-@pytest.mark.parametrize("name", ["call_lines", "audit"])
+@pytest.mark.parametrize("name", ["read", "audit"])
 def test_a_commit_while_the_one_view_is_read(booked, monkeypatch, name):
     """A book that is kept open with a log is read in a transaction: what is committed meanwhile is not in it, and what
     is said is true of what was. One that is read as a file that does not change must not have."""
@@ -3908,9 +3916,9 @@ def test_a_commit_while_the_one_view_is_read(booked, monkeypatch, name):
 @pytest.mark.parametrize("journal", JOURNALS)
 def test_changes_too_near_each_other_for_the_clock_are_found_by_the_bytes(made, monkeypatch, journal):
     earlier(made, journal)
-    real, marks = run_material.call_lines, run_material._marks(made.path)
+    real, marks = run_material.read, run_material._marks(made.path)
     monkeypatch.setattr(run_material, "_marks", lambda path: marks)
-    monkeypatch.setattr(run_material, "call_lines", lambda db: (real(db), changed(made, UNSAID))[0])
+    monkeypatch.setattr(run_material, "read", lambda view: (real(view), changed(made, UNSAID))[0])
     assert ("book", "book_changed_between") in material(made.timing, made.trial, (), made.source, CLEAR, True).missing("timing")["taking_away"]
 
 
@@ -3985,4 +3993,4 @@ def test_the_records_beside_the_book_are_counted_in_the_one_view_too(made):
     made.history = (Earlier("speed", "before", SHA, "before", 93, True, source="a fixture"), Earlier("speed", "before", SHA, "before", 93, True, source="a fixture"))
     found = made.asked()
     assert found.complete is True and [one[4] for one in found.lines if one[2] == "1:speed:balance"] == [f"left:{7_200_000 - 2 * 507 - 93}ms"]
-    assert run_material.call_lines is call_lines
+    assert book_judgment.call_lines is call_lines

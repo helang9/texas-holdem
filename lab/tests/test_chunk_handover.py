@@ -33,7 +33,7 @@ from .test_cash_trial import SHA, TASK, Made, first_mark, table_changed
 from .test_cgroup_system import ROOT, Host, S
 
 JOURNALS = pytest.mark.parametrize("journal", ["delete", "wal"])
-pytestmark = pytest.mark.usefixtures("stand_in_books")  # stand-in plans and settling; the real books: test_chunk_handover_store.py
+pytestmark = pytest.mark.usefixtures("stand_in_books", "stand_in_calls")  # stand-in plans and settling; the real books: test_chunk_handover_store.py
 
 
 class Worker:
@@ -95,6 +95,11 @@ class Working(Host):
         self.orders.append(args[0])
         self.channels.append(Worker(self, path, self.sent(args[0])))
         return self.channels[-1]
+
+    def shared(self, path):
+        """One worker was made for a group and no other child: what all of them come to is the one's (CASH-11A). Without this
+        answer the record of every call says `wait_unknown`, and no entry begins on a book that has such a call."""
+        return self.waited(path)
 
 
 def handed(tmp_path, journal="delete", host=None, **more):

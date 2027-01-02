@@ -812,7 +812,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
                 # The last look at the book, which the timing cannot do without, is the last arm's cost like its
                 # evidence: done here, before that arm is closed. It sees everything but what closing it books.
                 code = "book_differs"
-                after = audit(book, history)
+                after = audit(book, history, whole=False)  # (whole it was asked before each arm was begun)
                 used = None if told_by(after) else after.used_ms["speed"] - before
                 code = None if used is not None else "book_differs"
                 if code is not None:

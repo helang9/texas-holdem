@@ -20,6 +20,8 @@ from .test_cgroup_system import ROOT, Host
 from .test_metering_gaps import HAND, Day
 from .test_prestart_check import CASH, DEP, SHA, TASK, content
 
+pytestmark = pytest.mark.usefixtures("stand_in_calls")
+
 OTHER = "e" * 40  # a full commit as good as any - and not the one
 TRAIN, EVAL = Budget(1800, 1000), Budget(60, 180)
 

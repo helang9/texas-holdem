@@ -105,6 +105,7 @@ def once_all_is_gone(monkeypatch, act):
     return done
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @JOURNALS
 @pytest.mark.parametrize("ms", [0, 125, 59_500, 59_501, 60_000])
 def test_what_the_last_look_at_the_book_takes_is_the_last_arm_s(tmp_path, monkeypatch, journal, ms):
@@ -195,6 +196,7 @@ class Children:
         self.kids += now - 0.5
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @JOURNALS
 @pytest.mark.parametrize("entry", ["the timing", "the trial"])
 def test_after_the_last_reading_there_is_as_much_to_do_for_any_book(tmp_path, monkeypatch, entry, journal):
@@ -314,6 +316,7 @@ def between(monkeypatch, entry, moment, act):
 MOMENTS = ["charged", "about to be begun", "claimed"]
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @JOURNALS
 @pytest.mark.parametrize("moment", MOMENTS)
 @pytest.mark.parametrize("what", ["+1", "+1000", "less"])
@@ -353,6 +356,7 @@ def test_nor_on_anything_else_that_was(tmp_path, monkeypatch, journal, moment, w
         ("own + 0.001" in what and moment != "charged" and len(now["anomaly"]) == 1)
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @JOURNALS
 @pytest.mark.parametrize("moment", MOMENTS)
 @pytest.mark.parametrize("what", ["+1", "less"])
@@ -376,6 +380,7 @@ def test_the_evaluation_is_not_begun_on_a_history_that_was_altered(tmp_path, mon
     assert (now["tail"], now["handover"], now["trial"]) == tuple(was[0][name] for name in ("tail", "handover", "trial")) and now["unconfirmed"] != []
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @JOURNALS
 @pytest.mark.parametrize("ms", [0, 125])
 def test_what_is_used_meanwhile_by_the_entry_itself_is_no_alteration(tmp_path, monkeypatch, journal, ms):
@@ -388,6 +393,7 @@ def test_what_is_used_meanwhile_by_the_entry_itself_is_no_alteration(tmp_path, m
     assert (found.valid, found.reason, found.cost_ms[1]) == (True, None, 500 + 3 * ms) and said_of(path)[:2] == ((), before + found.used_ms)
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @JOURNALS
 @pytest.mark.parametrize("arm", ["a", "b"])
 def test_no_permit_is_given_once_somebody_has_written_to_the_book(tmp_path, monkeypatch, journal, arm):
@@ -730,6 +736,7 @@ def days_before(path, clock, *who):
         assert later(path, clock.own, 0.0, (kind, run_id, name, False), change={"inputs": ("seeds",)})[0] == "completed"
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @pytest.mark.parametrize("moment, journal", WHEN)
 @pytest.mark.parametrize("run_id", ["speed-0", "cash-0"])
 @pytest.mark.parametrize("table, column", COLUMNS)
@@ -748,6 +755,7 @@ def test_arm_b_is_not_begun_when_anything_of_an_earlier_run_is_another(tmp_path,
         json.loads(row[-1])[0] for row in now["unconfirmed"]].count("account_differs") == 1
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @pytest.mark.parametrize("what, moment, journal", [(("run", "inputs", "run-0"), *WHEN[0]), (("tail", "ms", "speed-0"), *WHEN[1])])
 def test_nor_is_the_evaluation(tmp_path, monkeypatch, what, moment, journal):
     host, paths, handed = OnLinux(piece=4096), opened(monkeypatch), held.retired.Stored.handed
@@ -765,6 +773,7 @@ def test_nor_is_the_evaluation(tmp_path, monkeypatch, what, moment, journal):
     assert host.sim.count("mkdir") == 1 and [row[1] for row in now["run"]] == ["speed-0", "run-0", "run-t"] and len(now["unconfirmed"]) == 1
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # the runs before it were called here, by no supervisor: no record of any
 @JOURNALS
 @pytest.mark.parametrize("what", ["one millisecond more", "another run, as it should be"])
 def test_arm_a_is_not_begun_on_a_book_that_is_not_the_one_that_was_looked_at(tmp_path, monkeypatch, journal, what):
@@ -1114,15 +1123,15 @@ def test_what_an_entry_s_own_audit_finds_for_a_moment_is_not_forgotten(tmp_path,
     module, count = t0_timing if entry == "the timing" else cash_trial, []
     real = module.audit
 
-    def looked(book, history):
+    def looked(book, history, **how_far):
         count.append(None)
         if len(count) != (2 if entry == "the timing" else 1):
-            return real(book, history)
+            return real(book, history, **how_far)
         if what == "no answer":
             raise ValueError
         if what == "an unknown sum":
-            return replace(real(book, history), unknown={"speed": (), "cash": ("",), "mtt": ()}, left_ms=dict.fromkeys(("speed", "cash", "mtt")))
-        return replace(real(book, history), stops=(("halted", ""),))
+            return replace(real(book, history, **how_far), unknown={"speed": (), "cash": ("",), "mtt": ()}, left_ms=dict.fromkeys(("speed", "cash", "mtt")))
+        return replace(real(book, history, **how_far), stops=(("halted", ""),))
 
     with monkeypatch.context() as patch:
         patch.setattr(module, "audit", looked)
@@ -1136,9 +1145,9 @@ def test_a_sum_that_is_not_the_arms_stops_the_book(tmp_path, monkeypatch, journa
     """Read for a moment as one millisecond more, where arm b is closed: whichever of the two it was, one is not right."""
     host, path, count, real = machine(), str(tmp_path / "t0.db"), [], t0_timing.audit
 
-    def looked(book, history):
+    def looked(book, history, **how_far):
         count.append(None)
-        found = real(book, history)
+        found = real(book, history, **how_far)
         return found if len(count) != 2 else replace(found, used_ms={**found.used_ms, "speed": found.used_ms["speed"] + 1})
 
     with monkeypatch.context() as patch:

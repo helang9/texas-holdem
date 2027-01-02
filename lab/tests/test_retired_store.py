@@ -410,7 +410,7 @@ def test_a_line_that_stands_already_under_a_call_s_name_is_not_written_twice(tmp
         TrialBook(path).close()
         changed(path, (trial_guard._CALLS,), ("INSERT INTO call VALUES ('speed-a', 1, 'speed:t0-a', '{}')",))
         found, trials, *_ = timing(tmp_path, host, "DELETE")
-        assert (found.valid, found.reason) == (False, "a:book_inconsistent") and trials == [] and host.sim.log == []  # of no run
+        assert (found.valid, found.reason) == (False, "halted:calls_in_doubt") and trials == [] and host.sim.log == []  # of no run: said by the account already (CASH-11A)
         return
     undo = named_before_it_is_settled(monkeypatch, host, 1)
     found, trials, *_ = timing(tmp_path, host)
@@ -799,11 +799,11 @@ def test_a_supervisor_that_is_another_run_s_just_before_takes_nothing_away(tmp_p
     host, a, b = of_both(made_with, monkeypatch)
     real, books = t0_timing.audit, []
 
-    def audited(*given):
+    def audited(*given, **how_far):
         books.append(None)
         if len(books) == 2:  # the last look at the book, the last thing done before
             host.watch["ab".index(arm)]._inner.system = CgroupSystem(a, root=ROOT, run_id="speed-x", enabled=True)
-        return real(*given)
+        return real(*given, **how_far)
 
     monkeypatch.setattr(t0_timing, "audit", audited)
     found, *_ = timing(tmp_path, host)
@@ -856,11 +856,11 @@ def test_what_comes_to_nothing_round_the_taking_away_ends_it_there(tmp_path, mon
 def test_a_file_of_the_copy_replaced_just_before_takes_nothing_away(tmp_path, monkeypatch):
     host, real, books = machine(), t0_timing.audit, []
 
-    def audited(*given):
+    def audited(*given, **how_far):
         books.append(None)
         if len(books) == 2:  # the last look at the book, the last thing done before
             monkeypatch.setattr(t0_timing, "light", lambda evidence: ())
-        return real(*given)
+        return real(*given, **how_far)
 
     monkeypatch.setattr(t0_timing, "audit", audited)
     found, *_ = timing(tmp_path, host)
