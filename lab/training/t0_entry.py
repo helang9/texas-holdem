@@ -1958,6 +1958,12 @@ class Accounts:
             if pair is not None:
                 self._unbooked = pair if self._unbooked is None else tuple(map(max, self._unbooked, pair))
 
+    def since(self):
+        """Where a use would be charged from, as the book stands: the reading the run settled last left, moved on by each charge. None before there
+        is one, or once it was taken over. What a reader takes for no reading of a run's is reckoned from here (review 8298778576)."""
+        account = self._runs[-1][1] if self._runs else None
+        return account.left[0][:2] if account is not None and account.left else None
+
     def more(self):
         """What the entry's readers were shown beyond what the last run left, whoever asked them and whatever they showed since - each count by
         itself; None where that is nothing."""

@@ -40,7 +40,6 @@ import copy
 import dataclasses
 import hashlib
 import importlib
-import json
 import os
 from dataclasses import dataclass
 from fractions import Fraction
@@ -383,6 +382,7 @@ class _OrderedCounts:
 
     def __init__(self):
         self.high, self.back, self.since = [None, None], False, [None, None]
+        self.left = lambda: None  # what the run settled last left, by the entry's accounts (`Accounts.since`)
         self.stepped = False  # as `back`, but for a reading that was only broken off
         self.raw = None  # [what a reader was last given by its meter], before it is judged
 
@@ -451,11 +451,12 @@ class _OrderedCounts:
                 # afterwards) - nor is one no book could hold; and each is judged for itself (review 8160918635)
                 # - nor one that rose by more than a run can be charged with (review 8161661525)
                 # - reckoned from where it would be charged from, `since` (review 8162225121): the reading a
-                # settled run left, or the first this order was shown, and not the highest so far
+                # settled run left (either arm's: review 8298778576), or the first this order was shown, and not the highest so far
                 sound = _finite(now[i]) and _storable((now[i],))
                 if sound and self.since[i] is None:
                     self.since[i] = now[i]
-                if not sound or now[i] - self.since[i] > _MOST_AFTER or (self.high[i] is not None and now[i] < self.high[i]):
+                since = self.since[i] if (left := self.left()) is None else left[i]
+                if not sound or now[i] - since > _MOST_AFTER or (self.high[i] is not None and now[i] < self.high[i]):
                     self.back = self.stepped = True
                 else:
                     self.high[i] = now[i]
@@ -596,6 +597,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
         return Timing(False, "bad_history")
     accounts = Accounts(book, path, beside.stays)
     accounts.answers, accounts.most, accounts.behind = lambda: counts.raw, lambda: tuple(counts.high), lambda: counts.noted() if counts.stepped else None
+    counts.left = accounts.since
     # what was written and confirmed of each arm's run: the book is held to it, whole
     ending.append(accounts)
     try:
@@ -676,8 +678,6 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
         if number and (mark is None or not hold_open(book, mark)):
             accounts.doubt(0, "account_differs")  # what arm a left could not be read, or the mark was not found written
             return arm_a_left("a:usage_unknown", order.back)
-        if number:
-            counts.since = list(json.loads(mark)[-2:])  # what arm a's run left: from there the rest is charged
         began = start if number == 0 else (counts.first(given["outer_meter"]), walls[number]())
         if None in began or order.back or counts.back:
             if number:  # arm a, begun, is marked for it where that is kept; what it is known to have used stays
