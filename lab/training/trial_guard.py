@@ -791,8 +791,12 @@ class TrialBook:
             other.close()
 
     def called(self, calls):
-        """Whether a line stands already under the run and number of any of `calls`, or two of them have the same."""
-        there, keys = {row[:2] for row in call_lines(self._db) or ()}, [call[:2] for call in calls]
+        """Whether a line stands already under the run and number of any of `calls`, or two of them have the same. None where the
+        lines cannot be read: that is not that there are none (CASH-11A)."""
+        rows, keys = call_lines(self._db), [call[:2] for call in calls]
+        if rows is None:
+            return None
+        there = {row[:2] for row in rows}
         return len(set(keys)) != len(keys) or any(key in there for key in keys)
 
     def _note(self, trial_id, calls):
@@ -839,7 +843,9 @@ class TrialBook:
             listed = self.unconfirmed()
             if len(before) != 1 or before[0][:3] != (trial_id, _OPEN, _OPEN) or listed is None or trial_id in listed:
                 return self._undo()
-            if calls and self.called(calls):
+            if calls and (there := self.called(calls)) is not False:
+                if there is None:
+                    return self._undo()  # not known: nothing is written, and the trial stays open
                 raise _OnRecord
             wanted = (trial_id, state, code, *before[0][3:5], hands, cpu_ms)
             done = db.execute("UPDATE trial SET state = ?, code = ?, hands = ?, cpu_ms = ? WHERE trial_id = ? AND state = ?",

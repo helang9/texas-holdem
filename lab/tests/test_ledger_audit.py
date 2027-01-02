@@ -12,6 +12,8 @@ from training.ledger_audit import ON_RECORD, Earlier, audit, entry_error
 from training.t0_entry import _RUN, _TAIL, SHARES, Plan
 from training.trial_guard import Budget, TrialBook
 
+pytestmark = pytest.mark.usefixtures("stand_in_calls")
+
 SHA, OTHER = "a" * 40, "b" * 40
 SPEED, CASH, MTT = (SHARES[kind] * 1000 for kind in ("speed", "cash", "mtt"))
 

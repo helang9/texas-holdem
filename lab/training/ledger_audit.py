@@ -23,8 +23,10 @@ the two together, from one fixed reading of the records it is given:
   - two records of one run that differ, a record that contradicts the book, a run left in the book - registered
     and never ended, ended and never settled - a trial left open, a mark, a halt, a held account or a reading
     left that belongs to no run, a run whose dependencies or inputs cannot be read, a note of a meter that went
-    back, a closing never confirmed, a book that does not tell one story: `stops`, with or without runs in the
-    book, and no share has a balance - nothing may be started on this book until it has been looked into.
+    back, a closing never confirmed, a book that does not tell one story, a row or a line of a call that is not what the
+    guard and the entry leave (`calls_in_doubt`), a call whose exit or use is not made out (`use_in_doubt`), what the
+    book's own runs of any share used not to be read: `stops`, with or without runs in the book, and no share has a
+    balance - nothing may be started on this book until it has been looked into.
 
 One run may wait: the last one, ended, its account settled and its reading left for the next entry to take over
 (`waiting`). That is how every run leaves the book. Its balance stands as the book has it for now; the entry that
@@ -40,6 +42,7 @@ import json
 import sqlite3
 from dataclasses import dataclass
 
+from . import book_judgment
 from .t0_entry import (
     _SHA,
     SHARES,
@@ -94,15 +97,33 @@ def _bad(one):
             or type(one.complete) is not bool or type(one.failed) is not bool or type(one.identified) is not bool)
 
 
-def _texts(text):
-    found = json.loads(text)
-    if type(found) is not list or any(type(x) is not str for x in found):
-        raise ValueError
-    return tuple(found)
+def _readable(book):
+    try:
+        return book_judgment.read(book) is not None
+    except Exception:  # noqa: BLE001
+        return False
 
 
-def audit(book, history) -> Audit:
-    """The shares as the book at hand and the records in `history` leave them. Reads only."""
+def _at_least(book, kind):
+    """The milliseconds this kind is known to have been charged, where what it used is not known: its trials that say it, and of one that
+    does not (`unknown`) what the lines of its calls say; and what its runs cost after them. 0 where the book cannot be read."""
+    try:
+        seen = book_judgment.read(book)
+        least = 0
+        for run in seen.runs.values() if seen is not None else ():
+            if run[3] == kind:
+                charged = book.charged([trial] if (trial := seen.trials.get(run[7])) else [])
+                told = sum(said["cpu_us"] for _, said, _ in seen.calls.get(run[0], {}).values() if said is not None and book_judgment.counted(said["cpu_us"])) // 1000
+                least += (told if charged is None else charged[0]) + seen.tails.get(run[0], (0,))[0]
+        return least
+    except Exception:  # noqa: BLE001 - what cannot be read says nothing
+        return 0
+
+
+def audit(book, history, whole=True) -> Audit:
+    """The shares as the book at hand and the records in `history` leave them. Reads only. `whole`: every row and every line of a call
+    is held to what the guard and the entry leave too (`book_judgment`, CASH-11A) - where a run may be begun. Not where an entry asks in the
+    midst of its own run: what it wrote it holds to that itself, row for row (`t0_entry.Accounts`), and that look is part of its cost."""
     stops, used, unknown = [], dict.fromkeys(SHARES, 0), {kind: [] for kind in SHARES}
     try:
         history = tuple(history)  # read once: what is judged is what is counted
@@ -162,12 +183,12 @@ def audit(book, history) -> Audit:
             stops.append(("trial_open", ""))
         for run in runs:
             try:
-                bound[run[0]] = (run[1], run[2], run[3], _texts(run[5]), _texts(run[6]))
+                bound[run[0]] = (run[1], run[2], run[3], book_judgment.texts(run[5]), book_judgment.texts(run[6]))
                 # every row is held to what a plan is held to (review 8153982617): a task, a full version, full
                 # commits it depended on, inputs that are named - with or without a record of it beside the book
                 if _plan_error(Plan(run[3], run[1], run[2], run[0], "/", *bound[run[0]][3:], first=bool(run[4]), enabled=True)):
                     raise ValueError
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 stops.append(("book_inconsistent", run[0]))  # what it was, depended on, was given: not readable, or not valid
         try:
             first_taken = "once" in tables and db.execute("SELECT count(*) FROM once").fetchall() != [(0,)]
@@ -177,6 +198,8 @@ def audit(book, history) -> Audit:
             stops.append(("meter_went_back", ""))
         if unconfirmed:
             stops.append(("settle_unconfirmed", ""))
+        if whole and not {"run", "call"}.isdisjoint(tables):
+            stops.extend(book_judgment.stops(book))
     in_book = {run[0]: run for run in runs}
     for one in records.values():
         run = in_book.get(one.run_id)
@@ -202,7 +225,11 @@ def audit(book, history) -> Audit:
         if runs:
             booked = _used(book, kind)
             if booked is None:
-                unknown[kind].append("")  # the book cannot say what this kind's runs used
+                unknown[kind].append("")  # the book cannot say what this kind's runs used ...
+                # ... which is no record that is short of it: this book is not to be gone by, for any share. Either its rows
+                # are there, and one of them says that it is not known, or it cannot be read.
+                stops.append(("use_in_doubt" if _readable(book) else "book_unverifiable", kind))
+                used[kind] += _at_least(book, kind)
             else:
                 used[kind] += booked[0]
     balance = {kind: None if stops or unknown[kind] else SHARES[kind] * 1000 - used[kind] for kind in SHARES}
@@ -215,11 +242,12 @@ def audit(book, history) -> Audit:
 
 def registration_error(plan, book, name, budget, history, with_free=(), reserve_ms=0):
     """For `t0_entry.run_t0`, inside the transaction that registers the run: (code, whether the book is stopped)
-    when the book as it stands there and the records do not let this run start, else None. By then the entry has
+    when the book as it stands there and the records do not let this run start, else None. The entry has judged the book whole by
+    then, under the same lock, as it was before it took anything over (`book_judgment`): it is half handed over now. By then the entry has
     taken over the run that waited: none may wait still. `with_free`: the (run, trial) names of the runs that are
     to follow this one - held against the same records here, so that a run whose successor cannot be is not begun
     (review 8155651642)."""
-    code = _judged(plan, book, name, budget, history, waiting=False, later=with_free, reserve_ms=reserve_ms)
+    code = _judged(plan, book, name, budget, history, waiting=False, later=with_free, reserve_ms=reserve_ms, whole=False)
     return None if code is None else (code, code.startswith("halted:"))
 
 
@@ -250,12 +278,12 @@ def names_error(plan, book, name, history):
     return "trial_on_record" if f"{plan.kind}:{name}" in found.names else None
 
 
-def _judged(plan, book, name, budget, history, waiting, later=(), reserve_ms=0):
+def _judged(plan, book, name, budget, history, waiting, later=(), reserve_ms=0, whole=True):
     try:
         history = tuple(history)  # once, for the names and for the sums alike
     except TypeError:
         return "halted:bad_history"
-    found = audit(book, history)
+    found = audit(book, history, whole)
     if found.waiting is not None and not waiting:
         return "halted:run_left"
     if found.stops:

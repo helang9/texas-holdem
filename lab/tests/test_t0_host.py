@@ -12,9 +12,17 @@ from training.t0_entry import Plan
 from training.t0_entry import run_t0 as entry_t0
 from training.trial_guard import Budget, Outcome, TrialBook
 
-from .test_cgroup_system import ROLES, ROOT, Host, S
+from .test_cgroup_system import ROLES, ROOT, S
+from .test_cgroup_system import Host as MadeUp
 from .test_group_supervisor import Sim, supervisor
 from .test_t0_entry import continued
+
+
+class Host(MadeUp):
+    def shared(self, path):
+        """One worker was made for a group and no other child: what all of them come to is the one's (CASH-11A). Without this
+        answer the record of every call says `wait_unknown`, and no entry begins on a book that has such a call."""
+        return self.waited(path)
 
 
 def run_t0(*args, **more):
@@ -43,6 +51,7 @@ def where_the_book_stands(path):
 
 
 SHA = "d" * 40
+pytestmark = pytest.mark.usefixtures("stand_in_calls")  # most runs before the one in question are written by hand, or by a stand-in that keeps no record
 
 
 def nothing(request, train_seeds, train_opponents, permit):

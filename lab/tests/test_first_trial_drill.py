@@ -31,6 +31,8 @@ from .test_group_supervisor import Sim, hand, supervisor
 from .test_referee_record import RULES
 from .test_t0_entry import continued
 
+pytestmark = pytest.mark.usefixtures("stand_in_calls")  # a rehearsal has no supervisor that hands out a record of any call
+
 SHA = "c" * 40
 ROLES = Roles((1, 2, 3), (ROOT, 102), ("station-a",), ("station-b",))  # training's, the evaluation's, and never the same
 NETS = {"parent": (-200, 300, -100, 0), "trial": (-200, 300, -100, 1)}  # invented: the trial is one chip better

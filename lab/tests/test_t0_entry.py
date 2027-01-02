@@ -22,6 +22,8 @@ from training.trial_guard import _CALLS, Budget, Outcome, TrialBook, _KeptAlone
 
 from .test_group_supervisor import ROLES, Sim, hand, supervisor
 
+pytestmark = pytest.mark.usefixtures("stand_in_calls")
+
 SHA, OTHER = "a" * 40, "b" * 40
 def run_t0(*args, **more):
     """`run_t0` as these tests ask it. A test that gives a meter and says nothing of the outer start is given one
@@ -57,14 +59,14 @@ def path(tmp_path):
     return str(tmp_path / "t0.db")
 
 
-def earlier(book, trial_id, cpu_ms, ended=None):
+def earlier(book, trial_id, cpu_ms, ended=None, seconds=1800):
     """A run of an earlier day, cleared, with its trial: written straight into the book."""
     from training.t0_entry import _RUN, _TAIL
 
     book._db.execute(_RUN)
     book._db.execute(_TAIL)
     book._db.execute("INSERT INTO tail VALUES (?, 0, 0, 0)", ("old-" + trial_id,))
-    book._db.execute("INSERT INTO trial VALUES (?, 'stopped', 'cpu_limit', 1800, 1000, 0, ?)", (trial_id, cpu_ms))
+    book._db.execute("INSERT INTO trial VALUES (?, 'stopped', 'cpu_limit', ?, 1000, 0, ?)", (trial_id, seconds, cpu_ms))
     book._db.execute("INSERT INTO run VALUES (?, 't', ?, ?, 0, '[]', '[]', ?, 'cleared', ?)",
                      ("old-" + trial_id, SHA, trial_id.split(":")[0], trial_id,
                       json.dumps(ended or ["stopped", "cpu_limit", 0, cpu_ms, 0])))
@@ -194,7 +196,7 @@ def test_a_trial_of_no_kind_in_the_book_leaves_no_share_known(path):
     earlier(book, "T1", 5)
     sim = Sim(hand(0.5))
     found = run(plan(path), book, sim)
-    assert found.outcome == Outcome("refused", "quota_unknown") and found.halted and sim.groups == []
+    assert found.outcome == Outcome("refused", "book_inconsistent") and found.halted and sim.groups == []  # (as the audit has it: its run is of no kind a plan can have)
     book.close()
 
 
@@ -261,7 +263,7 @@ def journal_of(path, journal):
 def spent_cash(path):
     book = TrialBook(path)
     for n in range(24):
-        earlier(book, f"cash:old{n}", 1800000)
+        earlier(book, f"cash:old{n}", 1800000, seconds=1799)  # (of half an hour each, the last second kept back: there was room for the last)
     book.close()
 
 
@@ -553,7 +555,8 @@ def test_a_first_trial_whose_run_trial_and_mark_do_not_agree_stops_everything(pa
         kept, marks = book.trials(), book.started_once()
         late = Sim(hand(0.5))
         found = run(plan(path, run_id="run-2", **more), book, late, name="b")
-        assert found.outcome == Outcome("refused", "book_inconsistent") and found.halted and late.groups == []
+        assert found.outcome.code in ("book_inconsistent", "halted") and found.halted and late.groups == []  # (told once; then the note stands for it)
+        assert found.outcome.code == "book_inconsistent" or book._db.execute("SELECT count(*) FROM anomaly").fetchone() == (1,)
         assert book.trials() == kept and book.started_once() == marks
         book.close()
 
@@ -748,7 +751,9 @@ def test_lines_that_are_not_the_book_s_own_runs_and_trials_stop_every_kind(path,
     run(plan(path), book, Sim(hand(0.5)))
     assert book.trials() == [("cash:a", "stopped", "hand_limit", 1, 1, 1, 500)]
     called(book, *rows)
-    assert audit(book, ()).stops == (((stops, ""),) if stops else ())
+    assert audit(book, (), whole=False).stops == (((stops, ""),) if stops else ())
+    assert [code for code, _ in audit(book, ()).stops if code != "calls_in_doubt"] == ([stops] if stops else [])
+    stops = stops or ("calls_in_doubt" if rows else None)  # (CASH-11A: what these lines add up to is well; no record is so short a text)
     again = run(plan(path, run_id="run-2"), book, late := Sim(hand(0.5)), name="b")
     assert again.outcome == (Outcome("refused", stops) if stops else Outcome("stopped", "hand_limit", 1, 500)) and (late.groups == []) is (stops is not None)
     book.close()
@@ -839,7 +844,7 @@ def test_the_account_a_book_is_held_to_is_read_from_the_file_anew_each_time(path
     book._db.execute("UPDATE run SET ended = replace(ended, 'hand_limit', 'cpu_limit')")
     rows = book._db.execute("SELECT * FROM run").fetchall(), book.trials()
     other = replace(record, outcome=replace(record.outcome, code="cpu_limit"), account=replace(ended, run=tuple(rows[0]), trial=tuple(rows[1])))
-    assert audit(book, ()).stops == () and held(other, text_of()).amiss() == (0, "line_lost") and book.unconfirmed() == []  # (nobody's change)
+    assert audit(book, (), whole=False).stops == () and held(other, text_of()).amiss() == (0, "line_lost") and book.unconfirmed() == []  # (nobody's change)
     book._db.execute("UPDATE trial SET code = 'hand_limit'")
     book._db.execute("UPDATE run SET ended = replace(ended, 'cpu_limit', 'hand_limit')")
     accounts = held(record, text_of())
@@ -1236,18 +1241,35 @@ def test_rows_that_cannot_be_read_as_a_run_is_taken_over_are_a_refusal(path, mon
 
 
 @JOURNALS
-@pytest.mark.parametrize("before", ["DROP TABLE highest", "DELETE FROM highest"])
 @pytest.mark.parametrize("turned_away", [False, True])
-def test_a_book_from_before_the_highest_was_kept_goes_on_from_what_its_last_run_left(path, journal, before, turned_away):
-    """It has no such table - or an entry that did not come to a reading has made it and put nothing in it."""
+def test_a_book_from_before_the_highest_was_kept_goes_on_from_what_its_last_run_left(path, journal, turned_away):
+    """It has no such table; whoever makes it puts that in, with it."""
     journal_of(path, journal)
     left_at(path, 1.125, 1.125)
-    put(path, before)
+    put(path, "DROP TABLE highest")
     if turned_away:  # another's that had no clock: what its meter showed is kept, and that is behind nothing
         record, groups = enter(path, (1.25, 1.125), "run-x", clock=no_clock)
         assert (groups, record.halted, rows_of(path, "highest"), rows_of(path, "anomaly")) == (0, False, [(1, 1.25, 1.125)], [])
     record, groups = enter(path, (1.25, 1.125), "run-2")
     assert groups == 1 and record.halted is False and rows_of(path, "highest") == [(1, 1.25, 1.625)] and rows_of(path, "anomaly") == []
+
+
+@JOURNALS
+@pytest.mark.parametrize("why", TURNED_AWAY)
+def test_a_book_that_lost_its_highest_is_no_book_from_before_it_was_kept(path, journal, why):
+    """CASH-11A. It was gone on with from what was left; and whoever was turned away first put another in its place."""
+    journal_of(path, journal)
+    left_at(path, 1.125, 1.125)
+    put(path, "DELETE FROM highest", *["INSERT INTO unconfirmed VALUES ('zz')"][:why == "a mark"])
+    was = [rows_of(path, name) for name in BASE]
+    with contextlib.suppress(Broken):
+        assert enter(path, (2.0, 2.0), "run-2", **TURNED_AWAY[why])[1] == 0
+    assert rows_of(path, "highest") == [] and len(rows_of(path, "anomaly")) == 1
+    put(path, "DELETE FROM unconfirmed")
+    for n in (3, 4):
+        record, groups = enter(path, (2.0, 2.0), f"run-{n}")
+        assert groups == 0 and record.halted is True
+    assert was == [rows_of(path, name) for name in BASE]
 
 
 @JOURNALS

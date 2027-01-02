@@ -19,7 +19,7 @@ from training.start_evidence import Listing, Seen
 
 from .test_cash_trial import SHA, Made, Watch
 
-pytestmark = pytest.mark.usefixtures("stand_in_books")  # `Made`'s stand-in plans and settling, as in test_cash_trial.py
+pytestmark = pytest.mark.usefixtures("stand_in_books", "stand_in_calls")  # `Made`'s stand-in plans and settling, as in test_cash_trial.py
 
 FILES = {"training/cash_trial.py": b"the trial\n" * 30_000, "training/evaluation_run.py": b"the evaluation\n", "database/store.py": b"the store\n"}
 sha = lambda data: hashlib.sha256(data).hexdigest()

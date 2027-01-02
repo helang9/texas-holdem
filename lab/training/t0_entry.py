@@ -260,8 +260,8 @@ def _raised(db, pair):
 
 def _raised_or_as_it_was(db, pair):
     """`_raised`, where the transaction goes on without it: what was done to the highest by a raising that is none is taken
-    back, and that alone (review 8280583570). A row it lost would leave a book like one from before the highest was kept,
-    which is gone on with; as it was, it stands below what the run that is charged has left, and that is turned away."""
+    back, and that alone (review 8280583570). A row it lost would leave a book that has lost its highest, and nothing to say
+    below what; as it was, it stands below what the run that is charged has left, and that is turned away."""
     db.execute("SAVEPOINT raising")
     try:
         good = _raised(db, pair)
@@ -583,6 +583,22 @@ def _left(db):
            for run, own, children, limit in rows):
         return None
     return {run: ((own, children), limit) for run, own, children, limit in rows}
+
+
+def _keep_highest(db):
+    """The table of the highest reading, in a book that has none. One from before it was kept has its highest in what its run left, and it
+    is put there with the table, in one: a table without it, beside what was left, is a book that has lost it (`book_judgment`, CASH-11A)."""
+    there = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+    if "highest" in there:
+        return
+    left = _left(db)
+    if left is None:
+        raise sqlite3.OperationalError("what was left cannot be read")
+    db.execute("BEGIN IMMEDIATE")
+    db.execute(_TOP)
+    if left and "begun" not in there:
+        db.execute(_RAISE, tuple(max(counts) for counts in zip(*(pair for pair, _ in left.values()))))
+    db.execute("COMMIT")
 
 
 def _shown_by(db, left):
@@ -1471,7 +1487,7 @@ class Accounts:
         of no run, no account missing, the lines the runs' and trials' own. `ours`: what an entry has put there itself."""
         from .ledger_audit import audit
 
-        if not self._runs or any(code not in ours for code, _ in told_by(audit(_Found(self._book, db), ()))):
+        if not self._runs or any(code not in ours for code, _ in told_by(audit(_Found(self._book, db), (), whole=False))):
             return 0, "line_lost"
         return self._differs(db, raised=raised, held=held)
 
@@ -2045,7 +2061,7 @@ def _contradiction(book, runs, waiting=None):
     for run in runs:
         try:
             ended = json.loads(run[9])
-        except ValueError:
+        except (ValueError, RecursionError):
             return "book_inconsistent"
         if type(ended) is not list or len(ended) != 5 or run[7] in owned or run[7].split(":", 1)[0] != run[3] or run[4] not in (0, 1):
             return "book_inconsistent"  # also a run of one kind whose trial is booked under another
@@ -2222,6 +2238,8 @@ _GUARD_KEYWORDS = ("meter", "clock", "cores", "chunk")  # what a caller may set 
 
 
 def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, more) -> Record:
+    from .book_judgment import stops
+
     trial_id = f"{getattr(plan, 'kind', '')}:{name}"
     more = dict(more)
 
@@ -2323,7 +2341,13 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         return refused("bad_with_bound")
     if code := precheck(plan, book, name, budget, supervisor):
         return refused(code)
-    note = {"seq": None, "held": False, "above": False}
+    note = {"seq": None, "held": False, "above": False, "sound": False}
+
+    def amiss():
+        """Whether the rows are not what the guard and the entry leave (CASH-11A), where that was not asked yet. Some of it is told by the
+        highest reading alone: raised over it, by a refusal, it would be out of sight and the next entry would be let by. So it is not
+        raised: the note stands, with what the meter has shown, until somebody has looked into it."""
+        return not note["sound"] and bool(stops(book))
 
     def back(code, halted=False, left=None):
         try:
@@ -2337,7 +2361,10 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         # What the meter has shown this entry is not lost with the refusal: it goes into the book as the note
         # goes out, in one transaction, and whoever comes next is held against it.
         try:
-            kept = note["held"] and not note["above"] and not db.strayed and _change(book, ("DELETE FROM anomaly WHERE seq = ?", (note["seq"],)),
+            odd = note["held"] and amiss()
+            if odd:
+                _change(book, ("UPDATE anomaly SET own = max(own, ?), children = max(children, ?) WHERE seq = ?", (*(float(x) for x in meter.high), note["seq"])))
+            kept = note["held"] and not odd and not note["above"] and not db.strayed and _change(book, ("DELETE FROM anomaly WHERE seq = ?", (note["seq"],)),
                                             (_RAISE, tuple(float(x) for x in meter.high)))
         except (sqlite3.Error, OverflowError, TypeError, ValueError):
             kept = False
@@ -2388,7 +2415,7 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         the commit, and after it. True when so; else nothing of it is done and the note stands."""
         pair = (float(pair[0]), float(pair[1]))
         try:
-            raised = not note["above"] and _raised(db, pair)
+            raised = not note["above"] and not amiss() and _raised(db, pair)
             db.execute("DELETE FROM anomaly WHERE seq = ?", (note["seq"],))
             top = _top(db)  # (again: what put the note out may have cost it)
             if not raised or top is None or top[0] < pair[0] or top[1] < pair[1] or db.execute("SELECT count(*) FROM anomaly").fetchall() != [(0,)]:
@@ -2410,8 +2437,9 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
             return False
 
     try:
-        for table in (_RUN, _TAIL, _OVER, _ODD, _TOP):
+        for table in (_RUN, _TAIL, _OVER, _ODD):
             db.execute(table)
+        _keep_highest(db)
         if db.in_transaction:
             return refused("book_unverifiable", True)
         db.execute("BEGIN IMMEDIATE")
@@ -2541,6 +2569,13 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
                 why = "base_unknown"
             if why is not None:
                 return back(why if type(why) is str and why else "base_unknown")
+        # Every row and every line of a call there is, held to what the guard and the entry leave (CASH-11A): with or without records
+        # bound, here where nobody else can write, before the meter is read for it or anything is taken over. Once a run, and never in
+        # one. A book that is torn is told by its own word first; one left above its highest is turned away below, and its note stands.
+        if not (note["above"] or _above(left, _shown_by(db, left) or (0.0, 0.0))):
+            if found := stops(book):
+                return back(_contradiction(book, runs, waiting[0][0] if waiting else None) or found[0][0], True)
+            note["sound"] = True
         # The meter is read here, under the lock, and must be behind neither this entry's reading at the door nor
         # the reading a settled run left - each of its two numbers for itself. What it shows here is kept: no
         # later reading may be behind it either.

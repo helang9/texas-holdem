@@ -31,6 +31,8 @@ from training.trial_guard import Budget, TrialBook
 from .test_cgroup_system import ROOT, Host
 from .test_metering_gaps import FAILING, HAND, Day
 
+pytestmark = pytest.mark.usefixtures("stand_in_calls")
+
 SHA, DEP = "d" * 40, "c" * 40
 CASH = 43_200_000
 TEN = Budget(10, 2)

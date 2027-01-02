@@ -146,6 +146,7 @@ def test_a_flow_that_fails_while_it_settles_is_a_failed_trial_with_its_hands_cou
     assert inside.calls == ["raised"] and trials[-1][5] == HANDS and trials[-1][6] == 250  # the hands and the time are booked
 
 
+@pytest.mark.usefixtures("stand_in_calls_here")  # calls made here, by no supervisor: no record of any
 def test_a_flow_cut_short_under_one_run_is_not_carried_on_under_the_next(tmp_path):
     """Review 8138265718: run-1 is given one hand of the eight and ends. The same flow as run-2's step: refused at
     its first call - no hand, no permit, nothing in the source or the ledger; run-1's row and the first mark stay."""
