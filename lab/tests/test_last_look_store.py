@@ -256,7 +256,7 @@ def test_after_the_last_reading_there_is_as_much_to_do_for_any_book(tmp_path, mo
             asked_last = [one for one in said if not one.startswith("SELECT * FROM trial ORDER BY rowid")] if entry == "the trial" else said
             counts.append(len(asked_last))
             whole.extend(one for one in asked_last if one.startswith("whole: "))
-    assert whole == [] and counts[0] == counts[1] and 0 < counts[0] < 100, counts
+    assert whole == [] and counts[0] == counts[1] and 0 < counts[0] < 200, counts  # (the same for any book; what says that a charge is under way, and each stop by itself, are in it)
 
 
 # ------------------------------------------------------------------------------------------------ what a run is begun on
@@ -530,7 +530,8 @@ def looks(monkeypatch, number, how):
 
 
 HOW = [("not opened", "DELETE"), ("breaks off", "WAL")]
-OF_THE_TIMING = ["arm a is charged", "before arm b", "before the groups", "arm a's group", "arm b's group", "the groups are gone", "arm b is charged", "last"]
+OF_THE_TIMING = ["arm a is charged", "before arm b", "before the groups", "arm a's group", "arm b's group", "the groups are gone", "arm b is charged", "last",
+                 "what was looked at since is charged"]
 OF_THE_TRIAL = ["the training is charged", "before the evaluation", *OF_THE_TIMING[2:]]
 
 
@@ -549,7 +550,7 @@ def test_whichever_look_of_a_timing_fails_once_is_not_forgotten(tmp_path, monkey
     at = OF_THE_TIMING[number - 1]
     arms = 1 if number <= 2 else 2
     assert (found.valid, found.cost_ms, found.taken) == (False, (), ()) and host.ops.holds() is False, at
-    assert taken_away(host) == [[], [], [], [], [A], [A, B], [A, B], [A, B]][number - 1] and host.sim.count("mkdir") == arms == len(trials), at
+    assert taken_away(host) == [[], [], [], [], [A], *[[A, B]] * 4][number - 1] and host.sim.count("mkdir") == arms == len(trials), at
     now = rows(path)
     assert [row[6] for row in trials] == [500] * arms and len(now["unconfirmed"]) == 1 and [row[2] for row in now["tail"]] == [0] * arms, at
     assert json.loads(now["unconfirmed"][0][-1])[:2] == ["account_differs", ["speed-a", "speed-b"][arms - 1]]
@@ -568,7 +569,7 @@ def test_whichever_look_of_a_trial_fails_once_is_not_forgotten(tmp_path, monkeyp
         return
     path, at, runs = paths[0], OF_THE_TRIAL[number - 1], 1 if number <= 2 else 2
     assert (found.valid, found.report, found.taken) == (False, None, ()) and host.ops.holds() is False, at
-    assert taken_away(host) == [[], [], [], [], [T], [T, E], [T, E], [T, E]][number - 1] and [row[6] for row in trials] == [40, 1800][:runs], at
+    assert taken_away(host) == [[], [], [], [], [T], *[[T, E]] * 4][number - 1] and [row[6] for row in trials] == [40, 1800][:runs], at
     assert len(rows(path)["unconfirmed"]) == 1 and said_of(path) == ((("settle_unconfirmed", ""),), 0, [40, 1840][runs - 1]), at
     log = list(host.sim.log)
     assert later(path, 1.0, 2.0, ("cash", "run-9", "z", False))[:2] == ("refused", 0) and host.sim.log == log
@@ -636,7 +637,7 @@ def test_a_last_writing_that_is_not_there_is_no_timing(tmp_path, monkeypatch, jo
 
     monkeypatch.setattr(t0_timing, "charge_after", charge_after)
     found, *_ = timing(tmp_path, host, journal)
-    assert (found.valid, found.cost_ms, found.reason) == (False, (), "b:account_differs") and host.ops.holds() is False
+    assert (found.valid, found.cost_ms, found.reason) == (False, (), "a:line_lost") and host.ops.holds() is False  # (said of the book: that it was under way is there yet)
 
 
 @pytest.mark.parametrize("entry", ["the timing", "the trial"])
@@ -1006,9 +1007,12 @@ def test_the_time_the_training_s_last_charge_is_written_in_is_the_evaluation_s(t
     host, paths, real, done = OnLinux(piece=4096), opened(monkeypatch), cash_trial.charge_after, []
 
     class Slow(Slip):
+        charged = False  # (that the charge is under way is committed before the meter is read, and that time is the training's)
+
         def execute(self, sql, *given):
             found = self._db.execute(sql, *given)
-            if sql == "COMMIT" and when == "as it is written":
+            self.charged = self.charged or sql.startswith("UPDATE handover")
+            if sql == "COMMIT" and self.charged and when == "as it is written":
                 host.sim.now += seconds * 1_000_000
             return found
 

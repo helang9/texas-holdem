@@ -1295,11 +1295,13 @@ def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(tmp_path, jour
             os.rename(spare, str(tmp_path / "t0.db"))
 
     found, _, _, path, host = ran(tmp_path, journal, 2, history=spent(120_000), reading=reading)
-    assert len(read) == at and (found.valid, found.reason) == (False, "book_mismatch") and given(host) == 4
+    # (the book is asked for under the path in the very charge, and said to be another: the meter is asked once more for the mark, at the 29th too)
+    assert len(read) == 30 and (found.valid, found.reason) == (False, "a:line_lost" if at == 29 else "a:account_differs") and given(host) == 4
     assert reopened(path) == ([], [])  # the path's book: nothing of either arm
     trials, registered = reopened(str(tmp_path / "used.db"))
     assert registered == ["speed-a", "speed-b"] and sum(row[6] for row in trials) == 1000  # what was used stays, there
-    for where, left in ((str(tmp_path / "used.db"), 119_000), (path, 120_000)):
+    # (that the charge was under way is in the book that was moved, and cannot be taken out there: it is stopped by that - reviews 8282097902, 8285079439)
+    for where, left in ((str(tmp_path / "used.db"), None), (path, 120_000)):
         book = TrialBook(where)
         try:
             assert audit(book, spent(120_000)).left_ms["speed"] == left
