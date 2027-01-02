@@ -80,7 +80,7 @@ WIRE = "ea75377dd893c598d16e8e1ca8dc63a42848f2cd"  # 10B, #84 with the branch on
 BOOKING = "35d3e95135d43a7db3ce63f02cd3afb09a5a3b14"  # #51
 RESUME = "7680f7e6dd01df1d9aee6d28b1c8682e9b6e6891"  # #20
 LEDGER = "57a44494012eadfd4bd75ffcf88b60c695865388"  # #4
-ASKED = "e32aac1fa4d7257558613c561cd9aeac52927ff4"  # 10C: a call's line is booked with its trial and its group taken away after, over 10A
+ASKED = "1a60900f55099af3c1691f653cf82b0578b27b89"  # 10C: a call's line is booked with its trial and its group taken away after, over 10A
 
 # In order. "all": every path of the commit. "missing": those of the commit no rule before it gave. A tuple: those
 # paths, replacing what a rule before gave. (Review 8132134110 for the three of the books; 8196768765 for the rest.)
@@ -154,7 +154,7 @@ MANIFEST = (
     ("training/cash_flow.py", MAIN, "bea1836a3fadef6d6e91d480a05e7497c6239b07e26e75f9614aa1edd9b8fb49"),
     ("training/cash_scenarios.py", MAIN, "400decaf4860f6e71a19fb9eef185ce255ca6039c0a67cd02bfd755e57cccef1"),
     ("training/cash_sources.py", MAIN, "4e7d1f810f21f1699a803abb5e793f77fcb647addae91dbdf2b00f246697de31"),
-    ("training/cash_trial.py", ASKED, "4ff64e21e79a643ef0925a547081a2226735613622d11c99e4486af6f2da2a63"),
+    ("training/cash_trial.py", ASKED, "76290cbded03cadbc9c25472ffeeff50b6fbca7e34e08b9ffefde72886fba065"),
     ("training/cgroup_system.py", WIRE, "3e1221f97fc08b620f7b233b7e0ec201ae62de461deef7c87c06fc664ac3496b"),
     ("training/chunk_handover.py", ASKED, "27ed70e165a833ffd0d4e924b410fd1adefe71521664cde6a6fbf3f343dccde8"),
     ("training/copy_evidence.py", ASKED, "dbb71fc964064eb096d26dd14a10e743cf96aad52140b3f7251cfa02e4f5c834"),
