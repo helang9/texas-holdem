@@ -18,7 +18,7 @@ from training.linux_ops import (
     Refused,
 )
 from training.linux_reads import DEDICATED, LIMIT, LinuxReads, NotEnabled
-from training.worker_gate import WORK
+from training.worker_gate import GO, WORK
 
 MOUNT = "/sys/fs/cgroup"
 ROOT = MOUNT + "/user.slice/" + DEDICATED
@@ -267,7 +267,7 @@ def test_a_start_joins_the_group_and_sees_the_worker_confined_before_the_gate_is
     bound = sim.log.index(("bind", 101, (3,)))
     assert names.index("mkdir") < names.index("fork") < joined < bound < said[0] and len(said) == 1
     gate = sim.log[said[0]][1]
-    assert sim.log[said[0] + 1] == ("close", gate) and sim.end_of[gate][0] == sim.gate_pipe
+    assert sim.log[said[0] + 1:said[0] + 3] == [("write", gate, GO), ("close", gate)] and sim.end_of[gate][0] == sim.gate_pipe
     worker_ends = [fd for fd, end in sim.end_of.items() if end in ((0, "r"), (1, "w"))]
     assert all(sim.log.index(("close", fd)) < said[0] for fd in worker_ends)  # this process let go of the worker's two before
     assert sim.pipes[0].startswith(b"{") and b"order" in sim.pipes[0]  # the order is on its way down
@@ -393,7 +393,7 @@ def test_only_the_one_entry_is_said_through_the_gate_and_once():
     assert never_released(sim)
     sim.take = 5
     ops.release(worker, WORK)
-    assert sim.pipes[sim.gate_pipe] == (WORK + "\n").encode()  # gone on with, piece by piece
+    assert sim.pipes[sim.gate_pipe] == (WORK + "\n").encode() + GO  # gone on with, piece by piece
     with pytest.raises(Refused):
         ops.release(worker, WORK)
     with pytest.raises(Refused):
@@ -549,8 +549,9 @@ def test_a_child_that_cannot_get_so_far_says_so_and_ends_having_run_nothing(fail
 
 @pytest.mark.parametrize("said, code, served", [
     ([b""], 0, 0),
-    ([(WORK + "\n").encode(), b""], 7, 1),
-    ([WORK.encode()[:9], WORK.encode()[9:] + b"\n"], 7, 1),
+    ([(WORK + "\n").encode(), b""], 2, 0),
+    ([(WORK + "\n").encode(), GO, b""], 7, 1),
+    ([WORK.encode()[:9], WORK.encode()[9:] + b"\n" + GO], 7, 1),
     ([WORK.encode(), b""], 2, 0),
     ([b"os:system\n"], 2, 0),
     ([(WORK + "\nmore").encode()], 2, 0),
@@ -787,7 +788,7 @@ def test_of_the_worker_s_environment_only_whether_there_is_any_is_asked():
     assert not any("GH_TOKEN" in repr(value) for value in vars(ops).values())
 
 
-GATE_LINE = WORK.encode() + b"\n"
+GATE_LINE = WORK.encode() + b"\n" + GO
 
 
 def in_pieces(data, cuts):
@@ -797,8 +798,8 @@ def in_pieces(data, cuts):
 
 @pytest.mark.parametrize("cut", range(len(GATE_LINE) + 5))
 def test_the_gate_says_the_same_of_what_was_said_however_it_was_cut(cut):
-    """`WORK` and a line end and more: 2 and nothing served, whether it comes whole or cut at the line end or
-    anywhere. The line alone: served once, whole, cut anywhere, or a byte at a time."""
+    """`WORK`, a line end, the leave and more: 2 and nothing served, whether it comes whole or cut at the line end or
+    anywhere. That alone: served once, whole, cut anywhere, or a byte at a time."""
     for said, code, served in ((GATE_LINE + b"more", 2, 0), (GATE_LINE, 7, 1), (GATE_LINE + b"\n", 2, 0), (GATE_LINE[:-1], 2, 0), (b"", 0, 0)):
         for pieces in (in_pieces(said, [cut]), in_pieces(said, [cut, len(GATE_LINE)]), [said[i:i + 1] for i in range(len(said))]):
             left, calls = list(pieces), []

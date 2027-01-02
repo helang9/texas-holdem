@@ -2,22 +2,28 @@
 
 Issue #1, plan 8196768765 (3). `linux_ops.LinuxOps.fork` leaves a child that has become this file, run by path with
 an empty environment: it holds three descriptors - the order's way down, the answers' way up, and the gate - and
-does nothing but read the gate. The gate closed with nothing said: it ends, having run nothing. One line said, and
-that line the one entry a host may start (`chunk_handover.WORK`), and the gate then closed: it serves that entry on
-its two ways, and ends. Anything else said, before or after: it ends, having run nothing.
+does nothing but read the gate. The gate closed with nothing said: it ends, having run nothing. One line said, that
+line the one entry a host may start (`chunk_handover.WORK`), then the one byte that lets it go (`GO`), and the gate then
+closed: it serves that entry on its two ways, and ends. Anything else said, before or after: it ends, having run nothing.
+
+The name alone is no leave (CASH-11C, review 8301498767). A gate is closed by the system too, as the process that held it
+is gone: then what is in it is what had been said so far, and whoever said the name may have been about to refuse. So the
+leave is a word of its own, said last, once all that it depends on was asked; and a close is only the end of what is said.
+What a close cannot say either way: whether whoever let this go is still there. The first question asked says it.
 
 No test runs this file as a process and nothing in the project starts one; `gate` is called by the tests with
 made-up readings, and `main` is not called at all.
 """
 
 WORK = "training.chunk_handover:work"
+GO = b"\x06"  # said once, after the whole name: one byte, so that it is there or is not
 LINE = 256
 
 
 def gate(read, serve):
     """Read the gate to its end - `read()` gives bytes, b"" once it is closed - and only then judge all that was
-    said, however it came in pieces: 0 when nothing was said, `serve()`'s answer when it was the entry's name and a
-    line end and nothing else, else 2. A reading that breaks off is 2. Nothing is served before the gate is closed."""
+    said, however it came in pieces: 0 when nothing was said, `serve()`'s answer when it was the entry's name, a line
+    end and `GO`, each once and nothing else, else 2. A reading that breaks off is 2. Nothing is served before the gate is closed."""
     said = b""
     try:
         while True:
@@ -31,7 +37,7 @@ def gate(read, serve):
         return 2
     if said == b"":
         return 0
-    return serve() if said == WORK.encode() + b"\n" else 2
+    return serve() if said == WORK.encode() + b"\n" + GO else 2
 
 
 def main(argv):  # pragma: no cover - a process's entry: never run by a test, and by nothing in the project
