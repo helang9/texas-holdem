@@ -19,29 +19,39 @@ _PENDING, _ENDED, _CLEARED = "pending", "ended", "cleared"
 _HELD, _SETTLED = 1, 2  # of a tail's last column: what was left of the limit, for what nobody has measured yet; and what was
 RESERVE_SECONDS = 1  # of every run's budget, kept back from the trial for what the run costs after it
 
-# every table of a book, by what it is made with: its columns in their order, and which of them, together, no two rows have alike
-# (`t0_entry`, `trial_guard`; `test_book_judgment` holds this to a book they made)
+# every table of a book, as it is made (`t0_entry`, `trial_guard`; `test_book_judgment` holds this to a book they made, and to what they make one with)
 _TABLES = {
-    "trial": ("trial_id state code budget_cpu_seconds budget_hands hands cpu_ms", "trial_id"),
-    "once": ("name trial_id task version run_id", "name"),
-    "unconfirmed": ("trial_id", "trial_id"),
-    "call": ("run_id chunk trial_id line", "run_id chunk"),
-    "run": ("run_id task version kind first depends_on inputs trial_id state ended", "run_id"),
-    "tail": ("run_id ms over held", "run_id"),
-    "handover": ("run_id own children limit_ms", "run_id"),
-    "begun": ("run_id own children", "run_id"),
-    "highest": ("one own children", "one"),
-    "anomaly": ("seq run_id own children", "seq"),
-    "halt": ("trial_id reason", ""),
+    "trial": "(trial_id TEXT PRIMARY KEY, state TEXT NOT NULL, code TEXT NOT NULL, budget_cpu_seconds INTEGER NOT NULL,"
+             " budget_hands INTEGER NOT NULL, hands INTEGER NOT NULL, cpu_ms INTEGER NOT NULL) STRICT",
+    "once": "(name TEXT PRIMARY KEY, trial_id TEXT NOT NULL, task TEXT NOT NULL, version TEXT NOT NULL, run_id TEXT NOT NULL) STRICT",
+    "unconfirmed": "(trial_id TEXT PRIMARY KEY) STRICT",
+    "call": "(run_id TEXT NOT NULL, chunk INTEGER NOT NULL, trial_id TEXT NOT NULL, line TEXT NOT NULL, PRIMARY KEY (run_id, chunk)) STRICT",
+    "run": "(run_id TEXT PRIMARY KEY, task TEXT NOT NULL, version TEXT NOT NULL, kind TEXT NOT NULL, first INTEGER NOT NULL,"
+           " depends_on TEXT NOT NULL, inputs TEXT NOT NULL, trial_id TEXT NOT NULL, state TEXT NOT NULL, ended TEXT NOT NULL) STRICT",
+    "tail": "(run_id TEXT PRIMARY KEY, ms INTEGER NOT NULL, over INTEGER NOT NULL, held INTEGER NOT NULL)",
+    "handover": "(run_id TEXT PRIMARY KEY, own REAL NOT NULL, children REAL NOT NULL, limit_ms INTEGER NOT NULL)",
+    "begun": "(run_id TEXT PRIMARY KEY, own REAL NOT NULL, children REAL NOT NULL) STRICT",
+    "highest": "(one INTEGER PRIMARY KEY CHECK (one = 1), own REAL NOT NULL, children REAL NOT NULL)",
+    "anomaly": "(seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, own REAL NOT NULL, children REAL NOT NULL)",
+    "halt": "(trial_id TEXT NOT NULL, reason TEXT NOT NULL) STRICT",
 }
 
 
+def _words(sql):
+    """As SQLite parts them: only these five are blanks to it, and whatever is not ASCII is part of a name."""
+    return re.findall(r"[A-Za-z0-9_$\x80-\U0010ffff]+|[^ \t\n\f\r]", sql)
+
+
 def _as_made(db):
-    """Whether each table that is there has the columns it is made with. One with no row in it says nothing of that by being read: it
-    was taken for one that holds nothing, a run was registered, and only then could nothing be written (review 8306994050)."""
-    for table, (columns, key) in _TABLES.items():
-        there = db.execute("SELECT name, pk FROM pragma_table_info(?) ORDER BY cid", (table,)).fetchall()
-        if there and ([name for name, _ in there] != columns.split() or [name for name, pk in sorted(there, key=lambda one: one[1]) if pk] != key.split()):
+    """Whether each table that is there is the one that is made, to the word: its columns, what they take, what no two rows have alike. One
+    with no row in it says nothing of that by being read: it was taken for one that holds nothing, a run was registered, and only then
+    could nothing be written (reviews 8306994050, 8309429396). SQLite knows a table by its name in capitals or not, and we ask for it by the
+    one it is made with: so under any other it would be read by the one and not there for the other. Nor is anything else of that name."""
+    for kind, name, table, sql in db.execute("SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall():
+        made = _TABLES.get(name.lower())
+        if made is not None and (kind, _words(sql or "")) != ("table", ["CREATE", "TABLE", name.lower(), *_words(made)]):
+            return False
+        if kind == "index" and sql is not None and table.lower() in _TABLES:  # one that is made with its table has no words
             return False
     return True
 

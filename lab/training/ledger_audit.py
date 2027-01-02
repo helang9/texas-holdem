@@ -56,7 +56,7 @@ from .t0_entry import (
     _used,
     precheck,
 )
-from .trial_guard import _OPEN, _UNKNOWN, COMPLETED, FAILED, STOPPED, _reading
+from .trial_guard import _OPEN, _UNKNOWN, _UNTOLD, COMPLETED, FAILED, STOPPED, _reading
 
 
 @dataclass(frozen=True)
@@ -110,7 +110,7 @@ def _share(trial):
 
 
 def _each(db, table, columns):
-    """The rows of a table, each for itself: one that cannot be read does not take the others with it."""
+    """The rows of a table, each for itself: one that cannot be read does not take the others with it, nor one value of it the rest - that is None."""
     try:
         numbers = [number for number, in db.execute(f"SELECT rowid FROM {table}").fetchall()]
     except sqlite3.Error:
@@ -119,7 +119,14 @@ def _each(db, table, columns):
         try:
             yield from db.execute(f"SELECT {', '.join(columns)} FROM {table} WHERE rowid = ?", (number,)).fetchall()
         except sqlite3.Error:
-            continue
+            yield tuple(_value(db, table, column, number) for column in columns)
+
+
+def _value(db, table, column, number):
+    try:
+        return db.execute(f"SELECT {column} FROM {table} WHERE rowid = ?", (number,)).fetchall()[0][0]
+    except (sqlite3.Error, IndexError):
+        return None
 
 
 class _Certain:
@@ -129,25 +136,29 @@ class _Certain:
 
     Of a trial that was closed with a use its row says that use. Of any other it says what the guard measured: that books the whole budget
     for one it does not know to be over where it measured less (`trial_guard`, `closed`), so a sum that is that budget may be what was
-    kept for it and is taken for no measure, and one past it is one. Where the row is not there, or says nothing, the run's own says what it was
+    kept for it and is taken for no measure, and one past it is one - as is any that is no whole seconds, which every budget is. Where the row is not there, or says nothing, the run's own says what it was
     closed with. Nothing that is only held, or kept, is counted."""
 
     def __init__(self, book):
         db, counted, closed = book._db, book_judgment.counted, (COMPLETED, STOPPED, FAILED)
-        self.rows, self.runs, self.ended, self.lines, self.named, self.tails, begun, self.left = {}, {}, {}, {}, {}, {}, {}, set()
-        good, clear = set(), True  # the trials whose row says how they stand and what was used; and whether every row says what it is to say
-        for trial, state, budget, ms, hands in _each(db, "trial", ("trial_id", "state", "budget_cpu_seconds", "cpu_ms", "hands")):
+        self.rows, self.runs, self.ended, self.lines, self.named, self.tails, begun, booked, self.left = {}, {}, {}, {}, {}, {}, {}, {}, set()
+        good, shut, opened, clear = set(), set(), set(), True  # the trials whose row says how they stand and what was used; and whether every row says what it is to say
+        for trial, state, code, budget, ms, hands in _each(db, "trial", ("trial_id", "state", "code", "budget_cpu_seconds", "cpu_ms", "hands")):
             if type(trial) is str:
-                known = counted(ms) and (state in closed or counted(budget) and ms > budget * 1000)
+                told = counted(ms) and (code not in _UNTOLD or (ms != budget * 1000 if counted(budget) else ms % 1000 > 0))  # (what is kept for one not known to be over is its budget)
+                known = counted(ms) and (state in closed and told or counted(budget) and ms > budget * 1000 or ms % 1000 > 0)
                 self.rows[trial] = max(self.rows.get(trial, 0), ms if known else 0)
+                booked.setdefault(trial, set()).add(ms if told else None)
                 good |= {trial} if state in (*closed, _OPEN, _UNKNOWN) and counted(ms) else set()
-                clear = clear and counted(ms) and counted(hands)
+                shut |= {trial} if state in closed else set()
+                clear = clear and counted(ms) and counted(hands) and type(state) is type(code) is str and (state in closed) <= (code not in _UNTOLD)
+                opened |= {trial} if state == _OPEN else set()
         for run, kind, trial, state, ended in _each(db, "run", ("run_id", "kind", "trial_id", "state", "ended")):
             if type(run) is str and type(trial) is str:
                 self.runs[run] = (run, None, None, kind, None, None, None, trial, state)
                 try:
                     said = json.loads(ended)
-                    if said[0] in closed and counted(said[3]):
+                    if said[0] in closed and counted(said[3]) and (said[1] not in _UNTOLD or said[3] % 1000 > 0):
                         self.ended[run] = said[3]
                 except (ValueError, TypeError, IndexError, KeyError, RecursionError):
                     pass
@@ -171,7 +182,7 @@ class _Certain:
         for run, own, children in _each(db, "begun", ("run_id", "own", "children")):
             if type(run) is str and _reading(lambda pair=(own, children): pair) is not None:
                 begun[run] = tuple(map(max, begun.get(run, (0, 0)), (own, children)))
-        of = self._paired()
+        of = self._paired(booked)
         # a run whose own row is not there, and whose calls are of a trial that is another's: that one's row was given another name
         owner = {trial: run for run, (trial, _) in of.items()}
         self.same = {run: owner[trial] for run, trials in self.named.items() if run not in self.runs and run not in of for trial in trials[:1] if trial in owner}
@@ -187,7 +198,9 @@ class _Certain:
             self.kinds[run] = next((word for word in words if type(word) is str and word in SHARES), None)
             mine = [run, *(other for other, its in self.same.items() if its == run)]
             said = [self.rows.get(trial, 0), sum(self.lines.get(one, 0) for one in mine) // 1000]
-            if run in self.ended and trial not in good and (trial is not None or row[7] not in self.rows):  # (not what another's trial came to)
+            # the run's own word for it, where the trial's row has none or says the same of the use and only not that it was closed (review
+            # 8309429396: what is kept is never said so by both) - not what another's trial came to
+            if run in self.ended and (trial is not None or row[7] not in self.rows) and (trial not in good or self.ended[run] in booked[trial]):
                 said.append(self.ended[run])
             if trial is None and row and row[8] == _PENDING and run in begun and top is not None:  # cut off: from where it began to the highest there was
                 said.append(_since(begun[run], top))
@@ -195,21 +208,23 @@ class _Certain:
             self.uses[run] = max(said) + self.after[run]
         self.orphans = {trial: ms for trial, ms in self.rows.items() if trial not in owner}
         # whether every row can be gone by, and all that names a run, a trial and a share names the same: only then is what the book is charged, a sum by names, of each use once
-        self.agreed = clear and not self.orphans and not strays and not without and set(self.named) <= set(self.runs) and all(
+        # - and no more than was kept for a trial that is not over: not of one that its run says was closed
+        self.agreed = clear and all(run in of and of[run][0] in shut for run in self.ended) and not any(row[8] != _PENDING and row[7] in opened for row in self.runs.values()) and not self.orphans and not strays and not without and set(self.named) <= set(self.runs) and all(
             row[3] == _share(row[7]) and set(self.named.get(run, ())) <= {row[7]} and of.get(run, (None if row[7] in self.rows else row[7], True)) == (row[7], True) for run, row in self.runs.items())
 
-    def _paired(self):
+    def _paired(self, booked):
         """{run: (its trial, whether either names the other)}: where what was written of them does not agree, by how much of it does - the run's row
         names the trial, its calls do, the two say the same use - then by what speaks against it, and at the last by the use alone. A trial is of one run, and a run has one."""
         pairs, by_use = [], {}
-        for trial, ms in self.rows.items():
-            by_use.setdefault(ms, []).append(trial)
+        for trial, all_said in booked.items():
+            for ms in all_said:
+                by_use.setdefault(ms, []).append(trial)
         for run in {**self.runs, **self.named}:
             row, calls = self.runs.get(run), self.named.get(run, ())
             for trial in dict.fromkeys([*([row[7]] if row else []), *calls, *(by_use.get(self.ended[run], ()) if self.ended.get(run) else ())]):
                 if trial in self.rows:
                     told = (bool(row) and row[7] == trial, trial in calls)
-                    alike = self.ended.get(run) == self.rows[trial]
+                    alike = run in self.ended and self.ended[run] in booked[trial]
                     pairs.append((any(told), sum(told) + alike, alike or run not in self.ended, run in self.left, told[0], run, trial))
         found, taken = {}, set()
         for named, *_, run, trial in sorted(pairs, key=lambda one: one[:5], reverse=True):

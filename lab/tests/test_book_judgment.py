@@ -3,6 +3,7 @@ the entry as it registers a run. Offline: made-up machines, books in a temporary
 
 import ast
 import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -350,6 +351,18 @@ def test_each_run_is_gone_through_only_in_a_book_that_is_not_to_be_gone_by(made,
     assert audited(made, history=more).used_ms["speed"] == 140_000 and asked
 
 
+def columns_of(made):
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute(f"CREATE TABLE one {made}")
+        return [name for name, in db.execute("SELECT name FROM pragma_table_info('one') ORDER BY cid")]
+    finally:
+        db.close()
+
+
+COLUMNS = {table: columns_of(made) for table, made in book_rows._TABLES.items()}
+
+
 def booked_of(made, *runs):
     machine = Clockwork(made.path)
     try:
@@ -386,7 +399,7 @@ ALTERED = {
     "a cost that is none": (("UPDATE tail SET ms = -1 WHERE run_id = 'a'",), (), (1, 1, 1), 0),
     "on record as of two shares": ((), ("a more", "a cash"), (1, 1, 1), "more"),
     "a budget that is a text": (unstrict("trial", "UPDATE trial SET budget_cpu_seconds = '60' WHERE trial_id = 'speed:a'"), (), (1, 1, 1), 0),
-    "a budget that is nothing": (unstrict("trial", "UPDATE trial SET budget_cpu_seconds = NULL, state = 'unknown' WHERE trial_id = 'speed:a'"), (), (0, 1, 1), 20_000),
+    "a budget that is nothing": (unstrict("trial", "UPDATE trial SET budget_cpu_seconds = NULL, state = 'unknown' WHERE trial_id = 'speed:a'"), (), (1, 1, 1), 0),  # its run's row says the same use, and that it was closed with it
     "a run of a trial that is none": (("UPDATE run SET trial_id = 'speed:zz' WHERE run_id = 'a'",), ("a",), (1, 1, 1), 0),
     "... and no calls": (("UPDATE run SET trial_id = 'speed:zz' WHERE run_id = 'a'", "DELETE FROM call"), ("a",), (1, 1, 1), 0),
     "a run of a trial of another share": (("UPDATE run SET trial_id = 'cash:a' WHERE run_id = 'a'",), ("a more",), (1, 1, 1), "more"),
@@ -476,10 +489,10 @@ LAST = {
 def altered(there):
     """Every row taken out, and every column of every row made another that says less or names another: [(what, sql, what it is given)]."""
     runs, trials = [row[0] for row in there["run"]], [row[0] for row in there["trial"]]
-    names = {"run_id": [*runs, "zz"], "trial_id": [*trials, "speed:zz", "cash:zz", "zz:zz"], "kind": ["speed", "cash", "mtt", "zz"], "state": ["zz", "unknown"], "held": [1, -1, "x"],
+    names = {"run_id": [*runs, "zz"], "trial_id": [*trials, "speed:zz", "cash:zz", "zz:zz"], "kind": ["speed", "cash", "mtt", "zz"], "state": ["zz", "unknown", "open", "failed", "stopped", "completed", "pending", "ended", "cleared"], "code": ["zz", "usage_unknown", "group_not_stopped", "hand_limit"], "held": [1, -1, "x"],
              "ended": ["", "[]", "x"], "line": ["", "{}", "x"]}
     for table in ("run", "trial", "call", "tail", "begun"):
-        columns = book_rows._TABLES[table][0].split()
+        columns = COLUMNS[table]
         for number, row in enumerate(there.get(table, ())):
             yield (table, number, "gone"), f"DELETE FROM {table} WHERE rowid = {number + 1}", ()
             if table in ("run", "call"):  # (a second trial, or a second cost, is one more that says it was used)
@@ -538,6 +551,12 @@ def test_whatever_one_value_of_a_book_is_made_no_use_is_counted_twice(made, last
         over = {kind: found.used_ms[kind] - ms for kind, ms in truth.items() if found.used_ms[kind] > ms + kept * (kind == "speed")}
         if (over and not moved) or sum(found.used_ms.values()) > sum(truth.values()) + kept:
             wrong.append((what, over))
+        # and none is lost that anything else in the book says: what a run cost after its trial stands in one place only, and so does what one
+        # that was never known to be over was measured at; and the cost is not taken for spent where the run's row says that nobody has cleared it
+        once = ("tail",) if last == "one that ended" else ("tail", "trial")
+        if last in ("one that ended", "past its budget, and not known to be over") and (what[0] not in once or what[0] == "trial" and what[1] < 3) \
+                and not (what[:3:2] == ("run", "state") and what[3] in ("pending", "ended")) and sum(found.used_ms.values()) < sum(truth.values()):
+            wrong.append((what, "lost", sum(truth.values()) - sum(found.used_ms.values())))
         assert not found.stops or set(found.left_ms.values()) == {None}, what
         assert found.stops == () or entry_says(other, "b", history).startswith("halted:"), what
     source.close()
@@ -571,14 +590,14 @@ def test_the_tables_are_held_to_what_a_book_is_made_with(made):
     for sql in (t0_entry._HALT, t0_entry._ODD, t0_entry._BEGUN):
         db.execute(sql)
     db.commit()
-    there = {name: db.execute("SELECT name, pk FROM pragma_table_info(?) ORDER BY cid", (name,)).fetchall()
-             for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")}
+    there = dict(db.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall())
+    assert book_rows._as_made(db)
     db.close()
-    assert {name: (" ".join(one for one, _ in columns), " ".join(one for one, pk in sorted(columns, key=lambda one: one[1]) if pk)) for name, columns in there.items()} \
-        == {name: book_rows._TABLES[name] for name in there} and set(there) == set(book_rows._TABLES)
+    assert {name: book_rows._words(sql) for name, sql in there.items()} \
+        == {name: book_rows._words(f"CREATE TABLE {name} {made}") for name, made in book_rows._TABLES.items()}
 
 
-LACKING = [(ran, table, column) for table, (columns, _) in book_rows._TABLES.items() for column in columns.split()
+LACKING = [(ran, table, column) for table, columns in COLUMNS.items() for column in columns
            for ran in (False, True) if not ran or table in ("once", "unconfirmed", "anomaly", "halt")]  # (the others have rows by then)
 
 
@@ -593,7 +612,7 @@ def test_an_empty_table_that_is_another_is_told_before_a_run_is_registered(made,
     db = sqlite3.connect(made.path)
     with db:
         db.execute(f"DROP TABLE IF EXISTS {table}")
-        db.execute(f"CREATE TABLE {table} ({', '.join('x' if one == column else one for one in book_rows._TABLES[table][0].split())})")
+        db.execute(f"CREATE TABLE {table} ({', '.join('x' if one == column else one for one in COLUMNS[table])})")
     db.close()
     there = rows(made.path)
     assert audited(made).stops and set(audited(made).left_ms.values()) == {None} and entry_says(made, "b").startswith("halted:")
@@ -604,6 +623,148 @@ def test_an_empty_table_that_is_another_is_told_before_a_run_is_registered(made,
         before = script
         assert (record.outcome.status, record.halted, len(script.made)) == ("refused", True, 0)
         assert all(rows(made.path).get(name, []) == there.get(name, []) for name in ("run", "trial", "tail", "call"))
+
+
+def refused_before_anything(made, before, *more):
+    """All three say it, and there is no balance; then, each time the book is opened again, neither that run nor one of another name is registered, called or stopped."""
+    there = rows(made.path)
+    found = audited(made)
+    assert found.stops and set(found.left_ms.values()) == {None} and entry_says(made, "next").startswith("halted:")
+    assert not [one for one in balances(made) if "left:" in one]
+    for run in ("next", "other", "next"):
+        script = using()
+        record, = in_turn(made, ("speed", run, script), before=before)
+        before = script
+        assert (record.outcome.status, record.halted, len(script.made), script.at) == ("refused", True, 0, None)
+        # (what the meter shows is noted by whoever asks, also of one that is refused)
+        assert all(rows(made.path).get(name, []) == there.get(name, []) for name in TABLES if name not in ("highest", "anomaly"))
+
+
+def made_as(made, journal, ran, *sqls):
+    TrialBook(made.path).close()
+    before = stopped(made, "DELETE") if ran else None
+    changed_to(made, journal)
+    db = sqlite3.connect(made.path)
+    with db:
+        for sql in sqls:
+            db.execute(sql)
+    db.close()
+    return before
+
+
+OTHERS = {"TEXT": "INTEGER", "INTEGER": "TEXT", "REAL": "TEXT"}
+MADE_OTHER = [(table, f"{column} {was}", f"{column} {OTHERS[was]}") for table, made in book_rows._TABLES.items() for column, was in re.findall(r"(\w+) (TEXT|INTEGER|REAL)\b", made) if column != "seq"] \
+    + [(table, was, was.replace(" ", chr(0xA0))) for table, made in book_rows._TABLES.items() for was in ("PRIMARY KEY", "NOT NULL", "own REAL") if was in made and "STRICT" not in made and "AUTO" not in made + was] \
+    + [(table, was, other) for table, made in book_rows._TABLES.items() for was, other in ((" STRICT", ""), (" NOT NULL", ""), (" NOT NULL", " NOT NULL UNIQUE"), (" NOT NULL", " NOT NULL CHECK (0)")) if was in made]
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize(("table", "was", "other"), MADE_OTHER)
+def test_an_empty_table_that_takes_other_values_is_told_before_a_run_is_registered(made, journal, table, was, other):
+    """P1 (review 8309429396): of the calls, a `line` that was no text: three hands were played before anything could be written; and of the trials, a name that was none."""
+    sql = book_rows._TABLES[table].replace(was, other, 1)
+    before = made_as(made, journal, table in ("anomaly", "halt"), f"DROP TABLE IF EXISTS {table}", f"CREATE TABLE {table} {sql}")
+    refused_before_anything(made, before)
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("table", list(book_rows._TABLES))
+def test_a_table_under_its_name_in_capitals_is_that_table(made, journal, table):
+    """P1 (review 8309429396): `Begun` was read by SQLite and not there for us, so that what it held was not told."""
+    before = made_as(made, journal, table in ("anomaly", "halt", "tail", "run", "handover"), f"DROP TABLE IF EXISTS {table}", f"CREATE TABLE {table.capitalize()} {book_rows._TABLES[table]}")
+    refused_before_anything(made, before)
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("name", ["begun", "Begun"])
+def test_what_a_run_that_is_not_there_began_is_told_by_whatever_name(made, journal, name):
+    before = made_as(made, journal, False, t0_entry._BEGUN.replace("begun", name), f"INSERT INTO {name} VALUES ('ghost', 1, 1)")
+    refused_before_anything(made, before)
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("sql", ["CREATE VIEW halt AS SELECT 1 AS trial_id, 2 AS reason WHERE 0", "CREATE VIEW Begun AS SELECT 1 AS run_id, 2 AS own, 3 AS children WHERE 0",
+                                 "CREATE UNIQUE INDEX one ON trial (state)", "CREATE INDEX begun ON trial (state)", "CREATE INDEX one ON Call (line)"])
+def test_what_is_no_table_of_a_book_is_told_too(made, journal, sql):
+    TrialBook(made.path).close()
+    before = made_as(made, journal, False, trial_guard._CALLS, sql)
+    refused_before_anything(made, before)
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+def test_a_book_of_empty_tables_as_they_are_made_is_an_empty_book(made, journal):
+    made_as(made, journal, False, *(f"CREATE TABLE IF NOT EXISTS {table} {sql}" for table, sql in book_rows._TABLES.items()))
+    found = audited(made)
+    assert found.stops == () and found.left_ms == {"speed": SPEED, "cash": CASH, "mtt": MTT} and entry_says(made, "next") is None
+    script = using()
+    record, = in_turn(made, ("speed", "next", script))
+    assert record.outcome.status == "stopped" and len(script.made) == 1
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("sql", ["UPDATE run SET ended = '[\"failed\",\"group_not_stopped\",3,60000,3]'", "a person", "UPDATE trial SET state = 'failed'", "UPDATE trial SET state = 'stopped'", "UPDATE trial SET state = 'completed'"])
+def test_what_is_kept_for_a_trial_not_known_to_be_over_is_no_use_whatever_says_it_ended(made, journal, sql):
+    """Our own review of the repair: the run's row says the same sum where a person cleared it, and that is the budget all the same. Its trial's code says so."""
+    machine = Clockwork(made.path)
+    ran = machine.run("speed", "u", 60, 3, not_over(40_000_000))
+    if sql == "a person":
+        machine.looked_into(ran, 0)
+    machine.book.close()
+    changed_to(made, journal)
+    if sql != "a person":
+        db = sqlite3.connect(made.path)
+        with db:
+            db.execute(sql)
+        db.close()
+    used = audited(made).used_ms["speed"]
+    assert used == (2_000 if sql != "a person" else used) and used < 60_000 and set(audited(made).left_ms.values()) == {None}
+
+
+@pytest.mark.parametrize("sqls", [
+    ("UPDATE trial SET state = 'unknown' WHERE trial_id = 'speed:n'", "UPDATE run SET trial_id = 'speed:a' WHERE run_id = 'n'"),
+    ("UPDATE trial SET state = 'unknown' WHERE trial_id = 'speed:a'", "UPDATE run SET kind = CAST(x'ff' AS TEXT) WHERE run_id = 'a'"),
+    ("UPDATE trial SET state = 'unknown' WHERE trial_id = 'speed:a'", "UPDATE run SET state = CAST(x'ff' AS TEXT) WHERE run_id = 'a'"),
+    ("UPDATE trial SET state = 'unknown' WHERE trial_id = 'speed:n'", "UPDATE trial SET code = CAST(x'ff' AS TEXT) WHERE trial_id = 'speed:n'")])
+def test_a_use_two_rows_agree_on_is_counted_where_a_second_value_is_amiss(made, sqls):
+    of = booked_of(made, *((kind, name, its()) for kind, name, its, _ in FIRST))
+    db = sqlite3.connect(made.path)
+    with db:
+        for sql in sqls:
+            db.execute(sql)
+    db.close()
+    assert audited(made).used_ms == {"speed": sum(of["a"]) + sum(of["n"]), "cash": sum(of["m"]), "mtt": 0}
+
+
+@pytest.mark.parametrize("ended", ["", "x", "[]"])
+def test_a_trial_that_is_open_again_keeps_nothing_where_its_run_has_ended(made, ended):
+    of = booked_of(made, *((kind, name, its()) for kind, name, its, _ in FIRST))
+    db = sqlite3.connect(made.path)
+    with db:
+        db.execute("UPDATE trial SET state = 'open' WHERE trial_id = 'speed:n'")
+        db.execute("UPDATE run SET ended = ? WHERE run_id = 'n'", (ended,))
+    db.close()
+    assert audited(made).used_ms["speed"] <= sum(of["a"]) + sum(of["n"])
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("state", ["unknown", "open", "zz"])
+@pytest.mark.parametrize("record", ["none", "the same", "less", "more"])
+@pytest.mark.parametrize(("its", "used"), [(lambda: no_call(11_000_000), 11_000), (lambda: using(20_000_000, 0, 20_000_000), 40_000)])
+def test_a_use_two_rows_agree_on_is_counted_whatever_state_the_trial_s_is_in(made, journal, state, record, its, used):
+    """P1 (review 8309429396): with nothing but the state of the trial's row another, the eleven seconds of a run with no call were none and half of the other's were lost."""
+    script = its()
+    in_turn(made, ("speed", "speed", script))
+    after, = [row[1] for row in rows(made.path)["tail"]]
+    changed_to(made, journal)
+    db = sqlite3.connect(made.path)
+    with db:
+        db.execute("UPDATE trial SET state = ?", (state,))
+    db.close()
+    said = {"none": None, "the same": used + after, "less": used - 1_000, "more": used + after + 5_000}[record]
+    history = () if said is None else (Earlier("speed", "earlier", OTHER, "speed", said, True, (DEP,), ("x",)),)
+    found = audited(made, history=history)
+    assert found.used_ms == {"speed": max(used + after, said or 0), "cash": 0, "mtt": 0}
+    refused_before_anything(made, script)
 
 
 def test_a_highest_reading_no_meter_has_is_refused_and_not_raised(made):
@@ -703,7 +864,8 @@ def test_a_record_known_only_in_part_is_no_damage_of_this_book(made):
 
 @pytest.mark.parametrize("used", ["5", [1], -9_000_000, 1.5, None, True])
 def test_a_use_that_is_no_count_takes_nothing_from_what_is_known(made, used):
-    """The line of one run says something that is no count: the other's seven seconds are still counted, and nothing is counted back."""
+    """The line of one run says something that is no count: the other's seven seconds are still counted, and nothing is counted back. That one's
+    own is what its row and its trial's both say."""
     machine = Clockwork(made.path)
     machine.run("speed", "a", 60, 3, using(7_000_000))
     machine.run("speed", "b", 60, 3, using(1_000_000))
@@ -715,7 +877,7 @@ def test_a_use_that_is_no_count_takes_nothing_from_what_is_known(made, used):
         db.execute("UPDATE trial SET state = 'unknown', code = 'usage_unknown' WHERE trial_id = 'speed:b'")
     db.close()
     found = audited(made)
-    assert found.stops and found.used_ms["speed"] == 7_000 and set(found.left_ms.values()) == {None}
+    assert found.stops and found.used_ms["speed"] == 8_000 and set(found.left_ms.values()) == {None}
 
 
 @pytest.mark.parametrize("column", ["depends_on", "inputs", "ended"])
