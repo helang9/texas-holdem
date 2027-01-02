@@ -286,13 +286,21 @@ class SupervisorEnd(_End):
     `still()` - True while an order or a yes may still be let go - is asked before a yes is counted and before every
     piece of either is written, after the clock was read (review 8202024399). Anything else, and the end is broken
     (`not_held`): a yes not yet counted is not, one that was counted stays so, and what is left of it is never sent.
-    A no and the closing count let nothing go, and are not held to it."""
+    A no and the closing count let nothing go, and are not held to it.
 
-    def __init__(self, read, write, shut, run_id, chunk, text, limit=LIMIT, clock=None, tries=TRIES, still=None):
+    `within(now)` - True while the call's time is not gone by a reading of this clock - is asked right before `still`, of a
+    reading taken for it: before a yes is counted, and before each piece of an order or a yes but the one that goes out as
+    it is counted, for which nothing is read in between. Anything else, and the end is broken (`not_in_time`): a yes not yet
+    counted is not, and what is left of one that is stays half a line. The other end reads a line whole or not at all, so
+    that is no leave: it finds the way closed on it, and plays nothing."""
+
+    def __init__(self, read, write, shut, run_id, chunk, text, limit=LIMIT, clock=None, tries=TRIES, still=None, within=None):
         super().__init__(read, write, limit)
         if type(run_id) is not str or not run_id or type(chunk) is not int or chunk < 1 or type(text) is not str or not callable(shut) \
-                or not (clock is None or callable(clock)) or not (still is None or callable(still)) or type(tries) is not int or tries < 1:
+                or not (clock is None or callable(clock)) or not (still is None or callable(still)) or type(tries) is not int or tries < 1 \
+                or not (within is None or (callable(within) and clock is not None)):
             raise ValueError("bad_end")
+        self._within, self._judged = within, False  # `_judged`: what goes out next was asked after just now, as it was counted
         self._still = still
         self._shut, self._clock = shut, clock  # `shut` closes what this end writes on, and nothing else: it goes on reading
         self._tries, self._last = tries, None  # the clock's last reading: no reading after it is less
@@ -315,6 +323,21 @@ class SupervisorEnd(_End):
             raise WireFault("bad_clock")
         self._last = now
         return now
+
+    def _stands(self):
+        """The clock, the moment, and then what is asked from memory: nothing is read after that before the piece goes out."""
+        judged, self._judged = self._judged, False
+        if self._within is not None and not judged:
+            self._in_time(self._now())
+        super()._stands()
+
+    def _in_time(self, now):
+        try:
+            may = self._within is None or self._within(now) is True
+        except Exception:  # noqa: BLE001
+            may = False
+        if not may:
+            raise WireFault("not_in_time")
 
     def _bound(self, timeout_us):
         """(may read, may write) for one call: by the clock while less than `timeout_us` have gone by, `tries` times
@@ -408,13 +431,16 @@ class SupervisorEnd(_End):
             return
         self._open = False
         try:
-            if self._clock is not None:
-                self._now()  # a clock that went back since the question: no permit, counted or written
+            now = None if self._clock is None else self._now()  # one that went back since the question: no permit, counted or written
             if yes is True:
+                self._in_time(now)
+                self._judged = True
                 self._stands()
+                self._judged = True  # (of its first piece, which goes out on the same reading)
             self.permits += yes is True
             self._queue(self._run_id, self._chunk, "permit", seq=self._asked, yes=yes is True)
             self._flush(self._bound(None)[1])
+            self._judged = False  # what is left of it is asked after again, piece by piece
         except WireFault as failed:
             self._break(failed.code)
 

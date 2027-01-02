@@ -89,6 +89,7 @@ class HostAdapter:
         self._left = []  # workers never released whose ending failed: in no group, and not known to be gone
         self._open = []  # groups a worker of this adapter's was put in that have not yet been seen empty
         self.channels = []
+        self._terms = ()  # what the calls being started are held to, the last of them last (`within`)
 
     def _on(self):
         if self._enabled is not True:
@@ -134,6 +135,15 @@ class HostAdapter:
         took it; False from operations that have no such thing."""
         hold = getattr(self._on(), "hold", None)
         return callable(hold) and hold(void) is True
+
+    def within(self, term):
+        """What the next start is held to (`group_supervisor.Term`); None takes the last one back. The end that writes the call's
+        permits keeps it for the call's length; the operations have it while the start lasts, where they ask it themselves
+        (`LinuxOps.within`)."""
+        self._terms = self._terms[:-1] if term is None else (*self._terms, term)
+        hand_on = getattr(self._ops, "within", None)
+        if callable(hand_on):
+            hand_on(term)
 
     def frozen(self):
         """Why the operations do nothing more, as they keep it - None while nothing is amiss; asked from memory, no
@@ -257,7 +267,7 @@ class HostAdapter:
             raise StartFailed("group_left")  # before anything is made: no way, no worker
         if self.left():
             raise StartFailed("worker_left")
-        ends, worker, released, turned = None, None, False, self.turned()
+        ends, worker, released, turned, term = None, None, False, self.turned(), self._terms[-1] if self._terms else None
         try:
             ends = ops.pipes()
             if type(ends) is not tuple or len(ends) != 4 or len(set(ends)) != 4:
@@ -292,7 +302,8 @@ class HostAdapter:
                 self._shut(path, end, strict=True)
             channel = _Channel(SupervisorEnd(lambda: ops.read_fd(up_read), lambda data: ops.write_fd(down_write, data),
                                              lambda: self._shut(path, down_write, strict=True), run_id, int(number), args[0],
-                                             limit=self._limit, clock=ops.clock_us, tries=self._tries, still=self._still(turned)), lambda: self._shut_all(path))
+                                             limit=self._limit, clock=ops.clock_us, tries=self._tries, still=self._still(turned),
+                                             within=None if term is None else term.open), lambda: self._shut_all(path))
             if channel.end.broken is not None:
                 raise StartFailed("order_not_sent")
             released = True  # from the asking on: a release that failed may have let it run

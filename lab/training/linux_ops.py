@@ -23,7 +23,8 @@ What each operation does with the calls, for one worker:
     state(w)           read back from the worker's own files in /proc: its group, its cores, whether anything but
                        the loopback is in its network, whether its environment is empty. What cannot be read is
                        not said to be fine.
-    release(w, step)   the one entry's name said through the gate, and the gate closed. No other step is said.
+    release(w, step)   the one entry's name said through the gate, and the gate closed. No other step is said. Broken off,
+                       the worker is ended, and a gate that may hold the whole name stays open until he is known gone
     discard(w)         the gate closed with nothing said, that one process ended, and waited for: it ran nothing
     reap(w)            of a worker that has exited and been waited for: its time less what it had used when it
                        was put in its group - the part that is the group's too; None before
@@ -36,8 +37,12 @@ What each operation does with the calls, for one worker:
     write_file         `1` to `cgroup.kill` of a group this object made - nothing else is written anywhere
 
 `hold(void)` holds all of it to one asking more - what this process loaded, handed on by an entry - and `holds()`
-says whether anything may still be done. A group, a fork, a join, a bind and every piece of a release ask it last;
+says whether anything may still be done. A group, a fork, a join, a bind, every piece of a release and the closing of
+the gate - by which the worker is let go: nothing is served before it - ask it last;
 the wire's end asks it before a yes is counted and before every piece of an order or a yes (review 8202024399).
+
+`within(term)` holds a start to the one moment its call may begin anything until: the same actions look at the clock for
+it right before they are done, after everything else they read, and what is asked from memory comes after that look.
 
 `retire(path, written)` takes a group's directory away, and only when all of this holds: this object made it; its
 two files say it has no member; its usage can still be read and has not gone back; and `written(path, usage)` -
@@ -71,6 +76,7 @@ GATE_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "worker_ga
 GATE_SHA256 = "a6629221cbbb71f49fe326e8f8f407096ca4b51f0900450021165f6362d154a7"
 PYTHON_PATH = os.path.realpath(sys.executable)
 TRIES = 64
+SPOILT = b"\0"  # after the name in a gate: `worker_gate.gate` serves nothing on it
 
 
 class Refused(Exception):
@@ -95,6 +101,7 @@ class _Child:
         self.pid, self.used, self.bad = pid, None, False  # `bad`: its wait broke or gave no time - what it used is lost
         self.path, self.joined, self.before_us = path, False, None  # the group it was made for, whether it was put
         # there, and what it had used by then
+        self.gate = None  # its gate, where it was refused and that may hold the whole name: open until the child is known gone
 
 
 class Worker:
@@ -230,6 +237,7 @@ class LinuxOps:
         self._turned = 0  # how many times somebody was read in a group seen gone
         self._asked = {}  # group -> what was last read of it from outside, where that was `said to be empty`
         self._voids = []  # what this object is held to beside itself: see `hold`
+        self._terms = ()  # what the calls being started are held to, the last of them last: see `within`
         for name in ("exists", "environ", "network", "clock_us"):
             setattr(self, name, self._reading(name))
 
@@ -270,11 +278,20 @@ class LinuxOps:
         except Exception:  # noqa: BLE001
             return False
 
+    def within(self, term):
+        """What a start is held to while it lasts (`group_supervisor.Term`: a moment on this clock, and what is asked from
+        memory after it). None takes the last one back: a start that another was made inside of is held to its own again."""
+        self._terms = self._terms[:-1] if term is None else (*self._terms, term)
+
     def _held(self):
+        term = self._terms[-1] if self._terms else None
+        in_time = term is None or term.begins(self.clock_us)  # the one reading here, and so the first
         if not self.holds():
             raise Refused("frozen" if self.frozen is not None else "not_held")
         if self._again:
             raise Refused("groups_left")
+        if not in_time:
+            raise Refused("not_in_time" if term.late else "not_held")
 
     def _noted(self, path, there):
         """What an asking of a group came to, whoever asked: somebody is there, or nobody. A group is seen gone once
@@ -430,7 +447,15 @@ class LinuxOps:
                 self._freeze("wait_unknown")
                 return None
             child.used = used
+        if child.used is not None:  # whoever asked: nobody is behind its gate any more
+            self._shut_gate(child)
         return child.used
+
+    def _shut_gate(self, child):
+        """Close the gate kept with a child, if there is one - once."""
+        gate, child.gate = child.gate, None
+        if gate is not None:
+            self._close(gate)
 
     def _owe(self, child):
         """A child there is, and it is not known to be gone: it is this object's to answer for. Nothing is ready,
@@ -840,18 +865,34 @@ class LinuxOps:
         if step != WORK or type(worker) is not Worker or worker.released or worker.gate is None:
             raise Refused("not_the_entry")
         worker.released, gate, said = True, worker.gate, (WORK + "\n").encode()
-        worker.gate = None
+        worker.gate, whole = None, False
         try:
             while said:
                 self._held()  # before every piece: what was not said yet is not said once anything is amiss
+                whole = True  # from the asking on, until it is known to be short: a write that breaks off may have been taken
                 wrote = calls.write(gate, said)
-                if type(wrote) is not int or wrote < 1:
+                if type(wrote) is not int or not 1 <= wrote <= len(said):  # more than was given: how much is there nobody knows
                     raise Refused("gate_not_said")
                 said = said[wrote:]
+                whole = said == b""
+            self._held()  # and before the closing: it is this that lets the worker go
         except BaseException:
+            # Closing is what lets the worker in, if the whole name is there: the gate is the child's from here on, and is
+            # closed by us only once one byte more is known to be after the name, or the child known gone (review 8272800166).
+            worker.child.gate = gate
             self._owe(worker.child)
-            self._close(gate)  # closed all the same: a gate half said is no entry's name, and the worker ends
-            self._end(worker.child)
+            try:
+                if whole:
+                    wrote = calls.write(gate, SPOILT)
+                    whole = type(wrote) is not int or wrote != 1
+            except Exception:  # noqa: BLE001, S110 - the worker is ended all the same
+                pass
+            finally:
+                try:
+                    self._end(worker.child)
+                finally:
+                    if not whole:  # what is said in it is no entry's name, and the worker ends by its closing
+                        self._shut_gate(worker.child)
             raise
         self._close(gate)
 

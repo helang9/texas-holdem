@@ -14,6 +14,11 @@ group of its own and stays outside it:
              boundary. It asks through the group's channel; the supervisor
              calls the guard's permit here, in the guard's process, where it
              is counted, and sends the answer back.
+  the time   what is left is one moment on the system's clock (`Term`), handed down to what makes the group, starts the
+             worker and writes its permits: each looks at the clock and holds it to that moment before it does so. The
+             permit may bring an earlier moment (`until`), and what it was confirmed on (`stands`). A call that had no
+             time left before there was a group is none: said to a permit that can be told so (`unbegun`), and to no other.
+             A yes that did not go out stays said: whoever gave it has counted it.
   the end    a worker that returns or raises ends the call. Anything it left
              running is killed, and a call that left something is reported as
              raised, not returned. A worker that disappears is `raised`.
@@ -69,6 +74,41 @@ NOT_YET = "not_yet"  # what a host says of a worker's time while its one wait ha
 WAITS = 64  # how many times it is asked again, without waiting, at the end of a call
 
 
+class Term:
+    """What one call is held to wherever something is begun or let go for it: `until`, the moment on the system's clock from
+    which on nothing is, and `stands`, whether what the call was confirmed for still does. That one is asked from memory.
+
+    One is made for a call and handed down as it is - to what makes the group, to what starts the worker, to the end its
+    permits are written on - so that all of them go by the same moment. Each asks it right before the thing is done, with a
+    reading of the clock taken for that, and nothing else is read in between: the reading, the moment, the memory, the act.
+    At `until` nothing is let go any more. Once it said no it goes on saying no; `late`: the time was why. What ends
+    something - a kill, a wait, a close, a no - does not ask it."""
+
+    def __init__(self, until, stands=None):
+        self.until, self._stands, self._last, self.shut, self.late = until, stands, None, False, False
+
+    def open(self, now):
+        """Whether something may still be begun or let go, by `now`, which was read for this asking."""
+        if self.shut or not _whole(now) or (self._last is not None and now < self._last):
+            self.shut = True  # (a clock that says nothing or went back tells no time to begin anything in)
+            return False
+        self._last = now
+        self.late = now >= self.until
+        try:
+            self.shut = self.late or not (self._stands is None or self._stands() is True)
+        except Exception:  # noqa: BLE001 - not known to stand
+            self.shut = True
+        return not self.shut
+
+    def begins(self, clock):
+        """`open`, by a reading of `clock` taken now."""
+        try:
+            now = clock()
+        except Exception:  # noqa: BLE001
+            now = None
+        return self.open(now)
+
+
 class Unsupervisable(Exception):
     """The group could not be measured or understood; it was killed. Carries a fixed code only."""
 
@@ -104,7 +144,9 @@ class GroupSupervisor:
     def call(self, step, args, cpu_left, wall_left) -> Supervised:
         if not (_whole(cpu_left) and _whole(wall_left)) or len(args) < 1 or not callable(args[-1]):
             raise Unsupervisable("bad_call")
-        permit = args[-1]
+        permit, until = args[-1], getattr(args[-1], "until", None)
+        if until is not None and not _whole(until):
+            raise Unsupervisable("bad_call")
         # This call's own, as it was written: a call made inside this one has another (review 8215869520). Whose it is
         # is fixed here, before anything outside is asked: what a permit or a system makes of the supervisor's names
         # while the call runs moves nothing that was used to another task, version or run (review 8216539558).
@@ -112,9 +154,13 @@ class GroupSupervisor:
         self._shares()
         self._last = None
         began = self._clock()
+        until = began + wall_left if until is None else min(until, began + wall_left)
+        term, wall_left = Term(until, getattr(permit, "stands", None)), until - began
         try:
-            group = self.system.spawn(step, tuple(args[:-1]))
+            group = self._spawn(step, tuple(args[:-1]), term)
         except BaseException as failed:
+            if term.shut and isinstance(failed, Exception) and getattr(failed, "code", None) != "worker_left":
+                return self._held_back(failed, permit, term, began, line)
             # Nothing runs the step. A group that was made before the start failed is still this call's
             # to kill, to ask and to read; with or without one, the call leaves its line.
             made = getattr(failed, "group", None)
@@ -160,12 +206,16 @@ class GroupSupervisor:
                         break
                     # CASH-04B (review 8155082574): a worker that says what it stands on as it asks - the word
                     # goes to the permit as it came, and a permit that takes no word is not asked this way.
-                    group.answer(permit(*event[1:]) is True)
+                    yes = permit(*event[1:]) is True
+                    if yes and not term.open(self._clock()):  # what the asking took is gone too
+                        ended = "stopped" if term.late else "raised"
+                        break
+                    group.answer(yes)
                 elif type(event) is tuple and len(event) == 3 and event[0] == "done" and event[1] in ("returned", "raised"):
                     ended, value = event[1], event[2] if event[1] == "returned" else None
                     break
                 elif event == ("lost",):
-                    ended = "raised"
+                    ended = "stopped" if term.late else "raised"  # (the end writes nothing more once the time is gone)
                     break
                 else:
                     raise Unsupervisable("bad_event")
@@ -175,8 +225,12 @@ class GroupSupervisor:
             raise
         if not clean and ended == "returned":  # it came back and left something running: not a return to build on
             ended, value = "raised", None
+        return self._over(group, ended, value, used, began, line, kill=not clean)
+
+    def _over(self, group, ended, value, used, began, line, kill):
+        """The end of a call that was watched to it: its group ended if asked, measured, and settled."""
         try:
-            gone, used = self._end(group, ended, used, began, line, kill=not clean)
+            gone, used = self._end(group, ended, used, began, line, kill=kill)
         except BaseException as failed:
             # the last reading was none: the call fails, and its worker is waited for all the same
             self._break_off(failed, group, None, used, began, line, over=True)
@@ -188,6 +242,39 @@ class GroupSupervisor:
             raise
         # (of a group that is not gone, which is said by itself, nothing has been waited for)
         return Supervised(ended, value, gone, used, waited if gone or waited != NOT_YET else 0)
+
+    def _spawn(self, step, args, term):
+        """The group with the worker in it, made and started by a system that was told what the call is held to, if it takes
+        that - for as long as this takes, and no other call's."""
+        within = getattr(self.system, "within", None)
+        if not callable(within):
+            return self.system.spawn(step, args)
+        within(term)
+        try:
+            return self.system.spawn(step, args)
+        finally:
+            within(None)
+
+    def _held_back(self, failed, permit, term, began, line):
+        """What becomes of a call that something was not begun for, because its time was gone or what it was confirmed on no
+        longer stood. Without a group it is no call: the permit is told so - one that cannot be told has the failure. With
+        one it is a call that was stopped (raised, where it was not the time), its group ended like any other's."""
+        group = getattr(failed, "group", None)
+        if group is not None:
+            started = getattr(failed, "started", False) is True  # (else it is not known to have anybody of ours in it)
+            try:
+                self._answers(group)
+            except BaseException as broke:
+                self._break_off(broke, group, "not_started", 0, began, line, ours=started)
+                raise
+            return self._over(group, "stopped" if term.late else "raised", None, 0, began, line, kill=started)
+        self._write(line, ended="not_started", cpu_us=None, least_cpu_us=0, wall_us=None, group_gone=None)
+        self._hand_out(None, None, line)
+        tell = getattr(permit, "unbegun", None)
+        if not callable(tell):
+            raise failed
+        tell(term.late)
+        return Supervised("raised", None, True, 0, 0)
 
     def _write(self, line, **said):
         """The call's line - and in `line`, for its record, what it said as it was written: `records` is anybody's to

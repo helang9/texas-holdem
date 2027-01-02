@@ -98,6 +98,7 @@ class _Group:
 class CgroupSystem:
     def __init__(self, host, root, run_id, enabled=False):
         self._host, self._root, self._run, self._enabled, self._made, self._groups = host, root, run_id, enabled, 0, []
+        self._terms = ()  # what the calls being started are held to, the last of them last (`within`)
 
     @property
     def run_id(self):
@@ -155,6 +156,21 @@ class CgroupSystem:
         ask = getattr(self._host, "shares", None)
         return ask() is True if callable(ask) else callable(getattr(self._host, "shared", None))
 
+    def within(self, term):
+        """What the next group is made and started within (`group_supervisor.Term`): said before `spawn`, taken back after it
+        with None, and handed on to a host that asks it itself. A call made inside another's start has its own, and leaves
+        that one the one it had."""
+        self._terms = self._terms[:-1] if term is None else (*self._terms, term)
+        hand_on = getattr(self._host, "within", None)
+        if callable(hand_on):
+            hand_on(term)
+
+    def _begins(self):
+        """Raise unless something may still be begun for this call, by the clock as it is read now: asked last before it is."""
+        term = self._terms[-1] if self._terms else None
+        if term is not None and not term.begins(self.clock_us):
+            raise NotStarted("not_in_time" if term.late else "not_held")
+
     def spawn(self, step, args):
         """A group of this trial's own with the worker in it - or nothing at all."""
         if self.missing() != ():
@@ -163,6 +179,7 @@ class CgroupSystem:
         path = f"{self._root}/{self._run}-{self._made}"
         if self._host.exists(path) is not False:  # never a group that is there already: it may hold another's processes
             raise NotStarted("group_exists")
+        self._begins()
         self._host.mkdir(path)
         group = _Group(self._host, path, None)
         self._groups.append(group)  # from here on it is this run's: nothing more is started while it has a member
@@ -170,6 +187,7 @@ class CgroupSystem:
         try:
             if self._host.read(path + "/cgroup.procs").strip() != "":
                 raise NotStarted("group_not_empty")
+            self._begins()
             started = True
             group._channel = self._host.start(path, step, args)
         except BaseException as failed:
