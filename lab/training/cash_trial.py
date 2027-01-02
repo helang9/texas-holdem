@@ -141,12 +141,14 @@ from .ledger_audit import ON_RECORD, audit, names_cross, names_error
 from .paired_update import paired_update
 from .prestart_check import GAP
 from .t0_entry import (
+    _MOST_AFTER,
     RESERVE_SECONDS,
     Accounts,
     Plan,
     Record,
     _finite,
     _left,
+    _storable,
     charge_after,
     hold_open,
     note_back,
@@ -254,8 +256,8 @@ class _Seen:
         return [self._made.setdefault((read, id(cell)), make(read)) for read in readers]
 
     def meters(self, readers):
-        cell = self._cell(readers, {"high": [None, None], "low": [None, None]})
-        high, low = cell["high"], cell["low"]
+        cell = self._cell(readers, {"high": [None, None], "low": [None, None], "since": [None, None]})
+        high, low, since = cell["high"], cell["low"], cell["since"]
 
         def make(read):
             def reader():
@@ -271,12 +273,21 @@ class _Seen:
                     return now
                 out = list(now)
                 for i in (0, 1):
-                    if not _finite(now[i]):
+                    fit = _finite(now[i]) and _storable((now[i],))
+                    since[i] = now[i] if fit and since[i] is None else since[i]
+                    if fit and now[i] - since[i] > _MOST_AFTER or _finite(now[i]) and not fit:
+                        # no run could have come to that, or no book could hold it: it takes nothing of the most known with it
+                        out[i] = now[i] if low[i] is None else low[i]
+                        self.back = self.behind = self.stepped = True
+                    elif not fit:
                         # A count that is no number - an int no float can hold among them (review 8151776750) -
                         # is passed on as no number, and the other as it is read.
                         out[i], self.back, self.behind, self.stepped = math.nan, True, True, True
                     elif low[i] is not None:
+                        # That it went back is one thing, and the most it has shown another (review 8297579398): it stays passed on as
+                        # the least, and what it shows beyond that most is known to be used all the same.
                         out[i] = low[i] = min(low[i], now[i])
+                        high[i] = max(high[i], now[i])
                     elif high[i] is not None and now[i] < high[i]:
                         low[i], self.back, self.behind, self.stepped = now[i], True, True, True
                     else:

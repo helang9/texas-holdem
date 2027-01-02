@@ -1934,6 +1934,76 @@ class AtEachCommit:
         return getattr(self._db, name)
 
 
+# (what the meter shows once the update came back: as the freeze is charged, and on the way out; the milliseconds that is from (1.0, 0.04) on, of each count's most)
+RISEN = pytest.mark.parametrize("shown, used", [
+    (((0.999, 0.04), (1.125, 0.04)), 125), (((1.0, 0.039), (1.0, 0.165)), 125), (((0.999, 0.04), (1.125, 0.165)), 250), (((0.999, 0.04), (0.999, 0.165)), 125),
+    (((0.999, 0.04), (0.999, 0.04)), 0), (((0.999, 0.04), (1.0, 0.04)), 0), (((1.0, 0.039), (1.0, 0.04)), 0), (((0.999, 0.165), (1.125, 0.04)), 250),
+    (((0.999, 0.165), (1.125, 0.29)), 375), (((0.999, 0.04), (1e9, 0.165)), 125), (((0.999, 0.165), (1e9, 0.04)), 125), (((1e9, 0.04), (1.125, 0.04)), 125),
+    (((1.0, 0.039), (1.125, 1e300)), 125), (((0.999, 0.165), (float("inf"), float("nan"))), 125)])  # (what no run could come to is no count's most)
+
+
+def charged_after_it_rose(tmp_path, monkeypatch, shown, cut, journal):
+    """The trial's book, by another connection: as each commit made after the last of these readings left it, and as the entry did. `cut`: the entry is
+    broken off "before" the first of those commits is made, or "after" it."""
+    paths, left, copies, state = opened(monkeypatch), list(shown), [], {"on": False}
+    meters, close, update, made = cash_trial._Seen.meters, cash_trial._close, cash_trial.paired_update, {}
+
+    def changed(read):
+        return lambda: (read(), left.pop(0))[1] if state["on"] and left else shown[-1] if state["on"] else read()
+
+    def updated(*given, **more):
+        found = update(*given, **more)
+        state["on"] = True
+        return found
+
+    def at_it(when):
+        if not left and cut == when and not state.get("cut"):
+            state["cut"] = True
+            raise KeyboardInterrupt
+
+    def copied():
+        at_it("after")
+        if not left:
+            copies.append(str(tmp_path / f"copy-{len(copies)}.db"))
+            with sqlite3.connect(paths[0]) as one, sqlite3.connect(copies[-1]) as other:
+                one.backup(other)
+            last_look.changed(copies[-1], (f"PRAGMA journal_mode = {journal}",))
+
+    def closed(book, *given):
+        book._db._inner = AtEachCommit(book._db._inner, copied, lambda: at_it("before"))
+        return close(book, *given)
+
+    monkeypatch.setattr(cash_trial._Seen, "meters", lambda one, readers: meters(one, [made.setdefault(read, changed(read)) for read in readers]))
+    monkeypatch.setattr(cash_trial, "paired_update", updated)
+    monkeypatch.setattr(cash_trial, "_close", closed)
+    host = OnLinux(piece=4096)
+    with pytest.raises(KeyboardInterrupt) if cut else contextlib.nullcontext():
+        found, *_ = trial(tmp_path, host, journal=journal)
+        assert (found.valid, found.reason, found.report) == (False, "freeze:usage_unknown", None)
+    assert left == [] and host.sim.count("mkdir") == 1 and (cut is None) == (not state.get("cut")) and (copies or cut)
+    last_look.changed(paths[0], (f"PRAGMA journal_mode = {journal}",))
+    return [*copies, paths[0]]
+
+
+@JOURNALS
+@pytest.mark.parametrize("cut", [None, "before", "after"])
+@RISEN
+def test_what_a_count_shows_beyond_its_most_is_known_though_it_went_back_before(tmp_path, monkeypatch, shown, used, cut, journal):
+    """Review 8297579398: one that had gone back was held to its least from there on, and what it then showed beyond its most was in no charge and nowhere
+    said. Each count's most is charged, once; where that is not committed it is in what stops the book. That it went back stops it all the same."""
+    most = [max(was, *(one[i] for one in shown if one[i] < 1e6)) for i, was in enumerate((1.0, 0.04))]
+    for number, path in enumerate(charged_after_it_rose(tmp_path, monkeypatch, shown, cut, journal)):
+        now = rows(path)
+        (left,), (ms, over), marks = [row[2:4] for row in now["handover"]], now["tail"][0][2:4], [json.loads(row[-1]) for row in now["unconfirmed"]]
+        said = [list(one[-1]) for one in marks if one[0] == "account_differs" and one[-1]] + [list(row[3:5]) for row in now["anomaly"]]
+        assert over == 1 and ms == round(1000 * (sum(left) - 1.04)) and ("meter_went_back", "") in said_of(path)[0], number
+        if cut != "before":
+            assert ms == used and list(left) == most, number
+        assert [max(one) for one in zip(left, *said)] == most, number
+        for who in (("mtt", "run-9", "z", False), ("cash", "run-9", "z", False), ("cash", "run-t", "first", True)):
+            assert later(path, 9.0, 9.0, who)[:2] == ("refused", 0)
+
+
 def books_with_a_change_found(tmp_path, monkeypatch, entry, during, amiss, journal, late=False, cut=None):
     """The book as each commit of the entry left it from the one on by which a change was found - 7 ms more in the run before, or a table more, by another
     connection, as the entry's run `during` was under way - and as the entry left it. `late`: it was made after the last permit, as the run was
