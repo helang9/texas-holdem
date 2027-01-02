@@ -3037,7 +3037,7 @@ def test_what_the_last_reading_of_a_trial_shows_used_is_booked_to_its_evaluation
     cost = rows["trial"][1][6] + rows["tail"][1][1]
     assert (found.valid, found.reason) == ((False, "report:over_limit") if over else (True, None))
     assert (cost, rows["tail"][1][2]) == (59_998 + up(late * 1e6 - 1e-3), over)
-    assert often == ["run-t", "run-e"] + ["run-e"] * (late > 0)
+    assert often == ["run-t", "run-e", "run-e"]  # (with nothing more used too: what says that a charge is under way is taken out by it, review 8285079439)
     assert rows["call"] == []  # the stand-in supervisors keep no lines: with none nothing would be asked of how the runs were booked to
     rows["call"] = [(run[0], number, run[7], their(run[0], number, task=run[1], version=run[2], cpu_us=0, overlap_us=0, wall_us=0))
                     for run, watch in zip(rows["run"], whole_trial.watch, strict=True) for number in range(1, len(watch.calls) + 1)]
