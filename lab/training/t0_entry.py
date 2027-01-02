@@ -104,13 +104,31 @@ import contextlib
 import json
 import math
 import os
-import re
 import secrets
 import sqlite3
 import time
 from dataclasses import dataclass, field, replace
 from urllib.parse import quote
 
+from . import book_judgment
+from .book_rows import (
+    _CLEARED,
+    _ENDED,
+    _HALTING,
+    _HELD,
+    _NAME,
+    _PENDING,
+    _SETTLED,
+    _SHA,  # noqa: F401 - others take it from here
+    RESERVE_SECONDS,
+    SHARES,
+    Plan,
+    _left,
+    _plan_error,
+    _runs,
+    _tails,
+    _top,
+)
 from .trial_guard import (
     _UNKNOWN,
     COMPLETED,
@@ -131,25 +149,7 @@ from .trial_guard import (
     run_trial,
 )
 
-SHARES = {"speed": 2 * 3600, "cash": 12 * 3600, "mtt": 10 * 3600}  # processor seconds of one core; 24 hours in all
-_HALTING = ("usage_unknown", "supervisor_failed", "group_not_stopped", "settle_unconfirmed", "open_unconfirmed",
-            "book_unverifiable", "meter_failed")
-_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
-_SHA = re.compile(r"[0-9a-f]{40}")
 _HANDS = 2**62  # hands are bounded by each trial's own budget, not by the share
-
-
-@dataclass(frozen=True)
-class Plan:
-    kind: str  # speed | cash | mtt
-    task: str
-    version: str  # the full commit the run was reviewed at
-    run_id: str
-    book_path: str  # the one book
-    depends_on: tuple[str, ...] = ()  # full commits of what is added to the checkout for the run
-    inputs: tuple[str, ...] = ()  # names of what the run is given: seeds, fixtures
-    first: bool = False  # the first small trial: started once
-    enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -184,45 +184,9 @@ class Record:
     account: Account | None = field(default=None, compare=False, repr=False)
 
 
-def _plan_error(plan):
-    if type(plan) is not Plan:
-        return "bad_plan"
-    if plan.enabled is not True:
-        return "disabled"
-    if type(plan.kind) is not str or plan.kind not in SHARES or type(plan.depends_on) is not tuple or type(plan.inputs) is not tuple:
-        return "bad_plan"
-    texts = (plan.task, plan.run_id, plan.book_path, *plan.depends_on, *plan.inputs)
-    if any(type(x) is not str or not x or not x.isprintable() or len(x) > 300 for x in texts):
-        return "bad_plan"
-    if type(plan.version) is not str or not _SHA.fullmatch(plan.version) or any(not _SHA.fullmatch(x) for x in plan.depends_on):
-        return "bad_plan"
-    if not os.path.isabs(plan.book_path) or type(plan.first) is not bool:
-        return "bad_plan"
-    return "first_not_cash" if plan.first and plan.kind != "cash" else None
-
-
 _RUN = ("CREATE TABLE IF NOT EXISTS run (run_id TEXT PRIMARY KEY, task TEXT NOT NULL, version TEXT NOT NULL, kind TEXT NOT NULL,"
         " first INTEGER NOT NULL, depends_on TEXT NOT NULL, inputs TEXT NOT NULL, trial_id TEXT NOT NULL, state TEXT NOT NULL,"
         " ended TEXT NOT NULL) STRICT")
-_PENDING, _ENDED, _CLEARED = "pending", "ended", "cleared"
-
-
-def _runs(db):
-    """The registered runs, or None when they cannot be read."""
-    try:
-        rows = db.execute("SELECT * FROM run ORDER BY rowid").fetchall()
-        count = db.execute("SELECT count(*), count(DISTINCT run_id) FROM run").fetchall()
-    except sqlite3.Error:
-        return None
-    if count != [(len(rows), len(rows))]:
-        return None
-    for row in rows:
-        if len(row) != 10 or type(row[4]) is not int or any(type(x) is not str for x in (*row[:4], *row[5:])):
-            return None
-        if row[8] not in (_PENDING, _ENDED, _CLEARED):
-            return None
-    return rows
-
 
 _TAIL = ("CREATE TABLE IF NOT EXISTS tail (run_id TEXT PRIMARY KEY, ms INTEGER NOT NULL, over INTEGER NOT NULL, "
          "held INTEGER NOT NULL)")
@@ -236,18 +200,6 @@ _TOP = "CREATE TABLE IF NOT EXISTS highest (one INTEGER PRIMARY KEY CHECK (one =
 _STOP = "stop"  # in `_change`: what follows is asked whether this transaction may be committed
 _RAISE = ("INSERT INTO highest VALUES (1, ?, ?) ON CONFLICT (one) DO UPDATE SET own = max(own, excluded.own), "
           "children = max(children, excluded.children)")
-_HELD, _SETTLED = 1, 2
-
-
-def _top(db):
-    """The highest reading kept in the book - (0, 0) when none is - or None when it cannot be read."""
-    try:
-        rows = db.execute("SELECT own, children FROM highest").fetchall()
-    except sqlite3.Error:
-        return None
-    if len(rows) > 1 or any(_reading(lambda pair=tuple(row): pair) is None for row in rows):
-        return None
-    return tuple(rows[0]) if rows else (0.0, 0.0)
 
 
 def _raised(db, pair):
@@ -553,36 +505,9 @@ def _storable(pair):
         return all(float(x) == x and x < 2**62 for x in pair)
     except (OverflowError, TypeError, ValueError):
         return False  # of a tail: held and not known; held, its last reading in the book, waiting to be taken over
-RESERVE_SECONDS = 1  # of every run's budget, kept back from the trial for what the run costs after it
-
-
-def _tails(db):
-    """{run id: (milliseconds this process spent on the run outside its trial, whether that is still only held)},
-    or None when it cannot be read whole."""
-    try:
-        rows = db.execute("SELECT run_id, ms, over, held FROM tail").fetchall()
-    except sqlite3.Error:
-        return None
-    if any(type(run) is not str or type(ms) is not int or not 0 <= ms < 2**62 or type(over) is not int or over not in (0, 1)
-           or type(held) is not int or held not in (0, _HELD, _SETTLED) for run, ms, over, held in rows):
-        return None
-    return {run: (ms, held) for run, ms, _, held in rows}
 
 
 _ROUNDS = 4  # readings of the meter after a writing of it, before it is given up
-
-
-def _left(db):
-    """{run id: (the meter's reading a settled run left, the run's budget in milliseconds)}, or None when it cannot
-    be read whole."""
-    try:
-        rows = db.execute("SELECT run_id, own, children, limit_ms FROM handover").fetchall()
-    except sqlite3.Error:
-        return None
-    if any(type(run) is not str or _reading(lambda pair=(own, children): pair) is None or type(limit) is not int or limit < 1
-           for run, own, children, limit in rows):
-        return None
-    return {run: ((own, children), limit) for run, own, children, limit in rows}
 
 
 def _keep_highest(db):
@@ -737,17 +662,21 @@ def _begun_unsettled(db, runs, opened):
     try:
         if db.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'begun'").fetchall() == [(0,)]:
             return {}
-        rows, top = {row[0]: row[1:] for row in db.execute("SELECT run_id, own, children FROM begun").fetchall()}, _top(db)
+        read, top = db.execute("SELECT run_id, own, children FROM begun").fetchall(), _top(db)
     except sqlite3.Error:
         return None
-    if top is None:
+    rows = {row[0]: row[1:] for row in read}
+    if top is None or len(rows) != len(read):
         return None
     found = {}
     for run in runs:
         if run[8] == _PENDING and run[0] in rows and run[7] not in opened:
             if _reading(lambda pair=tuple(rows[run[0]]): pair) is None:
                 return None
-            found[run[3]] = found.get(run[3], 0) + sum(_ms(max(high, was), was) for high, was in zip(top, rows[run[0]]))
+            try:
+                found[run[3]] = found.get(run[3], 0) + sum(_ms(max(high, was), was) for high, was in zip(top, rows[run[0]]))
+            except OverflowError:  # a number, and no reading of any meter
+                return None
     return found
 
 
@@ -2238,8 +2167,6 @@ _GUARD_KEYWORDS = ("meter", "clock", "cores", "chunk")  # what a caller may set 
 
 
 def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, more) -> Record:
-    from .book_judgment import stops
-
     trial_id = f"{getattr(plan, 'kind', '')}:{name}"
     more = dict(more)
 
@@ -2347,7 +2274,7 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         """Whether the rows are not what the guard and the entry leave (CASH-11A), where that was not asked yet. Some of it is told by the
         highest reading alone: raised over it, by a refusal, it would be out of sight and the next entry would be let by. So it is not
         raised: the note stands, with what the meter has shown, until somebody has looked into it."""
-        return not note["sound"] and bool(stops(book))
+        return not note["sound"] and bool(book_judgment.stops(book))
 
     def back(code, halted=False, left=None):
         try:
@@ -2573,7 +2500,7 @@ def _run_t0(plan, book, name, budget, roles, step, seen, supervisor, with_free, 
         # bound, here where nobody else can write, before the meter is read for it or anything is taken over. Once a run, and never in
         # one. A book that is torn is told by its own word first; one left above its highest is turned away below, and its note stands.
         if not (note["above"] or _above(left, _shown_by(db, left) or (0.0, 0.0))):
-            if found := stops(book):
+            if found := book_judgment.stops(book):
                 return back(_contradiction(book, runs, waiting[0][0] if waiting else None) or found[0][0], True)
             note["sound"] = True
         # The meter is read here, under the lock, and must be behind neither this entry's reading at the door nor

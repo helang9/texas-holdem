@@ -95,7 +95,7 @@ import json
 import re
 from types import SimpleNamespace
 
-from .t0_entry import (
+from .book_rows import (
     _CLEARED,
     _HALTING,
     _HELD,
@@ -104,6 +104,7 @@ from .t0_entry import (
     RESERVE_SECONDS,
     SHARES,
     Plan,
+    _as_made,
     _left,
     _plan_error,
     _runs,
@@ -742,6 +743,8 @@ def read(book):
     {number: (trial, what the line says, what is not settled in it)}: of the one state the book's connection is in. None where any of
     it cannot be read whole."""
     db = book._db
+    if not _as_made(db):
+        return None
     there = db.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'run'").fetchall() != [(0,)]
     lines, runs, trials = call_lines(db), _runs(db) if there else [], book._history()
     tails, left, over, begun, top = _after(db)
@@ -757,6 +760,11 @@ def read(book):
 def unsure(seen):
     """[(run, the number of a call, word), ...]: each call whose exit or use its own line does not make out."""
     return [(run_id, chunk, why) for run_id, lines in seen.calls.items() for chunk, (_, _, why) in lines.items() if why]
+
+
+def line_of(run_id, chunk, line):
+    """What the line of a call says, or None of one that is no record's text."""
+    return _read_line(run_id, chunk, line)[0]
 
 
 def counted(us):

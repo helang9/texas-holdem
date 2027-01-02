@@ -43,19 +43,20 @@ import sqlite3
 from dataclasses import dataclass
 
 from . import book_judgment
+from .book_rows import _ENDED, _PENDING, _SETTLED, _SHA, _top
 from .t0_entry import (
-    _SHA,
     SHARES,
     Plan,
     _contradiction,
     _left,
+    _ms,
     _plan_error,
     _runs,
     _tails,
     _used,
     precheck,
 )
-from .trial_guard import FAILED
+from .trial_guard import _OPEN, _UNKNOWN, COMPLETED, FAILED, STOPPED, _reading
 
 
 @dataclass(frozen=True)
@@ -104,27 +105,161 @@ def _readable(book):
         return False
 
 
-def _at_least(book, kind):
-    """The milliseconds this kind is known to have been charged, where what it used is not known: its trials that say it, and of one that
-    does not (`unknown`) what the lines of its calls say; and what its runs cost after them. 0 where the book cannot be read."""
+def _share(trial):
+    return trial.split(":", 1)[0]
+
+
+def _each(db, table, columns):
+    """The rows of a table, each for itself: one that cannot be read does not take the others with it."""
     try:
-        seen = book_judgment.read(book)
-        least = 0
-        for run in seen.runs.values() if seen is not None else ():
-            if run[3] == kind:
-                charged = book.charged([trial] if (trial := seen.trials.get(run[7])) else [])
-                told = sum(said["cpu_us"] for _, said, _ in seen.calls.get(run[0], {}).values() if said is not None and book_judgment.counted(said["cpu_us"])) // 1000
-                least += (told if charged is None else charged[0]) + seen.tails.get(run[0], (0,))[0]
-        return least
-    except Exception:  # noqa: BLE001 - what cannot be read says nothing
+        numbers = [number for number, in db.execute(f"SELECT rowid FROM {table}").fetchall()]
+    except sqlite3.Error:
+        return
+    for number in numbers:
+        try:
+            yield from db.execute(f"SELECT {', '.join(columns)} FROM {table} WHERE rowid = ?", (number,)).fetchall()
+        except sqlite3.Error:
+            continue
+
+
+class _Certain:
+    """What is certain to have been used by the runs of a book that is not to be gone by, whatever of it cannot be read (review
+    8306994050): each row for itself, and each use once, though up to four say it - the trial's row, the run's, the lines of its calls
+    and a record. So the trials are first given to the runs, one to one (`_paired`), and of each run the most is taken that one of them says.
+
+    Of a trial that was closed with a use its row says that use. Of any other it says what the guard measured: that books the whole budget
+    for one it does not know to be over where it measured less (`trial_guard`, `closed`), so a sum that is that budget may be what was
+    kept for it and is taken for no measure, and one past it is one. Where the row is not there, or says nothing, the run's own says what it was
+    closed with. Nothing that is only held, or kept, is counted."""
+
+    def __init__(self, book):
+        db, counted, closed = book._db, book_judgment.counted, (COMPLETED, STOPPED, FAILED)
+        self.rows, self.runs, self.ended, self.lines, self.named, self.tails, begun, self.left = {}, {}, {}, {}, {}, {}, {}, set()
+        good, clear = set(), True  # the trials whose row says how they stand and what was used; and whether every row says what it is to say
+        for trial, state, budget, ms, hands in _each(db, "trial", ("trial_id", "state", "budget_cpu_seconds", "cpu_ms", "hands")):
+            if type(trial) is str:
+                known = counted(ms) and (state in closed or counted(budget) and ms > budget * 1000)
+                self.rows[trial] = max(self.rows.get(trial, 0), ms if known else 0)
+                good |= {trial} if state in (*closed, _OPEN, _UNKNOWN) and counted(ms) else set()
+                clear = clear and counted(ms) and counted(hands)
+        for run, kind, trial, state, ended in _each(db, "run", ("run_id", "kind", "trial_id", "state", "ended")):
+            if type(run) is str and type(trial) is str:
+                self.runs[run] = (run, None, None, kind, None, None, None, trial, state)
+                try:
+                    said = json.loads(ended)
+                    if said[0] in closed and counted(said[3]):
+                        self.ended[run] = said[3]
+                except (ValueError, TypeError, IndexError, KeyError, RecursionError):
+                    pass
+        calls = {}
+        for run, chunk, trial, line in _each(db, "call", ("run_id", "chunk", "trial_id", "line")):
+            said = book_judgment.line_of(run, chunk, line) if type(line) is str else None
+            clear = clear and said is not None and (said["run_id"], said["chunk"]) == (run, chunk)
+            if type(run) is str and type(trial) is str:
+                # a line says itself which call of which run it is: written under another, or twice, it is still that one
+                run, chunk = _whose(said, run, chunk, self.runs)
+                self.named.setdefault(run, []).append(trial)
+                if said is not None and counted(said["cpu_us"]):
+                    calls[run, chunk] = max(calls.get((run, chunk), 0), said["cpu_us"])
+        for (run, _), us in calls.items():
+            self.lines[run] = self.lines.get(run, 0) + us
+        for run, ms, held in _each(db, "tail", ("run_id", "ms", "held")):
+            self.left |= {run} if type(run) is str else set()
+            # (any other mark does not say that it was spent; nor is this one of a run nobody has cleared: it is another's, under its name)
+            if type(run) is str and counted(ms) and (held == _SETTLED or held == 0 and self.runs.get(run, ("",))[-1] not in (_PENDING, _ENDED)):
+                self.tails[run] = max(self.tails.get(run, 0), ms)
+        for run, own, children in _each(db, "begun", ("run_id", "own", "children")):
+            if type(run) is str and _reading(lambda pair=(own, children): pair) is not None:
+                begun[run] = tuple(map(max, begun.get(run, (0, 0)), (own, children)))
+        of = self._paired()
+        # a run whose own row is not there, and whose calls are of a trial that is another's: that one's row was given another name
+        owner = {trial: run for run, (trial, _) in of.items()}
+        self.same = {run: owner[trial] for run, trials in self.named.items() if run not in self.runs and run not in of for trial in trials[:1] if trial in owner}
+        # ... or one that left no more than what it cost after its trial, where there is one run of which that is not there
+        strays, without = self.left - set(self.runs) - set(self.named), {run for run, row in self.runs.items() if run not in self.left and row[8] != _PENDING}
+        if len(strays) == len(without) == 1:
+            self.same |= dict(zip(strays, without))
+        self.kinds, self.uses, self.after, top, self.lone = {}, {}, {}, _top(db), {*self.runs, *self.named} - set(of) - set(self.same)
+        for run in {*self.runs, *self.named} - set(self.same):
+            trial, by_name = of.get(run, (None, False))
+            row = self.runs.get(run)
+            words = [*([_share(trial)] if by_name else []), *map(_share, self.named.get(run, ())), *([row[3], _share(row[7])] if row else [])]
+            self.kinds[run] = next((word for word in words if type(word) is str and word in SHARES), None)
+            mine = [run, *(other for other, its in self.same.items() if its == run)]
+            said = [self.rows.get(trial, 0), sum(self.lines.get(one, 0) for one in mine) // 1000]
+            if run in self.ended and trial not in good and (trial is not None or row[7] not in self.rows):  # (not what another's trial came to)
+                said.append(self.ended[run])
+            if trial is None and row and row[8] == _PENDING and run in begun and top is not None:  # cut off: from where it began to the highest there was
+                said.append(_since(begun[run], top))
+            self.after[run] = sum(self.tails.get(one, 0) for one in mine)
+            self.uses[run] = max(said) + self.after[run]
+        self.orphans = {trial: ms for trial, ms in self.rows.items() if trial not in owner}
+        # whether every row can be gone by, and all that names a run, a trial and a share names the same: only then is what the book is charged, a sum by names, of each use once
+        self.agreed = clear and not self.orphans and not strays and not without and set(self.named) <= set(self.runs) and all(
+            row[3] == _share(row[7]) and set(self.named.get(run, ())) <= {row[7]} and of.get(run, (None if row[7] in self.rows else row[7], True)) == (row[7], True) for run, row in self.runs.items())
+
+    def _paired(self):
+        """{run: (its trial, whether either names the other)}: where what was written of them does not agree, by how much of it does - the run's row
+        names the trial, its calls do, the two say the same use - then by what speaks against it, and at the last by the use alone. A trial is of one run, and a run has one."""
+        pairs, by_use = [], {}
+        for trial, ms in self.rows.items():
+            by_use.setdefault(ms, []).append(trial)
+        for run in {**self.runs, **self.named}:
+            row, calls = self.runs.get(run), self.named.get(run, ())
+            for trial in dict.fromkeys([*([row[7]] if row else []), *calls, *(by_use.get(self.ended[run], ()) if self.ended.get(run) else ())]):
+                if trial in self.rows:
+                    told = (bool(row) and row[7] == trial, trial in calls)
+                    alike = self.ended.get(run) == self.rows[trial]
+                    pairs.append((any(told), sum(told) + alike, alike or run not in self.ended, run in self.left, told[0], run, trial))
+        found, taken = {}, set()
+        for named, *_, run, trial in sorted(pairs, key=lambda one: one[:5], reverse=True):
+            if run not in found and trial not in taken:
+                found[run] = trial, named
+                taken.add(trial)
+        return found
+
+    def used(self, kind, history):
+        """... with what is on record: of a run of the book the more of the two, of another its own. A trial of which no run is known may be of a run of
+        the book of which no trial is there, whatever share its name says, or of one on record: of it only what is more than all of that is certain."""
+        uses, beside, others = dict(self.uses), 0, 0
+        for name, said in _by_run(history).items():
+            most, run = max(said, key=lambda one: one.cpu_ms), self.same.get(name, name)
+            if most.kind == kind and not most.identified:
+                beside += most.cpu_ms  # not known to be the book's: its own use
+            elif most.kind == kind and run not in uses:
+                others += most.cpu_ms  # the more that was said is still counted
+            if run in uses:
+                uses[run] = max([uses[run], *(one.cpu_ms for one in said if one.identified and one.kind == self.kinds[run])])
+        lone = sum(uses[run] - self.after[run] for run in self.lone)
+        orphans = sum(ms for trial, ms in self.orphans.items() if _share(trial) == kind)
+        return sum(ms for run, ms in uses.items() if self.kinds[run] == kind) + beside + others + max(orphans - lone - others, 0)
+
+
+def _whose(said, run, chunk, runs):
+    if said is None or type(said["run_id"]) is not str or (said["run_id"] not in runs and run in runs):
+        return run, chunk
+    return said["run_id"], said["chunk"] if book_judgment.counted(said["chunk"]) else chunk
+
+
+def _since(began, top):
+    try:
+        return sum(_ms(max(high, was), was) for high, was in zip(top, began))
+    except OverflowError:  # a number, and no reading of any meter
         return 0
+
+
+def _by_run(history):
+    found = {}
+    for one in history:
+        found.setdefault(one.run_id, []).append(one)
+    return found
 
 
 def audit(book, history, whole=True) -> Audit:
     """The shares as the book at hand and the records in `history` leave them. Reads only. `whole`: every row and every line of a call
     is held to what the guard and the entry leave too (`book_judgment`, CASH-11A) - where a run may be begun. Not where an entry asks in the
     midst of its own run: what it wrote it holds to that itself, row for row (`t0_entry.Accounts`), and that look is part of its cost."""
-    stops, used, unknown = [], dict.fromkeys(SHARES, 0), {kind: [] for kind in SHARES}
+    stops, unknown = [], {kind: [] for kind in SHARES}
     try:
         history = tuple(history)  # read once: what is judged is what is counted
     except TypeError:
@@ -141,7 +276,7 @@ def audit(book, history, whole=True) -> Audit:
                 records[one.run_id] = one  # the more that was said is still counted
         else:
             records[one.run_id] = one
-    db, waiting, trials, first_taken = book._db, None, [], True
+    db, waiting, trials, first_taken, torn, before = book._db, None, [], True, False, bool(stops)
     try:
         tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
         notes = db.execute("SELECT count(*) FROM anomaly").fetchall()[0][0] if "anomaly" in tables else 0
@@ -155,7 +290,7 @@ def audit(book, history, whole=True) -> Audit:
     bound = {}
     if runs is None or tails is None or left is None:
         stops.append(("book_unverifiable", ""))
-        runs = []
+        runs, torn = [], True
     else:
         # The one run that may wait: the last one registered, ended, settled, its reading left - and no other run
         # not cleared, no other reading left. A run before the last cannot wait for a run that came after it and
@@ -198,40 +333,43 @@ def audit(book, history, whole=True) -> Audit:
             stops.append(("meter_went_back", ""))
         if unconfirmed:
             stops.append(("settle_unconfirmed", ""))
-        if whole and not {"run", "call"}.isdisjoint(tables):
+        if whole:  # (whatever tables it has: one that holds no run may hold what belongs to one, or one that cannot be read)
             stops.extend(book_judgment.stops(book))
     in_book = {run[0]: run for run in runs}
+    booked = {kind: None if torn else _used(book, kind) if runs or trials else (0,) for kind in SHARES}
+    beyond = False  # whether a record of a run of the book says another thing than the book
     for one in records.values():
         run = in_book.get(one.run_id)
         if run is None or not one.identified:
-            used[one.kind] += one.cpu_ms  # not a run of the book's, or not known to be: its own use
             if not one.complete:
                 unknown[one.kind].append(one.run_id)
             continue
         try:
             ended = json.loads(run[9])
             total, failed = ended[3] + tails[run[0]][0], ended[0] == FAILED
-        except (ValueError, TypeError, IndexError, KeyError):
+        except (ValueError, TypeError, IndexError, KeyError, RecursionError):
             total, failed = None, None
         same = total is not None and bound.get(run[0]) == (one.task, one.version, one.kind, one.depends_on, one.inputs) \
             and failed is one.failed and (one.cpu_ms == total if one.complete else one.cpu_ms <= total)
         if not same:  # the book's run, said to be another, to have used another sum, or at least more than the book has
             stops.append(("history_conflict", one.run_id))
-        if one.kind in SHARES and one.cpu_ms > (total or 0) and (bound.get(run[0]) or (None,) * 3)[2] == one.kind:
-            used[one.kind] += one.cpu_ms - (total or 0)  # what the record says beyond the book: the least known
+            beyond = True
         if not one.complete:
             unknown[one.kind].append(one.run_id)  # a name in the book does not make the rest of it known
     for kind in SHARES:
-        if runs:
-            booked = _used(book, kind)
-            if booked is None:
-                unknown[kind].append("")  # the book cannot say what this kind's runs used ...
-                # ... which is no record that is short of it: this book is not to be gone by, for any share. Either its rows
-                # are there, and one of them says that it is not known, or it cannot be read.
-                stops.append(("use_in_doubt" if _readable(book) else "book_unverifiable", kind))
-                used[kind] += _at_least(book, kind)
-            else:
-                used[kind] += booked[0]
+        if runs and booked[kind] is None:
+            unknown[kind].append("")  # the book cannot say what this kind's runs used ...
+            # ... which is no record that is short of it: this book is not to be gone by, for any share. Either its rows
+            # are there, and one of them says that it is not known, or it cannot be read.
+            stops.append(("use_in_doubt" if _readable(book) else "book_unverifiable", kind))
+    # What is known to be used: what the book is charged, and the records that are of no run of it. Where something is amiss - then no run
+    # may begin, and nothing waits for this look - what is certain is gone through row by row, and it is the more of the two,
+    # if the first can be said and its names agree.
+    beside = [one for one in records.values() if not (one.run_id in in_book and one.identified)]
+    used = {kind: booked[kind][0] + sum(one.cpu_ms for one in beside if one.kind == kind) if booked[kind] is not None else 0 for kind in SHARES}
+    if None in booked.values() or beyond or before or (whole and stops):
+        certain = _Certain(book)
+        used = {kind: max(certain.used(kind, history), used[kind] if certain.agreed else 0) for kind in SHARES}
     balance = {kind: None if stops or unknown[kind] else SHARES[kind] * 1000 - used[kind] for kind in SHARES}
     # every name that is taken: a run's, a trial's, and the trial a run was registered for - also one that was
     # refused and never opened (review 8153982617)

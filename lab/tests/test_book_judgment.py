@@ -1,16 +1,28 @@
 """CASH-11A: one judgment of what a book says of its own runs, for the read-only summary, for the audit before an entry and for
 the entry as it registers a run. Offline: made-up machines, books in a temporary directory, nothing let by of the judgment."""
 
+import ast
 import json
 import sqlite3
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from training import book_judgment, copy_evidence, ledger_audit, t0_entry, trial_guard
+from training import (
+    book_judgment,
+    book_rows,
+    copy_evidence,
+    ledger_audit,
+    t0_entry,
+    trial_guard,
+)
 from training.ledger_audit import Earlier, audit
 from training.trial_guard import Outcome, TrialBook
 
 from .test_run_material import (
+    DEP,
     JOURNALS,
     OTHER,
     ROLES,
@@ -57,10 +69,21 @@ def rows(path):
         db.close()
 
 
-def audited(made, whole=True):
+def audited(made, whole=True, history=()):
     book = TrialBook(made.path)
     try:
-        return audit(book, (), whole=whole)
+        return audit(book, history, whole=whole)
+    finally:
+        book.close()
+
+
+def entry_says(made, run, history=()):
+    """What the audit says before a run of this name is asked for."""
+    book, label = TrialBook(made.path), Script()
+    label.run_id = run
+    try:
+        plan = t0_entry.Plan("speed", "earlier", OTHER, run, made.path, (SHA,), ("x",), enabled=True)
+        return ledger_audit.entry_error(plan, book, run, trial_guard.Budget(61, 3), label, history)
     finally:
         book.close()
 
@@ -193,6 +216,102 @@ def test_what_is_known_to_be_used_is_counted_where_another_run_s_use_is_not_know
     assert not [one for one in lines if one[2] == "taking_away" and one[3] == "book" and one[4] == "held"], lines
 
 
+NOT_KNOWN = {  # the call, and this process's, the children's and the clock's share at the reading after it; what is booked; what is certain of it
+    "a millisecond past the budget": (Turn(1, how="group", used=2_000_000, took=60_001_000), (58_001_000, 0, 60_001_000), 60_001, 60_001),
+    "past it, the group's in the children's count too": (Turn(1, how="group", used=2_000_000, took=60_001_000, seen=True), (58_001_000, 2_000_000, 60_001_000), 60_001, 60_001),
+    "past it, and the group not waited for yet": (Turn(1, how="not_yet", used=2_000_000, took=60_001_000), (57_001_000, 1_000_000, 60_001_000), 60_001, 60_001),
+    "past it, and no answer": (Turn(1, how="fails", used=2_000_000, took=60_001_000), (58_001_000, 0, 60_001_000), 60_001, 60_001),
+    "past it, no answer, and the children's count rose": (Turn(1, how="fails", used=2_000_000, took=60_001_000), (58_001_000, 1_000_000, 60_001_000), 60_001, 60_001),
+    "just the budget": (Turn(1, how="group", used=2_000_000, took=60_000_000), (58_000_000, 0, 60_000_000), 60_000, 2_000),
+    "less than it": (Turn(1, how="group", used=2_000_000, took=40_000_000), (30_000_000, 0, 40_000_000), 60_000, 2_000),
+    "less than it, the group's in the children's count too": (Turn(1, how="group", used=2_000_000, took=40_000_000, seen=True), (30_000_000, 2_000_000, 40_000_000), 60_000, 2_000),
+}
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("what", list(NOT_KNOWN))
+def test_what_the_guard_measured_of_a_run_that_is_not_known_to_be_over_is_counted_and_what_it_only_kept_is_not(made, journal, what):
+    """Review 8306994050 (1): 58001 ms of its own and two seconds of a group that may go on; the audit said two seconds. The budget that is booked where
+    less was measured is no measure: the line's use is what is left that is certain. Whoever comes next, by the same name or another, adds nothing."""
+    turn, cost, booked, certain = NOT_KNOWN[what]
+    script = Script((turn,), {2: cost})
+    record, = in_turn(made, ("speed", "a", script))
+    changed_to(made, journal)
+    there = rows(made.path)
+    assert record.halted is True and [(row[1], row[-1]) for row in there["trial"]] == [("unknown", booked)]
+    for run in ("a", "b"):
+        for history in ((), (Earlier("speed", "earlier", OTHER, "a", certain, True, (DEP,), ("x",)),), (Earlier("speed", "earlier", OTHER, "a", certain + 7, False, (DEP,), ("x",)),)):
+            found = audited(made, history=history)
+            assert found.stops and set(found.left_ms.values()) == {None}
+            assert found.used_ms == {"speed": certain + 7 * (len(history) and not history[0].complete), "cash": 0, "mtt": 0}
+        assert entry_says(made, run).startswith("halted:") and not [one for one in balances(made) if "left:" in one]
+        script, was = using(), script
+        record, = in_turn(made, ("speed", run, script), before=was)
+        assert (record.outcome.status, record.outcome.hands, record.halted) == ("refused", 0, True) and len(script.made) == 0
+        assert all(rows(made.path)[name] == there[name] for name in ("run", "trial", "call", "tail"))
+
+
+WITH_NO_RUN = {
+    "a run that is not there was begun": (("CREATE TABLE begun (run_id TEXT PRIMARY KEY, own REAL NOT NULL, children REAL NOT NULL)", ()), ("INSERT INTO begun VALUES ('ghost', 1, 1)", ())),
+    "a table of what was begun that lacks a column": (("CREATE TABLE begun (run_id TEXT PRIMARY KEY, own REAL NOT NULL)", ()),),
+    "a highest reading that lacks a column": (("CREATE TABLE highest (one INTEGER PRIMARY KEY, own REAL NOT NULL)", ()),),
+}
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("what", [*WITH_NO_RUN, "nothing"])
+def test_a_book_with_no_run_and_no_call_is_judged_like_any_other(made, journal, what):
+    """Review 8306994050 (2): without those two tables it was not asked, and there was a whole balance of each share; and a new book has one."""
+    TrialBook(made.path).close()
+    changed_to(made, journal)
+    if what == "nothing":
+        assert (audited(made).stops, audited(made).left_ms) == ((), {"speed": SPEED, "cash": CASH, "mtt": MTT}) and entry_says(made, "a") is None
+        record, = in_turn(made, ("speed", "a", using()))
+        assert record.outcome.code == "hand_limit" and audited(made).stops == ()
+        return
+    db = sqlite3.connect(made.path)
+    with db:
+        for sql, given in WITH_NO_RUN[what]:
+            db.execute(sql, given)
+    db.close()
+    for run in ("ghost", "b"):
+        assert audited(made).stops and set(audited(made).left_ms.values()) == {None} and entry_says(made, run).startswith("halted:")
+        assert not [one for one in balances(made) if "left:" in one]
+        script = using()
+        record, = in_turn(made, ("speed", run, script))
+        assert (record.outcome.status, record.outcome.hands, len(script.made)) == ("refused", 0, 0) and rows(made.path).get("run", []) == rows(made.path)["trial"] == []
+
+
+ENDED = {"as it was": None, "a millisecond less": lambda text: text.replace("60000", "59999"), "a millisecond more": lambda text: text.replace("60000", "60001"),
+         "nothing": lambda _: "[]", "no list": lambda _: "7", "nested too deep": lambda _: "[" * 100_000 + "]" * 100_000}
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("record", [None, 60_000, 59_000, 70_000])
+@pytest.mark.parametrize("what", list(ENDED))
+def test_a_run_that_is_on_record_as_well_is_counted_once_whatever_its_own_row_says(made, journal, record, what):
+    """Review 8306994050 (3): what the record said beyond the run's own row was added to what the trial's says: 60001, 120000 - or nothing was said at
+    all. It is one run: the more of the two is counted, once."""
+    before = stopped(made, journal)
+    history = () if record is None else (Earlier("speed", "earlier", OTHER, "late", record, True, (DEP,), ("x",)),)
+    if ENDED[what] is not None:
+        (ended,), = [(row[-1],) for row in rows(made.path)["run"]]
+        changed(made, ("UPDATE run SET ended = ?", (ENDED[what](ended),)))
+    there, found = rows(made.path), audited(made, history=history)
+    assert found.used_ms["speed"] == max(record or 0, 60_000)
+    well = what == "as it was" and record in (None, 60_000)
+    assert (found.stops == ()) is well and set(found.left_ms.values()) == ({SPEED - 60_000, CASH, MTT} if well else {None})
+    assert entry_says(made, "b", history) == (None if well else f"halted:{found.stops[0][0]}")
+    if ENDED[what] is not None:
+        assert not [one for one in balances(made) if "left:" in one]
+        for run in ("late", "b"):
+            script = using()
+            again, = in_turn(made, ("speed", run, script), before=before)
+            assert (again.outcome.status, again.halted, len(script.made)) == ("refused", True, 0)
+            before = script
+        assert all(rows(made.path)[name] == there[name] for name in ("run", "trial", "call", "tail", "handover"))
+
+
 @pytest.mark.parametrize("journal", JOURNALS)
 def test_the_audit_says_what_the_summary_says_of_each_book_the_entry_leaves(ledger, tmp_path, monkeypatch, journal):
     """One of each way out of the guard: a book that is well has its balance from both, and one that is not from neither."""
@@ -208,6 +327,295 @@ def test_the_audit_says_what_the_summary_says_of_each_book_the_entry_leaves(ledg
         assert balances(made) == ({f"left:{ran.kind_left_ms}ms"} if ended else balances(made)) and seen_of(made).doubts == []
         assert ended or not [one for one in balances(made) if "left:" in one]
     assert came == {True, False}
+
+
+def test_what_judges_a_book_imports_nobody_who_asks_it():
+    """Review 8306994050: the entry asks it, and it took the rows' readers from the entry. What both need stands under the two."""
+    of = {module: {name for node in ast.walk(ast.parse(Path(module.__file__).read_text())) if isinstance(node, ast.ImportFrom | ast.Import)
+                   for name in ([node.module] if isinstance(node, ast.ImportFrom) else [one.name for one in node.names])} for module in (book_judgment, book_rows, trial_guard)}
+    ours = {module: {name for name in names if name not in sys.stdlib_module_names} for module, names in of.items()}
+    assert ours == {book_judgment: {"book_rows", "trial_guard"}, book_rows: {"trial_guard"}, trial_guard: set()}
+
+
+def test_each_run_is_gone_through_only_in_a_book_that_is_not_to_be_gone_by(made, monkeypatch):
+    """Not at the looks an entry takes in the midst of its own run, with records bound or without."""
+    before, asked = stopped(made, "DELETE"), []
+    real = ledger_audit._Certain
+    monkeypatch.setattr(ledger_audit, "_Certain", lambda book: asked.append(1) or real(book))
+    in_turn(made, ("speed", "next", using()), before=before)
+    well = (Earlier("speed", "earlier", OTHER, "late", 60_000, True, (DEP,), ("x",)), Earlier("speed", "another", OTHER, "outside", 5, True, (DEP,), ("x",)))
+    assert audited(made, whole=False, history=well).stops == audited(made, history=well).stops == () and asked == []
+    assert audited(made, history=well).used_ms["speed"] == audited(made).used_ms["speed"] + 5
+    more = tuple(Earlier("speed", "earlier", OTHER, run, 70_000, True, (DEP,), ("x",)) for run in ("late", "next"))
+    assert audited(made, history=more).used_ms["speed"] == 140_000 and asked
+
+
+def booked_of(made, *runs):
+    machine = Clockwork(made.path)
+    try:
+        for kind, name, script in runs:
+            machine.run(kind, name, 60, 3, script)
+    finally:
+        machine.book.close()
+    there = rows(made.path)
+    after = {run: ms for run, ms, *_ in there["tail"]}
+    return {row[0].split(":")[1]: (row[-1], after[row[0].split(":")[1]]) for row in there["trial"]}
+
+
+def unstrict(table, *then):
+    """The table made again as it is, but that it takes any value and holds none to be its only one; and what is then done to it."""
+    return (f"CREATE TABLE again AS SELECT * FROM {table}", f"DROP TABLE {table}", f"ALTER TABLE again RENAME TO {table}", *then)
+
+
+ALSO = "INSERT INTO trial VALUES ('speed:u', 'unknown', 'usage_unknown', 60, 3, 3, 60000)"
+RECORD = {"a": ("speed", 40_000), "a more": ("speed", 50_000), "a cash": ("cash", 70_000)}
+# what was done to the book of a, c (speed) and m (cash); the records; what of (a's trial, c's, c's tail) is still certain to have been used, and more
+ALTERED = {
+    "a state that is none": (("UPDATE trial SET state = 'zz' WHERE trial_id = 'speed:a'",), (), (1, 1, 1), 0),
+    "... and a cost that is only held": (("UPDATE trial SET state = 'zz' WHERE trial_id = 'speed:a'", "UPDATE tail SET ms = 56000, held = 1 WHERE run_id = 'c'"), (), (1, 1, 0), 0),
+    "... and on record": (("UPDATE trial SET state = 'zz' WHERE trial_id = 'speed:a'",), ("a",), (1, 1, 1), 0),
+    "the run's row is gone": (("DELETE FROM run WHERE run_id = 'a'",), (), (1, 1, 1), 0),
+    "the run's row is gone, and on record": (("DELETE FROM run WHERE run_id = 'a'",), ("a",), (1, 1, 1), 0),
+    "the run's row is gone, and more on record": (("DELETE FROM run WHERE run_id = 'a'",), ("a more",), (1, 1, 1), "more"),
+    "the run's row and its calls are gone, and on record": (("DELETE FROM run WHERE run_id = 'a'", "DELETE FROM call WHERE run_id = 'a'"), ("a",), (1, 1, 1), 0),
+    "the trial's row is gone": (("DELETE FROM trial WHERE trial_id = 'speed:a'",), (), (1, 1, 1), 0),
+    "the run's row is gone, beside one not known": (("DELETE FROM run WHERE run_id = 'a'", ALSO), (), (1, 1, 1), 0),
+    "two runs of one trial, beside one not known": (("UPDATE run SET trial_id = 'speed:a' WHERE run_id = 'c'", ALSO), (), (1, 1, 1), 0),
+    "a budget of hands that is none": (("UPDATE trial SET budget_hands = -1 WHERE trial_id = 'speed:a'",), (), (1, 1, 1), 0),
+    "no runs": (("DROP TABLE run",), (), (1, 1, 1), 0),
+    "a cost that is none": (("UPDATE tail SET ms = -1 WHERE run_id = 'a'",), (), (1, 1, 1), 0),
+    "on record as of two shares": ((), ("a more", "a cash"), (1, 1, 1), "more"),
+    "a budget that is a text": (unstrict("trial", "UPDATE trial SET budget_cpu_seconds = '60' WHERE trial_id = 'speed:a'"), (), (1, 1, 1), 0),
+    "a budget that is nothing": (unstrict("trial", "UPDATE trial SET budget_cpu_seconds = NULL, state = 'unknown' WHERE trial_id = 'speed:a'"), (), (0, 1, 1), 20_000),
+    "a run of a trial that is none": (("UPDATE run SET trial_id = 'speed:zz' WHERE run_id = 'a'",), ("a",), (1, 1, 1), 0),
+    "... and no calls": (("UPDATE run SET trial_id = 'speed:zz' WHERE run_id = 'a'", "DELETE FROM call"), ("a",), (1, 1, 1), 0),
+    "a run of a trial of another share": (("UPDATE run SET trial_id = 'cash:a' WHERE run_id = 'a'",), ("a more",), (1, 1, 1), "more"),
+    "a run of another's trial, of another share, and no calls": (("UPDATE run SET trial_id = 'cash:m' WHERE run_id = 'a'", "DELETE FROM call"), ("a",), (1, 1, 1), 0),
+    "a trial of another name": (("UPDATE trial SET trial_id = 'speed:zz' WHERE trial_id = 'speed:a'",), ("a",), (1, 1, 1), 0),
+    "a trial of another share": (("UPDATE trial SET trial_id = 'cash:a' WHERE trial_id = 'speed:a'",), (), (1, 1, 1), 0),
+    "a run of another name": (("UPDATE run SET run_id = 'zz' WHERE run_id = 'a'",), ("a",), (1, 1, 1), 0),
+    "a run that is there twice": (("INSERT INTO run SELECT 'zz', task, version, kind, first, depends_on, inputs, trial_id, state, ended FROM run WHERE run_id = 'a'",), ("a",), (1, 1, 1), 0),
+    "a run of another share, and more on record": (("UPDATE run SET kind = 'cash' WHERE run_id = 'a'",), ("a more",), (1, 1, 1), "more"),
+    "a run of no share, and more on record": (("UPDATE run SET kind = 'zz' WHERE run_id = 'a'",), ("a more",), (1, 1, 1), "more"),
+    "a run of another's trial, and more on record": (("UPDATE run SET trial_id = 'speed:c' WHERE run_id = 'a'",), ("a more",), (1, 1, 1), "more"),
+    "a call of another's trial": (("UPDATE call SET trial_id = 'speed:c' WHERE run_id = 'a'",), (), (1, 1, 1), 0),
+    "a call that is there twice": ((*unstrict("call", "INSERT INTO call SELECT * FROM call WHERE run_id = 'a'"), "UPDATE trial SET state = 'unknown', cpu_ms = 60000 WHERE trial_id = 'speed:a'"), (), (0, 1, 1), 20_000),
+    "a cost marked as nothing marks it": (("UPDATE tail SET ms = 56000, held = 'x' WHERE run_id = 'c'",), (), (1, 1, 0), 0),
+    "two costs of one run": (unstrict("tail", "INSERT INTO tail SELECT run_id, 5000000, over, held FROM tail WHERE run_id = 'a'", "INSERT INTO tail VALUES ('a', 1, 0, 0)"), (), (1, 1, 1), "two"),
+}
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize("what", list(ALTERED))
+def test_what_is_certain_to_be_used_is_counted_once_whatever_else_of_the_book_cannot_be_read(made, journal, what):
+    """Our own review of the repair: one row amiss, and the use of all the others was not counted, or what was only held for one was; a run whose
+    own row was gone was counted by its trial and by its record. Nothing of it raises, and nothing can be begun."""
+    of = booked_of(made, ("speed", "a", using(20_000_000, 0, 20_000_000)), ("speed", "c", using(5_000_000)), ("cash", "m", using(7_000_000)))
+    assert [of[run][0] for run in "acm"] == [40_000, 5_000, 7_000]
+    changed_to(made, journal)
+    sqls, records, (a, c, tail), more = ALTERED[what]
+    db = sqlite3.connect(made.path)
+    with db:
+        for sql in sqls:
+            db.execute(sql)
+    db.close()
+    history = tuple(Earlier(kind, "earlier", OTHER, "a", ms, True, (DEP,), ("x",)) for kind, ms in map(RECORD.get, records))
+    there, found = rows(made.path), audited(made, history=history)
+    least = a * 40_000 + c * 5_000
+    after = of["a"][1] + tail * of["c"][1]
+    if more == "two":
+        least, more = least + 5_000_000, 0
+    elif more == "more":  # the record is of the run as a whole
+        least, more = least + 10_000, 0
+    assert least + more <= found.used_ms["speed"] <= least + more + after and 7_000 <= found.used_ms["cash"] <= 7_000 + of["m"][1]
+    assert found.stops and set(found.left_ms.values()) == {None} and entry_says(made, "b", history).startswith("halted:")
+    if sqls:
+        assert not [one for one in balances(made) if "left:" in one]
+        for run in ("a", "b"):
+            script = using()
+            script.count, script.now = [90_000_000, 90_000_000], script.now + 90_000_000_000
+            record, = in_turn(made, ("speed", run, script))
+            assert (record.outcome.status, record.halted, len(script.made)) == ("refused", True, 0)
+        after = rows(made.path)
+        assert all(after.get(name, []) == there.get(name, []) for name in ("run", "trial", "call", "tail"))
+
+
+class Cut(Script):
+    """Cut off at one of the readings of its meter."""
+
+    def __init__(self, at, *given):
+        super().__init__(*given)
+        self.left = at
+
+    def meter(self):
+        self.left -= 1
+        if self.left < 0:
+            raise KeyboardInterrupt
+        return super().meter()
+
+
+def no_call(own):
+    return Script((Turn(how="not_made"),), {0: (own, 0, 5)})
+
+
+def not_over(took):
+    return Script((Turn(1, how="group", used=2_000_000, took=took),), {2: (58_001_000 if took > 60_000_000 else 30_000_000, 0, took)})
+
+
+FIRST = (("speed", "a", lambda: using(20_000_000, 0, 20_000_000), 3_000_000), ("cash", "m", lambda: using(0, 0, 7_000_000), 4_000_000), ("speed", "n", lambda: no_call(11_000_000), 2_000_000))
+# the last run of the book, and what is certain to have been used by it
+LAST = {
+    "one that ended": (lambda: using(0, 0, 7_000_000), 7_000),
+    "past its budget, and not known to be over": (lambda: not_over(60_001_000), 60_001),
+    "not known to be over": (lambda: not_over(40_000_000), 2_000),
+    "cut off before its trial": (lambda: Cut(3, (Turn(3, used=6_000_000, took=5),), {2: (9_000_000, 0, 5)}), 0),
+    "cut off in its trial": (lambda: Cut(7, (Turn(3, used=6_000_000, took=5),), {2: (9_000_000, 0, 5)}), 0),
+}
+
+
+def altered(there):
+    """Every row taken out, and every column of every row made another that says less or names another: [(what, sql, what it is given)]."""
+    runs, trials = [row[0] for row in there["run"]], [row[0] for row in there["trial"]]
+    names = {"run_id": [*runs, "zz"], "trial_id": [*trials, "speed:zz", "cash:zz", "zz:zz"], "kind": ["speed", "cash", "mtt", "zz"], "state": ["zz", "unknown"], "held": [1, -1, "x"],
+             "ended": ["", "[]", "x"], "line": ["", "{}", "x"]}
+    for table in ("run", "trial", "call", "tail", "begun"):
+        columns = book_rows._TABLES[table][0].split()
+        for number, row in enumerate(there.get(table, ())):
+            yield (table, number, "gone"), f"DELETE FROM {table} WHERE rowid = {number + 1}", ()
+            if table in ("run", "call"):  # (a second trial, or a second cost, is one more that says it was used)
+                for other in names[columns[0]]:
+                    yield (table, number, "again as", other), f"INSERT INTO {table} SELECT ?, {', '.join(columns[1:])} FROM {table} WHERE rowid = {number + 1}", (other,)
+            for column, was in zip(columns, row, strict=True):
+                for value in names.get(column, [-1] if type(was) in (int, float) else ["zz"]):
+                    if value != was:
+                        yield (table, number, column, value), f"UPDATE {table} SET {column} = ? WHERE rowid = {number + 1}", (value,)
+                if type(was) is str:
+                    yield (table, number, column, "no text"), f"UPDATE {table} SET {column} = CAST(x'ff' AS TEXT) WHERE rowid = {number + 1}", ()
+
+
+@pytest.mark.parametrize("record", ["none", "the same", "more", "no run of it"])
+@pytest.mark.parametrize("last", list(LAST))
+def test_whatever_one_value_of_a_book_is_made_no_use_is_counted_twice(made, last, record):
+    """Every one of them, where three rounds of our own review had each found some more: never more than what was used, in a share or in all, nothing is raised, and where
+    the book is stopped there is no balance. How much less it may be is said of each kind of damage above."""
+    script, certain = LAST[last]
+    machine, of = Clockwork(made.path), {}
+    try:
+        for kind, name, its, after in (*FIRST, ("speed", "u", script, 0)):
+            try:
+                machine.run(kind, name, 60, 3, its())
+            except KeyboardInterrupt:
+                pass
+            machine.went(after)
+    finally:
+        machine.book.close()
+    there = rows(made.path)
+    tails = {run: ms for run, ms, _, held in there["tail"] if held != 1}
+    trials = {row[0].split(":")[1]: row[-1] for row in there["trial"]}
+    of = {run: trials[run] + tails[run] for run in "amn"}
+    of["u"] = certain + 2_000 + tails.get("u", 0)  # (what went by before it is in its own count, as it took the account over)
+    shares = {"a": "speed", "m": "cash", "n": "speed", "u": "speed"}
+    history = {"none": (), "no run of it": (Earlier("speed", "earlier", OTHER, "day before", 64_820, False, identified=False),)}.get(
+        record, tuple(Earlier(shares[run], "earlier", OTHER, run, ms + 5_000 * (record == "more"), True, (DEP,), ("x",)) for run, ms in of.items()))
+    truth = {kind: sum(ms + 5_000 * (record == "more") for run, ms in of.items() if shares[run] == kind) for kind in ("speed", "cash")}
+    truth["speed"] += 64_820 * (record == "no run of it")
+    source, wrong, seen = sqlite3.connect(made.path), [], 0
+    edits = [(what, sql, given) for what, sql, given in altered(there)]
+    other = SimpleNamespace(path=made.path + ".altered")
+    for what, sql, given in edits:
+        db = sqlite3.connect(other.path, isolation_level=None)
+        source.backup(db)
+        try:
+            db.execute(sql, given)
+        except sqlite3.IntegrityError:  # there is one of that name
+            continue
+        finally:
+            db.close()
+        found, seen = audited(other, history=history), seen + 1
+        # (kept for a trial that is not over, where every row can be read and their names agree: it is charged, as it was)
+        kept = 60_000 - certain if last.startswith(("cut off in", "not known")) else 0
+        moved = what[2] == "kind" or (what[0], what[2]) in (("tail", "run_id"), ("trial", "trial_id"))  # it says that what was used was used of another share: no more in all
+        over = {kind: found.used_ms[kind] - ms for kind, ms in truth.items() if found.used_ms[kind] > ms + kept * (kind == "speed")}
+        if (over and not moved) or sum(found.used_ms.values()) > sum(truth.values()) + kept:
+            wrong.append((what, over))
+        assert not found.stops or set(found.left_ms.values()) == {None}, what
+        assert found.stops == () or entry_says(other, "b", history).startswith("halted:"), what
+    source.close()
+    assert wrong == [] and seen > 200
+
+
+@pytest.mark.parametrize("sql", [
+    "UPDATE trial SET cpu_ms = -1 WHERE trial_id = 'speed:a'",  # its run's row says what it was
+    "UPDATE trial SET hands = -1 WHERE trial_id = 'speed:a'",  # and no whole budget is taken for it
+    "UPDATE trial SET trial_id = 'speed:zz' WHERE trial_id = 'speed:n'", "UPDATE run SET trial_id = 'speed:a' WHERE run_id = 'n'",
+    "DELETE FROM run WHERE run_id = 'n'", "UPDATE run SET ended = CAST(x'ff' AS TEXT) WHERE run_id = 'n'", "UPDATE run SET run_id = 'zz' WHERE run_id = 'n'",
+    "UPDATE call SET line = 'x' WHERE run_id = 'a'", "UPDATE call SET run_id = 'n' WHERE run_id = 'a'"])
+@pytest.mark.parametrize("record", ["none", "the same", "no run of it"])
+def test_what_is_certain_is_not_lost_to_one_value_that_is_amiss(made, sql, record):
+    of = booked_of(made, *((kind, name, its()) for kind, name, its, _ in FIRST))
+    assert of == {"a": (40_000, of["a"][1]), "m": (7_000, of["m"][1]), "n": (11_000, of["n"][1])}
+    history = {"none": (), "no run of it": (Earlier("speed", "earlier", OTHER, "day before", 64_820, False, identified=False),)}.get(
+        record, (Earlier("speed", "earlier", OTHER, "n", sum(of["n"]), True, (DEP,), ("x",)), Earlier("speed", "earlier", OTHER, "a", sum(of["a"]), True, (DEP,), ("x",))))
+    db = sqlite3.connect(made.path)
+    with db:
+        db.execute(sql)
+    db.close()
+    found = audited(made, history=history)
+    assert found.stops and set(found.left_ms.values()) == {None}
+    assert found.used_ms == {"speed": sum(of["a"]) + sum(of["n"]) + 64_820 * (record == "no run of it"), "cash": sum(of["m"]), "mtt": 0}
+
+
+def test_the_tables_are_held_to_what_a_book_is_made_with(made):
+    stopped(made, "DELETE")
+    db = sqlite3.connect(made.path)
+    for sql in (t0_entry._HALT, t0_entry._ODD, t0_entry._BEGUN):
+        db.execute(sql)
+    db.commit()
+    there = {name: db.execute("SELECT name, pk FROM pragma_table_info(?) ORDER BY cid", (name,)).fetchall()
+             for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")}
+    db.close()
+    assert {name: (" ".join(one for one, _ in columns), " ".join(one for one, pk in sorted(columns, key=lambda one: one[1]) if pk)) for name, columns in there.items()} \
+        == {name: book_rows._TABLES[name] for name in there} and set(there) == set(book_rows._TABLES)
+
+
+LACKING = [(ran, table, column) for table, (columns, _) in book_rows._TABLES.items() for column in columns.split()
+           for ran in (False, True) if not ran or table in ("once", "unconfirmed", "anomaly", "halt")]  # (the others have rows by then)
+
+
+@pytest.mark.parametrize("journal", JOURNALS)
+@pytest.mark.parametrize(("ran", "table", "column"), LACKING)
+def test_an_empty_table_that_is_another_is_told_before_a_run_is_registered(made, journal, ran, table, column):
+    """Our own review: a table of trials with no code had no row, so it could be read; the audit had a whole balance, and the entry registered a
+    run that it could then not open."""
+    TrialBook(made.path).close()
+    before = stopped(made, "DELETE") if ran else None
+    changed_to(made, journal)
+    db = sqlite3.connect(made.path)
+    with db:
+        db.execute(f"DROP TABLE IF EXISTS {table}")
+        db.execute(f"CREATE TABLE {table} ({', '.join('x' if one == column else one for one in book_rows._TABLES[table][0].split())})")
+    db.close()
+    there = rows(made.path)
+    assert audited(made).stops and set(audited(made).left_ms.values()) == {None} and entry_says(made, "b").startswith("halted:")
+    assert not [one for one in balances(made) if "left:" in one]
+    for run in ("late", "b"):
+        script = using()
+        record, = in_turn(made, ("speed", run, script), before=before)
+        before = script
+        assert (record.outcome.status, record.halted, len(script.made)) == ("refused", True, 0)
+        assert all(rows(made.path).get(name, []) == there.get(name, []) for name in ("run", "trial", "tail", "call"))
+
+
+def test_a_highest_reading_no_meter_has_is_refused_and_not_raised(made):
+    last_cleared(made)
+    db = sqlite3.connect(made.path)
+    with db:
+        db.execute("INSERT INTO run SELECT 'p', task, version, 'speed', 0, depends_on, inputs, 'speed:p', 'pending', '[]' FROM run WHERE run_id = 'a'")
+        db.execute(t0_entry._BEGUN)
+        db.execute("INSERT INTO begun VALUES ('p', 5, 0)")
+        db.execute("UPDATE highest SET own = 1e308")
+    db.close()
+    assert audited(made).stops and audited(made).used_ms["speed"] >= 9_000 and set(audited(made).left_ms.values()) == {None} and entry_says(made, "b").startswith("halted:")
 
 
 def test_it_is_asked_once_for_a_run_and_never_in_one(made, monkeypatch):
