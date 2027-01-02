@@ -25,6 +25,7 @@ from .test_retired_store import (
     timing,
     trial,
 )
+from .test_t0_entry import settled
 
 from training import cash_trial, chunk_handover, copy_evidence, t0_entry, t0_timing  # isort: skip
 from training.group_supervisor import GroupSupervisor  # isort: skip
@@ -224,7 +225,8 @@ def test_what_is_written_to_the_book_at_the_last_reading_is_found_without_readin
 
 @pytest.mark.parametrize("entry", ["the timing", "the trial"])
 def test_nothing_is_opened_or_read_through_after_the_last_reading(tmp_path, monkeypatch, entry):
-    """What is looked at then is in nobody's figure, so it has a fixed most to it: which files, and what is in memory."""
+    """What is looked at then is in nobody's figure, so it has a fixed most to it: which files, what is in memory, and once the rows that were written
+    last, for what was used since the last charge is booked then (review 8285079439)."""
     host, opens, state = machine() if entry == "the timing" else OnLinux(piece=4096), [], []
     real = sqlite3.connect
     monkeypatch.setattr(sqlite3, "connect", lambda *given, **more: (opens.append(len(state)), real(*given, **more))[1])
@@ -238,7 +240,7 @@ def test_nothing_is_opened_or_read_through_after_the_last_reading(tmp_path, monk
     monkeypatch.setattr(t0_entry.Accounts, "last", lambda one: (opens.append(len(state)), last(one))[1])
     done = at_the_last_reading(monkeypatch, entry, lambda: state.append(None))
     found, *_ = (timing if entry == "the timing" else trial)(tmp_path, host)
-    assert found.valid is True and done == [False] and opens and set(opens) == {0}
+    assert found.valid is True and done == [False] and opens and set(opens) == {0, 1} and opens.count(1) == 2  # (`last`, and its connection)
 
 
 @pytest.mark.parametrize("entry", ["the timing", "the trial"])
@@ -398,10 +400,12 @@ def test_what_is_left_of_the_evaluation_s_last_second_is_reckoned_in_at_the_last
 @pytest.mark.parametrize("shown, clock, also, past", [
     ((1.0, 1.0), False, 0, False), ((1.5, 1.4), False, 0, False), ((1.5, 1.401), False, 0, True), ((1.5, 1.4), False, 1, True), ((1.5, 1.401), False, -1, False),
     ((0.999, 1.0), False, 0, True), ((1.0, 0.999), False, 0, True), (None, False, 0, True), ((1.0, float("nan")), False, 0, True), ((1.0, 1.0), True, 0, True)])
-def test_what_is_past_the_limit_at_the_last_reading(shown, clock, also, past):
+def test_what_is_past_the_limit_at_the_last_reading(tmp_path, shown, clock, also, past):
     """100 ms of 1000 used in the trial, none after it; the reading left was (1.0, 1.0)."""
-    one = SimpleNamespace(waiting=lambda run_id: ((1.0, 1.0), 1000, 100, (0, 0)), _last_id=lambda: "r")
-    assert t0_entry.Accounts.past(one, lambda: shown, lambda: clock, also) is past
+    book, _, one, _ = settled(str(tmp_path / "t0.db"))
+    one.waiting = lambda run_id: ((1.0, 1.0), 1000, 100, (0, 0))
+    assert one.past(lambda: shown, lambda: clock, also) is past
+    book.close()
 
 
 def test_how_long_the_records_are_looked_at_has_a_bound(monkeypatch):

@@ -383,14 +383,23 @@ class _OrderedCounts:
 
     def __init__(self):
         self.high, self.back, self.since = [None, None], False, [None, None]
+        self.stepped = False  # as `back`, but for a reading that was only broken off
         self.raw = None  # [what a reader was last given by its meter], before it is judged
 
     def note(self, book, run_id, trial_id):
         """A count that went back is written into the book, to the run it was seen under: a reading that cannot be
         trusted is not a limit passed with a use that is known. The book is stopped by it, as by the entry's own."""
-        # a note that cannot be written: the book is stopped by the other mark - once
-        if self.back and not note_back(book, run_id, [0.0 if x is None else x for x in self.high]) and book.unconfirmed() == []:
-            hold_open(book, trial_id)
+        if self.back:
+            noted = False
+            try:
+                noted = note_back(book, run_id, self.noted())
+            finally:  # a note that cannot be written: the book is stopped by the other mark - once
+                if not noted and book.unconfirmed() == []:
+                    hold_open(book, trial_id)
+
+    def noted(self):
+        """The highest of each count, for the note of one that went back."""
+        return [0.0 if x is None else x for x in self.high]
 
     def keep(self, book, run_id, trial_id, meter, over, accounts=None):
         """Book to the settled run `run_id` what the counts are known to have reached since the reading it left -
@@ -409,7 +418,9 @@ class _OrderedCounts:
             return None if None in self.high else tuple(self.high)  # (or nothing is known but that it cannot be trusted)
 
         charge_after(book, run_id, highest, over=lambda: over is True or self.back, accounts=accounts)
-        if not asked:  # nothing was charged by it: whether it has gone back is told all the same
+        # nothing was charged by it: whether it has gone back is told all the same - but not of a book that was found amiss: what the meter
+        # showed then would be charged to nobody, and nothing would say so
+        if not asked and (accounts is None or accounts.wrong is None):
             highest()
         self.note(book, run_id, trial_id)
 
@@ -426,12 +437,13 @@ class _OrderedCounts:
         def read():
             try:
                 self.raw = [meter()]
-            except BaseException:
+            except BaseException as error:
                 self.back = True  # one that raises, raises to whoever asked - and has been seen to
+                self.stepped = self.stepped or isinstance(error, Exception)
                 raise
             now, = self.raw
             if type(now) is not tuple or len(now) != 2:
-                self.back = True
+                self.back = self.stepped = True
                 return now
             for i in (0, 1):
                 # a count that is no finite number is no count: it is never the highest shown (an infinity kept
@@ -444,7 +456,7 @@ class _OrderedCounts:
                 if sound and self.since[i] is None:
                     self.since[i] = now[i]
                 if not sound or now[i] - self.since[i] > _MOST_AFTER or (self.high[i] is not None and now[i] < self.high[i]):
-                    self.back = True
+                    self.back = self.stepped = True
                 else:
                     self.high[i] = now[i]
             return now
@@ -583,7 +595,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
     except Exception:  # noqa: BLE001 - records that cannot be read through are none
         return Timing(False, "bad_history")
     accounts = Accounts(book, path, beside.stays)
-    accounts.answers, accounts.most = lambda: counts.raw, lambda: tuple(counts.high)
+    accounts.answers, accounts.most, accounts.behind = lambda: counts.raw, lambda: tuple(counts.high), lambda: counts.noted() if counts.stepped else None
     # what was written and confirmed of each arm's run: the book is held to it, whole
     ending.append(accounts)
     try:
@@ -734,7 +746,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
             # ... and at the moment a group is made, a worker started or a hand let go, by whoever does it, after its last look
             # at the clock (review of c274492): whose both are, down to their systems - eight names in memory, and no more.
             given["with_bound"] = bound
-            given["with_base"] = accounts.rests  # before anything of the book is changed there
+            given["with_settled"], given["with_base"] = accounts.settled, accounts.rests  # before anything of the book is changed there
             accounts.entered()
             # (a copy of this entry's own: what is given out is this, whatever is made of the run's own object afterwards)
             record = copy.deepcopy(table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given))

@@ -220,6 +220,7 @@ class _Seen:
 
     def __init__(self):
         self._cells, self._made, self.back, self.behind = {}, {}, False, False
+        self.stepped = False  # as `behind`, but for a reading that was only broken off
         self.raw = None  # [what a reader was last given by its meter], before it is judged
 
     def _cell(self, readers, new):
@@ -260,23 +261,24 @@ class _Seen:
             def reader():
                 try:
                     self.raw = [read()]  # one that raises, raises to whoever asked
-                except BaseException:
+                except BaseException as error:
                     self.behind = True
+                    self.stepped = self.stepped or isinstance(error, Exception)
                     raise
                 now, = self.raw
                 if type(now) is not tuple or len(now) != 2:
-                    self.back = self.behind = True  # no reading: what was used is not known by this meter
+                    self.back = self.behind = self.stepped = True  # no reading: what was used is not known by this meter
                     return now
                 out = list(now)
                 for i in (0, 1):
                     if not _finite(now[i]):
                         # A count that is no number - an int no float can hold among them (review 8151776750) -
                         # is passed on as no number, and the other as it is read.
-                        out[i], self.back, self.behind = math.nan, True, True
+                        out[i], self.back, self.behind, self.stepped = math.nan, True, True, True
                     elif low[i] is not None:
                         out[i] = low[i] = min(low[i], now[i])
                     elif high[i] is not None and now[i] < high[i]:
-                        low[i], self.back, self.behind = now[i], True, True
+                        low[i], self.back, self.behind, self.stepped = now[i], True, True, True
                     else:
                         high[i] = now[i]
                 return tuple(out)
@@ -932,7 +934,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         return Trial(False, "evaluation:inputs_changed")
     # What is written and confirmed of each run from here on: the book is held to it, whole (CASH-10C, review of ce6713f).
     accounts = waiting["accounts"] = Accounts(book, plan.book_path, beside_both.stays)
-    accounts.answers, accounts.most = lambda: seen.raw, seen.most
+    accounts.answers, accounts.most, accounts.behind = lambda: seen.raw, seen.most, lambda: seen.noted() if seen.stepped else None
     waiting["ending"].append(accounts)
     otherwise = lambda: f"{_SIDES[accounts.wrong[0]]}:{accounts.wrong[1]}"
     # Whose both supervisors are, down to their systems: asked last of what each run is held to, and at the moment a group is
@@ -944,7 +946,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
         # (a copy of this entry's own: what is given out is this, whatever is made of the run's own object afterwards)
         trained = copy.deepcopy(training.run(
             plan, book, name, budgets[0], supervisor=training_supervisor, with_free=((evaluation_plan.run_id, f"cash:{later}"),),
-            with_reserve_ms=budgets[1].cpu_seconds * 1000, with_base=accounts.rests,
+            with_reserve_ms=budgets[1].cpu_seconds * 1000, with_base=accounts.rests, with_settled=accounts.settled,
             with_held=lambda: None if apart() is None and sitting.held() and accounts.taken_over(plan.run_id) is None
             and beside_both.last(evidence) is None and bound() is None else "not_held", with_bound=bound, **measures))
     except FlowError as failed:
@@ -1091,7 +1093,7 @@ def _trial(plan, book, name, training, expected, parent, parameter, value, evalu
     try:
         # under the registration's lock and before every permit: the same question of the flows, once more
         judged = copy.deepcopy(evaluation.run(
-            evaluation_plan, book, later, budget, supervisor=evaluation_supervisor, with_base=accounts.rests,
+            evaluation_plan, book, later, budget, supervisor=evaluation_supervisor, with_base=accounts.rests, with_settled=accounts.settled,
             with_held=lambda: None if apart() is None and seats.held() and accounts.taken_over(evaluation_plan.run_id) is None
             and beside_both.last(evidence) is None and bound() is None else "not_held", with_bound=bound, **evaluating))
     except FlowError as failed:

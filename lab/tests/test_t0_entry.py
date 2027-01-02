@@ -2019,14 +2019,20 @@ SEVEN_LESS = "UPDATE tail SET ms = ms - 7 WHERE run_id = 'run-1';"
 
 def two_runs(path, journal):
     """A book with two settled runs: 125 ms of the first's, and the second's reading left at (1, 1.625)."""
+    the_second_of_two(path, journal)
+    return TrialBook(path)
+
+
+def the_second_of_two(path, journal):
+    """`two_runs`, and the record of the second."""
     journal_of(path, journal)
     left_at(path, 1.0, 1.0)
     book = TrialBook(path)
     assert charge_after(book, "run-1", lambda: (1.0, 1.125)) == (125, False)
     book.close()
-    enter(path, (1.0, 1.125), "run-2")
+    record, _ = enter(path, (1.0, 1.125), "run-2")
     assert [row[:2] for row in rows_of(path, "tail")] == [("run-1", 125), ("run-2", 0)] and rows_of(path, "handover")[-1][1:3] == (1.0, 1.625)
-    return TrialBook(path)
+    return record
 
 
 @JOURNALS
@@ -2249,3 +2255,203 @@ def test_a_book_that_is_stopped_stays_so_whichever_statement_fails(path, journal
         assert rows_of(one, "tail")[0][1] == rows_of(path, "tail")[0][1]
 
     assert failing(tried, lasting) > 20
+
+
+class Afterwards(Broken):
+    """Broken off as the statement came back: it is done."""
+
+
+class CutOff(sqlite3.Connection):
+    """A connection on which the statements numbered in `at` come to nothing, each by what is raised there, once - or are done, and then broken
+    off (`Afterwards`). All of them share the count."""
+
+    at, seen, hit = {}, 0, 0
+
+    def execute(self, sql, *given):
+        if CutOff.at:
+            CutOff.seen += 1
+            if CutOff.seen in CutOff.at:
+                CutOff.hit += 1
+                if type(CutOff.at[CutOff.seen]) is Afterwards:
+                    super().execute(sql, *given)
+                raise CutOff.at[CutOff.seen]
+        return super().execute(sql, *given)
+
+
+@pytest.fixture
+def cut(monkeypatch):
+    """`cut(do, *kinds)`: `do(number, asked)` with each statement in its turn broken off, or failing, as the first of `kinds`, and those
+    after it, one by one, as the others."""
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **more: connect(*args, **{"factory": CutOff, **more}))
+
+    def each(do, *kinds, apart=1, most=400):
+        for number in range(1, most):
+            def asked(what, *args, number=number, **more):
+                CutOff.seen = CutOff.seen if CutOff.at else 0
+                CutOff.at = {number + n * apart: kind for n, kind in enumerate(kinds)}
+                try:
+                    return what(*args, **more)
+                except (sqlite3.Error, Broken):
+                    return None
+            CutOff.at, CutOff.hit = {}, 0
+            try:
+                do(number, asked)
+            finally:
+                CutOff.at = {}
+            if not CutOff.hit:
+                return number - 1
+        raise AssertionError("there is no end to it")
+    yield each
+    CutOff.at = {}
+
+
+FAILED = sqlite3.OperationalError("disk I/O error")
+KINDS = [(Broken(),), (Afterwards(),), (FAILED,), (Broken(), Broken()), (Afterwards(), FAILED), (Broken(), FAILED), (FAILED, Broken()), (FAILED, FAILED)]
+
+
+def told_as(what):
+    return "-".join({Broken: "cut", Afterwards: "done and cut"}.get(type(one), "failed") for one in what) if type(what) is tuple else str(what)
+
+
+def told(path, count):
+    """Whether what was shown is in a charge, or in what the book says of itself."""
+    return any(row[2] == count for row in rows_of(path, "handover")) or any(
+        str(count) in str(row) for table in ("unconfirmed", "anomaly", "halt") if table in tables_of(path) for row in rows_of(path, table))
+
+
+@JOURNALS
+@pytest.mark.parametrize("kinds", [(Broken(),), (Afterwards(),), (FAILED,)], ids=["cut", "done and cut", "failed"])
+def test_a_change_that_was_found_stops_the_book_wherever_the_writing_of_that_is_broken_off(path, journal, cut, kinds):
+    """The mark was written and not committed; the same connection found it there as the entry ended, and closing took it away. Or the one try there
+    was to begin failed."""
+    first = path + ".0"
+    record, looks = the_second_of_two(first, journal), []
+
+    def tried(number, asked):
+        one = f"{path}.{number}"
+        copied(first, one)
+        book = TrialBook(one)
+        accounts = kept(Accounts(book, one), record)
+        put(one, SEVEN_LESS)
+        asked(accounts.last)
+        asked(accounts.end)
+        CutOff.at = {}
+        assert not book._db.in_transaction, number
+        book.close()
+        if accounts.wrong is None:
+            looks.append(number)  # (broken off before it was found: nobody knows of it)
+            return
+        assert rows_of(one, "tail")[0][1] == 118
+        nobody_begins(one, [(1.0, 2.25), (9.0, 9.0)])
+
+    assert cut(tried, *kinds) > len(looks) + 5 and looks == list(range(1, len(looks) + 1)) and (not looks or isinstance(kinds[0], Broken))
+
+
+@JOURNALS
+@pytest.mark.parametrize("kinds", KINDS, ids=told_as)
+def test_a_meter_that_went_back_is_noted_wherever_the_note_is_broken_off(path, journal, cut, kinds):
+    first = path + ".0"
+    two_runs(first, journal).close()
+
+    def tried(number, asked):
+        one = f"{path}.{number}"
+        copied(first, one)
+        book = TrialBook(one)
+        found = asked(note_back, book, "run-2", (1.0, 1.75))
+        CutOff.at = {}
+        assert not book._db.in_transaction, number
+        book.close()
+        if found is None and len(kinds) == 1 or found:
+            assert [row[2:] for row in rows_of(one, "anomaly")] == [(1.0, 1.75)], number
+
+    assert cut(tried, *kinds) >= 7
+
+
+@JOURNALS
+@pytest.mark.parametrize("held_to", [True, False])
+@pytest.mark.parametrize("kinds, apart", [(kinds, apart) for kinds in KINDS for apart in range(1, 9) if len(kinds) > 1 or apart == 1], ids=told_as)
+def test_what_the_meter_showed_is_charged_or_said_whatever_two_things_go_wrong(path, journal, cut, kinds, held_to, apart):
+    """Of a charge: what was shown was in no charge and nowhere said, though the book took what was written the next moment."""
+    first, children = path + ".0", 1.875
+    record = the_second_of_two(first, journal)
+
+    def tried(number, asked):
+        one, shown = f"{path}.{number}", []
+        copied(first, one)
+        book = TrialBook(one)
+        accounts = kept(Accounts(book, one), record) if held_to else None
+        asked(charge_after, book, "run-2", lambda: shown.append(1) or (1.0, children), accounts=accounts)
+        if held_to:
+            asked(accounts.end)
+        CutOff.at = {}
+        assert not book._db.in_transaction, number
+        book.close()
+        if shown:
+            assert told(one, children), number
+            assert rows_of(one, "handover")[-1][2] == children or stops_of(one), number
+
+    assert cut(tried, *kinds, apart=apart) > 20
+
+
+@JOURNALS
+@pytest.mark.parametrize("error", [Broken(), Afterwards(), None], ids=["cut", "done and cut", "not at all"])
+def test_a_count_that_went_back_and_up_again_is_in_the_book_when_that_is_closed(path, journal, error, cut):
+    """Review 8292611662: what was used is charged, once, and the note of the step back is there, or the entry that saw it is the last to know."""
+    from training.t0_timing import _OrderedCounts
+
+    journal_of(path, journal)
+    book, _, accounts, _ = settled(path)
+    counts, shown = _OrderedCounts(), [(5.0, 2.5)]
+    meter = counts.of(lambda: shown[-1])
+    counts.keep(book, "run-1", "cash:a", meter, False, accounts)
+    shown.append((4.875, 2.5))
+    meter()
+    shown.append((5.125, 2.5))
+    assert charge_after(book, "run-1", meter, accounts=accounts) == (125, False)
+    real = t0_entry._noted
+
+    def noted(db, *given):
+        if error is not None and not CutOff.at:
+            CutOff.seen, CutOff.at = 0, {}
+            done = real(db, *given)
+            CutOff.at = {2: error}  # the look whether there is one, and then the commit
+            return done
+        return real(db, *given)
+
+    t0_entry._noted = noted
+    try:
+        with pytest.raises(Broken) if error is not None else contextlib.nullcontext():
+            counts.note(book, "run-1", "cash:a")
+    finally:
+        t0_entry._noted = real
+    assert error is None or CutOff.hit
+    CutOff.at = {}
+    accounts.end()
+    assert not book._db.in_transaction
+    book.close()
+    assert rows_of(path, "tail")[0][1] == 125 and [row[2:] for row in rows_of(path, "anomaly")] == [(5.125, 2.5)]
+    nobody_begins(path, [(5.125, 2.5), (9.0, 9.0)])
+
+
+@JOURNALS
+@pytest.mark.parametrize("moved", [True, False])
+def test_a_last_reading_broken_off_before_anything_was_shown_lets_go_of_the_book_only_as_it_was(path, journal, moved):
+    """What says that a reading is taken is taken out again when the meter was broken off: not where somebody wrote to the book meanwhile, for
+    nobody has looked at it then (review 8295017023)."""
+    journal_of(path, journal)
+    book, _, accounts, _ = settled(path)
+    assert accounts.amiss() is None  # (looked at whole, as an entry's are from its first registration on)
+
+    def meter():
+        if moved:
+            with sqlite3.connect(path) as other:
+                other.execute("UPDATE tail SET ms = ms + 7")
+            other.close()
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        accounts.past(meter, lambda: False)
+    assert (accounts.wrong is not None, len(book.unconfirmed())) == ((True, 1) if moved else (False, 0))
+    book.close()
+    assert enter(path, (9.0, 9.0), "run-9", kind="mtt")[1] == (0 if moved else 1)

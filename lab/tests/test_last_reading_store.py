@@ -6,6 +6,7 @@ Needs what `test_last_moment_store` needs, and is skipped without it. Every mach
 
 import contextlib
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -36,7 +37,7 @@ from .test_retired_store import (
     timing,
     trial,
 )
-from .test_t0_entry import enter, no_clock, one_read_fails
+from .test_t0_entry import NOT_TAKEN, enter, no_clock, one_read_fails
 
 from training import cash_trial, chunk_handover, copy_evidence, t0_entry, t0_timing, trial_guard, wire_handover  # isort: skip
 from training.wire_handover import decode  # isort: skip
@@ -1583,3 +1584,462 @@ def test_what_was_shown_between_the_runs_is_said_whatever_breaks_off_the_charge_
     for now in ((left, 9.0), (9.0, 9.0)):
         for run in (("mtt", "run-9", "z", False), ("cash", "run-8", "z", False)):
             assert charged or later(path, *now, run)[1] == 0
+
+
+class Turned:
+    """The entry's own connection, on which one statement fails or is broken off, once, where `who` asks it: before it is done, or `after`."""
+
+    def __init__(self, db, sql, who, error, after=False):
+        self._db, self._sql, self._who, self._error, self._after = db, sql, who, error, after
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+    def execute(self, sql, *given):
+        if sql == self._sql and self._error is not None:
+            frame, names = sys._getframe(1), []
+            while frame and len(names) < 12:
+                names.append(frame.f_code.co_name)
+                frame = frame.f_back
+            if self._who in names:
+                error, self._error = self._error, None
+                if self._after:
+                    self._db.execute(sql, *given)
+                raise error
+        return self._db.execute(sql, *given)
+
+
+WRONG_ONCE = {"broken off before it": ("last", "COMMIT", "stop", KeyboardInterrupt(), False), "broken off after it": ("last", "COMMIT", "stop", KeyboardInterrupt(), True),
+              "not at all": ("last", "COMMIT", "stop", None, False), "failed": ("rested", "BEGIN IMMEDIATE", "end", sqlite3.OperationalError("disk I/O error"), False)}
+
+
+def found_and_written_once(tmp_path, monkeypatch, entry, runs, how, journal):
+    """The book after an entry of which 7 ms were written to the first run by another, which it found with `runs` of its own settled, and the
+    writing of the stop went wrong once, as `how` says (`WRONG_ONCE`)."""
+    look, sql, who, error, after = WRONG_ONCE[how]
+    host, paths, looks = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch), []
+    at = lambda: str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
+    real = getattr(t0_entry.Accounts, look)
+
+    def asked(one):
+        if not looks and len(one._runs) == runs:
+            last_look.changed(at(), ("UPDATE tail SET ms = ms + 7 WHERE run_id = ?", FIRST[entry]))
+            looks.append([list(row) for row in rows(at())["tail"]])
+            one._book._db._inner = Turned(one._book._db._inner, sql, who, error, after)
+            looks.append(one._book._db._inner)
+        return real(one)
+
+    monkeypatch.setattr(t0_entry.Accounts, look, asked)
+    with pytest.raises(KeyboardInterrupt) if type(error) is KeyboardInterrupt else contextlib.nullcontext():
+        found, *_ = (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
+        assert not found.valid
+    assert looks and looks[1]._error is None and [list(row) for row in rows(at())["tail"]] == looks[0]  # (what was charged is, once)
+    return at()
+
+
+@JOURNALS
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+@pytest.mark.parametrize("runs, how", [*[(runs, how) for runs in (1, 2) for how in WRONG_ONCE if how != "failed"], (2, "failed")])
+def test_a_change_an_entry_has_found_stops_the_book_though_the_writing_of_that_went_wrong_once(tmp_path, monkeypatch, entry, runs, how, journal):
+    """Reviews 8291232821, 8292611662: what was written of it and not committed was taken for a stop by the connection that had it open; and where the
+    one try failed there was none. By another connection, once the book is closed, it is there."""
+    path = found_and_written_once(tmp_path, monkeypatch, entry, runs, how, journal)
+    assert said_of(path)[0] == (("settle_unconfirmed", ""),)
+    for who in (("mtt", "run-9", "z", False), ("speed", FIRST[entry], "z", False), ("cash", FIRST[entry], "z", False)):
+        assert later(path, 9.0, 9.0, who)[:2] == ("refused", 0)
+
+
+@JOURNALS
+def test_a_meter_seen_to_go_back_between_the_charges_is_noted_though_the_note_was_broken_off(tmp_path, monkeypatch, journal):
+    """It showed less and then more again: there is nothing of it but the note."""
+    of, charge, dips = t0_timing._OrderedCounts.of, t0_timing.charge_after, []
+
+    def dipped(one, meter):
+        return of(one, lambda: (meter()[0] - 0.125, meter()[1]) if dips == [1] else meter())
+
+    def charged(book, run_id, meter, *given, **more):
+        if run_id == LAST["the timing"] and not dips:
+            dips.append(1)
+            meter()
+            dips.append(2)
+            book._db._inner = Turned(book._db._inner, "COMMIT", "note_back", KeyboardInterrupt())
+        return charge(book, run_id, meter, *given, **more)
+
+    monkeypatch.setattr(t0_timing._OrderedCounts, "of", dipped)
+    monkeypatch.setattr(t0_timing, "charge_after", charged)
+    with pytest.raises(KeyboardInterrupt):
+        timing(tmp_path, machine(), journal=journal)
+    path = str(tmp_path / "t0.db")
+    assert dips == [1, 2] and len(rows(path)["anomaly"]) == 1 and ("meter_went_back", "") in said_of(path)[0]
+    assert later(path, 9.0, 9.0, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
+
+
+@JOURNALS
+@pytest.mark.parametrize("how", ["nothing is read", "nothing is taken"])
+def test_between_the_arms_the_meter_is_not_asked_where_nothing_would_stop_the_book(tmp_path, monkeypatch, how, journal):
+    """Arm a's closing was refused for that, and then its counts were read all the same: 125 ms that were in no charge and nowhere said."""
+    path, on, asked, last, end, of = str(tmp_path / "t0.db"), [], [], t0_entry.Accounts.last, t0_entry.Accounts.end, t0_timing._OrderedCounts.of
+    triggers = [sql for sql in NOT_TAKEN if sql.startswith("CREATE TRIGGER")]
+
+    def failing(one):
+        db = one._book._db._inner
+        if how == "nothing is read":
+            db.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ else sqlite3.SQLITE_OK)
+        else:
+            last_look.changed(path, (t0_entry._HALT,), *((sql,) for sql in triggers))
+        on.append(db)
+        return last(one)
+
+    def ended(one):
+        end(one)
+        for db in on:
+            db.set_authorizer(None)
+
+    monkeypatch.setattr(t0_entry.Accounts, "last", failing)
+    monkeypatch.setattr(t0_entry.Accounts, "end", ended)
+    monkeypatch.setattr(t0_timing._OrderedCounts, "of", lambda one, meter: of(one, lambda: (on and asked.append(1), meter())[1]))
+    found, *_ = timing(tmp_path, machine(), journal=journal)
+    assert on and not found.valid and asked == [] and rows(path)["tail"][0][2] == 0
+
+
+class Nth(Turned):
+    """The same on the `nth` statement of all, from when it is put there."""
+
+    def __init__(self, db, nth, error, after=False):
+        super().__init__(db, None, None, error, after)
+        self.left = nth
+
+    def execute(self, sql, *given):
+        self.left -= 1
+        if self.left == 0:
+            error, self._error = self._error, None
+            if self._after:
+                self._db.execute(sql, *given)
+            raise error
+        return self._db.execute(sql, *given)
+
+
+@JOURNALS
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("arm", ["speed-a", "speed-b"])
+def test_a_meter_seen_to_go_back_stops_the_book_wherever_the_closing_before_the_note_is_broken_off(tmp_path, monkeypatch, arm, after, journal):
+    """The note was kept from being lost where it was written, and the way to it was not: the charge before it was broken off, and nobody knew."""
+    of, charge, state = t0_timing._OrderedCounts.of, t0_timing.charge_after, {}
+
+    def dipped(one, meter):
+        return of(one, lambda: (meter()[0] - 0.125, meter()[1]) if state.get("dip") == 1 else meter())
+
+    def charged(book, run_id, meter, *given, **more):
+        if run_id == arm and "dip" not in state:
+            state["dip"] = 1
+            meter()
+            state["dip"], inner = 2, book._db._inner
+            state["at"] = book._db._inner = Nth(inner, state["n"], KeyboardInterrupt(), after)
+            try:
+                return charge(book, run_id, meter, *given, **more)
+            finally:
+                book._db._inner = inner
+        return charge(book, run_id, meter, *given, **more)
+
+    monkeypatch.setattr(t0_timing._OrderedCounts, "of", dipped)
+    monkeypatch.setattr(t0_timing, "charge_after", charged)
+    for n in range(1, 400, 5):
+        state.clear()
+        state["n"] = n
+        here = tmp_path / str(n)
+        here.mkdir()
+        cut = True
+        try:
+            timing(here, machine(), journal=journal)
+            cut = False
+        except KeyboardInterrupt:
+            pass
+        path = str(here / "t0.db")
+        assert said_of(path)[0] != (), n
+        for reading in ((1.0, 1.0), (9.0, 9.0)):
+            with sqlite3.connect(path) as one, sqlite3.connect(f"{path}{reading[0]}") as other:
+                one.backup(other)
+            assert later(f"{path}{reading[0]}", *reading, ("mtt", "run-9", "z", False))[:2] == ("refused", 0), n
+        if not cut:
+            assert n > 20
+            return
+    raise AssertionError("there is no end to it")
+
+
+@JOURNALS
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), None], ids=["cut", "not at all"])
+def test_and_so_on_the_trial_s_way_out(tmp_path, monkeypatch, error, journal):
+    paths, real, seen = opened(monkeypatch), cash_trial._close, []
+
+    def close(book, waiting, found):
+        waiting["seen"].behind = waiting["seen"].stepped = True  # (as a count that showed less, and then more again, leaves it)
+        seen.append(Turned(book._db._inner, "BEGIN IMMEDIATE", "charge_after", error))
+        book._db._inner = seen[0]
+        return real(book, waiting, found)
+
+    def last(one):
+        raise RuntimeError("no")
+
+    monkeypatch.setattr(cash_trial, "_close", close)
+    monkeypatch.setattr(t0_entry.Accounts, "last", last)
+    with pytest.raises(KeyboardInterrupt if error else RuntimeError):
+        trial(tmp_path, OnLinux(piece=4096), journal=journal)
+    assert seen and seen[0]._error is None and ("meter_went_back", "") in said_of(paths[0])[0]
+    assert later(paths[0], 9.0, 9.0, ("mtt", "run-9", "z", False))[:2] == ("refused", 0)
+
+
+@JOURNALS
+def test_a_book_found_amiss_is_not_read_for_when_its_charge_was_never_begun(tmp_path, monkeypatch, journal):
+    """The mark was in the book, without a reading, and then the meter was asked: what that showed was nowhere."""
+    path, state, last, made, of = str(tmp_path / "t0.db"), [], t0_entry.Accounts.last, t0_entry._Open.__init__, t0_timing._OrderedCounts.of
+    asked = []
+
+    def found(one):
+        if not state:
+            state.append(1)
+            last_look.changed(path, ("UPDATE tail SET ms = ms + 7",))
+        return last(one)
+
+    def opens(one, *given):
+        if state == [1]:
+            state.append(2)
+            raise sqlite3.OperationalError("disk I/O error")
+        made(one, *given)
+
+    monkeypatch.setattr(t0_entry.Accounts, "last", found)
+    monkeypatch.setattr(t0_entry._Open, "__init__", opens)
+    monkeypatch.setattr(t0_timing._OrderedCounts, "of", lambda one, meter: of(one, lambda: (state == [1, 2] and asked.append(1), meter())[1]))
+    found_, *_ = timing(tmp_path, machine(), journal=journal)
+    assert state == [1, 2] and not found_.valid and asked == [] and said_of(path)[0] != ()
+
+
+class AtItsCommit(Turned):
+    """The same, on which `then` is done as the commit of a charge comes back, the first time."""
+
+    def __init__(self, db, then):
+        super().__init__(db, None, None, None)
+        self.then = then
+
+    def execute(self, sql, *given):
+        found = self._db.execute(sql, *given)
+        if sql == "COMMIT" and sys._getframe(2).f_code.co_name == "charge_after" and self.then is not None:  # (by `_Heard`)
+            then, self.then = self.then, None
+            then()
+        return found
+
+
+STEPS = {"raises": OSError("no meter"), "less": None, "less, and then more": None, "sound": None}
+
+
+def charged_by_a_meter_that(what, tmp_path, monkeypatch, entry, cut, journal, amiss=()):
+    """(the book as the commit of the first charge left it, the book as the entry did): of a meter that at that charge `what`. The copy is another
+    connection's. With `cut` the entry is broken off there. `amiss`: put into the
+    book as its first run is settled."""
+    host, paths, state = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch), {}
+    at, as_it_was = lambda: str(tmp_path / "t0.db") if entry == "the timing" else paths[0], str(tmp_path / "at-the-commit.db")
+    module = t0_timing if entry == "the timing" else cash_trial
+    charge = module.charge_after
+
+    def copied():
+        with sqlite3.connect(at()) as one, sqlite3.connect(as_it_was) as other:
+            one.backup(other)
+        last_look.changed(as_it_was, (f"PRAGMA journal_mode = {journal}",))
+        if cut:
+            raise KeyboardInterrupt
+
+    def changed(meter):
+        def read():
+            own, kids = meter()
+            if state.get("on"):
+                state["asked"] = state.get("asked", 0) + 1
+                if what == "raises":
+                    raise STEPS[what]
+                return own - 0.001 * (what != "sound" and (what == "less" or state["asked"] == 1)), kids + 0.125
+            return own, kids + 0.125 * ("on" in state)
+        return read
+
+    def charged(book, run_id, meter, *given, **more):
+        if state:
+            return charge(book, run_id, meter, *given, **more)
+        book._db._inner = AtItsCommit(book._db._inner, copied)
+        state["on"] = True
+        if what == "less, and then more":
+            meter()
+        try:
+            return charge(book, run_id, meter, *given, **more)
+        finally:
+            state["on"] = False
+
+    run_t0, runs = t0_entry._run_t0, []
+
+    def ran(*given):
+        found = run_t0(*given)
+        runs.append(found)
+        if amiss and len(runs) == 1:
+            last_look.changed(at(), *((sql,) for sql in amiss))
+        return found
+
+    monkeypatch.setattr(t0_entry, "_run_t0", ran)
+    monkeypatch.setattr(module, "charge_after", charged)
+    made = {}
+    if entry == "the timing":
+        of = t0_timing._OrderedCounts.of
+        monkeypatch.setattr(t0_timing._OrderedCounts, "of", lambda one, meter: of(one, changed(meter)))
+    else:
+        meters = cash_trial._Seen.meters
+        monkeypatch.setattr(cash_trial._Seen, "meters", lambda one, readers: meters(one, [made.setdefault(read, changed(read)) for read in readers]))
+        monkeypatch.setattr(cash_trial, "_whole", lambda *given: False)
+    with pytest.raises(KeyboardInterrupt) if cut else contextlib.nullcontext():
+        found, *_ = (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
+        assert found.valid is (what == "sound" and entry == "the timing")
+    last_look.changed(at(), (f"PRAGMA journal_mode = {journal}",))
+    return as_it_was, at()
+
+
+BY_METER = pytest.mark.parametrize("what, cut", [("raises", False), ("raises", True), ("less", False), ("less", True), ("less, and then more", False), ("less, and then more", True), ("sound", False)])
+
+
+@JOURNALS
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+@BY_METER
+def test_a_charge_by_a_meter_that_is_not_to_be_trusted_stops_the_book_with_its_own_commit(tmp_path, monkeypatch, entry, what, cut, journal):
+    """Review 8293711602: the charge was there, over, and what stopped the book for the meter was a note that came after it: read at that commit, or
+    cut off there, the book let another name in. What is known is charged, once, in both."""
+    for path in charged_by_a_meter_that(what, tmp_path, monkeypatch, entry, cut, journal):
+        ms, over = next(row[2:4] for row in rows(path)["tail"] if row[1] == FIRST[entry])
+        assert ms == (0 if what == "raises" else 125)
+        if what == "sound":
+            assert over == (entry == "the trial" and over) and said_of(path)[0] == () and len(rows(path)["anomaly"]) == 0
+            continue
+        assert over == 1 and ("meter_went_back", "") in said_of(path)[0] and len(rows(path)["anomaly"]) == 1
+        for who in (("mtt", "run-9", "z", False), ("speed", FIRST[entry], "z", False), ("cash", FIRST[entry], "z", False)):
+            assert later(path, 9.0, 9.0, who)[:2] == ("refused", 0)
+
+
+class AtEachCommit:
+    """The entry's own connection, after each commit of which `then` is done with how many there were by then."""
+
+    def __init__(self, db, then, before):
+        self._db, self._then, self._before = db, then, before
+
+    def execute(self, sql, *given):
+        if sql == "COMMIT":
+            self._before()
+        found = self._db.execute(sql, *given)
+        if sql == "COMMIT":
+            self._then()
+        return found
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+def books_with_a_change_found(tmp_path, monkeypatch, entry, during, amiss, journal, late=False, cut=None):
+    """The book as each commit of the entry left it from the one on by which a change was found - 7 ms more in the run before, or a table more, by another
+    connection, as the entry's run `during` was under way - and as the entry left it. `late`: it was made after the last permit, as the run was
+    about to be settled, and nobody had looked since. `cut`: the entry is broken off "before" that commit is made, or "after" it, and nothing copied."""
+    host, paths, state = machine() if entry == "the timing" else OnLinux(piece=4096), opened(monkeypatch), {"runs": 0, "copies": []}
+    at = lambda: str(tmp_path / "t0.db") if entry == "the timing" else paths[0]
+    accounts, run_t0 = t0_entry.Accounts, t0_entry._run_t0
+    made, registered = accounts.__init__, accounts.taken_over
+
+    change = t0_entry._change
+
+    def settling(book, *statements):
+        if late and state["runs"] == during and any("INSERT INTO handover" in sql for sql, *_ in statements):
+            assert state["of"].wrong is None
+            last_look.changed(at(), ("UPDATE tail SET ms = ms + 7" if during == 2 else "CREATE TABLE beside (one)",), *((sql,) for sql in amiss))
+            state["settling"] = True
+        return change(book, *statements)
+
+    def before():
+        if cut == "before" and state.get("settling") and not state.setdefault("cut", False):
+            state["cut"] = True
+            raise KeyboardInterrupt
+
+    def copied():
+        if cut == "after" and state.get("settling") and not state.setdefault("cut", False):
+            state["cut"] = True
+            raise KeyboardInterrupt
+        if not late and state["runs"] == during and state.pop("registered", False):  # it is registered by this commit, and no permit was asked for yet
+            last_look.changed(at(), ("UPDATE tail SET ms = ms + 7" if during == 2 else "CREATE TABLE beside (one)",))
+        if state["of"].wrong is not None or state.get("settling"):
+            state["copies"].append(str(tmp_path / f"copy-{len(state['copies'])}.db"))
+            with sqlite3.connect(at()) as one, sqlite3.connect(state["copies"][-1]) as other:
+                one.backup(other)
+            last_look.changed(state["copies"][-1], (f"PRAGMA journal_mode = {journal}",))
+            if amiss and not late and len(state["copies"]) == 1:  # (from there on)
+                last_look.changed(at(), *((sql,) for sql in amiss))
+
+    def known(one, *given, **more):
+        made(one, *given, **more)
+        state["of"] = one
+
+    def begun(one, run_id):
+        state["registered"] = one._book._db.in_transaction or state.get("registered")
+        return registered(one, run_id)
+
+    def ran(plan, book, *given):
+        state["runs"] += 1
+        state.pop("registered", None)
+        real = book._db
+        book._db = AtEachCommit(real, copied, before)
+        try:
+            return run_t0(plan, book, *given)
+        finally:
+            book._db = real
+
+    with monkeypatch.context() as patched:  # (and not for whoever looks at the books afterwards)
+        patched.setattr(t0_entry, "_change", settling)
+        patched.setattr(accounts, "__init__", known)
+        patched.setattr(accounts, "taken_over", begun)
+        patched.setattr(t0_entry, "_run_t0", ran)
+        with pytest.raises(KeyboardInterrupt) if cut else contextlib.nullcontext():
+            found, *_ = (timing if entry == "the timing" else trial)(tmp_path, host, journal=journal)
+            assert not found.valid
+        assert state["of"].wrong is not None and (cut or state["copies"])
+    last_look.changed(at(), (f"PRAGMA journal_mode = {journal}",))
+    return [*state["copies"], at()]
+
+
+@JOURNALS
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+@pytest.mark.parametrize("during", [1, 2])
+@pytest.mark.parametrize("amiss", [(), NOT_TAKEN[:1], NOT_TAKEN[:4]], ids=["as it is", "no mark", "only held"])
+def test_a_change_found_while_a_run_is_on_stops_the_book_with_the_commit_that_settles_that_run(tmp_path, monkeypatch, entry, during, amiss, journal):
+    """Found at the run's own permits, it was in this process alone until the charge that came after the run was settled: read at that commit, or cut
+    off there, the book let another name in."""
+    for path in books_with_a_change_found(tmp_path, monkeypatch, entry, during, amiss, journal):
+        for who in (("mtt", "run-9", "z", False), ("speed", FIRST[entry], "z", False), ("cash", FIRST[entry], "z", False)):
+            assert later(path, 99.0, 99.0, who)[:2] == ("refused", 0), rows(path)
+
+
+@JOURNALS
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+@pytest.mark.parametrize("what", ["raises", "less", "less, and then more"])
+@pytest.mark.parametrize("taken", ["a mark", "a halt", "the run held again"])
+def test_what_was_shown_is_charged_or_said_also_where_no_note_of_the_step_back_is_taken(tmp_path, monkeypatch, entry, what, taken, journal):
+    """Without a note the whole charge was taken back: the 125 ms shown were in no row where only the run could be held again, and no mark or halt said it."""
+    amiss = {"a mark": NOT_TAKEN[1:4], "a halt": NOT_TAKEN[:2], "the run held again": NOT_TAKEN[:4]}[taken]
+    copy, book = charged_by_a_meter_that(what, tmp_path, monkeypatch, entry, False, journal, amiss)
+    for path in (copy, book)[not os.path.exists(copy):]:  # (where it is said and not charged, the charge has no commit)
+        there = rows(path)
+        ms, over = next(row[2:4] for row in there["tail"] if row[1] == FIRST[entry])
+        said = [one[-1] for one in map(json.loads, (row[-1] for name in ("unconfirmed", "halt") for row in there.get(name, ()))) if one[0] != "charge_open" and one[-1]]
+        assert len(there["anomaly"]) == 0 and (what == "raises" or (ms, over) == (125, 1) or ms == 0 and taken != "the run held again" and said), (there, said)
+        for who in (("mtt", "run-9", "z", False), ("speed", FIRST[entry], "z", False), ("cash", FIRST[entry], "z", False)):
+            assert later(path, 9.0, 9.0, who)[:2] == ("refused", 0)
+
+
+@JOURNALS
+@pytest.mark.parametrize("entry", ["the timing", "the trial"])
+@pytest.mark.parametrize("during", [1, 2])
+@pytest.mark.parametrize("amiss, cut", [((), None), (NOT_TAKEN[:1], None), (NOT_TAKEN[:4], None), ((), "before"), ((), "after")],
+                         ids=["as it is", "no mark", "only held", "cut off before", "cut off after"])
+def test_a_change_made_after_the_last_permit_stops_the_book_with_the_commit_that_settles_the_run(tmp_path, monkeypatch, entry, during, amiss, cut, journal):
+    """Review 8295017023: nobody had looked between the last permit and the lock the run was settled under. What was used before is there, once."""
+    for path in books_with_a_change_found(tmp_path, monkeypatch, entry, during, amiss, journal, True, cut):
+        if during == 2:
+            assert next(row[2] for row in rows(path)["tail"] if row[1] == FIRST[entry]) == 7
+        for who in (("mtt", "run-9", "z", False), ("speed", FIRST[entry], "z", False), ("cash", FIRST[entry], "z", False)):
+            assert later(path, 99.0, 99.0, who)[:2] == ("refused", 0), rows(path)

@@ -417,7 +417,7 @@ def test_a_line_that_stands_already_under_a_call_s_name_is_not_written_twice(tmp
     assert (found.valid, found.reason) == (False, "a:call_on_record") and [row[1:3] + row[5:7] for row in trials] == [("failed", "call_on_record", 2, 500)]
     assert len(lines(path)) == 1 and taken_away(host) == [] and host.ops.frozen is None
     undo()
-    nothing_more(tmp_path, path, host.sim, TAKEN)
+    nothing_more(tmp_path, path, host.sim, HALTED)  # (somebody else wrote to the book while the run was on: review 8295017023)
 
 
 def named_before_it_is_settled(monkeypatch, host, number):
@@ -445,8 +445,9 @@ def test_a_line_written_by_another_as_the_closing_begins_loses_nothing_of_what_w
     undo()
     assert (found.valid, found.reason) == (False, f"{'ab'[number - 1]}:call_on_record")
     assert [row[1:3] + row[5:7] for row in trials] == [("stopped", "hand_limit", 2, 500)] * (number - 1) + [("failed", "call_on_record", 2, 500)]
-    assert len(lines(path)) == number and taken_away(host) == [] and account(path)[0][3] == []
-    nothing_more(tmp_path, path, host.sim, TAKEN, journal)
+    assert len(lines(path)) == number and taken_away(host) == []
+    assert [json.loads(one)[0] for (one,) in account(path)[0][3]] == ["account_differs"]  # ... and the book is stopped for it (review 8295017023)
+    nothing_more(tmp_path, path, host.sim, HALTED, journal)
 
 
 # What the project's own audit of a book stops at, beside what is above: put there by another connection, and taken back.
@@ -1031,9 +1032,10 @@ def test_a_line_written_by_another_as_a_run_of_the_trial_is_closed_loses_nothing
     monkeypatch.setattr(Stored, "handed", lambda made, *given: (real(made, *given), setattr(host, "_watch", made.watch))[0])
     found, trials, left, path = trial(tmp_path, host, journal=journal)
     undo()
-    assert (found.valid, found.reason) == (False, f"{('training', 'evaluation')[number - 1]}:call_on_record")
+    # (somebody else wrote to the book while the run was on, and that is said first: review 8295017023; the run's own record says the other)
+    assert (found.valid, found.reason) == (False, "training:account_differs")
     assert [row[2:3] + row[5:7] for row in trials] == [[("call_on_record", 4, 40)], [("hand_limit", 4, 40), ("call_on_record", 180, 1800)]][number - 1]
-    assert taken_away(host) == [] and len(lines(path)) == number and left[1] is not None
+    assert taken_away(host) == [] and len(lines(path)) == number and left[1] is None  # (a book that is stopped gives out nothing)
 
 
 @pytest.mark.parametrize("side", [0, 1])

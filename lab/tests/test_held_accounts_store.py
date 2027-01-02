@@ -482,7 +482,9 @@ def test_the_evaluation_is_not_begun_from_an_account_of_the_training_s_that_is_a
     found, trials, *_ = trial(tmp_path, host)
     assert (found.valid, found.report) == (False, None) and host.ops.holds() is False
     # (what cannot be read may be met by the entry's own reading of the book before this one)
-    assert found.reason in (("training:line_lost", "evaluation:halted") if "unread" in what or "renamed" in what else ("training:account_differs",))
+    assert found.reason in (("training:line_lost", "evaluation:halted") if "unread" in what or "renamed" in what
+                            # (the mark the book is held open by names the reading the training left: it is no longer that one's)
+                            else ("evaluation:settle_unconfirmed",) if when else ("training:account_differs",))
     assert [row[5:7] for row in trials] == [(4, 40)] and host.sim.count("mkdir") == 1 and taken_away(host) == []
     now = rows(paths[0])
     assert (now["tail"], now["handover"], len(now["run"])) == (was[0]["tail"], was[0]["handover"], 1) and now["unconfirmed"] != []
