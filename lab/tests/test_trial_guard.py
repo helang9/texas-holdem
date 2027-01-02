@@ -5,11 +5,13 @@ Issue #1, comment 8126962273. No hand is played and nothing is trained here:
 callback says so.
 """
 
+import json
 import sqlite3
 
 import pytest
 
 from training.trial_guard import (
+    _CALLS,
     CORES,
     CPU_LIMIT_SECONDS,
     HAND_LIMIT,
@@ -19,7 +21,9 @@ from training.trial_guard import (
     Roles,
     Supervised,
     TrialBook,
+    _OnRecord,
     bound_cores,
+    call_lines,
     process_meter,
     run_trial,
 )
@@ -231,6 +235,231 @@ def test_a_hand_dearer_than_any_before_it_that_takes_the_trial_over_is_a_failure
 def test_after_a_dear_hand_the_guard_stops_as_soon_as_another_like_it_would_not_fit(book):
     machine = Machine(own=1.0, dear={2: 1000.0})
     assert go(book, machine, chunk=1000) == Outcome("stopped", "cpu_limit", 2, 1_001_000)  # 1001 + 1000 would be over
+
+
+# ----------------------------------------- review of f0d9629: what went by before the first call is off what is left
+
+
+@pytest.mark.parametrize("waited, hands", [(0, 1000), (1000, 800), (1799, 1), (1800, 0), (1801, 0)])
+@pytest.mark.parametrize("chunk", [1, 1000])
+def test_the_time_before_the_first_call_is_taken_off_once_and_is_no_hand_s(book, waited, hands, chunk):
+    """The start is where the caller says it is. It was off twice: a wait was taken for the dearest hand so far as well."""
+    machine = Machine(own=0.001, wall=1.0)
+    first, given = [machine.now - waited], []
+    call = machine.call
+    machine.call = lambda step, args, cpu_left, wall_left: (given.append((wall_left, machine.now)), call(step, args, cpu_left, wall_left))[1]
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, machine.step, supervisor=machine, cores=lambda: 1, chunk=chunk,
+                      meter=machine.meter, clock=lambda: first.pop() if first else machine.now)
+    assert machine.trained == hands and found.code == ("hand_limit" if hands == 1000 else "wall_overrun" if waited == 1801 else "wall_limit")
+    assert [left for left, _ in given[:1]] == ([(1800 - waited) * 1_000_000] if hands else [])
+
+
+@pytest.mark.parametrize("waited, hands, code", [(1700, 100, "wall_limit"), (1800, 0, "wall_limit"), (1801, 0, "wall_overrun")])
+def test_what_is_asked_before_a_call_is_off_what_it_is_given(book, waited, hands, code):
+    machine, asked = Machine(own=0.001, wall=1.0), []
+
+    def held():
+        if not asked:
+            machine.now += waited
+        asked.append(None)
+
+    assert go(book, machine, held=held).code == code and machine.trained == hands
+    assert machine.limits[:1] == ([(1_800_000_000, (1800 - waited) * 1_000_000)] if hands else [])
+
+
+@pytest.mark.parametrize("chunk", [1, 10])
+@pytest.mark.parametrize("waited, hands", [(1794, 4), (1796, 4), (1796.000001, 3), (1797, 3)])
+def test_what_is_asked_before_a_permit_is_off_what_the_hand_is_given(book, chunk, waited, hands):
+    """Three hands of a second each; then the asking takes so long before the fourth, and it is one more only while that fits.
+    (The supervisor stops nobody here: it would hide a permit given too late.)"""
+    machine, done = Machine(own=0.001, wall=1.0, hard=False), []
+
+    def held():
+        if machine.trained == 3 and machine.calls and not done and (chunk == 10 or len(machine.calls) == 4):
+            done.append(None)
+            machine.now += waited
+
+    found = go(book, machine, held=held, chunk=chunk)
+    assert done and found.code == "wall_limit" and machine.trained == hands
+
+
+@pytest.mark.parametrize("waited, late", [(1799, False), (1800, True), (1861, True)])
+@pytest.mark.parametrize("chunk", [1, 4])
+@pytest.mark.parametrize("nth", range(1, 9))
+def test_whichever_asking_the_time_goes_in_nothing_is_begun_or_given_leave_for_after_it(book, nth, chunk, waited, late):
+    """The clock is the last that is looked at: before a call, and before a hand. Not one more, and no call either.
+    (The supervisor stops nobody here. A hand takes no time to speak of.)"""
+    machine, asked, moments = Machine(own=0.0, wall=0.0, hard=False, stop_after=4), [], []
+    began = machine.now
+
+    def held():
+        asked.append(None)
+        if len(asked) == nth:
+            machine.now += waited
+
+    call, spend = machine.call, machine.spend
+    machine.call = lambda step, args, cpu_left, wall_left: (moments.append(machine.now), call(step, args, cpu_left, wall_left))[1]
+    machine.spend = lambda *given: (moments.append(machine.now), spend(*given))[1]
+    found = go(book, machine, held=held, chunk=chunk)
+    assert all(when - began < 1800 for when in moments) and (not late or len(asked) < nth or found.code in ("wall_limit", "wall_overrun"))
+    assert late or found.status == "completed" or found.code == "wall_limit"  # (another stretch as dear would not fit)
+
+
+@pytest.mark.parametrize("chunk", [1, 3])
+def test_what_changes_at_whatever_reading_gets_no_hand(book, chunk):
+    """The clock comes last of what is read, and after it only `bound` is asked, which is in memory (review of c274492: what
+    changed at that very look had one hand more)."""
+    seen, codes = {}, set()
+    for of in ("meter", "clock"):
+        for nth in range(1, 14):
+            machine, state = Machine(own=0.001), {"read": 0, "stands": True, "at": None}
+            real = getattr(machine, of)
+
+            def reader(state=state, real=real, nth=nth, machine=machine):
+                state["read"] += 1
+                if state["read"] == nth:
+                    state["stands"], state["at"] = False, machine.trained
+                return real()
+
+            setattr(machine, of, reader)
+            found = go(book, machine, f"{of}-{nth}", Budget(10, 9), chunk=chunk, held=lambda state=state: None if state["stands"] else "another's",
+                       bound=lambda state=state: None if state["stands"] else "another's")
+            assert state["at"] is not None
+            seen.setdefault(of, set()).add(machine.trained - state["at"])
+            codes.add((found.status, found.code))
+    assert seen == {"meter": {0}, "clock": {0}} and codes <= {("failed", "not_held"), ("completed", "completed")}
+    # (completed: what was another's only after the last hand is for whoever builds on it to find)
+
+
+@pytest.mark.parametrize("nth", [1, 2, 3, 4, 5, 6])
+@pytest.mark.parametrize("said", ["another's", "raises"])
+def test_what_did_not_stand_once_does_not_again(book, nth, said):
+    """`bound` is asked last before every hand; what it said once, or could not be asked, is the end of the trial."""
+    machine, asked = Machine(), []
+
+    def bound():
+        asked.append(machine.trained)
+        if len(asked) == nth and said == "raises":
+            raise ValueError("not to be asked")
+        return "another's" if len(asked) == nth else None
+
+    found = go(book, machine, budget=Budget(10, 9), bound=bound)
+    assert (found.status, found.code, len(asked)) == ("failed", "not_held", nth) and machine.trained == asked[-1]
+
+
+def told_what(machine, act):
+    """`machine`, as a supervisor that lets no hand go but calls `act(permit)` in the place of it."""
+    machine.call = lambda step, args, cpu_left, wall_left: act(args[3]) or Supervised("raised", None, True, 0)
+
+
+@pytest.mark.parametrize("late, stands, code", [(True, True, ("stopped", "wall_limit")), (False, True, ("failed", "not_held")), (True, False, ("failed", "not_held"))])
+def test_a_call_no_group_was_made_for_is_ended_by_what_kept_it(book, late, stands, code):
+    machine, called = Machine(), []
+    told_what(machine, lambda permit: (called.append(None), permit.unbegun(late))[1])
+    found = go(book, machine, budget=Budget(10, 9), bound=lambda: None if stands or not called else "another's")
+    assert (found.status, found.code, found.hands) == (*code, 0)
+
+
+@pytest.mark.parametrize("on", [0, 1, 250_000])
+def test_what_is_left_is_said_from_the_clock_read_after_the_other_s(book, on):
+    """`mark` is called between two looks at the clock: what goes by there is off what is left."""
+    machine, told = Machine(), []
+    began = machine.now
+
+    def act(permit):
+        told.append(permit.left(lambda: setattr(machine, "now", machine.now + on / 1_000_000)))
+
+    told_what(machine, act)
+    go(book, machine, budget=Budget(10, 9))
+    assert began == machine.now - on / 1_000_000 and told == [(10_000_000, 10_000_000 - on)]
+
+
+def asks_what_is_left(machine, before=lambda: None):
+    """`machine`, as a supervisor that makes its call ready first and then asks the guard what is left: (what it was told)."""
+    call, told = machine.call, []
+
+    def called(step, args, cpu_left, wall_left):
+        before()
+        told.append(args[3].left())
+        return Supervised("raised", None, True, 0) if told[-1] is None else call(step, args, *told[-1])
+
+    machine.call = called
+    return told
+
+
+@pytest.mark.parametrize("own, wall, left", [(0, 0, (1_800_000_000, 1_800_000_000)), (600, 0, (1_200_000_000, 1_800_000_000)),
+                                             (0, 600, (1_800_000_000, 1_200_000_000)), (900, 900, (900_000_000, 900_000_000))])
+def test_what_is_used_to_make_a_call_ready_is_off_what_is_left_of_both(book, own, wall, left):
+    machine = Machine(own=0.001)
+
+    def ready():
+        machine.own_used, machine.now = machine.own_used + own, machine.now + wall
+
+    told = asks_what_is_left(machine, ready)
+    go(book, machine, budget=Budget(1800, 3), chunk=3)
+    assert told == [left] == machine.limits
+
+
+@pytest.mark.parametrize("own, wall, ended", [(1799, 1799, ("stopped", "cpu_limit")), (0, 1800, ("stopped", "wall_limit")), (1800, 0, ("stopped", "cpu_limit")),
+                                              (0, 1801, ("failed", "wall_overrun")), (1801, 0, ("failed", "cpu_overrun"))])
+def test_a_call_with_nothing_left_for_it_is_ended_by_that_limit_and_no_step_has_failed(book, own, wall, ended):
+    machine = Machine(own=0.001)
+
+    def ready():
+        machine.own_used, machine.now = machine.own_used + own, machine.now + wall
+
+    told = asks_what_is_left(machine, ready)
+    found = go(book, machine)
+    assert told == [None] and machine.calls == [] and (found.status, found.code) == ended and found.hands == 0
+
+
+def test_nor_when_what_it_is_held_to_does_not_stand_any_more(book):
+    machine, state = Machine(), {"stands": True}
+    told = asks_what_is_left(machine, lambda: state.update(stands=False))
+    found = go(book, machine, held=lambda: None if state["stands"] else "another's")
+    assert told == [None] and machine.calls == [] and (found.status, found.code, found.hands) == ("failed", "not_held", 0)
+
+
+def test_what_is_left_is_told_in_its_own_call_and_in_no_other(book):
+    machine, kept, told = Machine(own=1.0), [], []
+    call = machine.call
+    machine.call = lambda step, args, *left: (kept.append(args[3]), told.append([one.left() for one in kept]), call(step, args, *left))[2]
+    found = go(book, machine, budget=Budget(10, 3))
+    assert (found.code, machine.trained, len(kept)) == ("hand_limit", 3, 3) and [one.left() for one in kept] == [None] * 3
+    assert told == [[(10_000_000, 10_000_000)], [None, (9_000_000, 9_000_000)], [None, None, (8_000_000, 8_000_000)]]
+
+
+@pytest.mark.parametrize("chunk", [1, 100])
+def test_the_processor_s_time_before_the_first_call_is_no_hand_s_either(book, chunk):
+    """1000 s used from the caller's start on: 800 are left, and hands of one second fill them."""
+    machine = Machine(own=1.0)
+    machine.own_used += 1000
+    first = [(machine.own_used - 1000, machine.child_used)]
+    found = run_trial(book, "T1", FULL, ROLES, PLENTY, machine.step, supervisor=machine, cores=lambda: 1, chunk=chunk, clock=machine.clock,
+                      meter=lambda: first.pop() if first else machine.meter())
+    assert (found.code, machine.trained, machine.limits[0][0]) == ("cpu_limit", 800, 800_000_000)
+
+
+@pytest.mark.parametrize("answer, leave", [(True, True), (False, False), (None, False), (1, False)])
+def test_what_the_one_who_hands_a_call_on_asks_goes_before_the_clock_too(book, answer, leave):
+    machine, given = Machine(own=0.0), []
+
+    def step(request, seeds, opponents, permit):
+        given.append(permit(also=lambda: answer))
+        given.append(permit(also=lambda: setattr(machine, "now", machine.now + 1800) or True))  # ... and its time is seen
+        return sum(given)
+
+    run_trial(book, "T1", Budget(1800, 5), ROLES, PLENTY, step, supervisor=machine, cores=lambda: 1, chunk=5, meter=machine.meter, clock=machine.clock)
+    assert given == [leave, False]
+
+
+@pytest.mark.parametrize("shows", [-1.0, None])
+def test_a_clock_that_goes_back_as_the_call_is_about_to_be_made_begins_none(book, shows):
+    machine, asked = Machine(), []
+    real = machine.clock
+    machine.clock = lambda: real() if not asked else None if shows is None else real() + shows
+    found = go(book, machine, held=lambda: asked.append(None))
+    assert (found.status, found.code) == ("failed", "meter_failed") and machine.calls == []
 
 
 # --------------------------- review 8128712270: the hard stop is the supervisor's, and it ends the trial
@@ -926,3 +1155,177 @@ def test_the_real_meter_gives_two_finite_numbers_that_do_not_go_down():
     first, second = process_meter(), process_meter()
     assert len(first) == 2 and all(type(x) is float and x >= 0 for x in first)
     assert sum(second) >= sum(first)
+
+
+# ------------------------------------------------------------- CASH-10C: the lines of the calls, booked with the trial
+
+
+class Call:
+    """A record as a supervisor hands one out of a call."""
+
+    def __init__(self, chunk, cpu_us=0, run_id="run-1", said=""):
+        self.run_id, self.chunk, self.cpu_us, self.said = run_id, chunk, cpu_us, said
+
+    def text(self):
+        return json.dumps({"run_id": self.run_id, "chunk": self.chunk, "cpu_us": self.cpu_us, "said": self.said})
+
+
+class HandsOut(Machine):
+    """The machine above, whose supervisor hands out a record of every call: `makes(number)` gives those of a call."""
+
+    def __init__(self, makes=lambda number: [Call(number)], **more):
+        super().__init__(**more)
+        self.handed, self._makes, self._was = self, makes, {}
+        self.records = ()
+
+    def call(self, *given):
+        try:
+            return super().call(*given)
+        finally:
+            for one in self._makes(len(self.limits)):
+                self.records += (one,)
+                self._was[id(one)] = one.text()
+
+    def amiss(self, one):
+        return None if self._was.get(id(one)) == one.text() else "not_handed_out"
+
+
+TWO = Budget(1800, 2)
+CALLS = [("run-1", number, "T1", Call(number).text()) for number in (1, 2)]
+
+
+def tables(book):
+    return {name for name, in book._db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def test_a_supervisor_that_hands_nothing_out_leaves_the_book_as_it_always_was(book):
+    assert go(book, Machine(), budget=TWO).code == "hand_limit" and "call" not in tables(book) and call_lines(book._db) == []
+    assert book.called([("run-1", 1, "")]) is False and "call" not in tables(book)  # nor does looking make one
+
+
+def test_a_line_a_call_is_written_with_the_closing_and_nothing_is_charged_by_it(tmp_path):
+    seen = []
+    for name, machine in (("without", Machine()), ("with", HandsOut())):
+        one = TrialBook(str(tmp_path / name))
+        found = go(one, machine, budget=TWO)
+        seen.append((found, one.trials(), one.charged(), one.unconfirmed()))
+        if name == "with":
+            assert call_lines(one._db) == CALLS
+            go(one, HandsOut(lambda number: [Call(number, run_id="run-2")]), trial_id="T2", budget=TWO)
+            assert [line[:3] for line in call_lines(one._db)] == [("run-1", 1, "T1"), ("run-1", 2, "T1"), ("run-2", 1, "T2"), ("run-2", 2, "T2")]
+        one.close()
+    assert seen[0] == seen[1] and seen[0][0] == Outcome("stopped", "hand_limit", 2, 2000) and seen[0][2:] == ((2000, 2), [])
+
+
+def test_records_of_calls_before_the_trial_are_not_the_trial_s(book):
+    machine = HandsOut()
+    machine.records = (Call(7),)
+    assert go(book, machine, budget=TWO).code == "hand_limit" and call_lines(book._db) == CALLS
+
+
+@pytest.mark.parametrize("makes", [
+    lambda number: [Call(number)] if number == 1 else [], lambda number: [Call(number), Call(number + 10)],
+    lambda number: [Call(number, cpu_us=number - 1)], lambda number: [Call(number, cpu_us=None)]],
+    ids=["one missing", "one too many", "another use than was told", "no use"])
+def test_records_that_are_not_the_trial_s_calls_make_no_trial_and_what_it_used_stays_as_measured(book, makes):
+    found = go(book, HandsOut(makes), budget=TWO)
+    assert found == Outcome("failed", "call_unrecorded", 2, 2000) and book.trials()[0][1:] == ("failed", "call_unrecorded", 1800, 2, 2, 2000)
+    assert book.unconfirmed() == [] and go(book, Machine(), trial_id="T2", budget=TWO).code == "hand_limit"
+
+
+def test_a_record_altered_since_is_not_written_and_makes_no_trial(book):
+    machine = HandsOut()
+    real = machine.meter
+
+    def meter():
+        if len(machine.records) == 2:
+            machine.records[0].said = "altered"
+        return real()
+
+    machine.meter = meter
+    assert go(book, machine, budget=TWO) == Outcome("failed", "call_unrecorded", 2, 2000)
+    assert [line[1] for line in call_lines(book._db)] == [2]
+
+
+def test_records_that_cannot_be_read_make_no_trial(book):
+    machine = HandsOut()
+    machine.amiss = lambda one: 1 / 0
+    assert go(book, machine, budget=TWO) == Outcome("failed", "call_unrecorded", 2, 2000) and call_lines(book._db) == []
+
+
+def test_a_trial_that_failed_keeps_its_own_reason_and_what_lines_there_are(book):
+    found = go(book, HandsOut(lambda number: [Call(number if number == 1 else None)], fail_at=2), budget=TWO)
+    assert found.code == "step_failed" and call_lines(book._db) == CALLS[:1]  # a call that had no number of the run's has no line
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_line_that_stands_already_is_not_written_again_though_it_be_the_same_text(book, fails):
+    assert go(book, HandsOut(), budget=TWO).code == "hand_limit"
+    found = go(book, HandsOut(fail_at=2 if fails else None), trial_id="T2", budget=TWO)
+    assert (found.status, found.code, found.cpu_ms) == ("failed", "step_failed" if fails else "call_on_record", 2000)
+    assert call_lines(book._db) == CALLS and [row[6] for row in book.trials()] == [2000, 2000] and book.unconfirmed() == []
+
+
+@pytest.mark.parametrize("calls", [[("run-1", 1, "a"), ("run-1", 1, "a")], [("run-1", 1, None)], [("run-1", "x", "a")], [("run-0", 1, "a")]],
+                         ids=["twice", "no text", "no number", "one that stands"])
+def test_a_line_that_cannot_be_written_as_it_is_leaves_nothing_of_the_closing(book, calls):
+    book.open("T0", TWO, PLENTY)
+    assert book.settle("T0", "stopped", "hand_limit", 2, 2000, [("run-0", 1, "a")]) is True
+    book.open("T1", TWO, PLENTY)
+    was = book.trials(), call_lines(book._db)
+    if calls[0][:2] == ("run-0", 1) or len(calls) == 2:  # what is there is there: it can be closed without them
+        with pytest.raises(_OnRecord):
+            book.settle("T1", "stopped", "hand_limit", 2, 2000, calls)
+    else:
+        assert book.settle("T1", "stopped", "hand_limit", 2, 2000, calls) is False
+    assert (book.trials(), call_lines(book._db)) == was and book.unconfirmed() == [] and not book._db.in_transaction
+    assert was[0][1][1] == "open" and go(book, Machine(), trial_id="T2", budget=TWO) == Outcome("refused", "trial_open")
+
+
+def test_the_table_goes_with_the_closing_that_would_have_made_it(book):
+    book.open("T1", TWO, PLENTY)
+    assert book.settle("T1", "stopped", "hand_limit", 2, 2000, [("run-1", 1, "a"), ("run-1", 2, None)]) is False and "call" not in tables(book)
+
+
+def test_two_records_under_one_number_are_no_lines_and_what_was_used_stays_as_measured(book):
+    found = go(book, HandsOut(lambda number: [Call(1)]), budget=TWO)
+    assert found == Outcome("failed", "call_on_record", 2, 2000) and book.trials()[0][1:] == ("failed", "call_on_record", 1800, 2, 2, 2000)
+    assert call_lines(book._db) == [] and book.unconfirmed() == []
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+def test_a_line_another_writes_as_the_closing_begins_is_found_in_the_closing_itself(tmp_path, journal, fails):
+    """After whatever was asked beforehand: the look and the write are one transaction, and what was used is booked."""
+    path = str(tmp_path / "book")
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute(f"PRAGMA journal_mode = {journal}")
+    book, real = TrialBook(path), TrialBook.settle
+
+    class First(TrialBook):
+        def settle(self, *given):
+            if call_lines(other) == []:
+                other.execute(_CALLS)
+                other.execute("INSERT INTO call VALUES (?, ?, ?, ?)", CALLS[0])
+            return real(self, *given)
+
+    book.__class__ = First
+    found = go(book, HandsOut(fail_at=2 if fails else None), budget=TWO)
+    assert (found.status, found.code, found.cpu_ms) == ("failed", "step_failed" if fails else "call_on_record", 2000)
+    assert [row[1:3] + row[6:] for row in book.trials()] == [("failed", found.code, 2000)] and call_lines(book._db) == CALLS[:1] and book.unconfirmed() == []
+    book.close()
+    other.close()
+
+
+def test_a_table_of_that_name_that_is_not_the_calls_closes_no_trial(book):
+    book._db.execute("CREATE TABLE call (something TEXT)")
+    assert call_lines(book._db) is None
+    assert go(book, HandsOut(), budget=TWO).code == "settle_unconfirmed" and book.trials()[0][1] == "open"
+
+
+def test_lines_a_second_connection_does_not_find_leave_the_trial_on_the_list(book, monkeypatch):
+    from training import trial_guard
+
+    monkeypatch.setattr(trial_guard, "call_lines", lambda db: call_lines(db) if db is book._db else [])
+    assert go(book, HandsOut(), budget=TWO).code == "settle_unconfirmed"
+    assert book.unconfirmed() == ["T1"] and book.trials()[0][1:3] == ("stopped", "hand_limit") and call_lines(book._db) == CALLS

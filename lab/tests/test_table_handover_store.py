@@ -207,7 +207,8 @@ def test_a_supervisor_that_is_another_s_once_the_first_hand_is_back_gets_no_more
     found, _, _, path, host = ran(tmp_path, journal, host=host)
     assert found.valid is False and found.reason.startswith("a:") and found.cost_ms == () and found.nets == ()
     assert given(host) == 1 and len(host.channels) == 1 and account(path) == (250, False, ["speed-a"])  # arm b is not begun
-    assert host.watch[0]._inner.records[-1][name] != {"version": SHA, "task": CASE.task, "run_id": "speed-a"}[name]
+    # (the call was the first one's, and its line says so whatever its supervisor is called by now: review 8216539558)
+    assert host.watch[0]._inner.records[-1][name] == {"version": SHA, "task": CASE.task, "run_id": "speed-a"}[name]
 
 
 @JOURNALS
@@ -1171,9 +1172,11 @@ SPEED_X = [
     (None, None, ["speed-a", "speed-b"], 2, 4, 1000),
     (1, "b", [], 0, 0, 0), (2, "b", [], 0, 0, 0),
     (3, "b", [], 0, 0, 0),  # under arm a's registration lock
-    (7, "b", ["speed-a"], 1, 0, 0), (8, "b", ["speed-a"], 1, 1, 250),  # as arm a's first, second hand is given leave for
-    (15, "b", ["speed-a"], 1, 2, 500),  # arm b's first reading: arm a is done
-    (26, "b", ["speed-a", "speed-b"], 2, 4, 1000), (27, "b", ["speed-a", "speed-b"], 2, 4, 1000),  # as arm b is closed: after all of it
+    (7, "b", ["speed-a"], 0, 0, 0),  # as the call is ready to be made and is told what is left (review of f0d9629)
+    (8, "b", ["speed-a"], 1, 0, 0), (9, "b", ["speed-a"], 1, 1, 250),  # as arm a's first, second hand is given leave for
+    (16, "b", ["speed-a"], 1, 2, 500),  # arm b's first reading: arm a is done
+    (28, "b", ["speed-a", "speed-b"], 2, 4, 1000), (29, "b", ["speed-a", "speed-b"], 2, 4, 1000),  # as arm b is closed: after all of it
+    (30, "b", ["speed-a", "speed-b"], 2, 4, 1000),  # and when all has been looked at after that (review of f0d9629): the last
 ]
 
 
@@ -1202,7 +1205,7 @@ def test_arm_b_s_supervisor_made_another_s_at_a_reading_gives_no_leave_after_it(
     trials, registered = reopened(path)
     assert (turned != []) is (at is not None)  # the reading was taken, and the change made at it
     if at is None:
-        assert found.valid is True and found.reason is None and found.used_ms == used and len(read) == 27
+        assert found.valid is True and found.reason is None and found.used_ms == used and len(read) == 30
     else:
         where = {"system": "run_id:system_of_another_run", "version": "version:supervisor_of_another_version",
                  "task": "task:supervisor_of_another_task"}[item]
@@ -1211,11 +1214,11 @@ def test_arm_b_s_supervisor_made_another_s_at_a_reading_gives_no_leave_after_it(
     assert registered == runs and len(host.channels) == calls and given(host) == hands
     assert (sum(row[5] for row in trials), sum(row[6] for row in trials)) == (hands, used), trials
     assert not any("speed-x" in folder for folder in host.used)
-    if at in (7, 8):
-        assert turned == [at - 7]  # leave given before the change: none after it
+    if at in (8, 9):
+        assert turned == [at - 8]  # leave given before the change: none after it
 
 
-A_SYSTEM = [(20, 2, 500), (21, 3, 750)]  # as arm b's first, second hand is given leave for: hands before it, used ms
+A_SYSTEM = [(22, 2, 500), (23, 3, 750)]  # as arm b's first, second hand is given leave for: hands before it, used ms
 
 
 @JOURNALS
@@ -1233,17 +1236,18 @@ def test_arm_a_s_supervisor_made_another_s_as_arm_b_is_given_leave_gives_none_af
 
     found, _, _, path, host = ran(tmp_path, journal, 2, history=spent(120_000), reading=reading)
     trials, registered = reopened(path)
-    assert turned == [at - 18] and given(host) == turned[0]  # leave given before the change: none after it
+    assert turned == [at - 20] and given(host) == turned[0]  # leave given before the change: none after it
     assert (found.valid, found.reason) == (False, "a:run_id:system_of_another_run") and registered == ["speed-a", "speed-b"]
     assert given(host) == hands and (sum(row[5] for row in trials), sum(row[6] for row in trials)) == (hands, used)
     assert not any("speed-x" in folder for folder in host.used)
 
 
 @JOURNALS
+@pytest.mark.parametrize("at", [29, 30])
 @pytest.mark.parametrize("arm", ["a", "b"])
 @pytest.mark.parametrize("what", ["hands.db", "ledger.db", "the folder", None])
-def test_an_arm_s_file_put_away_at_the_last_reading_is_no_valid_timing(tmp_path, journal, arm, what):
-    """P1 (review 8177432439): at the 27th reading - the last, as arm b is closed - arm a's `hands.db` moved away and
+def test_an_arm_s_file_put_away_at_the_last_reading_is_no_valid_timing(tmp_path, journal, arm, what, at):
+    """P1 (review 8177432439): at the 29th reading - as arm b is closed; or at the 30th, the last - arm a's `hands.db` moved away and
     an empty one put at its path. Valid, 1000 ms, no difference at any seat: with `[(0, 26), (2, 26)]` at the
     plans' paths. Either arm, either file, or the whole folder with what lies beside the files."""
     (tmp_path / "spare").mkdir()
@@ -1252,7 +1256,7 @@ def test_an_arm_s_file_put_away_at_the_last_reading_is_no_valid_timing(tmp_path,
 
     def reading(host):
         read.append(1)
-        if len(read) == 27 and what is not None:
+        if len(read) == at and what is not None:
             if what == "the folder":
                 os.rename(str(tmp_path / arm), str(tmp_path / "away"))
                 os.rename(str(tmp_path / "spare"), str(tmp_path / arm))
@@ -1265,7 +1269,7 @@ def test_an_arm_s_file_put_away_at_the_last_reading_is_no_valid_timing(tmp_path,
 
     found, _, files, path, host = ran(tmp_path, journal, 2, history=spent(120_000), reading=reading)
     trials, registered = reopened(path)
-    assert len(read) == 27 and given(host) == 4  # the change was made at the last reading, after every hand
+    assert len(read) == (30 if what is None else at) and given(host) == 4  # the change was made after every hand, and nothing is read after it
     assert registered == ["speed-a", "speed-b"] and sum(row[6] for row in trials) == 1000  # both arms stay, and what they used
     if what is None:
         assert found.valid is True and found.used_ms == 1000 and written(files) == [(2, 26), (2, 26)]
@@ -1274,8 +1278,9 @@ def test_an_arm_s_file_put_away_at_the_last_reading_is_no_valid_timing(tmp_path,
 
 
 @JOURNALS
-def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(tmp_path, journal):
-    """P1 (review 8177017745): at the 27th reading - arm b's closing - `t0.db` moved to `used.db` and an empty book,
+@pytest.mark.parametrize("at", [29, 30])
+def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(tmp_path, journal, at):
+    """P1 (review 8177017745): at the 29th reading - arm b's closing - or at the last, the 30th, `t0.db` moved to `used.db` and an empty book,
     made before, put in its place. Valid; by the same records 119000 ms left in the moved book, 120000 at the path."""
     spare = str(tmp_path / "spare.db")
     TrialBook(spare).close()
@@ -1283,18 +1288,20 @@ def test_a_book_moved_away_at_the_last_reading_is_no_valid_timing(tmp_path, jour
 
     def reading(host):
         read.append(1)
-        if len(read) == 27:
+        if len(read) == at:
             for side in ("", "-wal", "-shm"):
                 if os.path.exists(str(tmp_path / "t0.db") + side):
                     os.rename(str(tmp_path / "t0.db") + side, str(tmp_path / "used.db") + side)
             os.rename(spare, str(tmp_path / "t0.db"))
 
     found, _, _, path, host = ran(tmp_path, journal, 2, history=spent(120_000), reading=reading)
-    assert len(read) == 27 and (found.valid, found.reason) == (False, "book_mismatch") and given(host) == 4
+    # (the book is asked for under the path in the very charge, and said to be another: the meter is asked once more for the mark, at the 29th too)
+    assert len(read) == 30 and (found.valid, found.reason) == (False, "a:line_lost" if at == 29 else "a:account_differs") and given(host) == 4
     assert reopened(path) == ([], [])  # the path's book: nothing of either arm
     trials, registered = reopened(str(tmp_path / "used.db"))
     assert registered == ["speed-a", "speed-b"] and sum(row[6] for row in trials) == 1000  # what was used stays, there
-    for where, left in ((str(tmp_path / "used.db"), 119_000), (path, 120_000)):
+    # (that the charge was under way is in the book that was moved, and cannot be taken out there: it is stopped by that - reviews 8282097902, 8285079439)
+    for where, left in ((str(tmp_path / "used.db"), None), (path, 120_000)):
         book = TrialBook(where)
         try:
             assert audit(book, spent(120_000)).left_ms["speed"] == left

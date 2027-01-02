@@ -22,6 +22,14 @@ run before and after its trial - reading the records, checking the evidence, the
 kind's share shows used before and after. A hand's cost is the whole of that over the hands, exact. With made-up
 readings these figures only show that the reading adds up - they say nothing of any machine (`MISSING`).
 
+Once both arms are booked, with the line of each of their calls, and all is read, the groups their calls were made
+in are taken away - these and no others, each on its own line in the book, once (`copy_evidence.Beside.retire`,
+CASH-10C) - before the last reading, and only then is there a timing: one group that stays, or a book that does not
+hold both arms' accounts as they were written and confirmed here (`t0_entry.Accounts`) - before the first group goes,
+when the last is gone, at the last charge or after it, were it for a moment - and there is none, and the operations
+that made them begin nothing further; for a book that did not, that book is stopped too. A stand-in on a fixture's
+records whose groups cannot be taken away leaves them, and `Timing.taken` says so.
+
 Closed: `timing(...)` does nothing - no book opened, no run registered - unless it is called with `enabled=True`,
 and the entry it then goes through still asks for a plan that is enabled and for the records beside the book
 (`ledger_audit.ON_RECORD` unless others are bound). By those records the speed share's balance is not known, so a
@@ -32,7 +40,6 @@ import copy
 import dataclasses
 import hashlib
 import importlib
-import json
 import os
 from dataclasses import dataclass
 from fractions import Fraction
@@ -59,6 +66,7 @@ from .ledger_audit import ON_RECORD, audit, names_cross
 from .prestart_check import GAP
 from .t0_entry import (
     _MOST_AFTER,
+    Accounts,
     Plan,
     _finite,
     _plan_error,
@@ -68,6 +76,7 @@ from .t0_entry import (
     note_back,
     pair_mark,
     run_in_progress,
+    told_by,
 )
 from .table_run import TableRun
 from .trial_guard import Budget, Roles, _reading, _tick
@@ -129,6 +138,9 @@ class Timing:
     used_ms: int | None = None  # what the speed share shows used more than before: the two arms, and nothing else
     missing: tuple = MISSING
     made_up: bool = False  # an answer of `simulated_timing`, on a fixture's records: not the project's
+    # CASH-10C: of a valid timing, how many groups of each arm were taken away once booked: all of its calls'. None:
+    # its groups were made by a stand-in that takes none away, and stand.
+    taken: tuple = ()
 
 
 def expected(plan, feed_plan, arm):
@@ -204,6 +216,16 @@ def _intact(supervisor):
     """Whether a supervisor that keeps what it confirmed - the files its paths were, its records of every call -
     says it still stands; one that keeps nothing is not asked."""
     asked = getattr(supervisor, "intact", None)
+    try:
+        return asked is None or asked() is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _still(supervisor):
+    """`_intact`, for after the last reading: the records as they are in memory against what was taken down of them, word for
+    word, which has a most to it (`Handing.still`), and no file looked at (reviews of the repair of 717257a and of f0d9629)."""
+    asked = getattr(supervisor, "still", None) or getattr(supervisor, "intact", None)
     try:
         return asked is None or asked() is True
     except Exception:  # noqa: BLE001
@@ -334,18 +356,18 @@ class _Watching:
         if type(args) is tuple and len(args) == 4 and callable(args[3]):
             real = args[3]
 
-            def permit(*said):
-                if self.broke or not self._still():
-                    self.broke = True
-                    return False
-                leave = real(*said)
-                # ... and once more when the guard has answered (review 8176299883): it reads the meter to, and
-                # what was confirmed may have changed at that reading. A leave is given on what stands after it.
-                if leave and not self._still():
-                    self.broke = True
-                    return False
-                return leave
+            def stands():
+                self.broke = self.broke or not self._still()
+                return not self.broke
 
+            def permit():
+                # ... and once more when the guard has read its meter (review 8176299883): what was confirmed may have
+                # changed at that reading. The guard asks, for the clock is to be looked at after it (review of f0d9629):
+                # this takes time, and no leave is given in time that is gone.
+                return stands() and real(also=stands)
+
+            for name in ("left", "stands", "unbegun"):  # the guard's, for whoever hands the call on
+                setattr(permit, name, getattr(real, name))
             args = (*args[:3], permit)
         return self._inner.call(step, args, cpu_left, wall_left)
 
@@ -360,28 +382,46 @@ class _OrderedCounts:
 
     def __init__(self):
         self.high, self.back, self.since = [None, None], False, [None, None]
+        self.left = lambda: None  # what the run settled last left, by the entry's accounts (`Accounts.since`)
+        self.stepped = False  # as `back`, but for a reading that was only broken off
+        self.raw = None  # [what a reader was last given by its meter], before it is judged
 
     def note(self, book, run_id, trial_id):
         """A count that went back is written into the book, to the run it was seen under: a reading that cannot be
         trusted is not a limit passed with a use that is known. The book is stopped by it, as by the entry's own."""
-        # a note that cannot be written: the book is stopped by the other mark - once
-        if self.back and not note_back(book, run_id, [0.0 if x is None else x for x in self.high]) and book.unconfirmed() == []:
-            hold_open(book, trial_id)
+        if self.back:
+            noted = False
+            try:
+                noted = note_back(book, run_id, self.noted())
+            finally:  # a note that cannot be written: the book is stopped by the other mark - once
+                if not noted and book.unconfirmed() == []:
+                    hold_open(book, trial_id)
 
-    def keep(self, book, run_id, trial_id, meter, over):
+    def noted(self):
+        """The highest of each count, for the note of one that went back."""
+        return [0.0 if x is None else x for x in self.high]
+
+    def keep(self, book, run_id, trial_id, meter, over, accounts=None):
         """Book to the settled run `run_id` what the counts are known to have reached since the reading it left -
         the highest of each that any reading showed, own time and children's each for itself, and not only what
         the meter shows when asked again: it may raise then, or show less. `meter` is one of this order's readers. Asked twice, the second books only what
         the first had not. A count that went back, or was no count, is noted with it and stops the book."""
-        try:
-            meter()  # once more, through this order: what it shows now counts where it is more, and tells where it is less
-        except Exception:  # noqa: BLE001 - seen, and marked, by the reader itself
-            self.back = True
-        high = tuple(self.high)
-        if None not in high:
-            charge_after(book, run_id, lambda: high, over=over is True or self.back)
-        elif self.back:
-            charge_after(book, run_id, lambda: None, over=True)  # nothing known but that it cannot be trusted
+        asked = []
+
+        def highest():
+            """Read when the book has been looked at, so that this is counted too (review of 717257a)."""
+            asked.append(None)
+            try:
+                meter()  # once more, through this order: what it shows now counts where it is more, and tells where it is less
+            except Exception:  # noqa: BLE001 - seen, and marked, by the reader itself
+                self.back = True
+            return None if None in self.high else tuple(self.high)  # (or nothing is known but that it cannot be trusted)
+
+        charge_after(book, run_id, highest, over=lambda: over is True or self.back, accounts=accounts)
+        # nothing was charged by it: whether it has gone back is told all the same - but not of a book that was found amiss: what the meter
+        # showed then would be charged to nobody, and nothing would say so
+        if not asked and (accounts is None or accounts.wrong is None):
+            highest()
         self.note(book, run_id, trial_id)
 
     def first(self, meter):
@@ -396,12 +436,14 @@ class _OrderedCounts:
     def of(self, meter):
         def read():
             try:
-                now = meter()
-            except BaseException:
+                self.raw = [meter()]
+            except BaseException as error:
                 self.back = True  # one that raises, raises to whoever asked - and has been seen to
+                self.stepped = self.stepped or isinstance(error, Exception)
                 raise
+            now, = self.raw
             if type(now) is not tuple or len(now) != 2:
-                self.back = True
+                self.back = self.stepped = True
                 return now
             for i in (0, 1):
                 # a count that is no finite number is no count: it is never the highest shown (an infinity kept
@@ -409,12 +451,13 @@ class _OrderedCounts:
                 # afterwards) - nor is one no book could hold; and each is judged for itself (review 8160918635)
                 # - nor one that rose by more than a run can be charged with (review 8161661525)
                 # - reckoned from where it would be charged from, `since` (review 8162225121): the reading a
-                # settled run left, or the first this order was shown, and not the highest so far
+                # settled run left (either arm's: review 8298778576), or the first this order was shown, and not the highest so far
                 sound = _finite(now[i]) and _storable((now[i],))
                 if sound and self.since[i] is None:
                     self.since[i] = now[i]
-                if not sound or now[i] - self.since[i] > _MOST_AFTER or (self.high[i] is not None and now[i] < self.high[i]):
-                    self.back = True
+                since = self.since[i] if (left := self.left()) is None else left[i]
+                if not sound or now[i] - since > _MOST_AFTER or (self.high[i] is not None and now[i] < self.high[i]):
+                    self.back = self.stepped = True
                 else:
                     self.high[i] = now[i]
             return now
@@ -438,14 +481,6 @@ class _Ordered:
             return now
 
         return read
-
-
-def _tail(book, run_id):
-    try:
-        rows = book._db.execute("SELECT ms, over FROM tail WHERE run_id = ?", (run_id,)).fetchall()
-    except Exception:  # noqa: BLE001
-        return None
-    return rows[0] if len(rows) == 1 and type(rows[0][0]) is int else None
 
 
 def arm_inputs(arm, feed_plan):
@@ -560,13 +595,19 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
         history = tuple(history)  # once; what reading them costs is arm a's
     except Exception:  # noqa: BLE001 - records that cannot be read through are none
         return Timing(False, "bad_history")
+    accounts = Accounts(book, path, beside.stays)
+    accounts.answers, accounts.most, accounts.behind = lambda: counts.raw, lambda: tuple(counts.high), lambda: counts.noted() if counts.stepped else None
+    counts.left = accounts.since
+    # what was written and confirmed of each arm's run: the book is held to it, whole
+    ending.append(accounts)
     try:
+        accounts.rest_on()  # what is read here is what arm a is begun on, or it is not begun
         seen = audit(book, history)
         before = seen.used_ms["speed"]
     except Exception:  # noqa: BLE001 - a book that cannot be read
         return Timing(False, "book_unreadable")
-    if seen.stops:
-        return Timing(False, "halted:" + seen.stops[0][0])
+    if stops := told_by(seen):
+        return Timing(False, "halted:" + stops[0][0])
     for arm, plan in zip(ARMS, plans, strict=True):  # both arms' names, before either is begun
         if plan.run_id in seen.names:
             return Timing(False, f"{arm}:run_on_record")
@@ -605,6 +646,17 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
         return Timing(False, "both:evidence:not_held_to")  # what makes the groups would not ask what was loaded
     moved = lambda: held is not None and light(evidence) != held  # the copy's files, by their marks: asked before every hand
     records, wanted, whole, inside, used = [], [], [], [], None
+
+    def otherwise():
+        """Whose account the book was found to have otherwise, in this entry's words: nothing further is done on it."""
+        return f"{ARMS[accounts.wrong[0]]}:{accounts.wrong[1]}"
+
+    def arm_a_left(why, over):
+        """The timing that is not gone on with once arm a was closed: what is known to have been used since is arm a's."""
+        counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], over, accounts)
+        return Timing(False, why if accounts.wrong is None else otherwise(), tuple(records))
+
+    taken = ()
     lights = []  # what each arm's files were, by `_light_mark`, when last read whole
     settled, watch = [], None  # (the flow, its files' marks) of each arm once it is confirmed; arm b's supervisor
     roles = Roles(CASE.seeds, CASE.apart, (CALLER.id,), ("t0-timing-apart",))
@@ -617,17 +669,22 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
         # Between the arms the book is held open (review 8160068315): the mark is written before arm b's first
         # reading is taken, and taken away by arm b's entry as it registers. A reading that is none, or less, or
         # no number, an entry that turns arm b away - the mark stays, and the book stopped.
+        # (And first: what arm a was charged is there, on the whole look at the book that was taken as it was. The look
+        # arm b is begun on is its entry's own, under the lock it is registered in: `Accounts.rests`.)
+        if number and accounts.last() is not None:
+            return arm_a_left(otherwise(), order.back)
+        closed = order.last  # where arm a's time ended: arm b's begins there, and nothing between them is nobody's
         mark = pair_mark(book, plans[0].run_id, "speed:t0-a", plan, "speed:t0-b") if number else None
         if number and (mark is None or not hold_open(book, mark)):
-            return Timing(False, "a:usage_unknown", tuple(records))
-        if number:
-            counts.since = list(json.loads(mark)[-2:])  # what arm a's run left: from there the rest is charged
+            accounts.doubt(0, "account_differs")  # what arm a left could not be read, or the mark was not found written
+            return arm_a_left("a:usage_unknown", order.back)
         began = start if number == 0 else (counts.first(given["outer_meter"]), walls[number]())
         if None in began or order.back or counts.back:
             if number:  # arm a, begun, is marked for it where that is kept; what it is known to have used stays
-                counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], True)
-            return Timing(False, f"{ARMS[number - 1] if number else arm}:usage_unknown", tuple(records))
+                return arm_a_left("a:usage_unknown", True)
+            return Timing(False, "a:usage_unknown", tuple(records))
         if number:
+            began = began[0], closed
             # The mark is not taken away here (review 8160918635): arm b's entry does that, in the transaction
             # that takes arm a's run over and registers arm b's. Until that is committed the book is stopped -
             # for another run on another connection, and for whoever opens it after this process was cut off.
@@ -635,7 +692,7 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
         given["outer_start"] = began
         if number == 0:
             given["outer_seen"] = (_reading(given["outer_meter"]), walls[0]())
-        code = tail = booked = None
+        code = booked = kept = None
         try:
             # CASH-05A: the table as a run whose calls can be handed on (`chunk_handover.Handing`) - each call's
             # receipt taken over before the entry hears of it, whoever the supervisor has do the call.
@@ -681,24 +738,32 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
                 given["with_reserve_ms"] = CASE.budget.cpu_seconds * 1000
             # ... and both supervisors asked whose they are once more under each arm's registration lock (review
             # 8175893470): one that became another's after the look above is refused there - nothing registered.
-            given["with_held"] = lambda loose=loose, sent=sent: \
-                _LOOSE if loose() else "copy_changed" if moved() else "inputs_changed" if not sent.still() else beside.last(evidence)
-            record = table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given)
+            # (and last of all again, for the book is read in between: `bound`)
+            bound = lambda loose=loose: _LOOSE if loose() else None
+            given["with_held"] = lambda loose=loose, sent=sent, run_id=plan.run_id, bound=bound: \
+                _LOOSE if loose() else "copy_changed" if moved() else "inputs_changed" if not sent.still() \
+                else accounts.taken_over(run_id) or beside.last(evidence) or bound()
+            # ... and at the moment a group is made, a worker started or a hand let go, by whoever does it, after its last look
+            # at the clock (review of c274492): whose both are, down to their systems - eight names in memory, and no more.
+            given["with_bound"] = bound
+            given["with_settled"], given["with_base"] = accounts.settled, accounts.rests  # before anything of the book is changed there
+            accounts.entered()
+            # (a copy of this entry's own: what is given out is this, whatever is made of the run's own object afterwards)
+            record = copy.deepcopy(table.run(plan, book, f"t0-{arm}", CASE.budget, supervisor=supervisor, history=history, **given))
             if record.outcome.status == "refused" and record.outcome.code == _LOOSE:
                 raise _Loose(*(loose() or [(arm, "run_id:system_of_another_run")])[0])
         except FlowError as failed:
-            if number:
-                counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], order.back)
-            return Timing(False, f"{getattr(failed, 'arm', arm)}:{failed.code}", tuple(records))
+            why = f"{getattr(failed, 'arm', arm)}:{failed.code}"
+            return arm_a_left(why, order.back) if number else Timing(False, why, tuple(records))
         records.append(record)
+        accounts.keep(record, supervisors[number])
         outcome = record.outcome
         if outcome.status == "refused":
             # Not begun: nothing of it to charge. But what arm b's readings showed used since arm a was closed -
             # its first, handed to the entry, and any the entry took before it turned the arm away - is arm a's
             # still (review 8160613013): the entry, refusing, leaves the book as it found it.
-            if number:
-                counts.keep(book, plans[0].run_id, "speed:t0-a", measures[0]["meter"], order.back)
-            return Timing(False, (outcome.code == "host_frozen" and beside.frozen_side(ARMS, arm)) or f"{arm}:{outcome.code}", tuple(records))
+            why = (outcome.code == "host_frozen" and beside.frozen_side(ARMS, arm)) or f"{arm}:{outcome.code}"
+            return arm_a_left(why, order.back) if number else Timing(False, why, tuple(records))
         try:
             # Whole: ended by itself, or stopped at its limit of hands and at nothing else - the budget is the case's hands.
             ended = outcome.status == "completed" or (outcome.status, outcome.code) == ("stopped", "hand_limit")
@@ -748,76 +813,128 @@ def _arms(ending, book, version, run_ids, feed_plans, books, api, supervisors, m
                 # evidence: done here, before that arm is closed. It sees everything but what closing it books.
                 code = "book_differs"
                 after = audit(book, history)
-                used = None if before is None or after.stops else after.used_ms["speed"] - before
+                used = None if told_by(after) else after.used_ms["speed"] - before
                 code = None if used is not None else "book_differs"
+                if code is not None:
+                    accounts.doubt(0, "line_lost")
+            if code is None and number == 1:
+                # CASH-10C: both arms are booked, their calls' lines with them, and all there is to be read of them has
+                # been: their groups are taken away, here, where doing it is still counted to an arm. What was
+                # confirmed is asked for once more just before; what comes to nothing afterwards is found below.
+                taken, kept = beside.retire(evidence, accounts, ARMS, "both:copy_changed",
+                                            lambda loose=loose: ":".join(where[0]) if (where := loose()) else "both:copy_changed" if moved() else None)
+                code = kept
+                if code is None and (other := stand()):  # ... and the records gone through for the last time, here where it is counted
+                    code = "not_written_whole" if other == [1] else "arm_a_differs"
         except BadEvidence as failed:
             code = failed.code
         except Exception:  # noqa: BLE001 - the last look failing: the arm is closed and charged all the same
+            if code == "book_differs":
+                accounts.doubt(0, "line_lost")
             code = code or "book_differs"
         finally:
             # The arm is closed here, however it ends: what was spent on it since its last reading is booked to
             # it now, with the wall clock held to the arm's seconds like the processor. This is where the timing's
-            # account ends - after it nothing is read but what this call answers.
-            tail = _tail(book, plan.run_id)
-            lasted = _since(walls[number], began[1])
-            late = lasted is None or lasted >= CASE.budget.cpu_seconds or order.back or counts.back
-            booked = charge_after(book, plan.run_id, measures[number]["meter"], over=late)
-            if not late and (order.back or counts.back):  # seen only by this last reading: marked all the same
-                late = True
-                charge_after(book, plan.run_id, measures[number]["meter"], over=True)
+            # account ends - after it nothing is read but what this call answers. While something may still be built on
+            # it the whole book is looked at there (review of 717257a), and then the meter is read, and then the clock.
+            def late(start=began[1], clock=walls[number]):
+                lasted = _since(clock, start)
+                return lasted is None or lasted >= CASE.budget.cpu_seconds or order.back or counts.back
+
+            booked = charge_after(book, plan.run_id, measures[number]["meter"], over=late, accounts=accounts, whole=code is None)
             counts.note(book, plan.run_id, f"speed:t0-{arm}")
-        if code is None and (booked is None or tail is None):
+        if accounts.wrong is not None and (code is None or code == "not_held" and beside.frozen_side(ARMS, arm, own=True) is None):
+            return Timing(False, otherwise(), tuple(records))  # (at a permit, or as it was charged: from a base that is another it was not)
+        if code is None and booked is None:
             code = "usage_unknown"
-        if code is None and (booked[1] or tail[1] or late):
+        if code is None and booked[1]:  # (over, whichever reading of the run's showed it)
             code = "over"
         if code is _LOOSE:
             whose = loose() or [(arm, "run_id:system_of_another_run")]
             return Timing(False, ":".join(whose[0]), tuple(records))  # the arm whose supervisor it is, and where
-        if code is not None:
-            return Timing(False, beside.frozen_side(ARMS, arm, own=True) or f"{arm}:{code}", tuple(records))
+        if code is not None:  # (a group that was not taken away froze what made it: said for what it was, not for that)
+            return Timing(False, kept or beside.frozen_side(ARMS, arm, own=True) or f"{arm}:{code}", tuple(records))
         inside.append(outcome.cpu_ms)
-        whole.append(outcome.cpu_ms + tail[0] + booked[0])
-    # After the last reading taken of anything (review 8176299883), and before there is a result: both arms'
-    # supervisors asked whose they are. What was used stays used; it is no timing.
-    if loose():
-        return Timing(False, ":".join(loose()[0]), tuple(records))
-    # ... and the book (review 8177017745): the file this connection wrote both arms to is the one the plans' path
-    # names now. A book moved away at the last reading holds what was used; the one at the path holds nothing of it.
-    try:
-        there = os.stat(plans[0].book_path)
-        same = type(book._file) is tuple and book._file == (there.st_dev, there.st_ino)
-    except Exception:  # noqa: BLE001
-        same = False
-    if not same:
-        return Timing(False, "book_mismatch", tuple(records))
-    # ... and both arms' own files (review 8177432439): the look at them above came before arm b was closed, and
-    # readings were taken since. Each arm's hands and ledger are still the files that were confirmed, and untouched,
-    # and its supervisor's records the ones confirmed - or there is no timing. What was used stays used.
-    # No more than that (reviews 8177947356, 8178472751): reading both arms again, hand for hand, and every page
-    # of their files, is work, and was done above, where it is counted to arm b; what is done after the last
-    # reading is counted to no one - which files they are, when each was last written, and the records held.
-    try:
-        changed = len(settled) != 2 or len(lights) != 2 or [n for n, was in enumerate(lights) if _light_mark(books[n]) != was
-                                                           or not _intact(supervisors[n])]
-    except Exception:  # noqa: BLE001
-        changed = True
-    if changed:
-        return Timing(False, f"{ARMS[changed[0]] if type(changed) is list else 'a'}:files_differ", tuple(records))
+        whole.append(accounts.cost_ms(number))
+
+    def altered():
+        """What of the arms is not as it was when arm b was charged, in this entry's words, or None."""
+        # After the last reading taken of anything (review 8176299883), and before there is a result: both arms'
+        # supervisors asked whose they are. What was used stays used; it is no timing.
+        if whose := loose():
+            return ":".join(whose[0])
+        # ... and the book (review 8177017745): the file this connection wrote both arms to is the one the plans' path
+        # names now. A book moved away at the last reading holds what was used; the one at the path holds nothing of it.
+        try:
+            there = os.stat(plans[0].book_path)
+            same = type(book._file) is tuple and book._file == (there.st_dev, there.st_ino)
+        except Exception:  # noqa: BLE001
+            same = False
+        if not same:
+            return "book_mismatch"
+        # ... and both arms' own files (review 8177432439): the look at them above came before arm b was closed, and
+        # readings were taken since. Each arm's hands and ledger are still the files that were confirmed, and untouched,
+        # and its supervisor's records the ones confirmed - or there is no timing. What was used stays used.
+        # No more than that (reviews 8177947356, 8178472751): reading both arms again, hand for hand, and every page
+        # of their files, is work, and was done above, where it is counted to arm b; what is done after the last
+        # reading is counted to no one - which files they are, when each was last written, and that every record in
+        # memory is word for word the one that was gone through, of which there are no more than hands and one (`_still`).
+        try:
+            changed = len(settled) != 2 or len(lights) != 2 or [n for n, was in enumerate(lights) if _light_mark(books[n]) != was
+                                                               or not _still(supervisors[n])]
+        except Exception:  # noqa: BLE001
+            changed = True
+        return f"{ARMS[changed[0]] if type(changed) is list else 'a'}:files_differ" if changed else None
+
+    if (why := altered()) is not None:
+        return Timing(False, why, tuple(records))
     difference = tuple(b - a for a, b in zip(*wanted, strict=True))
     if any(difference):
         return Timing(False, "b:arms_differ", tuple(records), tuple(wanted), difference)
     # The share showed, at the last look, the two arms' cost more than before, less what closing arm b then booked.
     if used is None or used + booked[0] != sum(whole):
+        accounts.doubt(0, "account_differs")  # both arms were begun on what was read before them: it was not that
         return Timing(False, "book_differs", tuple(records), tuple(wanted), difference)
     if moved():  # CASH-08B: the copy's files, last of all - a timing of files that were replaced on the way is no timing
         return Timing(False, "both:copy_changed", tuple(records), tuple(wanted), difference)
+    # CASH-10C (reviews of ce6713f and 717257a): the book as it is now that everything is charged - both arms' accounts,
+    # whole, in one state of it, by both connections - was looked at as arm b was charged, before the meter was read.
+    # What is left is that what was then written is there and nobody has written since: a few rows, the same for any
+    # book. What is written after it nobody can see.
+    if accounts.last() is not None:
+        return Timing(False, otherwise(), tuple(records), tuple(wanted), difference)
+    # All of that was looked at since the last charge. So the meter and the clock are asked once more (review of f0d9629):
+    # past arm b's limit by now there is no timing, and what was used is booked to it, over. Within it, what that reading
+    # showed is arm b's cost like the rest (review of c274492): booked, once, before any figure is made of it. What is used
+    # after it is in nobody's.
+    if accounts.past(measures[1]["meter"], late):
+        accounts.booked(True)  # (that very reading: it is not asked for again)
+        counts.note(book, plans[1].run_id, "speed:t0-b")
+        records[1:] = [accounts.brought(1, records[1])]
+        return Timing(False, "b:over" if accounts.wrong is None else otherwise(), tuple(records))
+    if accounts.booked() is None or accounts.wrong is not None:
+        return Timing(False, "b:usage_unknown" if accounts.wrong is None else otherwise(), tuple(records))
+    whole = [accounts.cost_ms(number) for number in (0, 1)]
+    records = [accounts.brought(number, record) for number, record in enumerate(records)]  # with what was charged since
     done = tuple(record.outcome.hands for record in records)
     timing = Timing(True, None, tuple(records), tuple(wanted), difference, done, tuple(whole), tuple(inside),
-                    tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole))
-    # Last of all, with the result made and nothing left to be done but to give it (review 8212551610): that no load was
-    # refused since, whoever caught it, and nothing found amiss with what either arm's groups were made with - an exit
-    # or a usage that could not be read, be it put right since, somebody in a group seen gone. As of one moment. The
-    # accounts stay as they are.
+                    tuple(Fraction(ms, hands) for ms, hands in zip(whole, done, strict=True)), sum(whole), taken=taken)
+    # As these are readings too, at which anything may have become another (reviews 8176299883, 8177017745, 8177432439), it
+    # is looked at once more whether anything has - and what that takes nobody sees: whatever comes last, a look or a
+    # reading, the other is not after it. So it is only what has a fixed most to it and has just been seen to fit in
+    # there: the marks of a fixed number of files, the book's own word of whether anybody wrote to it, and what is in
+    # memory. Nothing is opened and nothing read through. The timing says what stood at that reading.
+    if (why := altered() or ("both:copy_changed" if moved() else None)) is not None:
+        return Timing(False, why, tuple(records))
+    if not accounts.rested():
+        return Timing(False, otherwise(), tuple(records))
+    # Last of all, with the result made and nothing left to be done but to give it (review 8212551610), what is in memory:
+    # that no load was refused since, whoever caught it, and nothing found amiss with what either arm's groups were made
+    # with - an exit or a usage that could not be read, be it put right since, somebody in a group seen gone. As of one
+    # moment. The accounts stay as they are.
     if (why := beside.unfit(evidence, ARMS, "both:copy_changed")) is not None:
         return Timing(False, why, tuple(records), tuple(wanted), difference)
+    # ... and whose the supervisors are and their calls' records, which anybody may alter who has them.
+    if left := [n for n in (0, 1) if not _still(supervisors[n])]:
+        return Timing(False, f"{ARMS[left[0]]}:files_differ", tuple(records))
     return timing

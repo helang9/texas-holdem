@@ -388,18 +388,44 @@ def turned_among(taken, before, supervisors, made_up):
     return None
 
 
+def _takes_away(under):
+    """Whether what makes the groups can take one away; None when that cannot even be asked."""
+    try:
+        return callable(getattr(under, "retire", None))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _stopped(under):
+    """Whether operations that are not frozen say beforehand that nothing more may be done with them: an entry before
+    did not get its groups away (`Beside.retire`), or something else they are held to for good stands no more. They
+    would make no group, and an entry that is begun on them would find that out with its run registered."""
+    try:
+        holds = getattr(under, "holds", None)
+        return callable(holds) and getattr(under, "frozen", None) is None and holds() is not True
+    except Exception:  # noqa: BLE001 - it cannot say that anything may be done
+        return True
+
+
+def _word(said):
+    """A reason as a plain word, whoever gave it."""
+    return said if type(said) is str and said.isascii() and said.replace("_", "").isalnum() else "unknown"
+
+
 class Beside:
     """For the length of one entry: no yes, no start and no result once somebody was read in a group seen gone, by
     whichever of the two makers (review 8204409884), or once either found something it cannot make out any more and
     does nothing further itself (review 8210249786). Each maker is handed the asking too, for both: with one each,
     what the first's finds while the second's yes is on its way out is known there. When the entry is over it stands
-    in nobody's way: what is begun later goes by what is found then.
+    in nobody's way: what is begun later goes by what is found then. But for one thing: an entry that was to take its
+    groups away and did not get through with it (`retire`) stands in the way of these operations for good.
 
     Made before the entry reads or asks anything outside - what its own first askings show counts too - and put in
     `ending` before a maker is handed anything: however the entry is left, it is over (`end`)."""
 
     def __init__(self, supervisors, made_up, ending):
         self._supervisors, self._made_up, self._over = supervisors, made_up, False
+        self._kept = False  # whether groups were to be taken away and not all of it is known to be done
         # What is asked of the version, its `void` and what notes the loads, once the makers are held to them (`takes`):
         # those, to the end.
         self._loaded = self._void = self._record = None
@@ -410,9 +436,16 @@ class Beside:
         self._words = tuple(_words(under, count) for under, count in zip(self._under, self._before, strict=True))
         # What a maker goes by does not hang on whether what was loaded is asked about too (review 8213829098): it is
         # handed the judgment of both as of one moment here, and `takes` adds to it what it says of the version.
-        self._took = [_took(maker, lambda: None if self._over else self._both(lambda: None, None), made_up) for maker in self._taken]
+        stopped = [_stopped(under) for under in self._under]
+        self._took = [_took(maker, lambda: self._asked(lambda: self._both(lambda: None, None)), made_up) for maker in self._taken]
+        self._took = [took and not one for took, one in zip(self._took, stopped, strict=True)]
         if made_up is not True:  # what keeps none of its words where they are read at one moment is not gone by
             self._took = [took and words is not _SILENT for took, words in zip(self._took, self._words, strict=True)]
+
+    def _asked(self, asking):
+        """What the operations are answered: `asking` while the entry lasts, nothing once it is over - and that a group
+        was kept, from when it was to be taken away until all of them are gone, however long after."""
+        return "group_kept" if self._kept else None if self._over else asking()
 
     def back(self):
         for number, (maker, under) in enumerate(zip(self._taken, self._under, strict=True)):
@@ -425,7 +458,7 @@ class Beside:
         a record to go by: the one there is now, and no other later."""
         self._loaded, self._void = loaded, loaded.void
         self._record = _record(self._void)
-        took = [_took(maker, lambda: None if self._over else self._version(), self._made_up) for maker in self._taken]
+        took = [_took(maker, lambda: self._asked(self._version), self._made_up) for maker in self._taken]
         return self._record is not None and all(took) and all(one is now for one, now in zip(self._taken, makers(self._supervisors), strict=True)) and self.amiss() is None
 
     def _version(self):
@@ -469,15 +502,97 @@ class Beside:
 
     def unfit(self, source, names, loaded):
         """Why a result that is made is not given, in an entry's words - `loaded`: what it says of the version - or None."""
-        if self.last(source) is None:
-            return None
+        return None if self.last(source) is None else self._worded(source, names, loaded)
+
+    def _worded(self, source, names, loaded):
         if not stands(source):
             return loaded
         return f"{loaded.partition(':')[0]}:not_held" if (amiss := self.amiss()) is None else f"{names[amiss[0]]}:{amiss[1]}"
 
+    def retire(self, source, accounts, names, loaded, unless=lambda: None):
+        """Take the groups of both supervisors' calls away, once all of both runs is booked (CASH-10C): (how many of
+        each side's were, None) - or ((), why not), in an entry's words. `accounts` (`t0_entry.Accounts`): what this
+        process wrote and confirmed of both runs, and whether the book holds it. `unless()`: why the entry would not
+        have it done after all.
+
+        Everything is asked of every call of both before the first group is touched: that nothing is amiss
+        (`last`), that the record is the supervisor's own and settled, and that the book holds both runs' accounts as
+        they were confirmed, all their lines among them (`Accounts.amiss`). A book that is wrong is so found with
+        nothing done and nothing frozen. Then one group after the other, in the order they were made, `last` before
+        each and both accounts, whole, read again as the operations ask for its line (`Handed.written`,
+        `LinuxOps.retire` - which see to the rest: its own group, empty, its children waited for, the usage the
+        line's). Each is asked for once. At the first no it ends there: that group and those after it stay as they
+        are, and what was taken away before stays booked. When all are gone both accounts are looked up once more, in
+        one state of the book and not one after the other: what the groups went on is still in it, or there is no
+        result (`line_lost`, `account_differs`). What any of these looks found amiss of the book - or that one of them could
+        not be taken - is kept by `accounts` and put in the book, whatever the next one says (review of 717257a). A no that
+        is the machine's or this process's - a group that stays, a record that is another - is not: the book is right.
+
+        However it ends short of that - a no, an interruption - the operations of both sides begin nothing further, in
+        this entry or in one after it, whether what said no froze them or not (`_asked`, `untaken`): there are groups
+        that were to go and stand, or it is not known what they went on, and a person is to look. Operations made
+        anew on the machine find the groups and make none beside them.
+
+        No group is taken away that no record of these runs names. Stand-ins that keep no word of their own and take
+        none away, on both sides, are let by on a fixture's records alone: then the groups stay, and (None, None)
+        says so. Operations that do keep such words (`LinuxOps`) and cannot take a group away are not, there either.
+        This is work, and it goes before an entry's last reading; and it is no judgment of the result - what is
+        found amiss as it is done, or after, is `unfit`'s to say, last of all."""
+        self._kept = True
+        if (why := unless()) is not None:
+            return (), why
+        able = [_takes_away(under) for under in self._under]
+        if self._made_up is True and all(can is False and words is _SILENT for can, words in zip(able, self._words, strict=True)):
+            self._kept = False
+            return (None, None), None
+        if able != [True, True]:
+            return (), f"{names[0 if able[0] is not True else 1]}:group_kept:cannot_retire"
+        if self.last(source) is not None:
+            return (), self._worded(source, names, loaded)
+        sides = []
+        found = accounts.amiss()
+        for number, (name, supervisor) in enumerate(zip(names, self._supervisors, strict=True)):
+            try:
+                handed = supervisor.handed
+                calls = handed.records
+                why = None if calls else "not_handed_out"  # (a whole run without a call there is not)
+                for call in calls:
+                    why = why or handed.amiss(call)
+                if why is None and found is None and accounts.lines(number) != tuple(call.text() for call in calls):
+                    why = "line_not_written"  # not the calls the run was settled with
+            except Exception:  # noqa: BLE001 - no records, or none that can be asked
+                why = "not_handed_out"
+            if why is None and found is not None and found[0] == number:
+                why = "line_not_written" if found[1] == "line_lost" else found[1]
+            if why is not None:
+                return (), f"{name}:group_kept:{_word(why)}"
+            sides.append((handed, calls))
+        for name, maker, under, (handed, calls) in zip(names, self._taken, self._under, sides, strict=True):
+            for call in calls:
+                if self.last(source) is not None:
+                    return (), self._worded(source, names, loaded)
+                try:
+                    said = under.retire(call.group, handed.written(call, accounts.line))
+                    if said is True and maker.exists(call.group) is not False:
+                        said = "still_there"
+                except Exception as failed:  # noqa: BLE001 - a refusal, or a look that broke: no crash of the entry's
+                    said = getattr(failed, "code", None)
+                if said is not True:
+                    return (), f"{name}:group_kept:{_word(said)}"
+        if (found := accounts.amiss()) is not None:
+            return (), f"{names[found[0]]}:{found[1]}"
+        self._kept = False
+        return tuple(len(calls) for _, calls in sides), None
+
+    def stays(self):
+        """The book was found to be another than what was confirmed, whenever it was: what the groups were or are to be
+        taken away on is not there, and as after a `retire` that did not get through nothing further is begun."""
+        self._kept = True
+
     def untaken(self):
-        """The number of the first supervisor whose maker did not take the asking, or None. Then nothing is begun: the
-        other may have taken it, and once this is over (`end`) that is in nobody's way."""
+        """The number of the first supervisor whose maker did not take the asking, or would do nothing on it whatever it
+        said (`_stopped`), or None. Then nothing is begun: the other may have taken it, and once this is over (`end`)
+        that is in nobody's way."""
         return None if all(self._took) else self._took.index(False)
 
     def frozen(self):
